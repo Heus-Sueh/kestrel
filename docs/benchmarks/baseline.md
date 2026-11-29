@@ -63,10 +63,42 @@ Every baseline entry MUST record: commit SHA, build profile (`--release`), displ
 
 ## 5. Recorded Baselines Log
 
-*No release binary exists yet (M0). Populate with exact commit SHA, date, environment/compositor/backend, dataset size, and raw measurements starting in M1.*
+*GUI/Wayland measurements for M1 are pending live execution on the desktop host (the sandbox where commit `cdb4c1a` was built and verified has no accessible display socket).*
 
 | Date | Milestone | Commit | Env (OS / Compositor / Backend / Scale) | Cold Start (ms) | Warm Start (ms) | Idle CPU (%) | Idle RSS (MiB) | Stream p99 @ 500m (ms) | Load 500m (ms) |
 |---|---|---|---|---|---|---|---|---|---|
-| *TBD* | M1 | — | Linux / Hyprland / TBD / 1.0× | *Not measured* | *Not measured* | *Not measured* | *Not measured* | N/A | N/A |
+| 2026-11-29 | M1 | `cdb4c1a` | Linux / Hyprland / `glow` / TBD | *Pending live Wayland desktop run (built & verified binary at commit `cdb4c1a`; sandbox has no display socket)* | *Pending live Wayland desktop run* | *Pending live Wayland desktop run* | *Pending live Wayland desktop run* | N/A | N/A |
 | *TBD* | M3 | — | Linux / Hyprland / TBD / 1.0× | *Not measured* | *Not measured* | *Not measured* | *Not measured* | *Not measured* | *Not measured* |
 | *TBD* | M6 | — | Linux / Hyprland / TBD / 1.0× | *Not measured* | *Not measured* | *Not measured* | *Not measured* | *Not measured* | *Not measured* |
+
+### M1 Build & Sandbox Verification Notes (`cdb4c1a`)
+
+- **Release binary (`cargo build --release -p kestrel-desktop`):** `target/release/kestrel-desktop`, `24,436,368 bytes` (`23.30 MiB`), built with `rustc 1.98.1` (`48a229cea 2026-09-01`).
+- **Automated suite verified (`cargo test --workspace`):** 56 passing tests (17 `kestrel-core`, 13 `kestrel-desktop`, 7 `kestrel-providers`, 9 `kestrel-storage`, 10 `kestrel-ui`), including runtime FTS5 `MATCH`, SQLite WAL + clean checkpoint shutdown, atomic `settings.toml` persistence without clobbering corrupt/unsupported configs, default Lemonade idempotent seeding, and UI `AppCore` event/delta ordering.
+- **Sandbox display constraint:** `XDG_RUNTIME_DIR` was unset inside the build sandbox, so `./target/release/kestrel-desktop --data-dir <temp> --measure-startup` cleanly failed at `winit` Wayland compositor lookup after completing path resolution, SQLite initialization + Lemonade seed (~3.1 ms single-run pre-UI trace delta), and clean `SqliteStore::shutdown()` WAL checkpointing.
+
+### Commands to Capture Live M1 Desktop Baseline (Run on Host Wayland Session)
+
+```bash
+# 1. Build release binary (if not already built)
+cargo build --release -p kestrel-desktop
+
+# 2. Startup timing (5 runs into an isolated temp dir; inspect "first frame painted" elapsed_ms)
+#    Close the window manually on one run to verify clean on_exit persistence & exit code 0.
+tmp_dir=$(mktemp -d)
+for i in 1 2 3 4 5; do
+  ./target/release/kestrel-desktop --data-dir "$tmp_dir" --measure-startup &
+  pid=$!
+  sleep 2
+  kill -INT "$pid" 2>/dev/null || true
+  wait "$pid" || true
+done
+
+# 3. Idle CPU (30 s average after stabilization) & Idle RSS (after 60 s open)
+./target/release/kestrel-desktop --data-dir "$tmp_dir" --measure-startup &
+pid=$!
+sleep 30 && pidstat -p "$pid" 1 30
+sleep 30 && grep -E '^(VmRSS|RssAnon):' "/proc/$pid/status"
+```
+
+*Also verify manually on Hyprland/Wayland: theme/window-size persistence across restart, fractional scaling (`1.25×` / `1.5×`), smooth resize, clipboard copy/paste, and `Ctrl+B` / `Ctrl+,` / `Esc` shortcuts + `xdg-open` via "Open Data Folder".*
