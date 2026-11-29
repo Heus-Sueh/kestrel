@@ -63,19 +63,21 @@ Every baseline entry MUST record: commit SHA, build profile (`--release`), displ
 
 ## 5. Recorded Baselines Log
 
-*GUI/Wayland measurements for M1 are pending live execution on the desktop host (the sandbox where commit `659a544` was built and verified has no accessible display socket).*
+*Initial M1 cold-launch timing was captured live on Hyprland/Wayland (`ef520bf`); warm median, idle CPU, and idle RSS remain pending multi-run host capture.*
 
 | Date | Milestone | Commit | Env (OS / Compositor / Backend / Scale) | Cold Start (ms) | Warm Start (ms) | Idle CPU (%) | Idle RSS (MiB) | Stream p99 @ 500m (ms) | Load 500m (ms) |
 |---|---|---|---|---|---|---|---|---|---|
-| 2026-11-29 | M1 | `659a544` | Linux / Hyprland / `glow` / TBD | *Pending live Wayland desktop run (built & verified binary at commit `659a544`; sandbox has no display socket)* | *Pending live Wayland desktop run* | *Pending live Wayland desktop run* | *Pending live Wayland desktop run* | N/A | N/A |
+| 2026-11-29 | M1 | `ef520bf` | Linux 7.2.15-4-omarchy / Hyprland (Wayland) / `glow` / `x86_64` | `501.14` *(single cold run, first DB creation)* | *Pending 5-run median* | *Pending `pidstat`* | *Pending `VmRSS`* | N/A | N/A |
 | *TBD* | M3 | — | Linux / Hyprland / TBD / 1.0× | *Not measured* | *Not measured* | *Not measured* | *Not measured* | *Not measured* | *Not measured* |
 | *TBD* | M6 | — | Linux / Hyprland / TBD / 1.0× | *Not measured* | *Not measured* | *Not measured* | *Not measured* | *Not measured* | *Not measured* |
 
-### M1 Build & Sandbox Verification Notes (`659a544`)
+### M1 Build & Live Host Observation Notes (`ef520bf`)
 
+- **Live Hyprland/Wayland smoke run (`./target/release/kestrel-desktop --measure-startup`):**
+  - Resolved XDG paths (`data_dir=/home/heus/.local/share/kestrel`, `settings_path=/home/heus/.config/kestrel/settings.toml`), painted first frame in **`501.14 ms`** (single cold launch including initial SQLite WAL + FTS5 DB creation and `glow`/Wayland surface init), and exited cleanly (`kestrel-desktop shut down cleanly`).
+  - *Observation:* `501.14 ms` is a single cold first-run measurement (above the `< 350 ms` aspirational target; warm median + GL/font init profiling remain pending).
 - **Release binary (`cargo build --release -p kestrel-desktop --offline`):** `target/release/kestrel-desktop`, `24,504,536 bytes` (`23.37 MiB`), built with `rustc 1.98.1` (`48a229cea 2026-09-01`).
 - **Automated suite verified (`cargo test --workspace --offline`):** 62 passing tests (17 `kestrel-core`, 13 `kestrel-desktop`, 9 `kestrel-providers`, 12 `kestrel-storage`, 11 `kestrel-ui`), including runtime FTS5 `MATCH` with colon/URL queries, SQLite `busy_timeout` before WAL + clean checkpoint shutdown (including bounded best-effort checkpoint on stalled `AppCore` timeout), `StrictSecretStore` debug redaction, endpoint userinfo/query redaction and query/fragment rejection, atomic `settings.toml` persistence without clobbering corrupt/unsupported configs, default Lemonade idempotent seeding, scrollable `320x240` @ `1.40x` workspace layout with zero idle repaints, and UI `AppCore` event/delta ordering.
-- **Sandbox display constraint:** `XDG_RUNTIME_DIR` was unset inside the build sandbox, so `./target/release/kestrel-desktop --data-dir <temp> --measure-startup` cleanly failed at `winit` Wayland compositor lookup after completing path resolution, SQLite initialization + Lemonade seed (~3.7 ms single-run pre-UI trace delta), and clean `SqliteStore::shutdown()` WAL checkpointing (no leftover `-wal`/`-shm` files).
 
 ### Commands to Capture Live M1 Desktop Baseline (Run on Host Wayland Session)
 

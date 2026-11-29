@@ -12,9 +12,10 @@ Build a native, high-performance desktop AI client in Rust + `egui`/`eframe` ins
 
 ## 2. Current Milestone
 
-- **Active milestone:** `M0 — Research and Specification` (revised per architecture review; pending final approval before M1).
-- **Next milestone:** `M1 — Foundations` (Cargo workspace, `kestrel-core` domain contracts/ports + command/event runtime, `kestrel-storage` SQLite WAL + verified FTS5 + `settings.toml`, minimal event-driven `eframe` window, clean shutdown).
-- **Rule:** Do not start implementing a milestone before the preceding milestone's acceptance criteria are verified.
+- **Completed milestones:** `M0 — Research and Specification`, `M1 — Foundations` (merged to `main` at `ef520bf`; live Hyprland/Wayland first-frame paint verified at `501.14 ms` with clean shutdown).
+- **Active milestone:** `M2 — Lemonade Provider` (real local inference: HTTP/SSE client, `LemonadeProvider` implementing core ports, configurable server-aware `ModelService` with failed-switch recovery, vertical-slice streaming/cancel UI, `wiremock` contract tests + gated live Lemonade server verification).
+- **Next milestone:** `M3 — Functional Chat & Conversation Persistence`.
+- **Rule:** Do not start implementing a milestone before the preceding milestone's acceptance criteria are verified. Never claim M2 complete using only mocked HTTP servers; a live Lemonade server test is mandatory for M2 sign-off.
 
 ## 3. Workspace & Crate Responsibilities *(Target M1+ Layout)*
 
