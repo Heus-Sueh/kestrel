@@ -1,0 +1,281 @@
+//! Split command, reliable control-event, and ordered stream-delta coalescing contracts.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use tokio::sync::mpsc;
+
+use crate::domain::{AppSettings, ConversationId, ConversationSummary, MessageId};
+use crate::error::CoreError;
+
+/// Bounded capacity for UI-to-core [`AppCommand`] messages.
+pub const COMMAND_CHANNEL_CAPACITY: usize = 64;
+
+/// Bounded capacity for reliable core-to-UI [`ControlEvent`] messages.
+pub const CONTROL_CHANNEL_CAPACITY: usize = 256;
+
+/// Maximum repaint throttle interval (~60 Hz) for coalesced streaming deltas.
+pub const DEFAULT_REPAINT_INTERVAL: Duration = Duration::from_millis(16);
+
+/// Wakeup signal implemented by the UI host to schedule an event-driven repaint.
+pub trait RepaintSignal: Send + Sync {
+    /// Requests the host UI to run a frame on its next event-loop tick.
+    fn request_repaint(&self);
+}
+
+/// Commands dispatched from the UI thread or application lifecycle host to `AppCore`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AppCommand {
+    /// Loads initial settings and conversation summaries on startup.
+    LoadInitialState,
+    /// Validates and persists updated application settings.
+    UpdateSettings(AppSettings),
+    /// Resets `settings.toml` preferences to `AppSettings::default()`.
+    ResetSettings,
+    /// Cancels active background work and cleanly shuts down the core runtime.
+    Shutdown,
+}
+
+/// Mandatory lifecycle and state-transition events delivered reliably to the UI.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ControlEvent {
+    /// Initial persisted settings and sidebar conversation summaries loaded at startup.
+    InitialStateLoaded {
+        settings: AppSettings,
+        conversations: Vec<ConversationSummary>,
+    },
+    /// Updated or reset application settings persisted cleanly.
+    SettingsUpdated(AppSettings),
+    /// Assistant generation completed after all buffered stream deltas were flushed.
+    GenerationCompleted {
+        conversation_id: ConversationId,
+        message_id: MessageId,
+    },
+    /// Assistant generation failed after all buffered partial deltas were flushed.
+    GenerationFailed {
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        error: String,
+    },
+    /// Non-fatal operational or validation error banner surfaced to the UI.
+    ErrorBanner(String),
+    /// Core runtime loop has cancelled child tasks and is ready to join.
+    ShutdownComplete,
+}
+
+/// Coalesced text and reasoning chunks for a single assistant message stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamDelta {
+    pub conversation_id: ConversationId,
+    pub message_id: MessageId,
+    pub content_append: String,
+    pub reasoning_append: String,
+}
+
+impl StreamDelta {
+    /// Returns `true` when neither content nor reasoning text is buffered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.content_append.is_empty() && self.reasoning_append.is_empty()
+    }
+}
+
+/// Sends a mandatory [`ControlEvent`] using async backpressure (never `try_send`) and wakes the UI.
+pub async fn emit_control_event(
+    tx: &mpsc::Sender<ControlEvent>,
+    repaint: &dyn RepaintSignal,
+    event: ControlEvent,
+) -> Result<(), CoreError> {
+    tx.send(event).await.map_err(|_| CoreError::ChannelClosed)?;
+    repaint.request_repaint();
+    Ok(())
+}
+
+enum DeltaChannel {
+    Content,
+    Reasoning,
+}
+
+struct CoalescerState {
+    pending: HashMap<ConversationId, HashMap<MessageId, StreamDelta>>,
+    order: Vec<(ConversationId, MessageId)>,
+    last_repaint_at: Option<Instant>,
+}
+
+/// Per-stream ordered accumulator coalescing high-frequency chunks with a 16 ms repaint window.
+#[derive(Clone)]
+pub struct StreamDeltaCoalescer {
+    state: Arc<Mutex<CoalescerState>>,
+    repaint: Arc<dyn RepaintSignal>,
+    repaint_interval: Duration,
+}
+
+impl StreamDeltaCoalescer {
+    /// Creates a coalescer with the default 16 ms (<=60 Hz) repaint throttle window.
+    #[must_use]
+    pub fn new(repaint: Arc<dyn RepaintSignal>) -> Self {
+        Self::with_repaint_interval(repaint, DEFAULT_REPAINT_INTERVAL)
+    }
+
+    /// Creates a coalescer with an explicit repaint throttle interval.
+    #[must_use]
+    pub fn with_repaint_interval(
+        repaint: Arc<dyn RepaintSignal>,
+        repaint_interval: Duration,
+    ) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(CoalescerState {
+                pending: HashMap::new(),
+                order: Vec::new(),
+                last_repaint_at: None,
+            })),
+            repaint,
+            repaint_interval,
+        }
+    }
+
+    /// Appends ordered content text for `(conv_id, msg_id)` and triggers throttled repaint.
+    pub fn push_content(&self, conv_id: &ConversationId, msg_id: &MessageId, chunk: &str) {
+        self.push_chunk(conv_id, msg_id, chunk, DeltaChannel::Content);
+    }
+
+    /// Appends ordered reasoning text for `(conv_id, msg_id)` and triggers throttled repaint.
+    pub fn push_reasoning(&self, conv_id: &ConversationId, msg_id: &MessageId, chunk: &str) {
+        self.push_chunk(conv_id, msg_id, chunk, DeltaChannel::Reasoning);
+    }
+
+    /// Explicit ordering barrier called strictly before emitting terminal `ControlEvent::Generation*`.
+    ///
+    /// Forces immediate repaint readiness when buffered deltas exist for `(conv_id, msg_id)` so
+    /// the UI observes and drains all remaining text before processing the terminal control event.
+    pub fn flush_stream(&self, conv_id: &ConversationId, msg_id: &MessageId) {
+        let should_repaint = {
+            let mut state = self.lock_state();
+            let has_pending = state
+                .pending
+                .get(conv_id)
+                .and_then(|by_msg| by_msg.get(msg_id))
+                .is_some_and(|delta| !delta.is_empty());
+            if has_pending {
+                state.last_repaint_at = Some(Instant::now());
+            }
+            has_pending
+        };
+
+        if should_repaint {
+            self.repaint.request_repaint();
+        }
+    }
+
+    /// Drains all buffered deltas in deterministic first-arrival stream order.
+    #[must_use]
+    pub fn drain_ready(&self) -> Vec<StreamDelta> {
+        let (order, mut pending) = {
+            let mut state = self.lock_state();
+            if state.order.is_empty() {
+                return Vec::new();
+            }
+            (
+                std::mem::take(&mut state.order),
+                std::mem::take(&mut state.pending),
+            )
+        };
+
+        let mut drained = Vec::with_capacity(order.len());
+        for (conv_id, msg_id) in order {
+            if let Some(by_msg) = pending.get_mut(&conv_id)
+                && let Some(delta) = by_msg.remove(&msg_id)
+                && !delta.is_empty()
+            {
+                drained.push(delta);
+            }
+        }
+        drained
+    }
+
+    fn push_chunk(
+        &self,
+        conv_id: &ConversationId,
+        msg_id: &MessageId,
+        chunk: &str,
+        channel: DeltaChannel,
+    ) {
+        if chunk.is_empty() {
+            return;
+        }
+
+        let should_repaint = {
+            let mut state = self.lock_state();
+            let inserted_new = Self::append_to_buffer(&mut state, conv_id, msg_id, chunk, channel);
+            if inserted_new {
+                state.order.push((conv_id.clone(), msg_id.clone()));
+            }
+
+            let now = Instant::now();
+            let ready = match state.last_repaint_at {
+                None => true,
+                Some(prev) => now.saturating_duration_since(prev) >= self.repaint_interval,
+            };
+            if ready {
+                state.last_repaint_at = Some(now);
+            }
+            ready
+        };
+
+        if should_repaint {
+            self.repaint.request_repaint();
+        }
+    }
+
+    fn append_to_buffer(
+        state: &mut CoalescerState,
+        conv_id: &ConversationId,
+        msg_id: &MessageId,
+        chunk: &str,
+        channel: DeltaChannel,
+    ) -> bool {
+        if let Some(by_msg) = state.pending.get_mut(conv_id)
+            && let Some(delta) = by_msg.get_mut(msg_id)
+        {
+            match channel {
+                DeltaChannel::Content => delta.content_append.push_str(chunk),
+                DeltaChannel::Reasoning => delta.reasoning_append.push_str(chunk),
+            }
+            return false;
+        }
+
+        let mut delta = StreamDelta {
+            conversation_id: conv_id.clone(),
+            message_id: msg_id.clone(),
+            content_append: String::new(),
+            reasoning_append: String::new(),
+        };
+        match channel {
+            DeltaChannel::Content => delta.content_append.push_str(chunk),
+            DeltaChannel::Reasoning => delta.reasoning_append.push_str(chunk),
+        }
+
+        state
+            .pending
+            .entry(conv_id.clone())
+            .or_default()
+            .insert(msg_id.clone(), delta);
+        true
+    }
+
+    fn lock_state(&self) -> MutexGuard<'_, CoalescerState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl fmt::Debug for StreamDeltaCoalescer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let pending_streams = self.lock_state().order.len();
+        f.debug_struct("StreamDeltaCoalescer")
+            .field("repaint_interval", &self.repaint_interval)
+            .field("pending_streams", &pending_streams)
+            .finish_non_exhaustive()
+    }
+}
