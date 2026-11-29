@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/core", "crates/storage"]
+members = ["crates/core", "crates/storage", "crates/providers"]
 resolver = "2"
 
 [workspace.package]
@@ -23,3 +23,4 @@ tokio-util = "0.7"
 toml = "0.8"
 tracing = "0.1"
 ulid = "1"
+url = "2"

@@ -1,0 +1,12 @@
+[package]
+name = "kestrel-providers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+kestrel-core = { path = "../core" }
+url = { workspace = true }
