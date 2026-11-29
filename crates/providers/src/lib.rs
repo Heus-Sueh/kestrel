@@ -1,7 +1,11 @@
 //! Provider adapters and remote endpoint security guards for Kestrel.
 
 pub mod defaults;
+pub mod http;
 pub mod security;
+pub mod sse;
 
 pub use defaults::default_lemonade_config;
+pub use http::{HttpTimeouts, ProviderHttpClient};
 pub use security::{ValidatedEndpoint, ensure_credential_transport_safe, validate_endpoint};
+pub use sse::parse_openai_sse_stream;
