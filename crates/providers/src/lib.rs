@@ -2,10 +2,12 @@
 
 pub mod defaults;
 pub mod http;
+pub mod lemonade;
 pub mod security;
 pub mod sse;
 
 pub use defaults::default_lemonade_config;
 pub use http::{HttpTimeouts, ProviderHttpClient};
+pub use lemonade::LemonadeProvider;
 pub use security::{ValidatedEndpoint, ensure_credential_transport_safe, validate_endpoint};
 pub use sse::parse_openai_sse_stream;
