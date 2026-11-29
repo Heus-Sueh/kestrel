@@ -234,12 +234,12 @@ fn make_deps(
     summaries: Vec<ConversationSummary>,
 ) -> CoreDependencies {
     let fake_repo = Arc::new(FakeProvidersAndSecrets);
-    CoreDependencies {
+    CoreDependencies::new(
         settings,
-        conversations: Arc::new(FakeConversationRepo { summaries }),
-        providers: fake_repo.clone(),
-        secrets: fake_repo,
-    }
+        Arc::new(FakeConversationRepo { summaries }),
+        fake_repo.clone(),
+        fake_repo,
+    )
 }
 
 #[tokio::test]
@@ -441,6 +441,7 @@ async fn app_core_loads_updates_resets_settings_and_shuts_down_cleanly() {
         ControlEvent::InitialStateLoaded {
             settings: initial_settings,
             conversations: vec![seeded_summary],
+            providers: Vec::new(),
         }
     );
 

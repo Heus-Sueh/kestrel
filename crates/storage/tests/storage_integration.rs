@@ -803,12 +803,12 @@ async fn strict_secret_store_resolves_env_and_session_and_never_writes_plaintext
     }
 
     // Verify all adapters compose into CoreDependencies as trait objects.
-    let _deps = CoreDependencies {
-        settings: settings.clone(),
-        conversations: sqlite.clone(),
-        providers: sqlite.clone(),
-        secrets: secrets.clone(),
-    };
+    let _deps = CoreDependencies::new(
+        settings.clone(),
+        sqlite.clone(),
+        sqlite.clone(),
+        secrets.clone(),
+    );
     let _model_repo: Arc<dyn ModelSettingsRepository> = sqlite.clone();
 
     settings.save(&AppSettings::default()).await.unwrap();

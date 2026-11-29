@@ -167,6 +167,17 @@ pub enum ModelLoadPolicy {
     ManualOnly,
 }
 
+/// Lifecycle transition state for a model on a lifecycle-capable provider.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelLoadState {
+    Loading,
+    Loaded,
+    Unloading,
+    Unloaded,
+    Failed(String),
+}
+
 /// User interface theme preference.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

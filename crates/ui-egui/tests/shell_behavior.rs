@@ -163,6 +163,7 @@ fn folding_control_events_updates_settings_and_sidebar_state() {
         vec![ControlEvent::InitialStateLoaded {
             settings: loaded_settings.clone(),
             conversations: conversations.clone(),
+            providers: Vec::new(),
         }],
     );
 
@@ -416,6 +417,7 @@ fn collapsed_sidebar_error_banner_and_reset_modal_render_cleanly_without_idle_re
             ..AppSettings::default()
         },
         conversations: Vec::new(),
+        providers: Vec::new(),
     });
     state.apply_control_event(ControlEvent::ErrorBanner("transient error".into()));
     state.request_reset_settings();
@@ -458,6 +460,7 @@ fn viewport_resize_records_pending_window_size_for_exit_persistence() {
     state.apply_control_event(ControlEvent::InitialStateLoaded {
         settings: AppSettings::default(),
         conversations: Vec::new(),
+        providers: Vec::new(),
     });
 
     // Initial viewport observation establishes baseline without marking dirty.
@@ -556,6 +559,7 @@ fn font_scale_changes_preserve_window_size_and_keep_idle_repaints_zero() {
     state.apply_control_event(ControlEvent::InitialStateLoaded {
         settings: AppSettings::default(),
         conversations: Vec::new(),
+        providers: Vec::new(),
     });
     let (info, _opened) = test_launch_info();
 
@@ -698,6 +702,7 @@ fn compact_viewport_with_large_font_scale_scrolls_vertically_without_idle_repain
             ..AppSettings::default()
         },
         conversations: Vec::new(),
+        providers: Vec::new(),
     });
     let (info, _opened) = test_launch_info();
 

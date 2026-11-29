@@ -7,7 +7,11 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 
-use crate::domain::{AppSettings, ConversationId, ConversationSummary, MessageId};
+use crate::domain::{
+    AppSettings, ConversationId, ConversationSummary, InferenceStats, LoadOptions, MessageId,
+    ModelId, ModelInfo, ModelListFilter, ModelLoadState, ProviderConfig, ProviderId,
+    ProviderStatus,
+};
 use crate::error::CoreError;
 
 /// Bounded capacity for UI-to-core [`AppCommand`] messages.
@@ -28,12 +32,41 @@ pub trait RepaintSignal: Send + Sync {
 /// Commands dispatched from the UI thread or application lifecycle host to `AppCore`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AppCommand {
-    /// Loads initial settings and conversation summaries on startup.
+    /// Loads initial settings, conversation summaries, and provider configs on startup.
     LoadInitialState,
     /// Validates and persists updated application settings.
     UpdateSettings(AppSettings),
     /// Resets `settings.toml` preferences to `AppSettings::default()`.
     ResetSettings,
+    /// Probes live health and loaded-model residency for a configured provider.
+    ProbeProvider { provider_id: ProviderId },
+    /// Refreshes installed or catalog model entries for a configured provider.
+    RefreshModels {
+        provider_id: ProviderId,
+        filter: ModelListFilter,
+    },
+    /// Explicitly loads a model on a lifecycle-capable provider.
+    LoadModel {
+        provider_id: ProviderId,
+        model_id: ModelId,
+        options: LoadOptions,
+    },
+    /// Explicitly unloads one model (or all models when `None`) on a lifecycle-capable provider.
+    UnloadModel {
+        provider_id: ProviderId,
+        model_id: Option<ModelId>,
+    },
+    /// Starts a streaming quick-inference prompt on a provider and model.
+    SendQuickPrompt {
+        conversation_id: ConversationId,
+        provider_id: ProviderId,
+        model_id: ModelId,
+        prompt: String,
+    },
+    /// Cancels an active generation stream for `conversation_id`.
+    CancelGeneration { conversation_id: ConversationId },
+    /// Validates, persists, and rebuilds an updated provider configuration.
+    UpdateProviderConfig(ProviderConfig),
     /// Cancels active background work and cleanly shuts down the core runtime.
     Shutdown,
 }
@@ -41,15 +74,44 @@ pub enum AppCommand {
 /// Mandatory lifecycle and state-transition events delivered reliably to the UI.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ControlEvent {
-    /// Initial persisted settings and sidebar conversation summaries loaded at startup.
+    /// Initial persisted settings, conversation summaries, and provider configs loaded at startup.
     InitialStateLoaded {
         settings: AppSettings,
         conversations: Vec<ConversationSummary>,
+        providers: Vec<ProviderConfig>,
     },
     /// Updated or reset application settings persisted cleanly.
     SettingsUpdated(AppSettings),
+    /// Result of a live provider health probe.
+    ProviderHealthUpdated {
+        provider_id: ProviderId,
+        status: Result<ProviderStatus, String>,
+    },
+    /// Updated model catalog/installed list fetched from a provider.
+    ModelsListed {
+        provider_id: ProviderId,
+        models: Vec<ModelInfo>,
+    },
+    /// Lifecycle transition update for a model load or unload request.
+    ModelLoadStateChanged {
+        provider_id: ProviderId,
+        model_id: Option<ModelId>,
+        state: ModelLoadState,
+    },
+    /// Assistant generation started and registered an active stream.
+    GenerationStarted {
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        provider_id: ProviderId,
+        model_id: ModelId,
+    },
     /// Assistant generation completed after all buffered stream deltas were flushed.
     GenerationCompleted {
+        conversation_id: ConversationId,
+        message_id: MessageId,
+    },
+    /// Assistant generation stopped by user cancellation or shutdown after buffered deltas were flushed.
+    GenerationStopped {
         conversation_id: ConversationId,
         message_id: MessageId,
     },
@@ -59,6 +121,14 @@ pub enum ControlEvent {
         message_id: MessageId,
         error: String,
     },
+    /// Post-completion token/throughput telemetry reported for a generated message.
+    GenerationStatsUpdated {
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        stats: InferenceStats,
+    },
+    /// Provider configuration saved and applied cleanly.
+    ProviderConfigSaved(ProviderConfig),
     /// Non-fatal operational or validation error banner surfaced to the UI.
     ErrorBanner(String),
     /// Core runtime loop has cancelled child tasks and is ready to join.

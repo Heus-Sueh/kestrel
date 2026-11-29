@@ -8,8 +8,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::domain::{
     ChatRequest, ChatStreamEvent, InferenceStats, LoadOptions, ModelId, ModelInfo, ModelListFilter,
-    ModelLoadOptions, ProviderCapabilities, ProviderId, ProviderKind, ProviderStatus,
-    PullProgressEvent, PullRequest, SystemInfo, SystemStats,
+    ModelLoadOptions, ProviderCapabilities, ProviderConfig, ProviderId, ProviderKind,
+    ProviderStatus, PullProgressEvent, PullRequest, SystemInfo, SystemStats,
 };
 use crate::error::ProviderError;
 use crate::ports::{BoxFuture, BoxStream};
@@ -119,6 +119,31 @@ pub trait HardwareTelemetry: Send + Sync {
         &self,
         cancel: CancellationToken,
     ) -> BoxFuture<'_, Result<Option<InferenceStats>, ProviderError>>;
+}
+
+/// Factory port constructing concrete `AiProvider` instances from persisted configuration and resolved secrets.
+pub trait ProviderFactory: Send + Sync {
+    fn build(
+        &self,
+        config: &ProviderConfig,
+        secret: Option<String>,
+    ) -> Result<Arc<dyn AiProvider>, ProviderError>;
+}
+
+/// Default [`ProviderFactory`] returning [`ProviderError::Unsupported`] when no concrete adapter factory is wired.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UnsupportedProviderFactory;
+
+impl ProviderFactory for UnsupportedProviderFactory {
+    fn build(
+        &self,
+        _config: &ProviderConfig,
+        _secret: Option<String>,
+    ) -> Result<Arc<dyn AiProvider>, ProviderError> {
+        Err(ProviderError::Unsupported {
+            capability: "provider factory not configured",
+        })
+    }
 }
 
 /// Registry of active `AiProvider` instances preserving deterministic insertion order.

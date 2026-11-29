@@ -228,12 +228,7 @@ async fn bootstrap(paths: &AppPaths) -> Result<BootstrapContext, BootstrapError>
     };
 
     let secret_store = Arc::new(StrictSecretStore::new(KEYRING_SERVICE_NAME));
-    let deps = CoreDependencies {
-        settings: settings_store,
-        conversations: sqlite.clone(),
-        providers: sqlite.clone(),
-        secrets: secret_store,
-    };
+    let deps = CoreDependencies::new(settings_store, sqlite.clone(), sqlite.clone(), secret_store);
 
     Ok(BootstrapContext {
         sqlite,
@@ -586,7 +581,8 @@ mod tests {
                 loaded,
                 ControlEvent::InitialStateLoaded {
                     ref settings,
-                    ref conversations
+                    ref conversations,
+                    ..
                 } if settings == &AppSettings::default() && conversations.is_empty()
             ));
 

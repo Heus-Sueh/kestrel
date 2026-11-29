@@ -59,6 +59,7 @@ impl UiViewState {
             ControlEvent::InitialStateLoaded {
                 settings,
                 conversations,
+                providers: _,
             } => {
                 self.settings = settings;
                 self.conversations = conversations;
@@ -67,7 +68,14 @@ impl UiViewState {
             ControlEvent::SettingsUpdated(settings) => {
                 self.settings = settings;
             }
-            ControlEvent::GenerationCompleted { .. } => {}
+            ControlEvent::ProviderHealthUpdated { .. }
+            | ControlEvent::ModelsListed { .. }
+            | ControlEvent::ModelLoadStateChanged { .. }
+            | ControlEvent::GenerationStarted { .. }
+            | ControlEvent::GenerationCompleted { .. }
+            | ControlEvent::GenerationStopped { .. }
+            | ControlEvent::GenerationStatsUpdated { .. }
+            | ControlEvent::ProviderConfigSaved(_) => {}
             ControlEvent::GenerationFailed { error, .. } => {
                 self.error_banner = Some(error);
             }
