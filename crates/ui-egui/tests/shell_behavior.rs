@@ -507,25 +507,89 @@ fn theme_tokens_meet_wcag_aa_contrast_and_apply_idempotently() {
         ..AppSettings::default()
     };
 
-    // First application sets theme and zoom_factor (requests 1 repaint for zoom change).
-    ctx.run_ui(egui::RawInput::default(), |ui| {
-        apply_theme(ui.ctx(), &settings);
-    })
-    .drop_without_applying_deltas();
-    // Next pass picks up new_zoom_factor, then subsequent idle pass must NOT request repaint.
-    ctx.run_ui(egui::RawInput::default(), |ui| {
-        apply_theme(ui.ctx(), &settings);
-    })
-    .drop_without_applying_deltas();
-    ctx.run_ui(egui::RawInput::default(), |ui| {
-        apply_theme(ui.ctx(), &settings);
-    })
-    .drop_without_applying_deltas();
+    // Apply theme and font_scale without mutating egui zoom_factor.
+    for _ in 0..3 {
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            apply_theme(ui.ctx(), &settings);
+        })
+        .drop_without_applying_deltas();
+    }
     assert!(
         !ctx.has_requested_repaint(),
         "idempotent apply_theme triggered unexpected repaint: {:?}",
         ctx.repaint_causes()
     );
     assert_eq!(ctx.theme(), egui::Theme::Light);
-    assert!((ctx.zoom_factor() - 1.15).abs() < 1e-4);
+    assert!((ctx.zoom_factor() - 1.0).abs() < 1e-4);
+    assert!(ctx.options(|o| !o.zoom_with_keyboard));
+    let body_size = ctx
+        .global_style()
+        .text_styles
+        .get(&egui::TextStyle::Body)
+        .expect("Body text style present")
+        .size;
+    assert!((body_size - 14.0 * 1.15).abs() < 1e-4);
+}
+
+#[test]
+fn font_scale_changes_preserve_window_size_and_keep_idle_repaints_zero() {
+    let ctx = egui::Context::default();
+    let mut state = UiViewState::default();
+    state.apply_control_event(ControlEvent::InitialStateLoaded {
+        settings: AppSettings::default(),
+        conversations: Vec::new(),
+    });
+    let (info, _opened) = test_launch_info();
+
+    let fixed_input = || egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1200.0, 800.0),
+        )),
+        focused: true,
+        ..Default::default()
+    };
+
+    for _ in 0..3 {
+        ctx.run_ui(fixed_input(), |ui| {
+            render_shell(ui, &mut state, &info, &mut |_| {});
+        })
+        .drop_without_applying_deltas();
+    }
+
+    // Transition font_scale from 1.0 to 1.40 on the same 1200x800 OS viewport.
+    let mut scaled_settings = state.settings.clone();
+    scaled_settings.font_scale = 1.40;
+    state.apply_control_event(ControlEvent::SettingsUpdated(scaled_settings));
+
+    for _ in 0..3 {
+        ctx.run_ui(fixed_input(), |ui| {
+            render_shell(ui, &mut state, &info, &mut |_| {});
+        })
+        .drop_without_applying_deltas();
+    }
+
+    assert!(
+        (ctx.zoom_factor() - 1.0).abs() < 1e-4,
+        "font_scale must not change zoom_factor, got {}",
+        ctx.zoom_factor()
+    );
+    assert_eq!(state.take_pending_window_size_command(), None);
+    assert_eq!(state.settings.window_size, [1200.0, 800.0]);
+    assert!(
+        !ctx.has_requested_repaint(),
+        "idle frame after font_scale=1.40 requested continuous repaint: {:?}",
+        ctx.repaint_causes()
+    );
+
+    // Pressing Ctrl++ must not zoom egui or distort viewport coordinates.
+    ctx.run_ui(
+        key_shortcut_input(egui::Key::Plus, egui::Modifiers::COMMAND),
+        |ui| {
+            render_shell(ui, &mut state, &info, &mut |_| {});
+        },
+    )
+    .drop_without_applying_deltas();
+    assert!((ctx.zoom_factor() - 1.0).abs() < 1e-4);
+    assert_eq!(state.take_pending_window_size_command(), None);
 }

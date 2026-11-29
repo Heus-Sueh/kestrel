@@ -1,6 +1,6 @@
 //! Native WCAG AA color tokens, typography scale, and idempotent theme application.
 
-use egui::style::{Selection, TextCursorStyle, WidgetVisuals, Widgets};
+use egui::style::{Selection, Spacing, TextCursorStyle, WidgetVisuals, Widgets};
 use egui::{Color32, CornerRadius, FontFamily, FontId, Id, Stroke, TextStyle, Visuals};
 use kestrel_core::domain::{AppSettings, ThemePreference};
 
@@ -11,7 +11,7 @@ pub const MIN_FONT_SCALE: f32 = 0.85;
 pub const MAX_FONT_SCALE: f32 = 1.40;
 
 const VISUALS_INSTALLED_KEY: &str = "kestrel_theme_visuals_installed";
-const LAST_ZOOM_KEY: &str = "kestrel_last_requested_font_scale";
+const LAST_FONT_SCALE_KEY: &str = "kestrel_last_applied_font_scale";
 
 /// Semantic color tokens for Kestrel's Dark and Light palettes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -232,38 +232,21 @@ fn channel_linear(channel: u8) -> f64 {
 
 /// Applies Kestrel's Dark/Light styles, theme preference, and font scale idempotently.
 ///
-/// Avoids mutating `egui` state when nothing changed so idle frames do not request repaints.
+/// Scales typography and spacing in the installed styles instead of changing `egui`'s
+/// global `zoom_factor` so `viewport().inner_rect` remains in OS logical pixels and
+/// `window_size` is never distorted across restarts.
 pub fn apply_theme(ctx: &egui::Context, settings: &AppSettings) {
     let marker_id = Id::unique(VISUALS_INSTALLED_KEY);
     let already_installed = ctx.data(|d| d.get_temp::<bool>(marker_id).unwrap_or(false));
     if !already_installed {
-        ctx.all_styles_mut(|style| {
-            style.text_styles = [
-                (
-                    TextStyle::Small,
-                    FontId::new(12.0, FontFamily::Proportional),
-                ),
-                (TextStyle::Body, FontId::new(14.0, FontFamily::Proportional)),
-                (
-                    TextStyle::Button,
-                    FontId::new(14.0, FontFamily::Proportional),
-                ),
-                (
-                    TextStyle::Heading,
-                    FontId::new(18.0, FontFamily::Proportional),
-                ),
-                (
-                    TextStyle::Monospace,
-                    FontId::new(13.0, FontFamily::Monospace),
-                ),
-            ]
-            .into();
-            style.spacing.item_spacing = egui::vec2(8.0, 8.0);
-            style.spacing.button_padding = egui::vec2(10.0, 6.0);
-        });
+        // Keep zoom_factor locked to 1.0 so viewport inner_rect matches OS logical points.
+        ctx.options_mut(|opt| opt.zoom_with_keyboard = false);
         ctx.set_visuals_of(egui::Theme::Dark, dark_visuals());
         ctx.set_visuals_of(egui::Theme::Light, light_visuals());
         ctx.data_mut(|d| d.insert_temp(marker_id, true));
+    }
+    if (ctx.zoom_factor() - 1.0).abs() > 1e-4 {
+        ctx.set_zoom_factor(1.0);
     }
 
     let target_pref = to_egui_theme_preference(settings.theme);
@@ -272,13 +255,55 @@ pub fn apply_theme(ctx: &egui::Context, settings: &AppSettings) {
     }
 
     let target_scale = clamp_font_scale(settings.font_scale);
-    let zoom_key = Id::unique(LAST_ZOOM_KEY);
-    let last_requested = ctx.data(|d| d.get_temp::<f32>(zoom_key));
-    let differs_from_last = last_requested.is_none_or(|prev| (prev - target_scale).abs() > 1e-4);
-    let differs_from_ctx = (ctx.zoom_factor() - target_scale).abs() > 1e-4;
-    if differs_from_last && differs_from_ctx {
-        ctx.data_mut(|d| d.insert_temp(zoom_key, target_scale));
-        ctx.set_zoom_factor(target_scale);
+    let scale_key = Id::unique(LAST_FONT_SCALE_KEY);
+    let last_applied = ctx.data(|d| d.get_temp::<f32>(scale_key));
+    if last_applied.is_none_or(|prev| (prev - target_scale).abs() > 1e-4) {
+        ctx.data_mut(|d| d.insert_temp(scale_key, target_scale));
+        ctx.all_styles_mut(|style| {
+            style.text_styles = scaled_text_styles(target_scale);
+            style.spacing = scaled_spacing(target_scale);
+        });
+    }
+}
+
+fn scaled_text_styles(scale: f32) -> std::collections::BTreeMap<TextStyle, FontId> {
+    [
+        (
+            TextStyle::Small,
+            FontId::new(12.0 * scale, FontFamily::Proportional),
+        ),
+        (
+            TextStyle::Body,
+            FontId::new(14.0 * scale, FontFamily::Proportional),
+        ),
+        (
+            TextStyle::Button,
+            FontId::new(14.0 * scale, FontFamily::Proportional),
+        ),
+        (
+            TextStyle::Heading,
+            FontId::new(18.0 * scale, FontFamily::Proportional),
+        ),
+        (
+            TextStyle::Monospace,
+            FontId::new(13.0 * scale, FontFamily::Monospace),
+        ),
+    ]
+    .into()
+}
+
+fn scaled_spacing(scale: f32) -> Spacing {
+    let base = Spacing::default();
+    Spacing {
+        item_spacing: egui::vec2(8.0, 8.0) * scale,
+        button_padding: egui::vec2(10.0, 6.0) * scale,
+        interact_size: base.interact_size * scale,
+        indent: base.indent * scale,
+        slider_width: base.slider_width * scale,
+        icon_width: base.icon_width * scale,
+        icon_width_inner: base.icon_width_inner * scale,
+        icon_spacing: base.icon_spacing * scale,
+        ..base
     }
 }
 
