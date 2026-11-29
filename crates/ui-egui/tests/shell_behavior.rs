@@ -1,8 +1,11 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use kestrel_core::domain::{
-    AppSettings, ConversationId, ConversationSummary, MessageId, ThemePreference,
+    AppSettings, BackendId, ConversationId, ConversationSummary, InferenceStats, LoadedModelInfo,
+    MessageId, ModelCapabilities, ModelId, ModelInfo, ModelListFilter, ModelLoadState,
+    ProviderConfig, ProviderId, ProviderKind, ProviderStatus, RecipeId, SecretRef, ThemePreference,
 };
 use kestrel_core::events::{AppCommand, ControlEvent, RepaintSignal, StreamDelta};
 use kestrel_ui::app::{UiLaunchInfo, render_shell};
@@ -10,18 +13,25 @@ use kestrel_ui::repaint::EguiRepaintSignal;
 use kestrel_ui::state::{ActiveView, SettingsTab, UiViewState};
 use kestrel_ui::theme::{MAX_FONT_SCALE, MIN_FONT_SCALE, ThemeTokens, apply_theme, contrast_ratio};
 
-fn test_launch_info() -> (UiLaunchInfo, Arc<Mutex<Vec<PathBuf>>>) {
+fn test_launch_info_with_lemonade(
+    lemonade_binary_detected: bool,
+) -> (UiLaunchInfo, Arc<Mutex<Vec<PathBuf>>>) {
     let opened = Arc::new(Mutex::new(Vec::new()));
     let opened_clone = Arc::clone(&opened);
     let info = UiLaunchInfo {
         data_dir: PathBuf::from("/tmp/kestrel-test-data"),
         config_path: PathBuf::from("/tmp/kestrel-test-data/settings.toml"),
         measure_startup_origin: None,
+        lemonade_binary_detected,
         on_open_folder: Box::new(move |path| {
             opened_clone.lock().unwrap().push(path.to_path_buf());
         }),
     };
     (info, opened)
+}
+
+fn test_launch_info() -> (UiLaunchInfo, Arc<Mutex<Vec<PathBuf>>>) {
+    test_launch_info_with_lemonade(false)
 }
 
 fn sample_conversation(id: &str, title: &str) -> ConversationSummary {
@@ -62,7 +72,12 @@ fn collect_accesskit_labels(output: &egui::FullOutput) -> Vec<String> {
     update
         .nodes
         .iter()
-        .filter_map(|(_, node)| node.label().map(str::to_owned))
+        .flat_map(|(_, node)| {
+            node.label()
+                .into_iter()
+                .chain(node.value())
+                .map(str::to_owned)
+        })
         .collect()
 }
 
@@ -321,6 +336,16 @@ fn accesskit_tree_exposes_semantic_labels_for_interactive_controls() {
     assert!(
         home_labels.iter().any(|l| l.contains("Home")),
         "missing Home nav AccessKit label in {home_labels:?}"
+    );
+    assert!(
+        home_labels.iter().any(|l| l == "Providers"),
+        "missing Providers nav AccessKit label in {home_labels:?}"
+    );
+    assert!(
+        home_labels
+            .iter()
+            .any(|l| l.starts_with("Provider status:")),
+        "missing sidebar provider status indicator AccessKit label in {home_labels:?}"
     );
     assert!(
         home_labels.iter().any(|l| l.contains("Settings")),
@@ -773,4 +798,979 @@ fn compact_viewport_with_large_font_scale_scrolls_vertically_without_idle_repain
             ctx.repaint_causes()
         );
     }
+}
+
+fn sample_lemonade_provider_config() -> ProviderConfig {
+    let mut custom_headers = BTreeMap::new();
+    custom_headers.insert("X-Custom-Header".to_owned(), "keep-me".to_owned());
+    ProviderConfig {
+        id: ProviderId::new("lemonade-local"),
+        kind: ProviderKind::Lemonade,
+        display_name: "Lemonade (Local)".to_owned(),
+        base_url: "http://127.0.0.1:13305".to_owned(),
+        api_prefix: "/v1".to_owned(),
+        enabled: true,
+        api_key_ref: Some(SecretRef::EnvVar("LEMONADE_API_KEY".to_owned())),
+        allow_insecure_http: false,
+        custom_headers,
+        custom_models: vec!["custom-gguf".to_owned()],
+        request_timeout_secs: Some(45),
+        created_at: 1_700_000_000,
+        updated_at: 1_700_000_000,
+    }
+}
+
+fn sample_model(id: &str, display_name: &str, loaded: bool) -> ModelInfo {
+    ModelInfo {
+        id: ModelId::new(id),
+        provider_id: ProviderId::new("lemonade-local"),
+        display_name: display_name.to_owned(),
+        recipe: Some(RecipeId::new("llamacpp")),
+        backend: Some(BackendId::new("vulkan")),
+        size_bytes: Some(2_147_483_648),
+        downloaded: true,
+        loaded,
+        labels: vec!["reasoning".to_owned()],
+        capabilities: ModelCapabilities::default(),
+    }
+}
+
+fn desktop_raw_input(time: f64, focused: bool, events: Vec<egui::Event>) -> egui::RawInput {
+    egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1200.0, 800.0),
+        )),
+        time: Some(time),
+        focused,
+        events,
+        ..Default::default()
+    }
+}
+
+fn render_desktop_frame(
+    ctx: &egui::Context,
+    state: &mut UiViewState,
+    info: &UiLaunchInfo,
+    time_secs: &mut f64,
+    focused: bool,
+    events: Vec<egui::Event>,
+) -> (egui::FullOutput, Vec<AppCommand>) {
+    *time_secs += 0.25;
+    let mut emitted = Vec::new();
+    let output = ctx.run_ui(desktop_raw_input(*time_secs, focused, events), |ui| {
+        render_shell(ui, state, info, &mut |cmd| emitted.push(cmd));
+    });
+    (output, emitted)
+}
+
+fn accesskit_node_is_disabled(output: &egui::FullOutput, label: &str) -> Option<bool> {
+    let update = output.platform_output.accesskit_update.as_ref()?;
+    update.nodes.iter().find_map(|(_, node)| {
+        if node.label() == Some(label) {
+            Some(node.is_disabled())
+        } else {
+            None
+        }
+    })
+}
+
+fn click_accesskit_button(
+    ctx: &egui::Context,
+    state: &mut UiViewState,
+    info: &UiLaunchInfo,
+    time_secs: &mut f64,
+    label: &str,
+) -> Vec<AppCommand> {
+    // Allow one layout pass so ScrollArea/Panel bounds settle before reading AccessKit rects.
+    let (warmup, _) = render_desktop_frame(ctx, state, info, time_secs, true, Vec::new());
+    warmup.drop_without_applying_deltas();
+    let (frame, _) = render_desktop_frame(ctx, state, info, time_secs, true, Vec::new());
+    let bounds = find_accesskit_bounds(&frame, label)
+        .unwrap_or_else(|| panic!("missing AccessKit bounds for button '{label}'"));
+    frame.drop_without_applying_deltas();
+
+    let center = egui::pos2(
+        ((bounds.x0 + bounds.x1) * 0.5) as f32,
+        ((bounds.y0 + bounds.y1) * 0.5) as f32,
+    );
+
+    let mut emitted = Vec::new();
+    for events in [
+        vec![egui::Event::PointerMoved(center)],
+        vec![
+            egui::Event::PointerMoved(center),
+            egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+        vec![
+            egui::Event::PointerMoved(center),
+            egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    ] {
+        let (out, cmds) = render_desktop_frame(ctx, state, info, time_secs, true, events);
+        out.drop_without_applying_deltas();
+        emitted.extend(cmds);
+    }
+    emitted
+}
+
+#[test]
+fn providers_view_renders_offline_lemond_guidance_and_dispatches_probe_and_load() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+
+    let initial_provider = sample_lemonade_provider_config();
+    let mut state = UiViewState::default();
+    state.apply_control_event(ControlEvent::InitialStateLoaded {
+        settings: AppSettings::default(),
+        conversations: Vec::new(),
+        providers: vec![initial_provider.clone()],
+    });
+    state.open_providers();
+    assert_eq!(state.active_view, ActiveView::Providers);
+
+    // 1. Offline guidance when lemond IS detected on PATH (using unreachable_hint directly).
+    state.apply_control_event(ControlEvent::ProviderHealthUpdated {
+        provider_id: ProviderId::new("lemonade-local"),
+        status: Err("connection refused".to_owned()),
+        unreachable_hint: Some(
+            "Unable to reach Lemonade Server at http://127.0.0.1:13305/v1/health.".to_owned(),
+        ),
+    });
+
+    let (info_detected, _) = test_launch_info_with_lemonade(true);
+    let mut time_secs = 0.0_f64;
+    let (offline_detected_out, _) = render_desktop_frame(
+        &ctx,
+        &mut state,
+        &info_detected,
+        &mut time_secs,
+        false,
+        Vec::new(),
+    );
+    let labels_detected = collect_accesskit_labels(&offline_detected_out);
+    offline_detected_out.drop_without_applying_deltas();
+
+    assert!(
+        labels_detected.iter().any(|l| l.contains("Offline")),
+        "expected Offline badge in {labels_detected:?}"
+    );
+    assert!(
+        labels_detected
+            .iter()
+            .any(|l| l.contains("lemond") && l.contains("lemonade status")),
+        "expected lemond + lemonade status guidance in {labels_detected:?}"
+    );
+    assert!(
+        labels_detected
+            .iter()
+            .any(|l| l.contains("Unable to reach Lemonade Server")),
+        "expected unreachable_hint rendered verbatim in {labels_detected:?}"
+    );
+
+    // Clicking Retry dispatches AppCommand::ProbeProvider.
+    let retry_cmds = click_accesskit_button(
+        &ctx,
+        &mut state,
+        &info_detected,
+        &mut time_secs,
+        "Retry connection",
+    );
+    assert_eq!(
+        retry_cmds,
+        vec![AppCommand::ProbeProvider {
+            provider_id: ProviderId::new("lemonade-local"),
+        }]
+    );
+
+    // 2. Offline guidance when lemond is NOT detected on PATH -> shows docs URL + lemond note.
+    let (info_missing, _) = test_launch_info_with_lemonade(false);
+    let (offline_missing_out, _) = render_desktop_frame(
+        &ctx,
+        &mut state,
+        &info_missing,
+        &mut time_secs,
+        false,
+        Vec::new(),
+    );
+    let labels_missing = collect_accesskit_labels(&offline_missing_out);
+    offline_missing_out.drop_without_applying_deltas();
+    assert!(
+        labels_missing
+            .iter()
+            .any(|l| l.contains("https://lemonade-server.ai/docs/") && l.contains("lemond")),
+        "expected install docs link + lemond note in {labels_missing:?}"
+    );
+
+    // 3. Non-unreachable error (unreachable_hint: None) shows Error, NOT offline lemond guidance.
+    state.apply_control_event(ControlEvent::ProviderHealthUpdated {
+        provider_id: ProviderId::new("lemonade-local"),
+        status: Err("provider unreachable text should not trigger offline card".to_owned()),
+        unreachable_hint: None,
+    });
+    let (error_out, _) = render_desktop_frame(
+        &ctx,
+        &mut state,
+        &info_detected,
+        &mut time_secs,
+        false,
+        Vec::new(),
+    );
+    let error_labels = collect_accesskit_labels(&error_out);
+    error_out.drop_without_applying_deltas();
+    assert!(
+        error_labels.iter().any(|l| l == "Error"),
+        "expected Error status badge when unreachable_hint is None: {error_labels:?}"
+    );
+    assert!(
+        !error_labels.iter().any(|l| l.contains("lemonade status")),
+        "must not show offline guidance card when unreachable_hint is None: {error_labels:?}"
+    );
+
+    // 4. Save & Test preserves existing ProviderConfig fields while updating Base URL / API Prefix.
+    {
+        let provider = state
+            .active_provider_mut()
+            .expect("active provider should exist");
+        provider.draft_base_url = "http://127.0.0.1:14000".to_owned();
+        provider.draft_api_prefix = "/api/v1".to_owned();
+    }
+    let save_cmds = click_accesskit_button(
+        &ctx,
+        &mut state,
+        &info_detected,
+        &mut time_secs,
+        "Save & Test",
+    );
+    let mut expected_saved = initial_provider.clone();
+    expected_saved.base_url = "http://127.0.0.1:14000".to_owned();
+    expected_saved.api_prefix = "/api/v1".to_owned();
+    assert_eq!(
+        save_cmds,
+        vec![AppCommand::UpdateProviderConfig(expected_saved.clone())]
+    );
+
+    // 5. Refresh dispatches ProbeProvider + RefreshModels(InstalledOnly).
+    let refresh_cmds = click_accesskit_button(
+        &ctx,
+        &mut state,
+        &info_detected,
+        &mut time_secs,
+        "Refresh provider and models",
+    );
+    assert_eq!(
+        refresh_cmds,
+        vec![
+            AppCommand::ProbeProvider {
+                provider_id: ProviderId::new("lemonade-local"),
+            },
+            AppCommand::RefreshModels {
+                provider_id: ProviderId::new("lemonade-local"),
+                filter: ModelListFilter::InstalledOnly,
+            },
+        ]
+    );
+
+    // 6. Connected status + ModelsListed + Load / Loading busy / Loaded / Unload cycle.
+    state.apply_control_event(ControlEvent::ProviderHealthUpdated {
+        provider_id: ProviderId::new("lemonade-local"),
+        status: Ok(ProviderStatus {
+            healthy: true,
+            version: Some("2026.42.1".to_owned()),
+            loaded_models: vec![LoadedModelInfo {
+                model_id: ModelId::new("llama-3.2-3b"),
+                recipe: Some(RecipeId::new("llamacpp")),
+                backend: Some(BackendId::new("vulkan")),
+                device: None,
+                model_type: Some("llm".to_owned()),
+            }],
+            max_loaded_models: Some(1),
+        }),
+        unreachable_hint: None,
+    });
+    state.apply_control_event(ControlEvent::ModelsListed {
+        provider_id: ProviderId::new("lemonade-local"),
+        models: vec![
+            sample_model("qwen3-4b", "Qwen3 4B", false),
+            sample_model("llama-3.2-3b", "Llama 3.2 3B", true),
+        ],
+    });
+
+    let (connected_out, _) = render_desktop_frame(
+        &ctx,
+        &mut state,
+        &info_detected,
+        &mut time_secs,
+        false,
+        Vec::new(),
+    );
+    let connected_labels = collect_accesskit_labels(&connected_out);
+    connected_out.drop_without_applying_deltas();
+    assert!(
+        connected_labels
+            .iter()
+            .any(|l| l.contains("Connected v2026.42.1") && l.contains("1 loaded")),
+        "expected Connected v2026.42.1 · 1 loaded badge in {connected_labels:?}"
+    );
+    assert!(
+        connected_labels.iter().any(|l| l.contains("Qwen3 4B")),
+        "expected installed model display name in {connected_labels:?}"
+    );
+
+    let load_cmds = click_accesskit_button(
+        &ctx,
+        &mut state,
+        &info_detected,
+        &mut time_secs,
+        "Load qwen3-4b",
+    );
+    assert_eq!(
+        load_cmds,
+        vec![AppCommand::LoadModel {
+            provider_id: ProviderId::new("lemonade-local"),
+            model_id: ModelId::new("qwen3-4b"),
+            options: Default::default(),
+        }]
+    );
+
+    // Busy state reflects ModelLoadStateChanged::Loading.
+    state.apply_control_event(ControlEvent::ModelLoadStateChanged {
+        provider_id: ProviderId::new("lemonade-local"),
+        model_id: Some(ModelId::new("qwen3-4b")),
+        state: ModelLoadState::Loading,
+    });
+    let (busy_out, _) = render_desktop_frame(
+        &ctx,
+        &mut state,
+        &info_detected,
+        &mut time_secs,
+        false,
+        Vec::new(),
+    );
+    assert_eq!(
+        accesskit_node_is_disabled(&busy_out, "Loading qwen3-4b"),
+        Some(true),
+        "expected disabled busy button while model is loading"
+    );
+    busy_out.drop_without_applying_deltas();
+
+    // Fold Loaded -> Unload button becomes active and dispatches UnloadModel.
+    state.apply_control_event(ControlEvent::ModelLoadStateChanged {
+        provider_id: ProviderId::new("lemonade-local"),
+        model_id: Some(ModelId::new("qwen3-4b")),
+        state: ModelLoadState::Loaded,
+    });
+    let unload_cmds = click_accesskit_button(
+        &ctx,
+        &mut state,
+        &info_detected,
+        &mut time_secs,
+        "Unload qwen3-4b",
+    );
+    assert_eq!(
+        unload_cmds,
+        vec![AppCommand::UnloadModel {
+            provider_id: ProviderId::new("lemonade-local"),
+            model_id: Some(ModelId::new("qwen3-4b")),
+        }]
+    );
+
+    // Idle Providers view settles to 0 continuous repaints.
+    for _ in 0..3 {
+        let (out, _) = render_desktop_frame(
+            &ctx,
+            &mut state,
+            &info_detected,
+            &mut time_secs,
+            false,
+            Vec::new(),
+        );
+        out.drop_without_applying_deltas();
+    }
+    assert!(
+        !ctx.has_requested_repaint(),
+        "idle Providers frame requested continuous repaint: {:?}",
+        ctx.repaint_causes()
+    );
+}
+
+#[test]
+fn model_picker_selection_is_lazy_and_never_auto_loads() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let (info, _) = test_launch_info();
+
+    let mut state = UiViewState::default();
+    state.apply_control_event(ControlEvent::InitialStateLoaded {
+        settings: AppSettings::default(),
+        conversations: Vec::new(),
+        providers: vec![sample_lemonade_provider_config()],
+    });
+    state.apply_control_event(ControlEvent::ModelsListed {
+        provider_id: ProviderId::new("lemonade-local"),
+        models: vec![
+            sample_model("qwen3-4b", "Qwen3 4B", false),
+            sample_model("llama-3.2-3b", "Llama 3.2 3B", true),
+        ],
+    });
+    state.prompt_draft = "Explain Rust ownership briefly.".to_owned();
+
+    let mut time_secs = 0.0_f64;
+    let (before_select_out, emitted_before) =
+        render_desktop_frame(&ctx, &mut state, &info, &mut time_secs, false, Vec::new());
+    assert!(emitted_before.is_empty());
+    assert_eq!(
+        accesskit_node_is_disabled(&before_select_out, "Send prompt"),
+        Some(true),
+        "Send must be disabled when no model is selected"
+    );
+    before_select_out.drop_without_applying_deltas();
+
+    // Open the Model selector ComboBox and click the unloaded model option.
+    let open_cmds =
+        click_accesskit_button(&ctx, &mut state, &info, &mut time_secs, "Model selector");
+    assert!(
+        open_cmds.is_empty(),
+        "opening model picker must not emit commands"
+    );
+
+    let (popup_out, _) =
+        render_desktop_frame(&ctx, &mut state, &info, &mut time_secs, true, Vec::new());
+    let popup_labels = collect_accesskit_labels(&popup_out);
+    assert!(
+        popup_labels
+            .iter()
+            .any(|l| l.contains("Llama 3.2 3B") && l.contains("[Loaded]")),
+        "loaded model should display [Loaded] marker in {popup_labels:?}"
+    );
+    popup_out.drop_without_applying_deltas();
+
+    let select_cmds = click_accesskit_button(&ctx, &mut state, &info, &mut time_secs, "Qwen3 4B");
+    assert!(
+        select_cmds.is_empty(),
+        "selecting unloaded model must NEVER emit LoadModel, got {select_cmds:?}"
+    );
+    assert_eq!(
+        state.selected_model,
+        Some((ProviderId::new("lemonade-local"), ModelId::new("qwen3-4b")))
+    );
+
+    let (after_select_out, emitted_after) =
+        render_desktop_frame(&ctx, &mut state, &info, &mut time_secs, false, Vec::new());
+    assert!(emitted_after.is_empty());
+    assert_eq!(
+        accesskit_node_is_disabled(&after_select_out, "Send prompt"),
+        Some(false),
+        "Send must become enabled once an unloaded model is selected and prompt is non-empty"
+    );
+    after_select_out.drop_without_applying_deltas();
+}
+
+#[test]
+fn quick_inference_folds_stream_deltas_reasoning_and_dispatches_stop() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let (info, _) = test_launch_info();
+
+    let mut state = UiViewState::default();
+    state.apply_control_event(ControlEvent::InitialStateLoaded {
+        settings: AppSettings::default(),
+        conversations: Vec::new(),
+        providers: vec![sample_lemonade_provider_config()],
+    });
+    state.apply_control_event(ControlEvent::ModelsListed {
+        provider_id: ProviderId::new("lemonade-local"),
+        models: vec![sample_model("qwen3-4b", "Qwen3 4B", true)],
+    });
+    state.select_model(ProviderId::new("lemonade-local"), ModelId::new("qwen3-4b"));
+
+    let mut time_secs = 0.0_f64;
+
+    // Click prompt box to focus it, type text, press Shift+Enter (newline), then Enter (send).
+    let _ = click_accesskit_button(
+        &ctx,
+        &mut state,
+        &info,
+        &mut time_secs,
+        "Quick inference prompt",
+    );
+    let (typed_out, typed_cmds) = render_desktop_frame(
+        &ctx,
+        &mut state,
+        &info,
+        &mut time_secs,
+        true,
+        vec![
+            egui::Event::Text("Line 1".to_owned()),
+            egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::SHIFT,
+            },
+            egui::Event::Text("Line 2".to_owned()),
+        ],
+    );
+    typed_out.drop_without_applying_deltas();
+    assert!(typed_cmds.is_empty(), "Shift+Enter must not send prompt");
+    assert_eq!(state.prompt_draft, "Line 1\nLine 2");
+
+    let (enter_out, enter_cmds) = render_desktop_frame(
+        &ctx,
+        &mut state,
+        &info,
+        &mut time_secs,
+        true,
+        vec![egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    enter_out.drop_without_applying_deltas();
+    assert_eq!(enter_cmds.len(), 1);
+    let sent_conv_id = match &enter_cmds[0] {
+        AppCommand::SendQuickPrompt {
+            conversation_id,
+            provider_id,
+            model_id,
+            prompt,
+        } => {
+            assert_eq!(provider_id, &ProviderId::new("lemonade-local"));
+            assert_eq!(model_id, &ModelId::new("qwen3-4b"));
+            assert_eq!(prompt, "Line 1\nLine 2");
+            conversation_id.clone()
+        }
+        other => panic!("expected SendQuickPrompt, got {other:?}"),
+    };
+    assert!(state.prompt_draft.is_empty());
+
+    // Fold GenerationStarted + StreamDelta (reasoning + content).
+    let msg_id = MessageId::new("msg-stream-1");
+    state.fold_frame_updates(
+        vec![StreamDelta {
+            conversation_id: sent_conv_id.clone(),
+            message_id: msg_id.clone(),
+            content_append: "Hello ".to_owned(),
+            reasoning_append: "Step 1: analyze.".to_owned(),
+        }],
+        vec![ControlEvent::GenerationStarted {
+            conversation_id: sent_conv_id.clone(),
+            message_id: msg_id.clone(),
+            provider_id: ProviderId::new("lemonade-local"),
+            model_id: ModelId::new("qwen3-4b"),
+        }],
+    );
+    state.fold_frame_updates(
+        vec![StreamDelta {
+            conversation_id: sent_conv_id.clone(),
+            message_id: msg_id.clone(),
+            content_append: "world".to_owned(),
+            reasoning_append: String::new(),
+        }],
+        Vec::new(),
+    );
+
+    let (streaming_out, _) =
+        render_desktop_frame(&ctx, &mut state, &info, &mut time_secs, false, Vec::new());
+    let stream_labels = collect_accesskit_labels(&streaming_out);
+    assert_eq!(
+        accesskit_node_is_disabled(&streaming_out, "Send prompt"),
+        Some(true),
+        "Send must be disabled while streaming"
+    );
+    assert_eq!(
+        accesskit_node_is_disabled(&streaming_out, "Stop generation"),
+        Some(false),
+        "Stop button must be visible and enabled while streaming"
+    );
+    assert!(
+        stream_labels.iter().any(|l| l.contains("Streaming…")),
+        "expected Streaming status label in {stream_labels:?}"
+    );
+    assert!(
+        stream_labels.iter().any(|l| l.contains("Toggle reasoning")),
+        "expected collapsible Reasoning toggle in {stream_labels:?}"
+    );
+    assert!(
+        stream_labels.iter().any(|l| l.contains("Step 1: analyze.")),
+        "expected rendered reasoning text in {stream_labels:?}"
+    );
+    assert!(
+        stream_labels.iter().any(|l| l.contains("Hello world")),
+        "expected rendered content text in {stream_labels:?}"
+    );
+    streaming_out.drop_without_applying_deltas();
+
+    // Trigger Stop button -> dispatches AppCommand::CancelGeneration.
+    let stop_cmds =
+        click_accesskit_button(&ctx, &mut state, &info, &mut time_secs, "Stop generation");
+    assert_eq!(
+        stop_cmds,
+        vec![AppCommand::CancelGeneration {
+            conversation_id: sent_conv_id.clone(),
+        }]
+    );
+
+    // Fold pre-flush delta + GenerationStopped in the same frame.
+    state.fold_frame_updates(
+        vec![StreamDelta {
+            conversation_id: sent_conv_id.clone(),
+            message_id: msg_id.clone(),
+            content_append: "!".to_owned(),
+            reasoning_append: String::new(),
+        }],
+        vec![ControlEvent::GenerationStopped {
+            conversation_id: sent_conv_id,
+            message_id: msg_id,
+        }],
+    );
+
+    // Re-enter a prompt so we verify Send is re-enabled after GenerationStopped.
+    state.prompt_draft = "Follow-up".to_owned();
+    for _ in 0..3 {
+        let (out, _) =
+            render_desktop_frame(&ctx, &mut state, &info, &mut time_secs, false, Vec::new());
+        out.drop_without_applying_deltas();
+    }
+    let (stopped_out, _) =
+        render_desktop_frame(&ctx, &mut state, &info, &mut time_secs, false, Vec::new());
+    let stopped_labels = collect_accesskit_labels(&stopped_out);
+    assert_eq!(
+        accesskit_node_is_disabled(&stopped_out, "Send prompt"),
+        Some(false),
+        "Send must be re-enabled after GenerationStopped"
+    );
+    assert!(
+        accesskit_node_is_disabled(&stopped_out, "Stop generation").is_none(),
+        "Stop button must hide after GenerationStopped"
+    );
+    assert!(
+        stopped_labels.iter().any(|l| l.contains("Hello world!")),
+        "partial streamed content must be preserved after Stop: {stopped_labels:?}"
+    );
+    assert!(
+        stopped_labels.iter().any(|l| l.contains("Stopped")),
+        "expected Stopped status label in {stopped_labels:?}"
+    );
+    stopped_out.drop_without_applying_deltas();
+    assert!(
+        !ctx.has_requested_repaint(),
+        "idle Home frame after GenerationStopped requested continuous repaint: {:?}",
+        ctx.repaint_causes()
+    );
+
+    // Verify Esc shortcut while streaming cancels generation ONLY when no modal is open.
+    let _ = click_accesskit_button(&ctx, &mut state, &info, &mut time_secs, "Send prompt");
+    let conv_2 = state
+        .quick_stream
+        .conversation_id
+        .clone()
+        .expect("conversation_id set on send");
+    state.request_reset_settings();
+    let (modal_esc_out, modal_esc_cmds) = render_desktop_frame(
+        &ctx,
+        &mut state,
+        &info,
+        &mut time_secs,
+        true,
+        vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    modal_esc_out.drop_without_applying_deltas();
+    assert!(!state.confirm_reset_open);
+    assert!(
+        modal_esc_cmds.is_empty(),
+        "Esc while modal is open must dismiss modal instead of cancelling generation"
+    );
+
+    let (esc_out, esc_cmds) = render_desktop_frame(
+        &ctx,
+        &mut state,
+        &info,
+        &mut time_secs,
+        true,
+        vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    esc_out.drop_without_applying_deltas();
+    assert_eq!(
+        esc_cmds,
+        vec![AppCommand::CancelGeneration {
+            conversation_id: conv_2,
+        }]
+    );
+}
+
+#[test]
+fn quick_inference_renders_stats_footer_only_when_reported() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let (info, _) = test_launch_info();
+
+    let mut state = UiViewState::default();
+    let conv_id = ConversationId::new("conv-stats");
+    let msg_id = MessageId::new("msg-stats");
+    state.fold_frame_updates(
+        vec![StreamDelta {
+            conversation_id: conv_id.clone(),
+            message_id: msg_id.clone(),
+            content_append: "Final answer.".to_owned(),
+            reasoning_append: String::new(),
+        }],
+        vec![
+            ControlEvent::GenerationStarted {
+                conversation_id: conv_id.clone(),
+                message_id: msg_id.clone(),
+                provider_id: ProviderId::new("lemonade-local"),
+                model_id: ModelId::new("qwen3-4b"),
+            },
+            ControlEvent::GenerationCompleted {
+                conversation_id: conv_id.clone(),
+                message_id: msg_id.clone(),
+            },
+        ],
+    );
+
+    let mut time_secs = 0.0_f64;
+    let (no_stats_out, _) =
+        render_desktop_frame(&ctx, &mut state, &info, &mut time_secs, false, Vec::new());
+    let no_stats_labels = collect_accesskit_labels(&no_stats_out);
+    no_stats_out.drop_without_applying_deltas();
+    assert!(
+        !no_stats_labels.iter().any(|l| l.contains("tok/s")),
+        "must not fabricate tok/s before GenerationStatsUpdated: {no_stats_labels:?}"
+    );
+    assert!(
+        !no_stats_labels
+            .iter()
+            .any(|l| l.contains("Toggle reasoning")),
+        "must not render Reasoning section when reasoning is empty: {no_stats_labels:?}"
+    );
+
+    state.apply_control_event(ControlEvent::GenerationStatsUpdated {
+        conversation_id: conv_id,
+        message_id: msg_id,
+        stats: InferenceStats {
+            prompt_tokens: Some(18),
+            completion_tokens: Some(42),
+            tokens_per_second: Some(37.5),
+            time_to_first_token_ms: Some(120.0),
+        },
+    });
+    for _ in 0..3 {
+        let (out, _) =
+            render_desktop_frame(&ctx, &mut state, &info, &mut time_secs, false, Vec::new());
+        out.drop_without_applying_deltas();
+    }
+    let (stats_out, _) =
+        render_desktop_frame(&ctx, &mut state, &info, &mut time_secs, false, Vec::new());
+    let stats_labels = collect_accesskit_labels(&stats_out);
+    stats_out.drop_without_applying_deltas();
+
+    assert!(
+        stats_labels
+            .iter()
+            .any(|l| l.contains("37.5 tok/s") && l.contains("18") && l.contains("42")),
+        "expected reported throughput footer in {stats_labels:?}"
+    );
+    assert!(
+        !ctx.has_requested_repaint(),
+        "idle Home frame with stats requested continuous repaint: {:?}",
+        ctx.repaint_causes()
+    );
+}
+
+#[test]
+fn providers_validation_sidebar_status_link_reasoning_toggle_and_failure_states() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let (info, _) = test_launch_info();
+
+    let mut state = UiViewState::default();
+    state.apply_control_event(ControlEvent::InitialStateLoaded {
+        settings: AppSettings::default(),
+        conversations: Vec::new(),
+        providers: vec![sample_lemonade_provider_config()],
+    });
+    let mut time_secs = 0.0_f64;
+
+    // 1. Clicking sidebar footer status indicator navigates to Providers view.
+    assert_eq!(state.active_view, ActiveView::Home);
+    let nav_cmds = click_accesskit_button(
+        &ctx,
+        &mut state,
+        &info,
+        &mut time_secs,
+        "Provider status: Lemonade: Not probed",
+    );
+    assert!(nav_cmds.is_empty());
+    assert_eq!(state.active_view, ActiveView::Providers);
+
+    // 2. Invalid Base URL prevents dispatching UpdateProviderConfig and renders validation error.
+    {
+        let provider = state.active_provider_mut().unwrap();
+        provider.draft_base_url = "not-a-valid-url".to_owned();
+    }
+    let bad_save_cmds =
+        click_accesskit_button(&ctx, &mut state, &info, &mut time_secs, "Save & Test");
+    assert!(
+        bad_save_cmds.is_empty(),
+        "invalid Base URL must not emit UpdateProviderConfig: {bad_save_cmds:?}"
+    );
+    let (bad_url_out, _) =
+        render_desktop_frame(&ctx, &mut state, &info, &mut time_secs, false, Vec::new());
+    let bad_url_labels = collect_accesskit_labels(&bad_url_out);
+    bad_url_out.drop_without_applying_deltas();
+    assert!(
+        bad_url_labels
+            .iter()
+            .any(|l| l.contains("http:// or https://")),
+        "expected Base URL validation error label in {bad_url_labels:?}"
+    );
+
+    // 3. Collapsible Reasoning toggle hides/shows reasoning text, and GenerationFailed preserves partial content.
+    state.open_home();
+    let conv_id = ConversationId::new("conv-fail");
+    let msg_id = MessageId::new("msg-fail");
+    state.fold_frame_updates(
+        vec![StreamDelta {
+            conversation_id: conv_id.clone(),
+            message_id: msg_id.clone(),
+            content_append: "Partial answer".to_owned(),
+            reasoning_append: "Hidden thought".to_owned(),
+        }],
+        vec![
+            ControlEvent::GenerationStarted {
+                conversation_id: conv_id.clone(),
+                message_id: msg_id.clone(),
+                provider_id: ProviderId::new("lemonade-local"),
+                model_id: ModelId::new("qwen3-4b"),
+            },
+            ControlEvent::GenerationFailed {
+                conversation_id: conv_id,
+                message_id: msg_id,
+                error: "model crashed".to_owned(),
+            },
+        ],
+    );
+
+    let (before_collapse_out, _) =
+        render_desktop_frame(&ctx, &mut state, &info, &mut time_secs, false, Vec::new());
+    let before_collapse_labels = collect_accesskit_labels(&before_collapse_out);
+    before_collapse_out.drop_without_applying_deltas();
+    assert!(before_collapse_labels.iter().any(|l| l == "Partial answer"));
+    assert!(before_collapse_labels.iter().any(|l| l == "Hidden thought"));
+    assert!(
+        before_collapse_labels
+            .iter()
+            .any(|l| l == "Failed: model crashed")
+    );
+
+    let _ = click_accesskit_button(&ctx, &mut state, &info, &mut time_secs, "Toggle reasoning");
+    assert!(!state.quick_stream.reasoning_expanded);
+    let (collapsed_out, _) =
+        render_desktop_frame(&ctx, &mut state, &info, &mut time_secs, false, Vec::new());
+    let collapsed_labels = collect_accesskit_labels(&collapsed_out);
+    collapsed_out.drop_without_applying_deltas();
+    assert!(!collapsed_labels.iter().any(|l| l == "Hidden thought"));
+    assert!(collapsed_labels.iter().any(|l| l == "Partial answer"));
+
+    for _ in 0..3 {
+        let (out, _) =
+            render_desktop_frame(&ctx, &mut state, &info, &mut time_secs, false, Vec::new());
+        out.drop_without_applying_deltas();
+    }
+    assert!(
+        !ctx.has_requested_repaint(),
+        "idle Home frame after GenerationFailed + reasoning collapse requested repaint: {:?}",
+        ctx.repaint_causes()
+    );
+}
+
+#[test]
+fn compact_viewport_providers_and_streaming_home_scroll_without_idle_repaints() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+
+    let mut state = UiViewState::default();
+    state.apply_control_event(ControlEvent::InitialStateLoaded {
+        settings: AppSettings {
+            font_scale: 1.40,
+            sidebar_collapsed: true,
+            window_size: [320.0, 240.0],
+            ..AppSettings::default()
+        },
+        conversations: Vec::new(),
+        providers: vec![sample_lemonade_provider_config()],
+    });
+    state.apply_control_event(ControlEvent::ProviderHealthUpdated {
+        provider_id: ProviderId::new("lemonade-local"),
+        status: Err("connection refused".to_owned()),
+        unreachable_hint: Some(
+            "Unable to reach Lemonade Server at http://127.0.0.1:13305/v1/health.".to_owned(),
+        ),
+    });
+    state.apply_control_event(ControlEvent::ModelsListed {
+        provider_id: ProviderId::new("lemonade-local"),
+        models: vec![
+            sample_model("qwen3-4b", "Qwen3 4B", false),
+            sample_model("llama-3.2-3b", "Llama 3.2 3B", true),
+        ],
+    });
+    state.open_providers();
+
+    let (info, _) = test_launch_info_with_lemonade(true);
+    let mut time_secs = 0.0_f64;
+
+    settle_compact_frames(&ctx, &mut state, &info, &mut time_secs, 4)
+        .drop_without_applying_deltas();
+    // Providers view at 320x240 @ 1.40x exceeds one 600pt scroll step across 3 cards; scroll twice to reach bottom.
+    scroll_compact_workspace_and_settle(&ctx, &mut state, &info, &mut time_secs)
+        .drop_without_applying_deltas();
+    let scrolled_providers =
+        scroll_compact_workspace_and_settle(&ctx, &mut state, &info, &mut time_secs);
+    assert!(
+        has_accesskit_role(&scrolled_providers, egui::Role::ScrollBar),
+        "Providers view at 320x240 @ 1.40x should expose a vertical ScrollBar"
+    );
+    let unload_bounds = find_accesskit_bounds(&scrolled_providers, "Unload llama-3.2-3b")
+        .expect("Unload llama-3.2-3b AccessKit bounds should exist");
+    scrolled_providers.drop_without_applying_deltas();
+    assert!(
+        unload_bounds.y1 <= 240.0 && unload_bounds.y0 >= 0.0,
+        "expected bottom model button to scroll into [0, 240], got {unload_bounds:?}"
+    );
+    assert!(
+        unload_bounds.x1 <= 320.0 && unload_bounds.x0 >= 0.0,
+        "expected bottom model button to fit inside 320px width, got {unload_bounds:?}"
+    );
+    assert!(
+        !ctx.has_requested_repaint(),
+        "compact Providers frame requested continuous repaint: {:?}",
+        ctx.repaint_causes()
+    );
 }

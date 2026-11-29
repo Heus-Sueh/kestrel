@@ -5,14 +5,17 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use egui::{
-    Align, Button, CentralPanel, Color32, CornerRadius, Frame, Id, Key, KeyboardShortcut, Layout,
-    Margin, Modal, Modifiers, Panel, RichText, Role, Slider, Stroke, Ui, WidgetInfo,
+    Align, Button, CentralPanel, Color32, ComboBox, CornerRadius, Frame, Id, Key, KeyboardShortcut,
+    Label, Layout, Margin, Modal, Modifiers, Panel, Popup, RichText, Role, Slider, Stroke,
+    TextEdit, Ui, WidgetInfo,
 };
-use kestrel_core::domain::ThemePreference;
+use kestrel_core::domain::{InferenceStats, ModelId, ModelLoadState, ProviderId, ThemePreference};
 use kestrel_core::events::AppCommand;
 use kestrel_core::runtime::CoreHandle;
 
-use crate::state::{ActiveView, SettingsTab, UiViewState};
+use crate::state::{
+    ActiveView, ProviderHealthState, ProviderUiState, QuickStreamStatus, SettingsTab, UiViewState,
+};
 use crate::theme::{
     MAX_FONT_SCALE, MIN_FONT_SCALE, ThemeTokens, apply_theme, clamp_font_scale, theme_label,
 };
@@ -24,11 +27,12 @@ const SHORTCUT_TOGGLE_SIDEBAR: KeyboardShortcut = KeyboardShortcut::new(Modifier
 const SHORTCUT_OPEN_SETTINGS: KeyboardShortcut =
     KeyboardShortcut::new(Modifiers::COMMAND, Key::Comma);
 
-/// Host-provided filesystem paths, startup timing origin, and OS folder opener callback.
+/// Host-provided filesystem paths, startup timing origin, runtime probes, and OS folder opener.
 pub struct UiLaunchInfo {
     pub data_dir: PathBuf,
     pub config_path: PathBuf,
     pub measure_startup_origin: Option<Instant>,
+    pub lemonade_binary_detected: bool,
     pub on_open_folder: Box<dyn Fn(&Path) + Send>,
 }
 
@@ -38,6 +42,7 @@ impl fmt::Debug for UiLaunchInfo {
             .field("data_dir", &self.data_dir)
             .field("config_path", &self.config_path)
             .field("measure_startup_origin", &self.measure_startup_origin)
+            .field("lemonade_binary_detected", &self.lemonade_binary_detected)
             .finish_non_exhaustive()
     }
 }
@@ -123,7 +128,7 @@ impl eframe::App for KestrelApp {
     }
 }
 
-/// Renders the full M1 shell into `ui` and forwards emitted commands without performing I/O.
+/// Renders the full shell into `ui` and forwards emitted commands without performing I/O.
 pub fn render_shell(
     ui: &mut Ui,
     state: &mut UiViewState,
@@ -167,6 +172,14 @@ fn handle_global_shortcuts(
             state.cancel_reset_settings();
         }
         return;
+    }
+
+    if state.is_streaming()
+        && !Popup::is_any_open(ctx)
+        && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        && let Some(cmd) = state.cancel_quick_generation()
+    {
+        on_command(cmd);
     }
 
     if ctx.input_mut(|i| i.consume_shortcut(&SHORTCUT_TOGGLE_SIDEBAR)) {
@@ -257,6 +270,20 @@ fn render_sidebar(
 
             ui.add_space(4.0);
 
+            let providers_selected = matches!(state.active_view, ActiveView::Providers);
+            let providers_resp = ui.add_sized(
+                [ui.available_width(), 32.0],
+                Button::selectable(providers_selected, "Providers"),
+            );
+            providers_resp.widget_info(|| {
+                WidgetInfo::selected(Role::Button, true, providers_selected, "Providers")
+            });
+            if providers_resp.clicked() {
+                state.open_providers();
+            }
+
+            ui.add_space(4.0);
+
             let settings_selected = matches!(state.active_view, ActiveView::Settings(_));
             let settings_resp = ui
                 .add_sized(
@@ -271,16 +298,36 @@ fn render_sidebar(
                 state.open_last_settings();
             }
 
+            let (footer_status_color, footer_status_text) = match state.active_provider() {
+                Some(provider) => (
+                    provider_status_color(provider, tokens),
+                    provider.sidebar_status_text(),
+                ),
+                None => (tokens.text_muted, "Lemonade: Not probed".to_owned()),
+            };
+
             ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
                 ui.add_space(4.0);
-                ui.label(
-                    RichText::new(format!(
-                        "Conversations: {} · M1 Shell",
-                        state.conversations.len()
-                    ))
-                    .small()
-                    .color(tokens.text_muted),
-                );
+                let footer_btn = ui
+                    .add_sized(
+                        [ui.available_width(), 28.0],
+                        Button::new(
+                            RichText::new(footer_status_text.clone())
+                                .small()
+                                .color(footer_status_color),
+                        ),
+                    )
+                    .on_hover_text("Open Providers");
+                footer_btn.widget_info(|| {
+                    WidgetInfo::labeled(
+                        Role::Button,
+                        true,
+                        format!("Provider status: {footer_status_text}"),
+                    )
+                });
+                if footer_btn.clicked() {
+                    state.open_providers();
+                }
                 ui.separator();
             });
         });
@@ -319,7 +366,10 @@ fn render_central_workspace(
                 ui.set_max_width(ui.available_width().min(READABLE_MAX_WIDTH));
 
                 match state.active_view {
-                    ActiveView::Home => render_home_pane(ui, state, tokens),
+                    ActiveView::Home => render_home_pane(ui, state, tokens, on_command),
+                    ActiveView::Providers => {
+                        render_providers_pane(ui, state, info, tokens, on_command);
+                    }
                     ActiveView::Settings(tab) => {
                         render_settings_pane(ui, state, info, tokens, tab, on_command);
                     }
@@ -328,67 +378,605 @@ fn render_central_workspace(
     });
 }
 
-fn render_home_pane(ui: &mut Ui, state: &mut UiViewState, tokens: &ThemeTokens) {
-    ui.heading(RichText::new("Kestrel").color(tokens.text_primary));
-    ui.add_space(4.0);
-    ui.label(
-        RichText::new("Native desktop AI client — Milestone 1 Foundations")
-            .color(tokens.text_secondary),
-    );
-    ui.add_space(16.0);
-
-    let card_frame = Frame::NONE
+fn standard_card_frame(tokens: &ThemeTokens) -> Frame {
+    Frame::NONE
         .fill(tokens.bg_elevated)
         .stroke(Stroke::new(1.0, tokens.border_subtle))
         .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::same(16));
+        .inner_margin(Margin::same(16))
+}
 
-    card_frame.show(ui, |ui| {
-        let (status_color, status_text) = if state.initial_state_loaded {
-            (tokens.status_ok, "Core & Storage Ready")
-        } else {
-            (tokens.status_warn, "Initializing Core & Storage…")
-        };
+fn render_home_pane(
+    ui: &mut Ui,
+    state: &mut UiViewState,
+    tokens: &ThemeTokens,
+    on_command: &mut dyn FnMut(AppCommand),
+) {
+    ui.heading(RichText::new("Kestrel").color(tokens.text_primary));
+    ui.add_space(4.0);
+    ui.label(RichText::new("Quick Local Inference").color(tokens.text_secondary));
+    ui.add_space(14.0);
 
-        ui.horizontal(|ui| {
-            let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-            ui.painter()
-                .circle_filled(dot_rect.center(), 4.5, status_color);
-            ui.label(RichText::new(status_text).strong().color(status_color));
-        });
+    let installed = collect_picker_entries(state);
+    let show_provider_prefix = state.providers.len() > 1;
+    let selected_text = format_selected_model_label(
+        state.selected_model.as_ref(),
+        &installed,
+        show_provider_prefix,
+    );
 
-        ui.add_space(10.0);
-        ui.label(
-            RichText::new(format!(
-                "Persisted conversations: {}",
-                state.conversations.len()
-            ))
-            .color(tokens.text_primary),
-        );
-        ui.label(
-            RichText::new(format!(
-                "Theme: {} · Font scale: {:.2}×",
-                theme_label(state.settings.theme),
-                state.settings.font_scale
-            ))
-            .color(tokens.text_secondary),
-        );
+    standard_card_frame(tokens).show(ui, |ui| {
+        ui.label(RichText::new("Model").strong().color(tokens.text_primary));
+        ui.add_space(4.0);
 
-        ui.add_space(10.0);
-        ui.label(
-            RichText::new(
-                "Lemonade Server integration, model catalog management, and streaming chat arrive in Milestone 2.",
-            )
-            .color(tokens.text_muted),
-        );
+        let combo_resp = ComboBox::from_id_salt("kestrel_quick_model_picker")
+            .width(ui.available_width().min(420.0))
+            .selected_text(selected_text)
+            .show_ui(ui, |ui| {
+                if installed.is_empty() {
+                    ui.label(
+                        RichText::new("No installed models. Open Providers to refresh.")
+                            .color(tokens.text_muted),
+                    );
+                    return;
+                }
+
+                for item in &installed {
+                    let item_label = format_picker_entry_label(item, show_provider_prefix);
+                    let is_selected = state
+                        .selected_model
+                        .as_ref()
+                        .is_some_and(|(p, m)| p == &item.provider_id && m == &item.model_id);
+                    let choice = ui.selectable_label(is_selected, &item_label);
+                    if choice.clicked() {
+                        state.select_model(item.provider_id.clone(), item.model_id.clone());
+                    }
+                }
+            });
+        combo_resp
+            .response
+            .widget_info(|| WidgetInfo::labeled(Role::ComboBox, true, "Model selector"));
+
+        if installed.is_empty() {
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("No installed models available yet.")
+                        .small()
+                        .color(tokens.text_secondary),
+                );
+                let providers_btn = ui.button("Open Providers");
+                providers_btn.widget_info(|| {
+                    WidgetInfo::labeled(Role::Button, true, "Open Providers from Home")
+                });
+                if providers_btn.clicked() {
+                    state.open_providers();
+                }
+            });
+        }
 
         ui.add_space(12.0);
-        let open_settings = ui.button("Open Settings");
-        open_settings.widget_info(|| {
-            WidgetInfo::labeled(Role::Button, true, "Open Settings from Home")
+        ui.label(RichText::new("Prompt").strong().color(tokens.text_primary));
+        ui.add_space(4.0);
+
+        let prompt_id = Id::unique("kestrel_quick_prompt_input");
+        let enter_pressed = ui.ctx().memory(|m| m.has_focus(prompt_id))
+            && ui.ctx().input_mut(|i| {
+                let plain_enter = i.events.iter().any(|ev| {
+                    matches!(
+                        ev,
+                        egui::Event::Key {
+                            key: Key::Enter,
+                            pressed: true,
+                            modifiers,
+                            ..
+                        } if !modifiers.any()
+                    )
+                });
+                if plain_enter {
+                    i.consume_key(Modifiers::NONE, Key::Enter)
+                } else {
+                    false
+                }
+            });
+        if enter_pressed && let Some(cmd) = state.send_quick_prompt() {
+            on_command(cmd);
+        }
+
+        let prompt_resp = ui.add(
+            TextEdit::multiline(&mut state.prompt_draft)
+                .id(prompt_id)
+                .desired_rows(3)
+                .desired_width(f32::INFINITY)
+                .hint_text("Ask a local model… (Enter sends, Shift+Enter inserts newline)"),
+        );
+        prompt_resp
+            .widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Quick inference prompt"));
+
+        ui.add_space(10.0);
+
+        let can_send = state.can_send_quick_prompt();
+        let streaming = state.is_streaming();
+        ui.horizontal_wrapped(|ui| {
+            let send_btn = if can_send {
+                Button::new(RichText::new("Send").color(tokens.accent_text))
+                    .fill(tokens.accent_primary)
+            } else {
+                Button::new("Send")
+            };
+            let send_resp = ui.add_enabled(can_send, send_btn);
+            send_resp.widget_info(|| WidgetInfo::labeled(Role::Button, can_send, "Send prompt"));
+            if send_resp.clicked()
+                && let Some(cmd) = state.send_quick_prompt()
+            {
+                on_command(cmd);
+            }
+
+            if streaming {
+                let stop_resp = ui.button("Stop");
+                stop_resp
+                    .widget_info(|| WidgetInfo::labeled(Role::Button, true, "Stop generation"));
+                if stop_resp.clicked()
+                    && let Some(cmd) = state.cancel_quick_generation()
+                {
+                    on_command(cmd);
+                }
+            }
+
+            render_quick_stream_status(ui, state, tokens);
         });
+
+        render_quick_stream_output(ui, state, tokens);
+    });
+
+    ui.add_space(12.0);
+    ui.horizontal_wrapped(|ui| {
+        let open_providers = ui.button("Providers");
+        open_providers
+            .widget_info(|| WidgetInfo::labeled(Role::Button, true, "Open Providers from Home"));
+        if open_providers.clicked() {
+            state.open_providers();
+        }
+
+        let open_settings = ui.button("Open Settings");
+        open_settings
+            .widget_info(|| WidgetInfo::labeled(Role::Button, true, "Open Settings from Home"));
         if open_settings.clicked() {
             state.open_last_settings();
+        }
+    });
+}
+
+fn render_quick_stream_status(ui: &mut Ui, state: &UiViewState, tokens: &ThemeTokens) {
+    match &state.quick_stream.status {
+        QuickStreamStatus::Idle => {
+            if state.selected_model.is_none() {
+                ui.label(
+                    RichText::new("Select a model to send")
+                        .small()
+                        .color(tokens.text_muted),
+                );
+            }
+        }
+        QuickStreamStatus::Streaming => {
+            ui.label(
+                RichText::new("Streaming…")
+                    .strong()
+                    .color(tokens.status_warn),
+            );
+        }
+        QuickStreamStatus::Completed => {
+            ui.label(RichText::new("Completed").color(tokens.status_ok));
+        }
+        QuickStreamStatus::Stopped => {
+            ui.label(RichText::new("Stopped").color(tokens.status_warn));
+        }
+        QuickStreamStatus::Failed(err) => {
+            ui.label(RichText::new(format!("Failed: {err}")).color(tokens.status_error));
+        }
+    }
+}
+
+fn render_quick_stream_output(ui: &mut Ui, state: &mut UiViewState, tokens: &ThemeTokens) {
+    let has_output = !matches!(state.quick_stream.status, QuickStreamStatus::Idle)
+        || !state.quick_stream.content.is_empty()
+        || !state.quick_stream.reasoning.is_empty();
+    if !has_output {
+        return;
+    }
+
+    ui.add_space(10.0);
+    ui.separator();
+    ui.add_space(8.0);
+
+    if !state.quick_stream.submitted_prompt.is_empty() {
+        ui.label(
+            RichText::new(format!("Prompt: {}", state.quick_stream.submitted_prompt))
+                .small()
+                .color(tokens.text_secondary),
+        );
+        ui.add_space(6.0);
+    }
+
+    if !state.quick_stream.reasoning.is_empty() {
+        let arrow = if state.quick_stream.reasoning_expanded {
+            "▼"
+        } else {
+            "▶"
+        };
+        let toggle_resp = ui.button(format!("{arrow} Reasoning"));
+        toggle_resp.widget_info(|| {
+            WidgetInfo::selected(
+                Role::Button,
+                true,
+                state.quick_stream.reasoning_expanded,
+                "Toggle reasoning",
+            )
+        });
+        if toggle_resp.clicked() {
+            state.quick_stream.reasoning_expanded = !state.quick_stream.reasoning_expanded;
+        }
+
+        if state.quick_stream.reasoning_expanded {
+            ui.add_space(4.0);
+            Frame::NONE
+                .fill(tokens.bg_sidebar)
+                .stroke(Stroke::new(1.0, tokens.border_subtle))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::same(10))
+                .show(ui, |ui| {
+                    ui.add(
+                        Label::new(
+                            RichText::new(&state.quick_stream.reasoning)
+                                .color(tokens.text_secondary),
+                        )
+                        .selectable(true),
+                    );
+                });
+        }
+        ui.add_space(8.0);
+    }
+
+    if !state.quick_stream.content.is_empty() {
+        ui.add(
+            Label::new(RichText::new(&state.quick_stream.content).color(tokens.text_primary))
+                .selectable(true),
+        );
+    } else if state.is_streaming() {
+        ui.label(RichText::new("Waiting for response…").color(tokens.text_muted));
+    }
+
+    if let Some(stats) = &state.quick_stream.stats
+        && let Some(stats_line) = format_inference_stats(stats)
+    {
+        ui.add_space(8.0);
+        ui.label(RichText::new(stats_line).small().color(tokens.text_muted));
+    }
+}
+
+fn render_providers_pane(
+    ui: &mut Ui,
+    state: &mut UiViewState,
+    info: &UiLaunchInfo,
+    tokens: &ThemeTokens,
+    on_command: &mut dyn FnMut(AppCommand),
+) {
+    ui.heading(RichText::new("Providers").color(tokens.text_primary));
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new("Configure local Lemonade Server endpoint, check connectivity, and manage loaded models.")
+            .color(tokens.text_secondary),
+    );
+    ui.add_space(14.0);
+
+    if state.providers.len() > 1 {
+        let provider_tabs: Vec<(ProviderId, String)> = state
+            .providers
+            .values()
+            .map(|p| (p.config.id.clone(), p.config.display_name.clone()))
+            .collect();
+        let current_id = state.active_provider_id_or_default();
+        ui.horizontal_wrapped(|ui| {
+            for (pid, name) in provider_tabs {
+                let selected = pid == current_id;
+                let resp = ui.add(Button::selectable(selected, &name));
+                resp.widget_info(|| {
+                    WidgetInfo::selected(
+                        Role::Tab,
+                        true,
+                        selected,
+                        format!("Select provider {name}"),
+                    )
+                });
+                if resp.clicked() {
+                    state.active_provider_id = Some(pid);
+                }
+            }
+        });
+        ui.add_space(10.0);
+    }
+
+    let (
+        provider_id,
+        provider_title,
+        badge_text,
+        badge_color,
+        unreachable_hint,
+        non_unreachable_error,
+        model_rows,
+    ) = if let Some(provider) = state.active_provider() {
+        let non_unreachable_err = match &provider.health {
+            ProviderHealthState::Error {
+                message,
+                unreachable_hint: None,
+            } => Some(message.clone()),
+            _ => None,
+        };
+        let rows = collect_provider_model_rows(provider);
+        (
+            provider.config.id.clone(),
+            provider.config.display_name.clone(),
+            provider.status_badge_text(),
+            provider_status_color(provider, tokens),
+            provider.unreachable_hint().map(str::to_owned),
+            non_unreachable_err,
+            rows,
+        )
+    } else {
+        (
+            state.active_provider_id_or_default(),
+            "Lemonade (Local)".to_owned(),
+            "Not probed yet".to_owned(),
+            tokens.text_secondary,
+            None,
+            None,
+            Vec::new(),
+        )
+    };
+
+    standard_card_frame(tokens).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(provider_title)
+                    .strong()
+                    .color(tokens.text_primary),
+            );
+            let (dot_rect, _) =
+                ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+            ui.painter()
+                .circle_filled(dot_rect.center(), 4.5, badge_color);
+            ui.label(RichText::new(badge_text).strong().color(badge_color));
+        });
+
+        ui.add_space(10.0);
+        ui.label(
+            RichText::new("Base URL")
+                .small()
+                .color(tokens.text_secondary),
+        );
+        let (base_url_ref, api_prefix_ref, validation_error) =
+            if let Some(provider) = state.active_provider_mut() {
+                (
+                    &mut provider.draft_base_url,
+                    &mut provider.draft_api_prefix,
+                    &mut provider.validation_error,
+                )
+            } else {
+                (
+                    &mut state.unconfigured_base_url,
+                    &mut state.unconfigured_api_prefix,
+                    &mut state.unconfigured_validation_error,
+                )
+            };
+
+        let base_url_resp = ui.add(
+            TextEdit::singleline(base_url_ref)
+                .desired_width(f32::INFINITY)
+                .hint_text("http://127.0.0.1:13305"),
+        );
+        base_url_resp
+            .widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Provider Base URL"));
+        if base_url_resp.changed() {
+            *validation_error = None;
+        }
+
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new("API Prefix")
+                .small()
+                .color(tokens.text_secondary),
+        );
+        let prefix_resp = ui.add(
+            TextEdit::singleline(api_prefix_ref)
+                .desired_width(f32::INFINITY)
+                .hint_text("/v1"),
+        );
+        prefix_resp
+            .widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Provider API Prefix"));
+        if prefix_resp.changed() {
+            *validation_error = None;
+        }
+
+        if let Some(err) = validation_error.as_deref() {
+            ui.add_space(6.0);
+            ui.label(RichText::new(err).color(tokens.status_error));
+        }
+        if let Some(err) = non_unreachable_error.as_deref() {
+            ui.add_space(6.0);
+            ui.label(RichText::new(err).color(tokens.status_error));
+        }
+
+        ui.add_space(12.0);
+        ui.horizontal_wrapped(|ui| {
+            let save_btn = ui.add(
+                Button::new(RichText::new("Save & Test").color(tokens.accent_text))
+                    .fill(tokens.accent_primary),
+            );
+            save_btn.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Save & Test"));
+            if save_btn.clicked()
+                && let Some(cmd) = state.save_active_provider_config()
+            {
+                on_command(cmd);
+            }
+
+            let refresh_btn = ui.button("Refresh");
+            refresh_btn.widget_info(|| {
+                WidgetInfo::labeled(Role::Button, true, "Refresh provider and models")
+            });
+            if refresh_btn.clicked() {
+                for cmd in state.refresh_active_provider() {
+                    on_command(cmd);
+                }
+            }
+        });
+    });
+
+    if let Some(hint) = unreachable_hint {
+        ui.add_space(12.0);
+        render_offline_guidance_card(ui, state, info, tokens, &hint, on_command);
+    }
+
+    ui.add_space(12.0);
+    standard_card_frame(tokens).show(ui, |ui| {
+        ui.label(
+            RichText::new("Installed Models")
+                .strong()
+                .color(tokens.text_primary),
+        );
+        ui.add_space(8.0);
+
+        if model_rows.is_empty() {
+            ui.label(
+                RichText::new(
+                    "No installed models listed yet. Connect Lemonade Server and click Refresh.",
+                )
+                .color(tokens.text_muted),
+            );
+            return;
+        }
+
+        for (index, row) in model_rows.iter().enumerate() {
+            if index > 0 {
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(6.0);
+            }
+
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(&row.display_name)
+                        .strong()
+                        .color(tokens.text_primary),
+                );
+                if row.display_name != row.model_id.as_str() {
+                    ui.label(
+                        RichText::new(row.model_id.as_str())
+                            .monospace()
+                            .small()
+                            .color(tokens.text_muted),
+                    );
+                }
+                if row.is_loaded {
+                    ui.label(
+                        RichText::new("Loaded")
+                            .small()
+                            .strong()
+                            .color(tokens.status_ok),
+                    );
+                }
+            });
+
+            if let Some(meta) = format_model_metadata(row) {
+                ui.label(RichText::new(meta).small().color(tokens.text_secondary));
+            }
+
+            if let Some(ModelLoadState::Failed(err)) = &row.load_state {
+                ui.label(
+                    RichText::new(format!("Lifecycle error: {err}"))
+                        .small()
+                        .color(tokens.status_error),
+                );
+            }
+
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                if row.is_busy {
+                    let is_unloading = matches!(row.load_state, Some(ModelLoadState::Unloading))
+                        || row.unloading_all;
+                    let text = if is_unloading {
+                        "Unloading…"
+                    } else {
+                        "Loading…"
+                    };
+                    let access_prefix = if is_unloading { "Unloading" } else { "Loading" };
+                    let busy_btn = ui.add_enabled(false, Button::new(text));
+                    busy_btn.widget_info(|| {
+                        WidgetInfo::labeled(
+                            Role::Button,
+                            false,
+                            format!("{access_prefix} {}", row.model_id),
+                        )
+                    });
+                } else if row.is_loaded {
+                    let unload_btn = ui.button("Unload");
+                    unload_btn.widget_info(|| {
+                        WidgetInfo::labeled(Role::Button, true, format!("Unload {}", row.model_id))
+                    });
+                    if unload_btn.clicked() {
+                        on_command(state.unload_model(provider_id.clone(), row.model_id.clone()));
+                    }
+                } else {
+                    let load_btn = ui.button("Load");
+                    load_btn.widget_info(|| {
+                        WidgetInfo::labeled(Role::Button, true, format!("Load {}", row.model_id))
+                    });
+                    if load_btn.clicked() {
+                        on_command(state.load_model(provider_id.clone(), row.model_id.clone()));
+                    }
+                }
+            });
+        }
+    });
+}
+
+fn render_offline_guidance_card(
+    ui: &mut Ui,
+    state: &mut UiViewState,
+    info: &UiLaunchInfo,
+    tokens: &ThemeTokens,
+    unreachable_hint: &str,
+    on_command: &mut dyn FnMut(AppCommand),
+) {
+    let offline_frame = Frame::NONE
+        .fill(tokens.bg_elevated)
+        .stroke(Stroke::new(1.0, tokens.status_warn))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(16));
+
+    offline_frame.show(ui, |ui| {
+        let heading = if info.lemonade_binary_detected {
+            "Lemonade Server is offline (`lemond` detected)"
+        } else {
+            "Lemonade Server is offline (`lemond` not detected on PATH)"
+        };
+        ui.label(RichText::new(heading).strong().color(tokens.status_warn));
+        ui.add_space(6.0);
+        ui.label(RichText::new(unreachable_hint).color(tokens.text_primary));
+        ui.add_space(6.0);
+
+        let instructions = if info.lemonade_binary_detected {
+            "Start local Lemonade Server with `lemond` (or `lemonade-server serve`), verify with `lemonade status`, and stop later with `lemonade stop`."
+        } else {
+            "Install Lemonade Server from https://lemonade-server.ai/docs/ and run `lemond` (or verify with `lemonade status`), or set a reachable Base URL above."
+        };
+        ui.label(RichText::new(instructions).color(tokens.text_secondary));
+
+        ui.add_space(10.0);
+        let retry_btn = ui.button("Retry");
+        retry_btn
+            .widget_info(|| WidgetInfo::labeled(Role::Button, true, "Retry connection"));
+        if retry_btn.clicked() {
+            on_command(state.probe_active_provider());
         }
     });
 }
@@ -445,11 +1033,7 @@ fn render_settings_general(
     info: &UiLaunchInfo,
     tokens: &ThemeTokens,
 ) {
-    let card_frame = Frame::NONE
-        .fill(tokens.bg_elevated)
-        .stroke(Stroke::new(1.0, tokens.border_subtle))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::same(16));
+    let card_frame = standard_card_frame(tokens);
 
     card_frame.show(ui, |ui| {
         ui.label(
@@ -521,11 +1105,7 @@ fn render_settings_appearance(
     tokens: &ThemeTokens,
     on_command: &mut dyn FnMut(AppCommand),
 ) {
-    let card_frame = Frame::NONE
-        .fill(tokens.bg_elevated)
-        .stroke(Stroke::new(1.0, tokens.border_subtle))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::same(16));
+    let card_frame = standard_card_frame(tokens);
 
     card_frame.show(ui, |ui| {
         ui.label(RichText::new("Theme").strong().color(tokens.text_primary));
@@ -654,5 +1234,182 @@ fn render_reset_confirm_modal(
 
     if modal_resp.backdrop_response.clicked() {
         state.cancel_reset_settings();
+    }
+}
+
+struct PickerEntry {
+    provider_id: ProviderId,
+    provider_name: String,
+    model_id: ModelId,
+    display_name: String,
+    loaded: bool,
+}
+
+fn collect_picker_entries(state: &UiViewState) -> Vec<PickerEntry> {
+    state
+        .installed_models()
+        .into_iter()
+        .map(|(provider, model)| {
+            let display_name = if model.display_name.trim().is_empty() {
+                model.id.to_string()
+            } else {
+                model.display_name.clone()
+            };
+            PickerEntry {
+                provider_id: provider.config.id.clone(),
+                provider_name: provider.config.display_name.clone(),
+                model_id: model.id.clone(),
+                display_name,
+                loaded: provider.is_model_loaded(&model.id),
+            }
+        })
+        .collect()
+}
+
+fn format_picker_entry_label(entry: &PickerEntry, show_provider_prefix: bool) -> String {
+    let base = if show_provider_prefix {
+        format!("{} · {}", entry.provider_name, entry.display_name)
+    } else {
+        entry.display_name.clone()
+    };
+    if entry.loaded {
+        format!("{base} [Loaded]")
+    } else {
+        base
+    }
+}
+
+fn format_selected_model_label(
+    selected: Option<&(ProviderId, ModelId)>,
+    installed: &[PickerEntry],
+    show_provider_prefix: bool,
+) -> String {
+    let Some((pid, mid)) = selected else {
+        return if installed.is_empty() {
+            "No installed models".to_owned()
+        } else {
+            "Select a model…".to_owned()
+        };
+    };
+
+    if let Some(entry) = installed
+        .iter()
+        .find(|entry| &entry.provider_id == pid && &entry.model_id == mid)
+    {
+        format_picker_entry_label(entry, show_provider_prefix)
+    } else {
+        mid.to_string()
+    }
+}
+
+struct ProviderModelRow {
+    model_id: ModelId,
+    display_name: String,
+    recipe: Option<String>,
+    backend: Option<String>,
+    size_bytes: Option<u64>,
+    is_loaded: bool,
+    is_busy: bool,
+    unloading_all: bool,
+    load_state: Option<ModelLoadState>,
+}
+
+fn collect_provider_model_rows(provider: &ProviderUiState) -> Vec<ProviderModelRow> {
+    provider
+        .models
+        .iter()
+        .filter(|model| model.downloaded || provider.is_model_loaded(&model.id))
+        .map(|model| {
+            let display_name = if model.display_name.trim().is_empty() {
+                model.id.to_string()
+            } else {
+                model.display_name.clone()
+            };
+            ProviderModelRow {
+                model_id: model.id.clone(),
+                display_name,
+                recipe: model.recipe.as_ref().map(ToString::to_string),
+                backend: model.backend.as_ref().map(ToString::to_string),
+                size_bytes: model.size_bytes,
+                is_loaded: provider.is_model_loaded(&model.id),
+                is_busy: provider.is_model_busy(&model.id),
+                unloading_all: provider.unloading_all,
+                load_state: provider.model_load_state(&model.id).cloned(),
+            }
+        })
+        .collect()
+}
+
+fn format_model_metadata(row: &ProviderModelRow) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(recipe) = &row.recipe {
+        parts.push(format!("Recipe: {recipe}"));
+    }
+    if let Some(backend) = &row.backend {
+        parts.push(format!("Backend: {backend}"));
+    }
+    if let Some(size) = row.size_bytes {
+        parts.push(format_bytes(size));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    let value = bytes as f64;
+    if value >= GIB {
+        format!("{:.1} GiB", value / GIB)
+    } else if value >= MIB {
+        format!("{:.1} MiB", value / MIB)
+    } else if value >= KIB {
+        format!("{:.1} KiB", value / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_inference_stats(stats: &InferenceStats) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(tps) = stats.tokens_per_second
+        && tps.is_finite()
+        && tps >= 0.0
+    {
+        parts.push(format!("{tps:.1} tok/s"));
+    }
+    match (stats.prompt_tokens, stats.completion_tokens) {
+        (Some(prompt), Some(completion)) => {
+            parts.push(format!("{prompt} prompt / {completion} completion tokens"));
+        }
+        (Some(prompt), None) => parts.push(format!("{prompt} prompt tokens")),
+        (None, Some(completion)) => parts.push(format!("{completion} completion tokens")),
+        (None, None) => {}
+    }
+    if let Some(ttft) = stats.time_to_first_token_ms
+        && ttft.is_finite()
+        && ttft >= 0.0
+    {
+        parts.push(format!("TTFT {ttft:.0} ms"));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+fn provider_status_color(provider: &ProviderUiState, tokens: &ThemeTokens) -> Color32 {
+    if provider.probing {
+        return tokens.status_warn;
+    }
+    match &provider.health {
+        ProviderHealthState::NotProbed => tokens.text_secondary,
+        ProviderHealthState::Connected(_) => tokens.status_ok,
+        ProviderHealthState::Error {
+            unreachable_hint, ..
+        } => {
+            if unreachable_hint.is_some() {
+                tokens.status_warn
+            } else {
+                tokens.status_error
+            }
+        }
     }
 }
