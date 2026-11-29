@@ -84,12 +84,40 @@ fn collect_accesskit_labels(output: &egui::FullOutput) -> Vec<String> {
 fn find_accesskit_bounds(output: &egui::FullOutput, label: &str) -> Option<egui::accesskit::Rect> {
     let update = output.platform_output.accesskit_update.as_ref()?;
     update.nodes.iter().find_map(|(_, node)| {
-        if node.label() == Some(label) {
+        if node.label() == Some(label) || node.value() == Some(label) {
             node.bounds()
         } else {
             None
         }
     })
+}
+
+fn find_accesskit_bounds_containing(
+    output: &egui::FullOutput,
+    needle: &str,
+) -> Option<egui::accesskit::Rect> {
+    let update = output.platform_output.accesskit_update.as_ref()?;
+    update.nodes.iter().find_map(|(_, node)| {
+        let matches_label = node.label().is_some_and(|l| l.contains(needle));
+        let matches_value = node.value().is_some_and(|v| v.contains(needle));
+        if matches_label || matches_value {
+            node.bounds()
+        } else {
+            None
+        }
+    })
+}
+
+fn collect_accesskit_button_labels(output: &egui::FullOutput) -> Vec<String> {
+    let Some(update) = output.platform_output.accesskit_update.as_ref() else {
+        return Vec::new();
+    };
+    update
+        .nodes
+        .iter()
+        .filter(|(_, node)| node.role() == egui::Role::Button)
+        .filter_map(|(_, node)| node.label().map(str::to_owned))
+        .collect()
 }
 
 fn has_accesskit_role(output: &egui::FullOutput, role: egui::Role) -> bool {
@@ -328,7 +356,23 @@ fn accesskit_tree_exposes_semantic_labels_for_interactive_controls() {
         },
     );
     let home_labels = collect_accesskit_labels(&home_output);
+    let home_button_labels = collect_accesskit_button_labels(&home_output);
     home_output.drop_without_applying_deltas();
+    let unique_button_labels: std::collections::HashSet<&str> =
+        home_button_labels.iter().map(String::as_str).collect();
+    assert_eq!(
+        unique_button_labels.len(),
+        home_button_labels.len(),
+        "duplicate AccessKit button labels detected on empty-catalog Home: {home_button_labels:?}"
+    );
+    assert!(
+        home_button_labels
+            .iter()
+            .filter(|l| l.as_str() == "Open Providers from Home")
+            .count()
+            == 1,
+        "expected exactly one Open Providers CTA on empty-catalog Home: {home_button_labels:?}"
+    );
     assert!(
         home_labels.iter().any(|l| l.contains("sidebar")),
         "missing sidebar toggle AccessKit label in {home_labels:?}"
@@ -1771,6 +1815,107 @@ fn compact_viewport_providers_and_streaming_home_scroll_without_idle_repaints() 
     assert!(
         !ctx.has_requested_repaint(),
         "compact Providers frame requested continuous repaint: {:?}",
+        ctx.repaint_causes()
+    );
+
+    // Switch to Home and fold a complete quick-inference turn with prompt, expanded reasoning,
+    // multi-line content, and throughput stats at 320x240 @ 1.40x.
+    state.open_home();
+    state.select_model(
+        ProviderId::new("lemonade-local"),
+        ModelId::new("llama-3.2-3b"),
+    );
+    state.prompt_draft = "Summarize the local runtime pipeline in compact mode.".to_owned();
+    let send_cmd = state
+        .send_quick_prompt()
+        .expect("quick prompt should dispatch when model selected");
+    let conv_id = match send_cmd {
+        AppCommand::SendQuickPrompt {
+            conversation_id, ..
+        } => conversation_id,
+        other => panic!("expected SendQuickPrompt, got {other:?}"),
+    };
+    let msg_id = MessageId::new("msg-compact-home");
+    state.fold_frame_updates(
+        vec![StreamDelta {
+            conversation_id: conv_id.clone(),
+            message_id: msg_id.clone(),
+            content_append:
+                "Line one of the streamed answer.\nLine two verifies wrapped output inside 320px."
+                    .to_owned(),
+            reasoning_append: "Checking reasoning layout wrapping at 320px width and 1.40x scale."
+                .to_owned(),
+        }],
+        vec![
+            ControlEvent::GenerationStarted {
+                conversation_id: conv_id.clone(),
+                message_id: msg_id.clone(),
+                provider_id: ProviderId::new("lemonade-local"),
+                model_id: ModelId::new("llama-3.2-3b"),
+            },
+            ControlEvent::GenerationCompleted {
+                conversation_id: conv_id.clone(),
+                message_id: msg_id.clone(),
+            },
+            ControlEvent::GenerationStatsUpdated {
+                conversation_id: conv_id,
+                message_id: msg_id,
+                stats: InferenceStats {
+                    prompt_tokens: Some(14),
+                    completion_tokens: Some(36),
+                    tokens_per_second: Some(28.4),
+                    time_to_first_token_ms: Some(95.0),
+                },
+            },
+        ],
+    );
+
+    let home_top = settle_compact_frames(&ctx, &mut state, &info, &mut time_secs, 4);
+    assert!(
+        has_accesskit_role(&home_top, egui::Role::ScrollBar),
+        "streaming Home view at 320x240 @ 1.40x should expose a vertical ScrollBar"
+    );
+    for needle in [
+        "Summarize the local runtime pipeline",
+        "Checking reasoning layout wrapping",
+        "Line one of the streamed answer.",
+        "28.4 tok/s",
+        "Open Settings from Home",
+    ] {
+        let bounds = find_accesskit_bounds_containing(&home_top, needle)
+            .unwrap_or_else(|| panic!("missing AccessKit bounds containing '{needle}'"));
+        assert!(
+            bounds.x0 >= 0.0 && bounds.x1 <= 320.0,
+            "expected '{needle}' to fit horizontally within 320px viewport, got {bounds:?}"
+        );
+    }
+    home_top.drop_without_applying_deltas();
+    assert!(
+        !ctx.has_requested_repaint(),
+        "compact streaming Home frame before scroll requested repaint: {:?}",
+        ctx.repaint_causes()
+    );
+
+    scroll_compact_workspace_and_settle(&ctx, &mut state, &info, &mut time_secs)
+        .drop_without_applying_deltas();
+    let home_scrolled =
+        scroll_compact_workspace_and_settle(&ctx, &mut state, &info, &mut time_secs);
+    for bottom_needle in ["28.4 tok/s", "Open Settings from Home"] {
+        let bounds = find_accesskit_bounds_containing(&home_scrolled, bottom_needle)
+            .unwrap_or_else(|| panic!("missing scrolled bounds for '{bottom_needle}'"));
+        assert!(
+            bounds.y0 >= 0.0 && bounds.y1 <= 240.0,
+            "expected '{bottom_needle}' to scroll into [0, 240], got {bounds:?}"
+        );
+        assert!(
+            bounds.x0 >= 0.0 && bounds.x1 <= 320.0,
+            "expected '{bottom_needle}' to fit inside 320px width after scroll, got {bounds:?}"
+        );
+    }
+    home_scrolled.drop_without_applying_deltas();
+    assert!(
+        !ctx.has_requested_repaint(),
+        "compact streaming Home frame after scroll requested continuous repaint: {:?}",
         ctx.repaint_causes()
     );
 }

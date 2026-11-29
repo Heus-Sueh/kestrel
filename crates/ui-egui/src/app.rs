@@ -531,11 +531,14 @@ fn render_home_pane(
 
     ui.add_space(12.0);
     ui.horizontal_wrapped(|ui| {
-        let open_providers = ui.button("Providers");
-        open_providers
-            .widget_info(|| WidgetInfo::labeled(Role::Button, true, "Open Providers from Home"));
-        if open_providers.clicked() {
-            state.open_providers();
+        if !installed.is_empty() {
+            let open_providers = ui.button("Providers");
+            open_providers.widget_info(|| {
+                WidgetInfo::labeled(Role::Button, true, "Open Providers from Home")
+            });
+            if open_providers.clicked() {
+                state.open_providers();
+            }
         }
 
         let open_settings = ui.button("Open Settings");
