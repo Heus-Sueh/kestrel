@@ -1,0 +1,708 @@
+//! Pure domain models, open identifiers, capabilities, and validation rules.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::StorageError;
+
+/// Generates a fresh monotonically sortable ULID string.
+#[must_use]
+pub fn new_ulid() -> String {
+    ulid::Ulid::new().to_string()
+}
+
+macro_rules! string_id {
+    ($(#[$meta:meta])* $name:ident) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        #[serde(transparent)]
+        pub struct $name(String);
+
+        impl $name {
+            /// Wraps an identifier string without restricting future server-defined values.
+            #[must_use]
+            pub fn new(id: impl Into<String>) -> Self {
+                Self(id.into())
+            }
+
+            /// Borrows the underlying identifier string slice.
+            #[must_use]
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+
+            /// Consumes the wrapper and returns the inner `String`.
+            #[must_use]
+            pub fn into_inner(self) -> String {
+                self.0
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+
+        impl AsRef<str> for $name {
+            fn as_ref(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl From<String> for $name {
+            fn from(value: String) -> Self {
+                Self(value)
+            }
+        }
+
+        impl From<&str> for $name {
+            fn from(value: &str) -> Self {
+                Self(value.to_owned())
+            }
+        }
+    };
+}
+
+string_id!(
+    /// Unique identifier for a conversation thread.
+    ConversationId
+);
+string_id!(
+    /// Unique identifier for a message node inside a conversation tree.
+    MessageId
+);
+string_id!(
+    /// Unique identifier for a configured AI provider.
+    ProviderId
+);
+string_id!(
+    /// Provider-scoped model identifier.
+    ModelId
+);
+string_id!(
+    /// Open identifier for a server-advertised model recipe (e.g. `llamacpp`, `oga-hybrid`).
+    RecipeId
+);
+string_id!(
+    /// Open identifier for a server-advertised inference backend (e.g. `vulkan`, `rocm`, `npu-future-v2`).
+    BackendId
+);
+
+impl ConversationId {
+    /// Creates a new ULID-backed conversation identifier.
+    #[must_use]
+    pub fn new_ulid() -> Self {
+        Self(new_ulid())
+    }
+}
+
+impl MessageId {
+    /// Creates a new ULID-backed message identifier.
+    #[must_use]
+    pub fn new_ulid() -> Self {
+        Self(new_ulid())
+    }
+}
+
+impl ProviderId {
+    /// Creates a new ULID-backed provider identifier.
+    #[must_use]
+    pub fn new_ulid() -> Self {
+        Self(new_ulid())
+    }
+}
+
+/// Tri-state capability support avoiding optimistic assumptions across heterogeneous backends.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapabilitySupport {
+    Supported,
+    Unsupported,
+    #[default]
+    Unknown,
+}
+
+/// Provider-level capability flags exposed by an `AiProvider`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderCapabilities {
+    pub supports_lifecycle: bool,
+    pub supports_catalog: bool,
+    pub supports_per_model_options: bool,
+    pub supports_hardware_telemetry: bool,
+}
+
+/// Per-model capability resolution (`Provider -> Model -> Capabilities`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelCapabilities {
+    pub supports_assistant_prefill: CapabilitySupport,
+    pub supports_reasoning: CapabilitySupport,
+    pub supports_extended_samplers: CapabilitySupport,
+    pub supports_vision: CapabilitySupport,
+    pub supports_tools: CapabilitySupport,
+    pub context_length: Option<u32>,
+}
+
+/// Optional user overrides for model capability detection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelCapabilityOverrides {
+    pub supports_assistant_prefill: Option<CapabilitySupport>,
+    pub supports_reasoning: Option<CapabilitySupport>,
+    pub supports_extended_samplers: Option<CapabilitySupport>,
+    pub supports_vision: Option<CapabilitySupport>,
+    pub supports_tools: Option<CapabilitySupport>,
+}
+
+/// Local model residency and eviction policy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelLoadPolicy {
+    #[default]
+    SingleActiveAutoUnload,
+    ServerManaged,
+    ManualOnly,
+}
+
+/// User interface theme preference.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemePreference {
+    #[default]
+    System,
+    Dark,
+    Light,
+}
+
+const fn default_font_scale() -> f32 {
+    1.0
+}
+
+const fn default_window_size() -> [f32; 2] {
+    [1200.0, 800.0]
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// Versioned application settings persisted in `settings.toml`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AppSettings {
+    pub schema_version: u32,
+    #[serde(default)]
+    pub theme: ThemePreference,
+    #[serde(default = "default_font_scale")]
+    pub font_scale: f32,
+    #[serde(default)]
+    pub sidebar_collapsed: bool,
+    #[serde(default = "default_window_size")]
+    pub window_size: [f32; 2],
+    #[serde(default)]
+    pub model_load_policy: ModelLoadPolicy,
+    #[serde(default = "default_true")]
+    pub auto_unload_on_switch: bool,
+}
+
+impl AppSettings {
+    /// Current supported schema version for `settings.toml`.
+    pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+
+    /// Validates schema version and value bounds before applying or saving settings.
+    pub fn validate(&self) -> Result<(), StorageError> {
+        if self.schema_version != Self::CURRENT_SCHEMA_VERSION {
+            return Err(StorageError::UnsupportedSchemaVersion {
+                found: self.schema_version,
+                supported: Self::CURRENT_SCHEMA_VERSION,
+            });
+        }
+
+        if !self.font_scale.is_finite() || !(0.5..=3.0).contains(&self.font_scale) {
+            return Err(StorageError::InvalidConfig(format!(
+                "font_scale must be finite and within [0.5, 3.0], got {}",
+                self.font_scale
+            )));
+        }
+
+        let [width, height] = self.window_size;
+        if !width.is_finite() || !height.is_finite() || width < 320.0 || height < 240.0 {
+            return Err(StorageError::InvalidConfig(format!(
+                "window_size dimensions must be finite and >= [320, 240], got [{width}, {height}]"
+            )));
+        }
+
+        Ok(())
+    }
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            schema_version: Self::CURRENT_SCHEMA_VERSION,
+            theme: ThemePreference::System,
+            font_scale: default_font_scale(),
+            sidebar_collapsed: false,
+            window_size: default_window_size(),
+            model_load_policy: ModelLoadPolicy::SingleActiveAutoUnload,
+            auto_unload_on_switch: true,
+        }
+    }
+}
+
+/// Supported provider adapter categories.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKind {
+    Lemonade,
+    OpenAiCompatible,
+}
+
+impl ProviderKind {
+    /// Stable lowercase identifier used in persistence schemas.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Lemonade => "lemonade",
+            Self::OpenAiCompatible => "openai_compatible",
+        }
+    }
+}
+
+impl fmt::Display for ProviderKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ProviderKind {
+    type Err = StorageError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "lemonade" => Ok(Self::Lemonade),
+            "openai_compatible" => Ok(Self::OpenAiCompatible),
+            other => Err(StorageError::InvalidConfig(format!(
+                "unknown provider kind: '{other}'"
+            ))),
+        }
+    }
+}
+
+/// Zero-disk reference to a provider API key.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecretRef {
+    Keyring(String),
+    EnvVar(String),
+    SessionOnly,
+}
+
+impl SecretRef {
+    /// Parses a persisted secret reference (`keyring:<id>` or `env:<VAR_NAME>`),
+    /// rejecting raw plaintext credentials and malformed references.
+    pub fn parse(raw: &str) -> Result<Self, StorageError> {
+        if let Some(id) = raw.strip_prefix("keyring:") {
+            let trimmed = id.trim();
+            if trimmed.is_empty() || trimmed != id {
+                return Err(StorageError::InvalidSecretRef(
+                    "keyring reference must be 'keyring:<non-empty-id>' without leading/trailing whitespace".into(),
+                ));
+            }
+            return Ok(Self::Keyring(id.to_owned()));
+        }
+
+        if let Some(var) = raw.strip_prefix("env:") {
+            if var.is_empty() || var.contains('=') || var.chars().any(char::is_whitespace) {
+                return Err(StorageError::InvalidSecretRef(
+                    "environment secret reference must be 'env:<VAR_NAME>' without spaces or '='"
+                        .into(),
+                ));
+            }
+            return Ok(Self::EnvVar(var.to_owned()));
+        }
+
+        Err(StorageError::InvalidSecretRef(
+            "raw secrets are forbidden; expected 'keyring:<id>' or 'env:<VAR_NAME>'".into(),
+        ))
+    }
+
+    /// Formats the reference for SQLite storage (`NULL` for `SessionOnly`).
+    #[must_use]
+    pub fn to_storage_string(&self) -> Option<String> {
+        match self {
+            Self::Keyring(id) => Some(format!("keyring:{id}")),
+            Self::EnvVar(var) => Some(format!("env:{var}")),
+            Self::SessionOnly => None,
+        }
+    }
+}
+
+/// Non-secret configuration for a registered AI provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderConfig {
+    pub id: ProviderId,
+    pub kind: ProviderKind,
+    pub display_name: String,
+    pub base_url: String,
+    pub api_prefix: String,
+    pub enabled: bool,
+    pub api_key_ref: Option<SecretRef>,
+    pub allow_insecure_http: bool,
+    pub custom_headers: BTreeMap<String, String>,
+    pub custom_models: Vec<String>,
+    pub request_timeout_secs: Option<u64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Inference sampling parameters across defaults, models, assistants, and conversations.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SamplingParams {
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+    pub max_tokens: Option<u32>,
+    pub top_k: Option<u32>,
+    pub min_p: Option<f32>,
+    pub repeat_penalty: Option<f32>,
+    pub frequency_penalty: Option<f32>,
+    pub presence_penalty: Option<f32>,
+    pub stop: Vec<String>,
+}
+
+/// Model catalog/installed entry reported by a provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelInfo {
+    pub id: ModelId,
+    pub provider_id: ProviderId,
+    pub display_name: String,
+    pub recipe: Option<RecipeId>,
+    pub backend: Option<BackendId>,
+    pub size_bytes: Option<u64>,
+    pub downloaded: bool,
+    pub loaded: bool,
+    pub labels: Vec<String>,
+    pub capabilities: ModelCapabilities,
+}
+
+/// Durable user-authored per-model overrides surviving catalog refreshes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelUserSettings {
+    pub provider_id: ProviderId,
+    pub model_id: ModelId,
+    pub sampling_params: SamplingParams,
+    pub capability_overrides: ModelCapabilityOverrides,
+    pub context_length_override: Option<u32>,
+    pub updated_at: i64,
+}
+
+/// Currently loaded model entry reported by a provider health probe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoadedModelInfo {
+    pub model_id: ModelId,
+    pub recipe: Option<RecipeId>,
+    pub backend: Option<BackendId>,
+    pub device: Option<String>,
+    pub model_type: Option<String>,
+}
+
+/// Live health and residency status returned by `AiProvider::health_check`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderStatus {
+    pub healthy: bool,
+    pub version: Option<String>,
+    pub loaded_models: Vec<LoadedModelInfo>,
+    pub max_loaded_models: Option<u32>,
+}
+
+/// Scope selector for listing provider models.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelListFilter {
+    #[default]
+    InstalledOnly,
+    AllCatalog,
+}
+
+/// Lightweight conversation metadata for sidebar hydration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversationSummary {
+    pub id: ConversationId,
+    pub title: String,
+    pub provider_id: Option<ProviderId>,
+    pub model_id: Option<ModelId>,
+    pub active_leaf_message_id: Option<MessageId>,
+    pub archived: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Full conversation record persisted in SQLite.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConversationRecord {
+    pub id: ConversationId,
+    pub title: String,
+    pub provider_id: Option<ProviderId>,
+    pub model_id: Option<ModelId>,
+    pub assistant_id: Option<String>,
+    pub active_leaf_message_id: Option<MessageId>,
+    pub system_prompt: String,
+    pub params: SamplingParams,
+    pub archived: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Role of a message node in a conversation tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageRole {
+    System,
+    User,
+    Assistant,
+    Tool,
+}
+
+impl MessageRole {
+    /// Stable lowercase identifier used in SQLite CHECK constraints.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::User => "user",
+            Self::Assistant => "assistant",
+            Self::Tool => "tool",
+        }
+    }
+}
+
+impl fmt::Display for MessageRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for MessageRole {
+    type Err = StorageError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "system" => Ok(Self::System),
+            "user" => Ok(Self::User),
+            "assistant" => Ok(Self::Assistant),
+            "tool" => Ok(Self::Tool),
+            other => Err(StorageError::Database(format!(
+                "invalid message role: '{other}'"
+            ))),
+        }
+    }
+}
+
+/// Persistence lifecycle state of a message node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageStatus {
+    Pending,
+    Streaming,
+    Completed,
+    Stopped,
+    Error,
+}
+
+impl MessageStatus {
+    /// Stable lowercase identifier used in SQLite CHECK constraints.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Streaming => "streaming",
+            Self::Completed => "completed",
+            Self::Stopped => "stopped",
+            Self::Error => "error",
+        }
+    }
+}
+
+impl fmt::Display for MessageStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for MessageStatus {
+    type Err = StorageError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "pending" => Ok(Self::Pending),
+            "streaming" => Ok(Self::Streaming),
+            "completed" => Ok(Self::Completed),
+            "stopped" => Ok(Self::Stopped),
+            "error" => Ok(Self::Error),
+            other => Err(StorageError::Database(format!(
+                "invalid message status: '{other}'"
+            ))),
+        }
+    }
+}
+
+/// Token count and generation speed telemetry for a message or stream.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct TokenUsage {
+    pub prompt_tokens: Option<u32>,
+    pub completion_tokens: Option<u32>,
+    pub total_tokens: Option<u32>,
+    pub tokens_per_second: Option<f64>,
+}
+
+/// Persisted message node in a branched conversation tree.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Message {
+    pub id: MessageId,
+    pub conversation_id: ConversationId,
+    pub parent_id: Option<MessageId>,
+    pub role: MessageRole,
+    pub content: String,
+    pub reasoning: Option<String>,
+    pub status: MessageStatus,
+    pub provider_id: Option<ProviderId>,
+    pub model_id: Option<ModelId>,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+    pub usage: Option<TokenUsage>,
+    pub metadata: serde_json::Value,
+    pub created_at: i64,
+    pub completed_at: Option<i64>,
+}
+
+/// Full-text search hit returned by `ConversationRepository::search_fts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchHit {
+    pub conversation_id: ConversationId,
+    pub message_id: Option<MessageId>,
+    pub title: String,
+    pub snippet: String,
+}
+
+/// Single turn in an outgoing `ChatRequest`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub role: MessageRole,
+    pub content: String,
+}
+
+/// Provider-agnostic streaming chat completion request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChatRequest {
+    pub model: ModelId,
+    pub messages: Vec<ChatMessage>,
+    pub params: SamplingParams,
+    pub assistant_prefill: Option<String>,
+}
+
+/// Terminal reason reported at the end of a chat stream.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FinishReason {
+    Stop,
+    Length,
+    ToolCalls,
+    Other(String),
+}
+
+/// Typed streaming event emitted by `AiProvider::chat_stream`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ChatStreamEvent {
+    ReasoningDelta(String),
+    ContentDelta(String),
+    Usage(TokenUsage),
+    Finished { finish_reason: FinishReason },
+}
+
+/// Options supplied when loading a model via `ModelLifecycle::load_model`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoadOptions {
+    pub ctx_size: Option<u32>,
+    pub backend: Option<BackendId>,
+    pub device: Option<String>,
+    pub extra_args: Option<String>,
+    pub merge_args: bool,
+    pub save_options: bool,
+}
+
+/// Persistent server-side model load options sent via `ModelOptions::save_model_options`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelLoadOptions {
+    pub ctx_size: Option<u32>,
+    pub backend: Option<BackendId>,
+    pub device: Option<String>,
+    pub extra_args: Option<String>,
+}
+
+/// Request payload for pulling/downloading a model via `ModelCatalog::pull_model`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullRequest {
+    pub model_id: ModelId,
+    pub checkpoint: Option<String>,
+    pub recipe: Option<RecipeId>,
+}
+
+/// Incremental download progress frame emitted by `ModelCatalog::pull_model`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PullProgressEvent {
+    pub status: String,
+    pub downloaded_bytes: Option<u64>,
+    pub total_bytes: Option<u64>,
+    pub percent: Option<f32>,
+    pub done: bool,
+}
+
+/// Open descriptor for a backend advertised under a recipe in `/system-info`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BackendDescriptor {
+    pub backend: BackendId,
+    pub state: String,
+    pub tier: Option<String>,
+    pub devices: Vec<String>,
+    pub extra: serde_json::Value,
+}
+
+/// Recipe entry and its supported open backends returned by `HardwareTelemetry::system_info`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecipeBackends {
+    pub recipe: RecipeId,
+    pub backends: Vec<BackendDescriptor>,
+}
+
+/// Host hardware and recipe/backend inventory reported by `HardwareTelemetry::system_info`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SystemInfo {
+    pub os: Option<String>,
+    pub cpu: Option<String>,
+    pub total_ram_bytes: Option<u64>,
+    pub recipes: Vec<RecipeBackends>,
+    pub raw: serde_json::Value,
+}
+
+/// Live GPU/VRAM/CPU utilization snapshot reported by `HardwareTelemetry::system_stats`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SystemStats {
+    pub cpu_percent: Option<f32>,
+    pub gpu_percent: Option<f32>,
+    pub vram_used_bytes: Option<u64>,
+    pub vram_total_bytes: Option<u64>,
+    pub ram_used_bytes: Option<u64>,
+    pub raw: serde_json::Value,
+}
+
+/// Throughput and timing summary from the most recent inference turn.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct InferenceStats {
+    pub prompt_tokens: Option<u32>,
+    pub completion_tokens: Option<u32>,
+    pub tokens_per_second: Option<f64>,
+    pub time_to_first_token_ms: Option<f64>,
+}

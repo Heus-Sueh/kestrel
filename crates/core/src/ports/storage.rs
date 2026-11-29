@@ -1,0 +1,102 @@
+//! Persistence and secret-management port traits implemented by `kestrel-storage`.
+
+use crate::domain::{
+    AppSettings, ConversationId, ConversationRecord, ConversationSummary, Message, MessageId,
+    ModelId, ModelUserSettings, ProviderConfig, ProviderId, SearchHit, SecretRef,
+};
+use crate::error::StorageError;
+use crate::ports::BoxFuture;
+
+/// Repository port for conversations, branched message trees, and FTS5 search.
+pub trait ConversationRepository: Send + Sync {
+    fn create_conversation(
+        &self,
+        conv: ConversationRecord,
+    ) -> BoxFuture<'_, Result<(), StorageError>>;
+
+    fn list_conversations(&self) -> BoxFuture<'_, Result<Vec<ConversationSummary>, StorageError>>;
+
+    fn append_message(&self, msg: Message) -> BoxFuture<'_, Result<(), StorageError>>;
+
+    fn list_active_branch<'a>(
+        &'a self,
+        conversation_id: &'a ConversationId,
+    ) -> BoxFuture<'a, Result<Vec<Message>, StorageError>>;
+
+    /// Deletes `message_id` and its downstream subtree, returning the updated
+    /// `active_leaf_message_id` for the conversation.
+    fn delete_message_subtree<'a>(
+        &'a self,
+        conversation_id: &'a ConversationId,
+        message_id: &'a MessageId,
+    ) -> BoxFuture<'a, Result<Option<MessageId>, StorageError>>;
+
+    fn search_fts<'a>(
+        &'a self,
+        query: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<SearchHit>, StorageError>>;
+}
+
+/// Repository port for configured AI providers.
+pub trait ProviderRepository: Send + Sync {
+    fn list_providers(&self) -> BoxFuture<'_, Result<Vec<ProviderConfig>, StorageError>>;
+
+    fn upsert_provider(&self, provider: ProviderConfig) -> BoxFuture<'_, Result<(), StorageError>>;
+
+    fn delete_provider<'a>(
+        &'a self,
+        provider_id: &'a ProviderId,
+    ) -> BoxFuture<'a, Result<(), StorageError>>;
+}
+
+/// Repository port for durable user-authored per-model overrides.
+pub trait ModelSettingsRepository: Send + Sync {
+    fn get_model_settings<'a>(
+        &'a self,
+        provider_id: &'a ProviderId,
+        model_id: &'a ModelId,
+    ) -> BoxFuture<'a, Result<Option<ModelUserSettings>, StorageError>>;
+
+    fn upsert_model_settings(
+        &self,
+        settings: ModelUserSettings,
+    ) -> BoxFuture<'_, Result<(), StorageError>>;
+}
+
+/// Port for atomic loading, saving, and resetting of `AppSettings`.
+pub trait SettingsStore: Send + Sync {
+    fn load(&self) -> BoxFuture<'_, Result<AppSettings, StorageError>>;
+
+    fn save<'a>(&'a self, settings: &'a AppSettings) -> BoxFuture<'a, Result<(), StorageError>>;
+
+    fn reset(&self) -> BoxFuture<'_, Result<AppSettings, StorageError>>;
+}
+
+/// Port for zero-disk credential resolution (`keyring:<id>`, `env:<VAR>`, session memory).
+pub trait SecretStore: Send + Sync {
+    fn resolve<'a>(
+        &'a self,
+        provider_id: &'a ProviderId,
+        secret_ref: &'a SecretRef,
+    ) -> BoxFuture<'a, Result<Option<String>, StorageError>>;
+
+    fn store_keyring<'a>(
+        &'a self,
+        key: &'a str,
+        secret: &'a str,
+    ) -> BoxFuture<'a, Result<(), StorageError>>;
+
+    fn delete_keyring<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<(), StorageError>>;
+
+    fn set_session_secret<'a>(
+        &'a self,
+        provider_id: &'a ProviderId,
+        secret: String,
+    ) -> BoxFuture<'a, Result<(), StorageError>>;
+
+    fn clear_session_secret<'a>(
+        &'a self,
+        provider_id: &'a ProviderId,
+    ) -> BoxFuture<'a, Result<(), StorageError>>;
+}

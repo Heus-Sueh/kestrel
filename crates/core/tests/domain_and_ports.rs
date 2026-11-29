@@ -1,0 +1,543 @@
+use std::sync::Arc;
+
+use kestrel_core::domain::{
+    AppSettings, BackendId, CapabilitySupport, ChatMessage, ChatRequest, ChatStreamEvent,
+    ConversationId, ConversationRecord, ConversationSummary, FinishReason, InferenceStats,
+    LoadOptions, LoadedModelInfo, Message, MessageId, MessageRole, MessageStatus,
+    ModelCapabilities, ModelId, ModelInfo, ModelListFilter, ModelLoadOptions, ModelLoadPolicy,
+    ModelUserSettings, ProviderCapabilities, ProviderConfig, ProviderId, ProviderKind,
+    ProviderStatus, PullRequest, RecipeId, SamplingParams, SearchHit, SecretRef, SystemInfo,
+    SystemStats, ThemePreference, TokenUsage,
+};
+use kestrel_core::error::{CoreError, ProviderError, StorageError};
+use kestrel_core::ports::BoxFuture;
+use kestrel_core::ports::provider::{
+    AiProvider, ChatEventStream, HardwareTelemetry, ModelCatalog, ModelLifecycle, ModelOptions,
+    ProviderRegistry, PullProgressStream,
+};
+use kestrel_core::ports::storage::{
+    ConversationRepository, ModelSettingsRepository, ProviderRepository, SecretStore, SettingsStore,
+};
+use tokio_util::sync::CancellationToken;
+
+struct FakeProvider {
+    id: ProviderId,
+    kind: ProviderKind,
+    display_name: String,
+}
+
+impl FakeProvider {
+    fn new(id: &str, kind: ProviderKind, display_name: &str) -> Self {
+        Self {
+            id: ProviderId::new(id),
+            kind,
+            display_name: display_name.to_owned(),
+        }
+    }
+}
+
+impl AiProvider for FakeProvider {
+    fn id(&self) -> &ProviderId {
+        &self.id
+    }
+
+    fn kind(&self) -> ProviderKind {
+        self.kind
+    }
+
+    fn display_name(&self) -> &str {
+        &self.display_name
+    }
+
+    fn provider_capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities::default()
+    }
+
+    fn health_check(
+        &self,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<ProviderStatus, ProviderError>> {
+        Box::pin(async {
+            Ok(ProviderStatus {
+                healthy: true,
+                version: Some("1.0.0".into()),
+                loaded_models: vec![LoadedModelInfo {
+                    model_id: ModelId::new("llama-3.2-3b"),
+                    recipe: Some(RecipeId::new("llamacpp")),
+                    backend: Some(BackendId::new("vulkan")),
+                    device: Some("AMD Radeon RX 7600".into()),
+                    model_type: Some("llm".into()),
+                }],
+                max_loaded_models: Some(1),
+            })
+        })
+    }
+
+    fn list_models(
+        &self,
+        _filter: ModelListFilter,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<Vec<ModelInfo>, ProviderError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn chat_stream(
+        &self,
+        _request: ChatRequest,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<ChatEventStream, ProviderError>> {
+        Box::pin(async {
+            Err(ProviderError::Unsupported {
+                capability: "chat_stream",
+            })
+        })
+    }
+}
+
+struct StubStorage;
+
+impl ConversationRepository for StubStorage {
+    fn create_conversation(
+        &self,
+        _conv: ConversationRecord,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn list_conversations(&self) -> BoxFuture<'_, Result<Vec<ConversationSummary>, StorageError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn append_message(&self, _msg: Message) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn list_active_branch<'a>(
+        &'a self,
+        _conversation_id: &'a ConversationId,
+    ) -> BoxFuture<'a, Result<Vec<Message>, StorageError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn delete_message_subtree<'a>(
+        &'a self,
+        _conversation_id: &'a ConversationId,
+        _message_id: &'a MessageId,
+    ) -> BoxFuture<'a, Result<Option<MessageId>, StorageError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn search_fts<'a>(
+        &'a self,
+        _query: &'a str,
+        _limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<SearchHit>, StorageError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
+impl ProviderRepository for StubStorage {
+    fn list_providers(&self) -> BoxFuture<'_, Result<Vec<ProviderConfig>, StorageError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn upsert_provider(
+        &self,
+        _provider: ProviderConfig,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn delete_provider<'a>(
+        &'a self,
+        _provider_id: &'a ProviderId,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+impl ModelSettingsRepository for StubStorage {
+    fn get_model_settings<'a>(
+        &'a self,
+        _provider_id: &'a ProviderId,
+        _model_id: &'a ModelId,
+    ) -> BoxFuture<'a, Result<Option<ModelUserSettings>, StorageError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn upsert_model_settings(
+        &self,
+        _settings: ModelUserSettings,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+impl SettingsStore for StubStorage {
+    fn load(&self) -> BoxFuture<'_, Result<AppSettings, StorageError>> {
+        Box::pin(async { Ok(AppSettings::default()) })
+    }
+
+    fn save<'a>(&'a self, _settings: &'a AppSettings) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn reset(&self) -> BoxFuture<'_, Result<AppSettings, StorageError>> {
+        Box::pin(async { Ok(AppSettings::default()) })
+    }
+}
+
+impl SecretStore for StubStorage {
+    fn resolve<'a>(
+        &'a self,
+        _provider_id: &'a ProviderId,
+        _secret_ref: &'a SecretRef,
+    ) -> BoxFuture<'a, Result<Option<String>, StorageError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn store_keyring<'a>(
+        &'a self,
+        _key: &'a str,
+        _secret: &'a str,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn delete_keyring<'a>(&'a self, _key: &'a str) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn set_session_secret<'a>(
+        &'a self,
+        _provider_id: &'a ProviderId,
+        _secret: String,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn clear_session_secret<'a>(
+        &'a self,
+        _provider_id: &'a ProviderId,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[test]
+fn open_backend_and_recipe_ids_preserve_unknown_server_values() {
+    let backend = BackendId::new("npu-future-v2");
+    let recipe = RecipeId::new("custom-engine");
+    assert_eq!(backend.as_str(), "npu-future-v2");
+    assert_eq!(recipe.as_str(), "custom-engine");
+
+    let conv_a = ConversationId::new_ulid();
+    let conv_b = ConversationId::new_ulid();
+    let msg_id = MessageId::new_ulid();
+    let prov_id = ProviderId::new_ulid();
+    assert_ne!(conv_a, conv_b);
+    assert_eq!(conv_a.as_str().len(), 26);
+    assert_eq!(msg_id.as_str().len(), 26);
+    assert_eq!(prov_id.as_str().len(), 26);
+}
+
+#[test]
+fn model_capabilities_default_conservatively() {
+    let caps = ModelCapabilities::default();
+    assert_eq!(caps.supports_assistant_prefill, CapabilitySupport::Unknown);
+    assert_eq!(caps.supports_extended_samplers, CapabilitySupport::Unknown);
+    assert_eq!(caps.supports_reasoning, CapabilitySupport::Unknown);
+    assert_eq!(caps.supports_vision, CapabilitySupport::Unknown);
+    assert_eq!(caps.supports_tools, CapabilitySupport::Unknown);
+    assert_eq!(caps.context_length, None);
+
+    let provider_caps = ProviderCapabilities::default();
+    assert!(!provider_caps.supports_lifecycle);
+    assert!(!provider_caps.supports_catalog);
+    assert!(!provider_caps.supports_per_model_options);
+    assert!(!provider_caps.supports_hardware_telemetry);
+
+    assert_eq!(
+        ModelLoadPolicy::default(),
+        ModelLoadPolicy::SingleActiveAutoUnload
+    );
+}
+
+#[test]
+fn secret_ref_rejects_raw_plaintext_values() {
+    assert_eq!(
+        SecretRef::parse("keyring:openai-prod").unwrap(),
+        SecretRef::Keyring("openai-prod".into())
+    );
+    assert_eq!(
+        SecretRef::parse("env:OPENAI_API_KEY").unwrap(),
+        SecretRef::EnvVar("OPENAI_API_KEY".into())
+    );
+    assert!(matches!(
+        SecretRef::parse("sk-raw-secret-12345"),
+        Err(StorageError::InvalidSecretRef(_))
+    ));
+    assert!(matches!(
+        SecretRef::parse(""),
+        Err(StorageError::InvalidSecretRef(_))
+    ));
+    assert!(matches!(
+        SecretRef::parse("keyring:"),
+        Err(StorageError::InvalidSecretRef(_))
+    ));
+    assert!(matches!(
+        SecretRef::parse("env:"),
+        Err(StorageError::InvalidSecretRef(_))
+    ));
+    assert!(matches!(
+        SecretRef::parse("env:BAD=NAME"),
+        Err(StorageError::InvalidSecretRef(_))
+    ));
+}
+
+#[test]
+fn settings_validate_schema_version() {
+    let valid = AppSettings::default();
+    assert_eq!(valid.schema_version, AppSettings::CURRENT_SCHEMA_VERSION);
+    assert_eq!(AppSettings::CURRENT_SCHEMA_VERSION, 1);
+    assert_eq!(valid.theme, ThemePreference::System);
+    assert_eq!(
+        valid.model_load_policy,
+        ModelLoadPolicy::SingleActiveAutoUnload
+    );
+    assert!(valid.validate().is_ok());
+
+    let future = AppSettings {
+        schema_version: AppSettings::CURRENT_SCHEMA_VERSION + 1,
+        ..Default::default()
+    };
+    assert!(matches!(
+        future.validate(),
+        Err(StorageError::UnsupportedSchemaVersion {
+            found: 2,
+            supported: 1
+        })
+    ));
+
+    let bad_scale = AppSettings {
+        font_scale: f32::NAN,
+        ..Default::default()
+    };
+    assert!(matches!(
+        bad_scale.validate(),
+        Err(StorageError::InvalidConfig(_))
+    ));
+}
+
+#[test]
+fn provider_registry_preserves_insertion_order_and_replaces_in_place() {
+    let mut registry = ProviderRegistry::new();
+    assert!(registry.is_empty());
+    assert_eq!(registry.len(), 0);
+
+    let first = Arc::new(FakeProvider::new(
+        "lemonade-local",
+        ProviderKind::Lemonade,
+        "Lemonade Local",
+    ));
+    let second = Arc::new(FakeProvider::new(
+        "remote-openai",
+        ProviderKind::OpenAiCompatible,
+        "Remote OpenAI",
+    ));
+
+    assert!(registry.register(first).is_none());
+    assert!(registry.register(second).is_none());
+    assert_eq!(registry.len(), 2);
+
+    let ordered_ids: Vec<&str> = registry.iter().map(|p| p.id().as_str()).collect();
+    assert_eq!(ordered_ids, vec!["lemonade-local", "remote-openai"]);
+
+    let first_updated = Arc::new(FakeProvider::new(
+        "lemonade-local",
+        ProviderKind::Lemonade,
+        "Lemonade Updated",
+    ));
+    let replaced = registry.register(first_updated);
+    assert_eq!(
+        replaced.as_ref().map(|p| p.display_name()),
+        Some("Lemonade Local")
+    );
+
+    let ordered_after_replace: Vec<(&str, &str)> = registry
+        .iter()
+        .map(|p| (p.id().as_str(), p.display_name()))
+        .collect();
+    assert_eq!(
+        ordered_after_replace,
+        vec![
+            ("lemonade-local", "Lemonade Updated"),
+            ("remote-openai", "Remote OpenAI"),
+        ]
+    );
+    assert_eq!(
+        registry
+            .get(&ProviderId::new("lemonade-local"))
+            .map(|p| p.display_name()),
+        Some("Lemonade Updated")
+    );
+
+    let removed = registry.remove(&ProviderId::new("lemonade-local"));
+    assert_eq!(
+        removed.as_ref().map(|p| p.display_name()),
+        Some("Lemonade Updated")
+    );
+    assert_eq!(registry.len(), 1);
+    let remaining_ids: Vec<&str> = registry.iter().map(|p| p.id().as_str()).collect();
+    assert_eq!(remaining_ids, vec!["remote-openai"]);
+    assert!(registry.get(&ProviderId::new("lemonade-local")).is_none());
+}
+
+#[tokio::test]
+async fn port_traits_are_object_safe_and_invocable_via_arc_dyn() {
+    let provider: Arc<dyn AiProvider> = Arc::new(FakeProvider::new(
+        "lemonade-local",
+        ProviderKind::Lemonade,
+        "Lemonade Local",
+    ));
+    let status = provider
+        .health_check(CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(status.healthy);
+    assert!(provider.as_model_lifecycle().is_none());
+    assert!(provider.as_model_catalog().is_none());
+    assert!(provider.as_model_options().is_none());
+    assert!(provider.as_hardware_telemetry().is_none());
+
+    let storage = Arc::new(StubStorage);
+    let conv_repo: Arc<dyn ConversationRepository> = storage.clone();
+    let prov_repo: Arc<dyn ProviderRepository> = storage.clone();
+    let model_repo: Arc<dyn ModelSettingsRepository> = storage.clone();
+    let settings_store: Arc<dyn SettingsStore> = storage.clone();
+    let secret_store: Arc<dyn SecretStore> = storage;
+
+    let conv_id = ConversationId::new_ulid();
+    let msg_id = MessageId::new_ulid();
+    assert!(conv_repo.list_conversations().await.unwrap().is_empty());
+    assert!(
+        conv_repo
+            .list_active_branch(&conv_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        conv_repo
+            .delete_message_subtree(&conv_id, &msg_id)
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(conv_repo.search_fts("RDNA3", 10).await.unwrap().is_empty());
+
+    assert!(prov_repo.list_providers().await.unwrap().is_empty());
+    assert!(
+        model_repo
+            .get_model_settings(&ProviderId::new("p1"), &ModelId::new("m1"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let loaded = settings_store.load().await.unwrap();
+    settings_store.save(&loaded).await.unwrap();
+    assert_eq!(
+        secret_store
+            .resolve(&ProviderId::new("p1"), &SecretRef::SessionOnly)
+            .await
+            .unwrap(),
+        None
+    );
+
+    // Ensure optional provider trait objects and message/chat domain types are object-safe and reachable.
+    let _lifecycle: Option<Arc<dyn ModelLifecycle>> = None;
+    let _catalog: Option<Arc<dyn ModelCatalog>> = None;
+    let _options: Option<Arc<dyn ModelOptions>> = None;
+    let _telemetry: Option<Arc<dyn HardwareTelemetry>> = None;
+    let _pull_stream: Option<PullProgressStream> = None;
+
+    assert_eq!(
+        SecretRef::Keyring("k1".into())
+            .to_storage_string()
+            .as_deref(),
+        Some("keyring:k1")
+    );
+    assert_eq!(
+        SecretRef::EnvVar("API_KEY".into())
+            .to_storage_string()
+            .as_deref(),
+        Some("env:API_KEY")
+    );
+    assert_eq!(SecretRef::SessionOnly.to_storage_string(), None);
+
+    assert_eq!(
+        "lemonade".parse::<ProviderKind>().unwrap(),
+        ProviderKind::Lemonade
+    );
+    assert_eq!(
+        "openai_compatible".parse::<ProviderKind>().unwrap(),
+        ProviderKind::OpenAiCompatible
+    );
+    assert_eq!(
+        "assistant".parse::<MessageRole>().unwrap(),
+        MessageRole::Assistant
+    );
+    assert_eq!(
+        "streaming".parse::<MessageStatus>().unwrap(),
+        MessageStatus::Streaming
+    );
+
+    let partial_settings: AppSettings =
+        serde_json::from_str(r#"{"schema_version": 1, "theme": "light"}"#).unwrap();
+    assert_eq!(partial_settings.theme, ThemePreference::Light);
+    assert_eq!(partial_settings.font_scale, 1.0);
+    assert!(serde_json::from_str::<AppSettings>(r#"{"theme": "light"}"#).is_err());
+
+    let _msg = Message {
+        id: msg_id,
+        conversation_id: conv_id,
+        parent_id: None,
+        role: MessageRole::User,
+        content: "hello".into(),
+        reasoning: None,
+        status: MessageStatus::Completed,
+        provider_id: None,
+        model_id: None,
+        error_code: None,
+        error_message: None,
+        usage: Some(TokenUsage::default()),
+        metadata: serde_json::json!({}),
+        created_at: 0,
+        completed_at: Some(0),
+    };
+    let _req = ChatRequest {
+        model: ModelId::new("m1"),
+        messages: vec![ChatMessage {
+            role: MessageRole::User,
+            content: "hi".into(),
+        }],
+        params: SamplingParams::default(),
+        assistant_prefill: None,
+    };
+    let _evt = ChatStreamEvent::Finished {
+        finish_reason: FinishReason::Stop,
+    };
+    let _load_opts = LoadOptions::default();
+    let _model_load_opts = ModelLoadOptions::default();
+    let _pull_req = PullRequest {
+        model_id: ModelId::new("m1"),
+        checkpoint: None,
+        recipe: None,
+    };
+    let _sys_info: Option<(SystemInfo, SystemStats, InferenceStats)> = None;
+    let _err: CoreError = ProviderError::InsecureEndpointBlocked {
+        endpoint: "http://example.com".into(),
+    }
+    .into();
+}

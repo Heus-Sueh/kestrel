@@ -1,0 +1,193 @@
+//! AI provider port traits, optional capability downcasts, and deterministic registry.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::Arc;
+
+use tokio_util::sync::CancellationToken;
+
+use crate::domain::{
+    ChatRequest, ChatStreamEvent, InferenceStats, LoadOptions, ModelId, ModelInfo, ModelListFilter,
+    ModelLoadOptions, ProviderCapabilities, ProviderId, ProviderKind, ProviderStatus,
+    PullProgressEvent, PullRequest, SystemInfo, SystemStats,
+};
+use crate::error::ProviderError;
+use crate::ports::{BoxFuture, BoxStream};
+
+/// Streaming event sequence returned by `AiProvider::chat_stream`.
+pub type ChatEventStream = BoxStream<'static, Result<ChatStreamEvent, ProviderError>>;
+
+/// Streaming progress sequence returned by `ModelCatalog::pull_model`.
+pub type PullProgressStream = BoxStream<'static, Result<PullProgressEvent, ProviderError>>;
+
+/// Primary provider port implemented by local and remote inference adapters.
+pub trait AiProvider: Send + Sync {
+    fn id(&self) -> &ProviderId;
+    fn kind(&self) -> ProviderKind;
+    fn display_name(&self) -> &str;
+    fn provider_capabilities(&self) -> ProviderCapabilities;
+
+    fn health_check(
+        &self,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<ProviderStatus, ProviderError>>;
+
+    fn list_models(
+        &self,
+        filter: ModelListFilter,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<Vec<ModelInfo>, ProviderError>>;
+
+    fn chat_stream(
+        &self,
+        request: ChatRequest,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<ChatEventStream, ProviderError>>;
+
+    fn as_model_lifecycle(&self) -> Option<&dyn ModelLifecycle> {
+        None
+    }
+
+    fn as_model_catalog(&self) -> Option<&dyn ModelCatalog> {
+        None
+    }
+
+    fn as_model_options(&self) -> Option<&dyn ModelOptions> {
+        None
+    }
+
+    fn as_hardware_telemetry(&self) -> Option<&dyn HardwareTelemetry> {
+        None
+    }
+}
+
+/// Optional provider capability port for loading and unloading local models.
+pub trait ModelLifecycle: Send + Sync {
+    fn load_model<'a>(
+        &'a self,
+        model_id: &'a ModelId,
+        options: LoadOptions,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<(), ProviderError>>;
+
+    fn unload_model<'a>(
+        &'a self,
+        model_id: Option<&'a ModelId>,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<(), ProviderError>>;
+}
+
+/// Optional provider capability port for downloading and deleting models.
+pub trait ModelCatalog: Send + Sync {
+    fn pull_model(
+        &self,
+        request: PullRequest,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<PullProgressStream, ProviderError>>;
+
+    fn delete_model<'a>(
+        &'a self,
+        model_id: &'a ModelId,
+        confirm: bool,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<(), ProviderError>>;
+}
+
+/// Optional provider capability port for saving per-model runtime options.
+pub trait ModelOptions: Send + Sync {
+    fn save_model_options<'a>(
+        &'a self,
+        model_id: &'a ModelId,
+        options: ModelLoadOptions,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<(), ProviderError>>;
+}
+
+/// Optional provider capability port for querying host hardware info and stats.
+pub trait HardwareTelemetry: Send + Sync {
+    fn system_info(
+        &self,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<SystemInfo, ProviderError>>;
+
+    fn system_stats(
+        &self,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<SystemStats, ProviderError>>;
+
+    fn last_inference_stats(
+        &self,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<Option<InferenceStats>, ProviderError>>;
+}
+
+/// Registry of active `AiProvider` instances preserving deterministic insertion order.
+#[derive(Default)]
+pub struct ProviderRegistry {
+    providers: HashMap<ProviderId, Arc<dyn AiProvider>>,
+    order: Vec<ProviderId>,
+}
+
+impl ProviderRegistry {
+    /// Creates an empty provider registry.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns `true` when no providers are registered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.providers.is_empty()
+    }
+
+    /// Returns the number of registered providers.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.providers.len()
+    }
+
+    /// Registers a provider, replacing an existing entry with the same ID in place
+    /// while preserving original display order.
+    pub fn register(&mut self, provider: Arc<dyn AiProvider>) -> Option<Arc<dyn AiProvider>> {
+        let id = provider.id().clone();
+        if !self.providers.contains_key(&id) {
+            self.order.push(id.clone());
+        }
+        self.providers.insert(id, provider)
+    }
+
+    /// Removes a provider by ID while keeping the relative order of remaining providers.
+    pub fn remove(&mut self, id: &ProviderId) -> Option<Arc<dyn AiProvider>> {
+        let removed = self.providers.remove(id);
+        if removed.is_some() {
+            self.order.retain(|existing| existing != id);
+        }
+        removed
+    }
+
+    /// Looks up a provider by ID.
+    #[must_use]
+    pub fn get(&self, id: &ProviderId) -> Option<&Arc<dyn AiProvider>> {
+        self.providers.get(id)
+    }
+
+    /// Iterates over registered providers in deterministic insertion order.
+    pub fn iter(&self) -> impl Iterator<Item = &Arc<dyn AiProvider>> {
+        self.order.iter().filter_map(|id| self.providers.get(id))
+    }
+
+    /// Returns the ordered slice of registered provider IDs.
+    #[must_use]
+    pub fn ids(&self) -> &[ProviderId] {
+        &self.order
+    }
+}
+
+impl fmt::Debug for ProviderRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProviderRegistry")
+            .field("order", &self.order)
+            .finish()
+    }
+}
