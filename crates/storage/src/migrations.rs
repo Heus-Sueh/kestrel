@@ -130,6 +130,9 @@ pub(crate) fn initialize_connection(
     conn: &mut Connection,
     is_file_db: bool,
 ) -> Result<(), StorageError> {
+    conn.busy_timeout(Duration::from_millis(5000))
+        .map_err(map_db_err)?;
+
     let journal_mode: String = conn
         .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
         .map_err(map_db_err)?;
@@ -140,8 +143,6 @@ pub(crate) fn initialize_connection(
     }
 
     conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")
-        .map_err(map_db_err)?;
-    conn.busy_timeout(Duration::from_millis(5000))
         .map_err(map_db_err)?;
 
     let fts5_flag: i64 = conn
@@ -288,5 +289,39 @@ mod tests {
         assert!(journal_mode.eq_ignore_ascii_case("wal"));
         assert_eq!(foreign_keys, 1);
         assert_ne!(fts5, 0);
+    }
+
+    #[test]
+    fn initialize_connection_configures_busy_timeout_before_wal_pragma() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("busy.db");
+
+        let lock_conn = Connection::open(&db_path).unwrap();
+        lock_conn
+            .execute_batch(
+                "CREATE TABLE lock_test (id INTEGER PRIMARY KEY);
+                 BEGIN EXCLUSIVE;
+                 INSERT INTO lock_test (id) VALUES (1);",
+            )
+            .unwrap();
+
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            lock_conn.execute_batch("COMMIT;").unwrap();
+        });
+
+        let mut conn = Connection::open(&db_path).unwrap();
+        // Simulate a connection opened without rusqlite's implicit default busy_timeout.
+        conn.busy_timeout(Duration::ZERO).unwrap();
+        initialize_connection(&mut conn, true).expect(
+            "initialize_connection should wait via busy_timeout before PRAGMA journal_mode = WAL",
+        );
+
+        let busy_timeout_ms: i64 = conn
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(busy_timeout_ms, 5000);
+
+        releaser.join().unwrap();
     }
 }

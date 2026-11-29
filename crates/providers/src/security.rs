@@ -18,32 +18,36 @@ pub fn validate_endpoint(
     base_url: &str,
     api_prefix: &str,
 ) -> Result<ValidatedEndpoint, ProviderError> {
-    let mut url = Url::parse(base_url).map_err(|err| ProviderError::InvalidEndpoint {
-        endpoint: base_url.to_owned(),
-        reason: err.to_string(),
-    })?;
+    let mut url =
+        Url::parse(base_url).map_err(|err| invalid_endpoint(base_url, err.to_string()))?;
 
     if !matches!(url.scheme(), "http" | "https") {
-        return Err(ProviderError::InvalidEndpoint {
-            endpoint: base_url.to_owned(),
-            reason: format!(
+        return Err(invalid_endpoint(
+            base_url,
+            format!(
                 "unsupported URL scheme '{}'; expected 'http' or 'https'",
                 url.scheme()
             ),
-        });
+        ));
     }
 
     if !url.username().is_empty() || url.password().is_some() {
-        return Err(ProviderError::InvalidEndpoint {
-            endpoint: base_url.to_owned(),
-            reason: "embedded URL credentials are forbidden".to_owned(),
-        });
+        return Err(invalid_endpoint(
+            base_url,
+            "embedded URL credentials are forbidden",
+        ));
     }
 
-    let host = url.host().ok_or_else(|| ProviderError::InvalidEndpoint {
-        endpoint: base_url.to_owned(),
-        reason: "endpoint URL must include a host".to_owned(),
-    })?;
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(invalid_endpoint(
+            base_url,
+            "endpoint URL must not contain query parameters or fragments",
+        ));
+    }
+
+    let host = url
+        .host()
+        .ok_or_else(|| invalid_endpoint(base_url, "endpoint URL must include a host"))?;
     let is_loopback = is_loopback_host(host);
 
     let normalized_path = url.path().trim_end_matches('/').to_owned();
@@ -56,6 +60,52 @@ pub fn validate_endpoint(
         api_prefix,
         is_loopback,
     })
+}
+
+fn invalid_endpoint(base_url: &str, reason: impl Into<String>) -> ProviderError {
+    ProviderError::InvalidEndpoint {
+        endpoint: redact_endpoint_for_error(base_url),
+        reason: reason.into(),
+    }
+}
+
+fn redact_endpoint_for_error(raw: &str) -> String {
+    let stripped: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\r' | '\n'))
+        .collect();
+
+    let (before_fragment, has_fragment) = match stripped.split_once('#') {
+        Some((head, _)) => (head, true),
+        None => (stripped.as_str(), false),
+    };
+    let (before_query, has_query) = match before_fragment.split_once('?') {
+        Some((head, _)) => (head, true),
+        None => (before_fragment, false),
+    };
+
+    let mut out = if let Some((scheme, rest)) = before_query.split_once("://") {
+        let auth_end = rest.find(['/', '\\']).unwrap_or(rest.len());
+        let (authority, tail) = rest.split_at(auth_end);
+        if let Some((_, host_part)) = authority.rsplit_once('@') {
+            format!("{scheme}://<redacted>@{host_part}{tail}")
+        } else {
+            before_query.to_owned()
+        }
+    } else if let Some((_, after_at)) = before_query.rsplit_once('@') {
+        format!("<redacted>@{after_at}")
+    } else {
+        before_query.to_owned()
+    };
+
+    if has_query {
+        out.push_str("?<redacted>");
+    }
+    if has_fragment {
+        out.push_str("#<redacted>");
+    }
+    out
 }
 
 /// Blocks transmitting credentials over plain HTTP to non-loopback hosts unless explicitly allowed.
@@ -90,10 +140,10 @@ fn is_loopback_host(host: Host<&str>) -> bool {
 fn normalize_api_prefix(base_url: &str, api_prefix: &str) -> Result<String, ProviderError> {
     let trimmed = api_prefix.trim().trim_matches('/');
     if trimmed.contains(['?', '#']) || trimmed.chars().any(char::is_whitespace) {
-        return Err(ProviderError::InvalidEndpoint {
-            endpoint: base_url.to_owned(),
-            reason: "api_prefix must not contain whitespace, '?', or '#'".to_owned(),
-        });
+        return Err(invalid_endpoint(
+            base_url,
+            "api_prefix must not contain whitespace, '?', or '#'",
+        ));
     }
 
     if trimmed.is_empty() {

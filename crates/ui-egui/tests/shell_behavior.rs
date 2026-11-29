@@ -66,6 +66,24 @@ fn collect_accesskit_labels(output: &egui::FullOutput) -> Vec<String> {
         .collect()
 }
 
+fn find_accesskit_bounds(output: &egui::FullOutput, label: &str) -> Option<egui::accesskit::Rect> {
+    let update = output.platform_output.accesskit_update.as_ref()?;
+    update.nodes.iter().find_map(|(_, node)| {
+        if node.label() == Some(label) {
+            node.bounds()
+        } else {
+            None
+        }
+    })
+}
+
+fn has_accesskit_role(output: &egui::FullOutput, role: egui::Role) -> bool {
+    let Some(update) = output.platform_output.accesskit_update.as_ref() else {
+        return false;
+    };
+    update.nodes.iter().any(|(_, node)| node.role() == role)
+}
+
 #[test]
 fn idle_frame_does_not_request_continuous_repaint() {
     let ctx = egui::Context::default();
@@ -592,4 +610,162 @@ fn font_scale_changes_preserve_window_size_and_keep_idle_repaints_zero() {
     .drop_without_applying_deltas();
     assert!((ctx.zoom_factor() - 1.0).abs() < 1e-4);
     assert_eq!(state.take_pending_window_size_command(), None);
+}
+
+fn compact_raw_input(time: f64, events: Vec<egui::Event>) -> egui::RawInput {
+    egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(320.0, 240.0),
+        )),
+        time: Some(time),
+        focused: true,
+        events,
+        ..Default::default()
+    }
+}
+
+fn settle_compact_frames(
+    ctx: &egui::Context,
+    state: &mut UiViewState,
+    info: &UiLaunchInfo,
+    time_secs: &mut f64,
+    frames: usize,
+) -> egui::FullOutput {
+    for _ in 0..frames.saturating_sub(1) {
+        *time_secs += 0.25;
+        ctx.run_ui(compact_raw_input(*time_secs, Vec::new()), |ui| {
+            render_shell(ui, state, info, &mut |_| {});
+        })
+        .drop_without_applying_deltas();
+    }
+    *time_secs += 0.25;
+    ctx.run_ui(compact_raw_input(*time_secs, Vec::new()), |ui| {
+        render_shell(ui, state, info, &mut |_| {});
+    })
+}
+
+fn scroll_compact_workspace_and_settle(
+    ctx: &egui::Context,
+    state: &mut UiViewState,
+    info: &UiLaunchInfo,
+    time_secs: &mut f64,
+) -> egui::FullOutput {
+    *time_secs += 0.05;
+    ctx.run_ui(
+        compact_raw_input(
+            *time_secs,
+            vec![egui::Event::PointerMoved(egui::pos2(160.0, 120.0))],
+        ),
+        |ui| {
+            render_shell(ui, state, info, &mut |_| {});
+        },
+    )
+    .drop_without_applying_deltas();
+
+    *time_secs += 0.05;
+    ctx.run_ui(
+        compact_raw_input(
+            *time_secs,
+            vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -600.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        ),
+        |ui| {
+            render_shell(ui, state, info, &mut |_| {});
+        },
+    )
+    .drop_without_applying_deltas();
+
+    settle_compact_frames(ctx, state, info, time_secs, 9)
+}
+
+#[test]
+fn compact_viewport_with_large_font_scale_scrolls_vertically_without_idle_repaints() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+
+    let mut state = UiViewState::default();
+    state.apply_control_event(ControlEvent::InitialStateLoaded {
+        settings: AppSettings {
+            font_scale: 1.40,
+            sidebar_collapsed: true,
+            window_size: [320.0, 240.0],
+            ..AppSettings::default()
+        },
+        conversations: Vec::new(),
+    });
+    let (info, _opened) = test_launch_info();
+
+    let mut time_secs = 0.0_f64;
+
+    // Warm up Home view at 320x240 with 1.40x font scale and verify 0 idle repaints.
+    let home_settled = settle_compact_frames(&ctx, &mut state, &info, &mut time_secs, 5);
+    assert!(
+        has_accesskit_role(&home_settled, egui::Role::ScrollBar),
+        "Home view at 320x240 @ 1.40x should expose a vertical ScrollBar"
+    );
+    let home_btn_before = find_accesskit_bounds(&home_settled, "Open Settings from Home")
+        .expect("Open Settings from Home AccessKit bounds should exist");
+    home_settled.drop_without_applying_deltas();
+    assert!(
+        !ctx.has_requested_repaint(),
+        "compact Home frame requested continuous repaint: {:?}",
+        ctx.repaint_causes()
+    );
+    assert!(
+        home_btn_before.y1 > 240.0,
+        "expected Open Settings button to extend past 240px before scrolling, got {home_btn_before:?}"
+    );
+
+    let home_scrolled =
+        scroll_compact_workspace_and_settle(&ctx, &mut state, &info, &mut time_secs);
+    let home_btn_after = find_accesskit_bounds(&home_scrolled, "Open Settings from Home")
+        .expect("Open Settings from Home AccessKit bounds should exist after scroll");
+    home_scrolled.drop_without_applying_deltas();
+    assert!(
+        home_btn_after.y1 <= 240.0 && home_btn_after.y0 >= 0.0,
+        "expected Open Settings button to scroll into [0, 240] viewport, got {home_btn_after:?}"
+    );
+    assert!(
+        !ctx.has_requested_repaint(),
+        "compact Home frame after scroll requested continuous repaint: {:?}",
+        ctx.repaint_causes()
+    );
+
+    // Verify Settings -> General and Settings -> Appearance also scroll cleanly and stay at 0 idle repaints.
+    for (tab, target_label) in [
+        (SettingsTab::General, "Reset Settings"),
+        (SettingsTab::Appearance, "Reset Font Scale"),
+    ] {
+        state.open_settings(tab);
+        settle_compact_frames(&ctx, &mut state, &info, &mut time_secs, 4)
+            .drop_without_applying_deltas();
+
+        let settled = scroll_compact_workspace_and_settle(&ctx, &mut state, &info, &mut time_secs);
+        assert!(
+            has_accesskit_role(&settled, egui::Role::ScrollBar),
+            "Settings({tab:?}) at 320x240 @ 1.40x should expose a vertical ScrollBar"
+        );
+        let target_bounds = find_accesskit_bounds(&settled, target_label)
+            .unwrap_or_else(|| panic!("missing {target_label} bounds on Settings({tab:?})"));
+        settled.drop_without_applying_deltas();
+        assert!(
+            target_bounds.y1 <= 240.0 && target_bounds.y0 >= 0.0,
+            "expected {target_label} to scroll into [0, 240] viewport, got {target_bounds:?}"
+        );
+        assert!(
+            target_bounds.x1 <= 320.0 && target_bounds.x0 >= 0.0,
+            "expected {target_label} to fit horizontally inside 320px viewport, got {target_bounds:?}"
+        );
+        assert!(
+            !ctx.has_requested_repaint(),
+            "compact Settings({tab:?}) frame requested continuous repaint: {:?}",
+            ctx.repaint_causes()
+        );
+    }
 }

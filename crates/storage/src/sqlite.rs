@@ -912,12 +912,17 @@ fn handle_search_fts(
     let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
     match execute_fts_match(conn, trimmed, limit_i64) {
         Ok(hits) => Ok(hits),
-        Err(err) if err.to_string().contains("fts5: syntax error") => {
+        Err(ref err) if is_fts5_query_error(err) => {
             let escaped = format!("\"{}\"", trimmed.replace('"', "\"\""));
             execute_fts_match(conn, &escaped, limit_i64)
         }
         Err(err) => Err(err),
     }
+}
+
+fn is_fts5_query_error(err: &StorageError) -> bool {
+    let msg = err.to_string();
+    msg.contains("fts5: syntax error") || msg.contains("no such column:")
 }
 
 fn execute_fts_match(

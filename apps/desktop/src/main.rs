@@ -22,6 +22,7 @@ use tracing::level_filters::LevelFilter;
 use tracing_subscriber::EnvFilter;
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+const SQLITE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const KEYRING_SERVICE_NAME: &str = "kestrel";
 
 const HELP_TEXT: &str = "\
@@ -253,30 +254,53 @@ async fn seed_default_providers_if_empty(
 
 async fn shutdown_composition(
     command_sender: Option<mpsc::Sender<AppCommand>>,
-    core_join: Option<JoinHandle<()>>,
+    mut core_join: Option<JoinHandle<()>>,
     sqlite: &SqliteStore,
     timeout_duration: Duration,
 ) -> Result<(), ShutdownError> {
-    let drain_fut = async {
+    let core_phase = tokio::time::timeout(timeout_duration, async {
         if let Some(tx) = command_sender {
             let _ = tx.send(AppCommand::Shutdown).await;
         }
-        let core_res = if let Some(handle) = core_join {
+        if let Some(handle) = core_join.as_mut() {
             handle
                 .await
                 .map_err(|err| ShutdownError::CoreJoin(err.to_string()))
         } else {
             Ok(())
-        };
-        let sqlite_res = sqlite.shutdown().await;
-        core_res?;
-        sqlite_res?;
-        Ok::<(), ShutdownError>(())
+        }
+    })
+    .await;
+
+    let core_res = match core_phase {
+        Ok(res) => res,
+        Err(_elapsed) => {
+            if let Some(handle) = core_join.take() {
+                handle.abort();
+                let _ = tokio::time::timeout(Duration::from_millis(50), handle).await;
+            }
+            tracing::warn!(
+                timeout = ?timeout_duration,
+                "AppCore background task timed out during shutdown; aborted task before SQLite checkpoint"
+            );
+            Err(ShutdownError::TimedOut(timeout_duration))
+        }
     };
 
-    tokio::time::timeout(timeout_duration, drain_fut)
-        .await
-        .map_err(|_| ShutdownError::TimedOut(timeout_duration))?
+    let sqlite_res = match tokio::time::timeout(SQLITE_SHUTDOWN_TIMEOUT, sqlite.shutdown()).await {
+        Ok(res) => res.map_err(ShutdownError::from),
+        Err(_elapsed) => Err(ShutdownError::TimedOut(SQLITE_SHUTDOWN_TIMEOUT)),
+    };
+
+    match (core_res, sqlite_res) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(core_err), Ok(())) => Err(core_err),
+        (Ok(()), Err(sqlite_err)) => Err(sqlite_err),
+        (Err(core_err), Err(sqlite_err)) => {
+            tracing::warn!(error = %sqlite_err, "best-effort SQLite shutdown failed after AppCore error");
+            Err(core_err)
+        }
+    }
 }
 
 const fn folder_opener_program() -> &'static str {
@@ -423,10 +447,12 @@ mod tests {
     use std::time::Duration;
 
     use kestrel_core::domain::{
-        AppSettings, ProviderConfig, ProviderId, ProviderKind, ThemePreference,
+        AppSettings, ConversationId, ConversationRecord, ProviderConfig, ProviderId, ProviderKind,
+        SamplingParams, ThemePreference,
     };
     use kestrel_core::error::{CoreError, StorageError};
     use kestrel_core::events::{AppCommand, ControlEvent, RepaintSignal};
+    use kestrel_core::ports::storage::ConversationRepository;
     use kestrel_core::runtime::AppCore;
 
     use super::{
@@ -690,11 +716,31 @@ mod tests {
     fn shutdown_composition_enforces_bounded_timeout_on_stalled_task() {
         let dir = tempfile::tempdir().unwrap();
         let paths = AppPaths::resolve(Some(dir.path().to_path_buf())).unwrap();
+        let wal_path = PathBuf::from(format!("{}-wal", paths.db_path.display()));
         let runtime = build_test_runtime();
 
         runtime.block_on(async {
             let ctx = bootstrap(&paths).await.unwrap();
-            let stalled_handle = tokio::spawn(async {
+            ctx.sqlite
+                .create_conversation(ConversationRecord {
+                    id: ConversationId::new("conv-stalled-shutdown"),
+                    title: "Persisted Before Stalled Core".to_owned(),
+                    provider_id: None,
+                    model_id: None,
+                    assistant_id: None,
+                    active_leaf_message_id: None,
+                    system_prompt: String::new(),
+                    params: SamplingParams::default(),
+                    archived: false,
+                    created_at: 100,
+                    updated_at: 100,
+                })
+                .await
+                .unwrap();
+
+            let stalled_deps = ctx.deps.clone();
+            let stalled_handle = tokio::spawn(async move {
+                let _held = stalled_deps;
                 tokio::time::sleep(Duration::from_secs(10)).await;
             });
 
@@ -708,7 +754,28 @@ mod tests {
             .unwrap_err();
             assert!(matches!(err, super::ShutdownError::TimedOut(_)));
 
-            ctx.sqlite.shutdown().await.unwrap();
+            // Stalled Core task must have been aborted (dropping its CoreDependencies Arc clones)
+            // and SqliteStore must already be shut down and WAL-checkpointed without manual cleanup.
+            assert_eq!(Arc::strong_count(&ctx.sqlite), 3);
+            assert!(matches!(
+                ctx.sqlite.list_conversations().await,
+                Err(StorageError::WorkerUnavailable)
+            ));
+            assert!(
+                !wal_path.exists(),
+                "expected WAL file {} to be checkpointed and removed on shutdown",
+                wal_path.display()
+            );
+        });
+
+        runtime.block_on(async {
+            let reopened = bootstrap(&paths).await.unwrap();
+            let conversations = reopened.sqlite.list_conversations().await.unwrap();
+            assert_eq!(conversations.len(), 1);
+            assert_eq!(conversations[0].id.as_str(), "conv-stalled-shutdown");
+            shutdown_composition(None, None, &reopened.sqlite, Duration::from_secs(3))
+                .await
+                .unwrap();
         });
 
         runtime.shutdown_timeout(Duration::from_secs(1));

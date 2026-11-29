@@ -832,3 +832,52 @@ async fn strict_secret_store_resolves_env_and_session_and_never_writes_plaintext
         assert!(!text.contains(keyring_secret));
     }
 }
+
+#[tokio::test]
+async fn sqlite_search_fts_handles_colon_and_url_queries() {
+    let dir = tempdir().unwrap();
+    let store = SqliteStore::open(dir.path().join("fts-colon.db")).unwrap();
+
+    let conv = make_conversation("conv-fts-colon", "Local Model Notes", 1_700_000_000);
+    let conv_id = conv.id.clone();
+    store.create_conversation(conv).await.unwrap();
+
+    let model_msg = make_message(
+        "msg-qwen",
+        &conv_id,
+        None,
+        MessageRole::User,
+        "Running qwen3:8b on Lemonade Server",
+        MessageStatus::Completed,
+        1_700_000_001,
+    );
+    let model_msg_id = model_msg.id.clone();
+    store.append_message(model_msg).await.unwrap();
+
+    let url_msg = make_message(
+        "msg-url",
+        &conv_id,
+        Some(&model_msg_id),
+        MessageRole::Assistant,
+        "Connected to http://127.0.0.1:13305/v1 successfully",
+        MessageStatus::Completed,
+        1_700_000_002,
+    );
+    let url_msg_id = url_msg.id.clone();
+    store.append_message(url_msg).await.unwrap();
+
+    let model_hits = store.search_fts("qwen3:8b", 10).await.unwrap();
+    assert_eq!(model_hits.len(), 1);
+    assert_eq!(model_hits[0].conversation_id, conv_id);
+    assert_eq!(model_hits[0].message_id, Some(model_msg_id));
+
+    let url_hits = store
+        .search_fts("http://127.0.0.1:13305", 10)
+        .await
+        .unwrap();
+    assert_eq!(url_hits.len(), 1);
+    assert_eq!(url_hits[0].conversation_id, conv_id);
+    assert_eq!(url_hits[0].message_id, Some(url_msg_id));
+
+    store.shutdown().await.unwrap();
+}

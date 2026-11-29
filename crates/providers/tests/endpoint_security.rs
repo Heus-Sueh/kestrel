@@ -122,3 +122,75 @@ fn default_lemonade_uses_v1_prefix_and_13305() {
     assert!(!cfg.allow_insecure_http);
     assert!(cfg.api_key_ref.is_none());
 }
+
+#[test]
+fn invalid_endpoint_errors_redact_userinfo_and_query_secrets() {
+    let userinfo_err = validate_endpoint("https://user:secret@api.example.com", "/v1").unwrap_err();
+    assert!(matches!(
+        userinfo_err,
+        ProviderError::InvalidEndpoint { .. }
+    ));
+    let userinfo_msg = userinfo_err.to_string();
+    assert!(
+        !userinfo_msg.contains("secret") && !userinfo_msg.contains("user"),
+        "embedded credentials leaked in error: {userinfo_msg}"
+    );
+
+    let query_err = validate_endpoint("https://api.example.com?api_key=sk-123", "/v1").unwrap_err();
+    assert!(matches!(query_err, ProviderError::InvalidEndpoint { .. }));
+    let query_msg = query_err.to_string();
+    assert!(
+        !query_msg.contains("sk-123") && !query_msg.contains("api_key"),
+        "query secret leaked in error: {query_msg}"
+    );
+
+    let scheme_err = validate_endpoint(
+        "ftp://user:secret@api.example.com?api_key=sk-123#frag-secret",
+        "/v1",
+    )
+    .unwrap_err();
+    assert!(matches!(scheme_err, ProviderError::InvalidEndpoint { .. }));
+    let scheme_msg = scheme_err.to_string();
+    assert!(
+        !scheme_msg.contains("secret")
+            && !scheme_msg.contains("sk-123")
+            && !scheme_msg.contains("frag-secret"),
+        "bad-scheme URL leaked secret in error: {scheme_msg}"
+    );
+
+    let malformed_err = validate_endpoint(
+        "https://user:secret@api.example.com:badport?api_key=sk-123#frag-secret",
+        "/v1",
+    )
+    .unwrap_err();
+    assert!(matches!(
+        malformed_err,
+        ProviderError::InvalidEndpoint { .. }
+    ));
+    let malformed_msg = malformed_err.to_string();
+    assert!(
+        !malformed_msg.contains("secret")
+            && !malformed_msg.contains("sk-123")
+            && !malformed_msg.contains("frag-secret"),
+        "malformed URL leaked secret in error: {malformed_msg}"
+    );
+}
+
+#[test]
+fn rejects_base_url_with_query_or_fragment() {
+    for raw in [
+        "https://api.example.com?foo=bar",
+        "https://api.example.com#section",
+        "https://api.example.com/v1?api_key=sk-123#frag",
+        "https://api.example.com?",
+        "https://api.example.com#",
+    ] {
+        assert!(
+            matches!(
+                validate_endpoint(raw, "/v1"),
+                Err(ProviderError::InvalidEndpoint { .. })
+            ),
+            "expected InvalidEndpoint for {raw}"
+        );
+    }
+}

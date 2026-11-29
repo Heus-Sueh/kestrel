@@ -1,6 +1,7 @@
 //! Strict zero-disk secret adapter implementing [`SecretStore`].
 
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::{Arc, PoisonError, RwLock};
 
 use kestrel_core::domain::{ProviderId, SecretRef};
@@ -12,10 +13,19 @@ use kestrel_core::ports::storage::SecretStore;
 ///
 /// Plaintext credentials are never written to disk; when an OS keyring daemon is absent,
 /// keyring operations fail cleanly with [`StorageError::KeyringUnavailable`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct StrictSecretStore {
     service_name: String,
     session_secrets: Arc<RwLock<HashMap<ProviderId, String>>>,
+}
+
+impl fmt::Debug for StrictSecretStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StrictSecretStore")
+            .field("service_name", &self.service_name)
+            .field("session_secrets", &"<redacted>")
+            .finish()
+    }
 }
 
 impl StrictSecretStore {
@@ -165,5 +175,36 @@ fn map_keyring_err(err: keyring::Error) -> StorageError {
             StorageError::InvalidSecretRef(format!("keyring attribute '{attr}' invalid: {reason}"))
         }
         other => StorageError::KeyringUnavailable(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn debug_format_redacts_session_secrets() {
+        let store = StrictSecretStore::new("kestrel-debug-test");
+        let provider_id = ProviderId::new("openai");
+        let api_key = "sk-live-super-secret-token-98765";
+
+        store
+            .set_session_secret(&provider_id, api_key.to_owned())
+            .await
+            .unwrap();
+
+        let rendered = format!("{store:?}");
+        assert!(
+            rendered.contains("kestrel-debug-test"),
+            "expected Debug output to include service_name: {rendered}"
+        );
+        assert!(
+            rendered.contains("<redacted>"),
+            "expected Debug output to mark session_secrets redacted: {rendered}"
+        );
+        assert!(
+            !rendered.contains(api_key),
+            "Debug output must never expose stored session secret: {rendered}"
+        );
     }
 }

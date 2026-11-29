@@ -298,28 +298,33 @@ fn render_central_workspace(
         .inner_margin(Margin::same(24));
 
     CentralPanel::default().frame(central_frame).show(ui, |ui| {
-        if state.settings.sidebar_collapsed {
-            ui.horizontal(|ui| {
-                let expand_resp = ui
-                    .button("Sidebar")
-                    .on_hover_text("Expand sidebar (Ctrl+B)");
-                expand_resp
-                    .widget_info(|| WidgetInfo::labeled(Role::Button, true, "Expand sidebar"));
-                if expand_resp.clicked() {
-                    on_command(state.toggle_sidebar());
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if state.settings.sidebar_collapsed {
+                    ui.horizontal(|ui| {
+                        let expand_resp = ui
+                            .button("Sidebar")
+                            .on_hover_text("Expand sidebar (Ctrl+B)");
+                        expand_resp.widget_info(|| {
+                            WidgetInfo::labeled(Role::Button, true, "Expand sidebar")
+                        });
+                        if expand_resp.clicked() {
+                            on_command(state.toggle_sidebar());
+                        }
+                    });
+                    ui.add_space(12.0);
+                }
+
+                ui.set_max_width(ui.available_width().min(READABLE_MAX_WIDTH));
+
+                match state.active_view {
+                    ActiveView::Home => render_home_pane(ui, state, tokens),
+                    ActiveView::Settings(tab) => {
+                        render_settings_pane(ui, state, info, tokens, tab, on_command);
+                    }
                 }
             });
-            ui.add_space(12.0);
-        }
-
-        ui.set_max_width(READABLE_MAX_WIDTH);
-
-        match state.active_view {
-            ActiveView::Home => render_home_pane(ui, state, tokens),
-            ActiveView::Settings(tab) => {
-                render_settings_pane(ui, state, info, tokens, tab, on_command);
-            }
-        }
     });
 }
 
@@ -525,7 +530,7 @@ fn render_settings_appearance(
     card_frame.show(ui, |ui| {
         ui.label(RichText::new("Theme").strong().color(tokens.text_primary));
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             for pref in [
                 ThemePreference::System,
                 ThemePreference::Dark,
@@ -559,7 +564,7 @@ fn render_settings_appearance(
         ui.add_space(6.0);
 
         let mut scale = clamp_font_scale(state.settings.font_scale);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let slider_resp = ui.add(
                 Slider::new(&mut scale, MIN_FONT_SCALE..=MAX_FONT_SCALE)
                     .step_by(0.05)
