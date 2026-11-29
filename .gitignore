@@ -1,0 +1,6 @@
+target/
+.superpowers/
+.worktrees/
+*.db
+*.db-wal
+*.db-shm

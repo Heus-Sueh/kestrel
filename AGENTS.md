@@ -1,0 +1,115 @@
+# AGENTS.md — Kestrel Engineering Contract
+
+This document defines the architectural rules, workflow discipline, and quality standards for human contributors and AI agents working on **Kestrel** *(working name)*.
+
+## 1. Project Purpose
+
+Build a native, high-performance desktop AI client in Rust + `egui`/`eframe` inspired by the core usability of Jan AI, eliminating the startup latency, memory footprint, and rendering sluggishness of web-based desktop shells.
+
+- **Independent implementation:** Study Jan AI strictly as an observable product reference; never copy source code, branding, logos, or proprietary visual assets.
+- **Methodological reference:** Adopt Craft Anything's `STUDY → BUILD → CHECK → REFINE` discipline proportionally (evidence-driven research, strict crate boundaries, headless-first services, real end-to-end verification) without reproducing its reverse-engineering framework (`ToolSpec`, clean-room mode, WASM viewer, or premature `xtask` machinery).
+- **Measure, test, refine:** Performance targets and architectural conventions are working hypotheses validated by real measurements and tests—never dogma.
+
+## 2. Current Milestone
+
+- **Active milestone:** `M0 — Research and Specification` (revised per architecture review; pending final approval before M1).
+- **Next milestone:** `M1 — Foundations` (Cargo workspace, `kestrel-core` domain contracts/ports + command/event runtime, `kestrel-storage` SQLite WAL + verified FTS5 + `settings.toml`, minimal event-driven `eframe` window, clean shutdown).
+- **Rule:** Do not start implementing a milestone before the preceding milestone's acceptance criteria are verified.
+
+## 3. Workspace & Crate Responsibilities *(Target M1+ Layout)*
+
+```text
+kestrel/
+├── apps/
+│   └── desktop/            # kestrel-desktop: composition root, eframe host, logging, clean shutdown
+└── crates/
+    ├── core/               # kestrel-core: domain models, ports (traits), headless services, event runtime, typed errors
+    ├── providers/          # kestrel-providers: HTTP/SSE adapters implementing core provider ports (Lemonade, OpenAI-compat)
+    ├── storage/            # kestrel-storage: SQLite (WAL + FTS5 + migrations), TOML settings, blobs, keyring adapter implementing core storage ports
+    └── ui-egui/            # kestrel-ui: native design system, AccessKit semantics, passive views, incremental cached Markdown
+```
+
+*Splitting rule:* Extract sub-crates (e.g., `provider-lemonade`, `hardware`) only when a concrete compile-time, testing, or dependency-isolation benefit is demonstrated.
+
+## 4. Strict Architecture Rules
+
+1. **No business logic in `crates/ui-egui`:** The UI crate renders cached view state and dispatches `AppCommand`s. It MUST NEVER perform HTTP requests, SQL queries, filesystem I/O, model loading, or provider lifecycle orchestration.
+2. **Never block the UI thread:** All network, database, keyring, and model operations run on dedicated background tasks/workers (`tokio` runtime + dedicated SQLite worker thread).
+3. **Headless first & inverted dependencies (Ports & Adapters):**
+   - `kestrel-core` defines domain models and port traits (`AiProvider`, optional provider capability ports, `ConversationRepository`, `ProviderRepository`, `ModelSettingsRepository`, `SettingsStore`, `SecretStore`) and MUST NOT depend on `kestrel-providers`, `kestrel-storage`, `reqwest`, `rusqlite`, or `egui`.
+   - `kestrel-providers` implements core provider ports (`kestrel-providers → kestrel-core`).
+   - `kestrel-storage` implements core persistence/secret ports (`kestrel-storage → kestrel-core`).
+   - `kestrel-ui` consumes core view models, commands, and events (`kestrel-ui → kestrel-core`).
+   - `kestrel-desktop` is the composition root wiring concrete adapters (`kestrel-desktop → {kestrel-ui, kestrel-core, kestrel-providers, kestrel-storage}`).
+4. **Traits and registries for open extension points:** Use traits + registries for AI providers and future catalog/export/tool extensions. Preserve unknown server-advertised identifiers (e.g., Lemonade recipe/backend names) as open string newtypes rather than closed enums. Use enums only for genuinely closed sets.
+5. **Explicit provider & per-model capabilities:** Resolve capabilities at the right granularity (`Provider → Model → Capabilities`). Never assume every provider or every model supports prefill continuation, reasoning tokens, extended samplers, or lifecycle control.
+6. **Reliable control events vs coalescible streaming deltas:** Never drop control/lifecycle events (errors, completion, cancellation, persistence confirmation) when a channel fills. Coalesce high-frequency streaming text deltas separately while preserving strict text order and flushing pending text before any terminal control event.
+7. **Structured typed errors:** Use `thiserror` across library crates; never pass untyped error strings as control-flow state.
+8. **Versioned persistence & secret hygiene:** All SQLite schemas and TOML config files carry explicit schema versions with forward migrations. API keys are NEVER written to SQLite, TOML, or any file on disk in plaintext; resolve them exclusively via the OS keyring (`keyring:<id>`), explicit environment variable references (`env:VAR_NAME`), or session-only in-memory input. Non-loopback remote endpoints require HTTPS by default and explicit user confirmation before sending credentials over plain HTTP.
+9. **No decorative UI:** Do not add buttons, toggles, or panels whose backing behavior is unimplemented.
+
+## 5. Toolchain, Safety & Coding Conventions
+
+- **Rust edition & resolver:** Rust 2024 edition (`resolver = "2"`).
+- **Toolchain policy (kept distinct):**
+  - **MSRV:** `1.95.0` (governed by `egui`/`eframe 0.37.x` and Rust 2024 edition).
+  - **Development toolchain (tested locally):** `rustc 1.98.1` (newer stable releases such as `1.100.1` exist as of 2026-11-29).
+  - **CI toolchain:** Configured in M1 to validate both MSRV (`1.95.0`) and current stable.
+  - **Dependency versions:** Resolved and pinned via `Cargo.lock`.
+- **Workspace-wide `unsafe_code = "forbid"` enforcement:** `#![forbid(unsafe_code)]` is per-crate, NOT automatic across a workspace. Enforce it consistently across all workspace crates via root `Cargo.toml`:
+  ```toml
+  [workspace.lints.rust]
+  unsafe_code = "forbid"
+  ```
+  And in every member crate's `Cargo.toml`:
+  ```toml
+  [lints]
+  workspace = true
+  ```
+  *(External dependencies remain unaffected.)*
+- **Concurrency:**
+  - Bounded channels for commands and mandatory control events; separate ordered coalescing relay for streaming token deltas.
+  - Explicit cancellation via `tokio_util::sync::CancellationToken` on every streaming chat request, model pull, and health probe.
+  - No unbounded `tokio::spawn` loops; all long-lived tasks register with a shutdown token and drain cleanly on exit.
+- **Logging:** Structured `tracing` spans/events (`tracing-subscriber` with `EnvFilter`); never log API keys, auth headers, or full user prompts at `INFO` level.
+- **Formatting & linting:** `rustfmt` defaults and clean `cargo clippy --workspace --all-targets`.
+
+## 6. Performance & Platform Requirements
+
+- **Event-driven repaint only:** `eframe` must NOT spin in continuous repaint mode. Call `egui::Context::request_repaint()` only on user input or incoming background updates (streaming text flushed at ≤60 Hz).
+- **Incremental Markdown caching:** Cache parsed top-level blocks and syntax-highlighted `LayoutJob`s per `(MessageId, content_revision)`; during streaming, freeze completed blocks and re-parse only the trailing active block.
+- **Virtualize long conversations and model lists:** Only lay out items intersecting the visible viewport.
+- **No SQLite reads inside `egui::App::update()`:** Hydrate conversation slices asynchronously into UI view state.
+- **Accessibility & Wayland:** Keep AccessKit semantic accessibility enabled from the `kestrel-ui` foundation. On Linux/Wayland, explicitly verify fractional scaling, window resize, clipboard, IME, and keyboard shortcuts—never treat a green Linux build as Wayland verification.
+- **Measure before claiming wins:** Distinguish **Target**, **Baseline**, and **Regression Threshold** in `docs/benchmarks/baseline.md`; never fabricate benchmarks.
+
+## 7. Dependency Rules
+
+- Justify every new crate in `docs/architecture/overview.md` (or an ADR if architecturally significant).
+- Prefer lean, well-maintained crates with minimal transitive trees.
+- Standardize on `rustls` via `reqwest` (no OpenSSL dependency).
+- Keep `egui`/`eframe` strictly confined to `crates/ui-egui` and `apps/desktop`.
+
+## 8. Verification & Testing Protocol
+
+Every milestone requires:
+- Unit tests (domain logic, state transitions, message-tree failure consistency, SSE parsing, error mapping) running headlessly via in-memory fake ports in `kestrel-core`.
+- Persistence tests (SQLite migrations, **actual FTS5 table creation + `MATCH` query verification**, transactional partial-stream checkpointing and crash recovery, atomic TOML writes).
+- Provider contract tests using deterministic mock HTTP servers (`wiremock`).
+- **Real Lemonade integration verification** (starting M2): mocked tests are necessary for CI determinism but NEVER sufficient proof of real Lemonade compatibility.
+
+Standard verification commands *(M1+)*:
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets
+cargo test --workspace
+```
+
+Document any skipped or environment-gated test (e.g., live Lemonade server tests when `LEMONADE_TEST_URL` is unset) explicitly in test output and handoff notes.
+
+## 9. Known Limitations & Open Risks *(M0)*
+
+- `lemonade-server` is not yet installed on the current development machine (`PATH` check on 2026-11-29); it must be installed and running before M2 acceptance testing.
+- Live Lemonade route prefix (`/v1` current docs vs `/api/v1` compatibility), `/v1/downloads` & `/v1/downloads/control` support, exact `POST /v1/pull` SSE payload schema, `GET /v1/system-info` recipe/backend tier structure on Linux + AMD RDNA3, `POST /v1/delete` confirmation semantics, and HTTP-drop cancellation behavior must be verified against the actual installed Lemonade instance at the start of M2.
+- Project name `kestrel` is provisional and may be renamed before M1 scaffolding.
