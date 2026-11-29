@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/core", "crates/storage", "crates/providers", "crates/ui-egui"]
+members = ["crates/core", "crates/storage", "crates/providers", "crates/ui-egui", "apps/desktop"]
 resolver = "2"
 
 [workspace.package]
@@ -11,6 +11,7 @@ rust-version = "1.95"
 unsafe_code = "forbid"
 
 [workspace.dependencies]
+dirs = "6"
 eframe = { version = "0.37", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
 egui = "0.37"
 futures-core = "0.3"
@@ -24,5 +25,6 @@ tokio = { version = "1", default-features = false }
 tokio-util = "0.7"
 toml = "0.8"
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ulid = "1"
 url = "2"

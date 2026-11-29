@@ -1,0 +1,770 @@
+mod paths;
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use kestrel_core::domain::AppSettings;
+use kestrel_core::error::{CoreError, StorageError};
+use kestrel_core::events::AppCommand;
+use kestrel_core::ports::storage::ProviderRepository;
+use kestrel_core::runtime::{AppCore, CoreDependencies, SettingsService};
+use kestrel_providers::default_lemonade_config;
+use kestrel_storage::{SqliteStore, StrictSecretStore, TomlSettingsStore};
+use kestrel_ui::{EguiRepaintSignal, KestrelApp, UiLaunchInfo};
+use paths::AppPaths;
+use thiserror::Error;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tracing::level_filters::LevelFilter;
+use tracing_subscriber::EnvFilter;
+
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+const KEYRING_SERVICE_NAME: &str = "kestrel";
+
+const HELP_TEXT: &str = "\
+Usage: kestrel-desktop [OPTIONS]
+
+Options:
+  --data-dir <PATH>      Override config, database, blob, and log directory
+  --log-level <FILTER>   Override tracing EnvFilter (defaults to RUST_LOG or 'info')
+  --measure-startup      Log startup-to-first-frame timing at INFO level
+  -h, --help             Print this help message and exit";
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct CliOptions {
+    data_dir: Option<PathBuf>,
+    log_level: Option<String>,
+    measure_startup: bool,
+    show_help: bool,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+enum CliError {
+    #[error("missing value for {0}")]
+    MissingValue(&'static str),
+    #[error("empty value for {0}")]
+    EmptyValue(&'static str),
+    #[error("unexpected argument: {0}")]
+    UnexpectedArgument(String),
+}
+
+#[derive(Debug, Error)]
+enum BootstrapError {
+    #[error("failed to initialize SQLite store at {path}: {source}")]
+    SqliteOpen {
+        path: PathBuf,
+        #[source]
+        source: StorageError,
+    },
+    #[error("failed to seed default provider configuration: {0}")]
+    ProviderSeed(#[source] StorageError),
+    #[error(
+        "failed to load settings from {path}: {source} (existing file was left untouched on disk)"
+    )]
+    SettingsLoad {
+        path: PathBuf,
+        #[source]
+        source: CoreError,
+    },
+}
+
+#[derive(Debug, Error)]
+enum ShutdownError {
+    #[error("shutdown timed out after {0:?}")]
+    TimedOut(Duration),
+    #[error("AppCore background task panicked or failed to join: {0}")]
+    CoreJoin(String),
+    #[error("SQLite shutdown checkpoint failed: {0}")]
+    Sqlite(#[from] StorageError),
+}
+
+#[derive(Debug, Error)]
+enum StartupError {
+    #[error("invalid log filter directive: {0}")]
+    InvalidLogFilter(String),
+    #[error("failed to resolve application directories: {0}")]
+    PathsInit(#[from] std::io::Error),
+    #[error("failed to initialize Tokio runtime: {0}")]
+    RuntimeInit(std::io::Error),
+    #[error(transparent)]
+    Bootstrap(#[from] BootstrapError),
+    #[error("desktop UI exited with error: {0}")]
+    Ui(String),
+    #[error(transparent)]
+    Shutdown(#[from] ShutdownError),
+}
+
+enum AppExit {
+    Help,
+    Cli(CliError),
+    Startup(StartupError),
+}
+
+impl From<CliError> for AppExit {
+    fn from(err: CliError) -> Self {
+        Self::Cli(err)
+    }
+}
+
+impl From<StartupError> for AppExit {
+    fn from(err: StartupError) -> Self {
+        Self::Startup(err)
+    }
+}
+
+struct BootstrapContext {
+    sqlite: Arc<SqliteStore>,
+    deps: CoreDependencies,
+    initial_settings: AppSettings,
+}
+
+fn parse_args<I>(args: I) -> Result<CliOptions, CliError>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    let mut opts = CliOptions::default();
+    let mut iter = args.into_iter();
+
+    while let Some(arg) = iter.next() {
+        let Some(flag) = arg.to_str() else {
+            return Err(CliError::UnexpectedArgument(
+                arg.to_string_lossy().into_owned(),
+            ));
+        };
+
+        match flag {
+            "-h" | "--help" => {
+                opts.show_help = true;
+            }
+            "--measure-startup" => {
+                opts.measure_startup = true;
+            }
+            "--data-dir" => {
+                let value = iter.next().ok_or(CliError::MissingValue("--data-dir"))?;
+                if value.is_empty() {
+                    return Err(CliError::EmptyValue("--data-dir"));
+                }
+                opts.data_dir = Some(PathBuf::from(value));
+            }
+            "--log-level" => {
+                let value = iter.next().ok_or(CliError::MissingValue("--log-level"))?;
+                let filter = value.into_string().map_err(|raw| {
+                    CliError::UnexpectedArgument(raw.to_string_lossy().into_owned())
+                })?;
+                if filter.trim().is_empty() {
+                    return Err(CliError::EmptyValue("--log-level"));
+                }
+                opts.log_level = Some(filter);
+            }
+            _ => {
+                if let Some(raw_dir) = flag.strip_prefix("--data-dir=") {
+                    if raw_dir.is_empty() {
+                        return Err(CliError::EmptyValue("--data-dir"));
+                    }
+                    opts.data_dir = Some(PathBuf::from(raw_dir));
+                } else if let Some(filter) = flag.strip_prefix("--log-level=") {
+                    if filter.trim().is_empty() {
+                        return Err(CliError::EmptyValue("--log-level"));
+                    }
+                    opts.log_level = Some(filter.to_owned());
+                } else {
+                    return Err(CliError::UnexpectedArgument(flag.to_owned()));
+                }
+            }
+        }
+    }
+
+    Ok(opts)
+}
+
+fn build_env_filter(log_level: Option<&str>) -> Result<EnvFilter, StartupError> {
+    match log_level {
+        Some(directive) => EnvFilter::try_new(directive)
+            .map_err(|err| StartupError::InvalidLogFilter(err.to_string())),
+        None => EnvFilter::builder()
+            .with_default_directive(LevelFilter::INFO.into())
+            .from_env()
+            .map_err(|err| StartupError::InvalidLogFilter(err.to_string())),
+    }
+}
+
+fn init_tracing(log_level: Option<&str>) -> Result<(), StartupError> {
+    let filter = build_env_filter(log_level)?;
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(true)
+        .try_init();
+    Ok(())
+}
+
+async fn bootstrap(paths: &AppPaths) -> Result<BootstrapContext, BootstrapError> {
+    let sqlite = Arc::new(SqliteStore::open(paths.db_path.clone()).map_err(|source| {
+        BootstrapError::SqliteOpen {
+            path: paths.db_path.clone(),
+            source,
+        }
+    })?);
+
+    if let Err(err) = seed_default_providers_if_empty(sqlite.as_ref()).await {
+        let _ = sqlite.shutdown().await;
+        return Err(BootstrapError::ProviderSeed(err));
+    }
+
+    let settings_store = Arc::new(TomlSettingsStore::new(paths.settings_path.clone()));
+    let settings_service = SettingsService::new(settings_store.clone());
+    let initial_settings = match settings_service.load().await {
+        Ok(settings) => settings,
+        Err(source) => {
+            let _ = sqlite.shutdown().await;
+            return Err(BootstrapError::SettingsLoad {
+                path: paths.settings_path.clone(),
+                source,
+            });
+        }
+    };
+
+    let secret_store = Arc::new(StrictSecretStore::new(KEYRING_SERVICE_NAME));
+    let deps = CoreDependencies {
+        settings: settings_store,
+        conversations: sqlite.clone(),
+        providers: sqlite.clone(),
+        secrets: secret_store,
+    };
+
+    Ok(BootstrapContext {
+        sqlite,
+        deps,
+        initial_settings,
+    })
+}
+
+async fn seed_default_providers_if_empty(
+    providers: &dyn ProviderRepository,
+) -> Result<(), StorageError> {
+    if providers.list_providers().await?.is_empty() {
+        providers.upsert_provider(default_lemonade_config()).await?;
+        tracing::info!("seeded default local Lemonade provider configuration");
+    }
+    Ok(())
+}
+
+async fn shutdown_composition(
+    command_sender: Option<mpsc::Sender<AppCommand>>,
+    core_join: Option<JoinHandle<()>>,
+    sqlite: &SqliteStore,
+    timeout_duration: Duration,
+) -> Result<(), ShutdownError> {
+    let drain_fut = async {
+        if let Some(tx) = command_sender {
+            let _ = tx.send(AppCommand::Shutdown).await;
+        }
+        let core_res = if let Some(handle) = core_join {
+            handle
+                .await
+                .map_err(|err| ShutdownError::CoreJoin(err.to_string()))
+        } else {
+            Ok(())
+        };
+        let sqlite_res = sqlite.shutdown().await;
+        core_res?;
+        sqlite_res?;
+        Ok::<(), ShutdownError>(())
+    };
+
+    tokio::time::timeout(timeout_duration, drain_fut)
+        .await
+        .map_err(|_| ShutdownError::TimedOut(timeout_duration))?
+}
+
+const fn folder_opener_program() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "open"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "explorer"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        "xdg-open"
+    }
+}
+
+fn open_folder_in_os(path: &Path) {
+    let program = folder_opener_program();
+    if let Err(err) = std::process::Command::new(program)
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        tracing::warn!(
+            program,
+            path = %path.display(),
+            error = %err,
+            "failed to launch OS folder opener"
+        );
+    }
+}
+
+fn run(startup_origin: Instant) -> Result<(), AppExit> {
+    let cli = parse_args(std::env::args_os().skip(1))?;
+    if cli.show_help {
+        println!("{HELP_TEXT}");
+        return Err(AppExit::Help);
+    }
+
+    init_tracing(cli.log_level.as_deref())?;
+    let paths = AppPaths::resolve(cli.data_dir).map_err(StartupError::PathsInit)?;
+    tracing::info!(
+        data_dir = %paths.data_dir.display(),
+        settings_path = %paths.settings_path.display(),
+        "resolved application paths"
+    );
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_name("kestrel-tokio-worker")
+        .build()
+        .map_err(StartupError::RuntimeInit)?;
+
+    let bootstrap_res = runtime.block_on(bootstrap(&paths));
+    let ctx = match bootstrap_res {
+        Ok(ctx) => ctx,
+        Err(err) => {
+            runtime.shutdown_timeout(SHUTDOWN_TIMEOUT);
+            return Err(StartupError::Bootstrap(err).into());
+        }
+    };
+
+    let native_options = eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_app_id("kestrel")
+            .with_title("Kestrel")
+            .with_inner_size(ctx.initial_settings.window_size)
+            .with_min_inner_size([320.0, 240.0]),
+        ..Default::default()
+    };
+
+    let mut command_sender_slot: Option<mpsc::Sender<AppCommand>> = None;
+    let mut core_join_slot: Option<JoinHandle<()>> = None;
+    let sender_slot_ref = &mut command_sender_slot;
+    let join_slot_ref = &mut core_join_slot;
+    let rt_handle = runtime.handle().clone();
+    let deps_for_ui = ctx.deps.clone();
+    let launch_info = UiLaunchInfo {
+        data_dir: paths.data_dir.clone(),
+        config_path: paths.settings_path.clone(),
+        measure_startup_origin: cli.measure_startup.then_some(startup_origin),
+        on_open_folder: Box::new(open_folder_in_os),
+    };
+
+    let ui_result = eframe::run_native(
+        "Kestrel",
+        native_options,
+        Box::new(move |cc| {
+            let _tokio_guard = rt_handle.enter();
+            let repaint = Arc::new(EguiRepaintSignal::new(cc.egui_ctx.clone()));
+            let (core_handle, join_handle) = AppCore::spawn(deps_for_ui, repaint);
+            *sender_slot_ref = Some(core_handle.command_sender());
+            *join_slot_ref = Some(join_handle);
+            Ok(Box::new(KestrelApp::new(cc, core_handle, launch_info)))
+        }),
+    );
+
+    let shutdown_result = runtime.block_on(shutdown_composition(
+        command_sender_slot,
+        core_join_slot,
+        &ctx.sqlite,
+        SHUTDOWN_TIMEOUT,
+    ));
+    drop(ctx);
+    runtime.shutdown_timeout(SHUTDOWN_TIMEOUT);
+
+    if let Err(err) = ui_result {
+        if let Err(shutdown_err) = shutdown_result {
+            tracing::warn!(error = %shutdown_err, "additional error during post-UI shutdown");
+        }
+        return Err(StartupError::Ui(err.to_string()).into());
+    }
+
+    shutdown_result.map_err(StartupError::Shutdown)?;
+    tracing::info!("kestrel-desktop shut down cleanly");
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let startup_origin = Instant::now();
+    match run(startup_origin) {
+        Ok(()) | Err(AppExit::Help) => ExitCode::SUCCESS,
+        Err(AppExit::Cli(err)) => {
+            eprintln!("error: {err}\n\n{HELP_TEXT}");
+            ExitCode::from(2)
+        }
+        Err(AppExit::Startup(err)) => {
+            tracing::error!(error = %err, "kestrel-desktop startup/exit failure");
+            eprintln!("kestrel-desktop error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use kestrel_core::domain::{
+        AppSettings, ProviderConfig, ProviderId, ProviderKind, ThemePreference,
+    };
+    use kestrel_core::error::{CoreError, StorageError};
+    use kestrel_core::events::{AppCommand, ControlEvent, RepaintSignal};
+    use kestrel_core::runtime::AppCore;
+
+    use super::{
+        BootstrapError, CliError, CliOptions, StartupError, bootstrap, build_env_filter,
+        parse_args, shutdown_composition,
+    };
+    use crate::paths::AppPaths;
+
+    struct NoopRepaint;
+
+    impl RepaintSignal for NoopRepaint {
+        fn request_repaint(&self) {}
+    }
+
+    fn os_args(items: &[&str]) -> Vec<OsString> {
+        items.iter().map(OsString::from).collect()
+    }
+
+    fn build_test_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .worker_threads(2)
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn parse_args_defaults_when_empty() {
+        let parsed = parse_args(Vec::<OsString>::new()).unwrap();
+        assert_eq!(parsed, CliOptions::default());
+    }
+
+    #[test]
+    fn parse_args_supports_space_and_equals_forms() {
+        let parsed = parse_args(os_args(&[
+            "--data-dir",
+            "/tmp/kestrel-a",
+            "--log-level=debug",
+            "--measure-startup",
+        ]))
+        .unwrap();
+        assert_eq!(
+            parsed,
+            CliOptions {
+                data_dir: Some(PathBuf::from("/tmp/kestrel-a")),
+                log_level: Some("debug".to_owned()),
+                measure_startup: true,
+                show_help: false,
+            }
+        );
+
+        let parsed_eq = parse_args(os_args(&[
+            "--data-dir=/tmp/kestrel-b",
+            "--log-level",
+            "kestrel_core=trace",
+        ]))
+        .unwrap();
+        assert_eq!(
+            parsed_eq,
+            CliOptions {
+                data_dir: Some(PathBuf::from("/tmp/kestrel-b")),
+                log_level: Some("kestrel_core=trace".to_owned()),
+                measure_startup: false,
+                show_help: false,
+            }
+        );
+    }
+
+    #[test]
+    fn parse_args_recognizes_help_flags() {
+        assert!(parse_args(os_args(&["--help"])).unwrap().show_help);
+        assert!(parse_args(os_args(&["-h"])).unwrap().show_help);
+    }
+
+    #[test]
+    fn parse_args_rejects_missing_empty_and_unknown_flags() {
+        assert_eq!(
+            parse_args(os_args(&["--data-dir"])),
+            Err(CliError::MissingValue("--data-dir"))
+        );
+        assert_eq!(
+            parse_args(os_args(&["--log-level"])),
+            Err(CliError::MissingValue("--log-level"))
+        );
+        assert_eq!(
+            parse_args(os_args(&["--data-dir="])),
+            Err(CliError::EmptyValue("--data-dir"))
+        );
+        assert_eq!(
+            parse_args(os_args(&["--log-level", ""])),
+            Err(CliError::EmptyValue("--log-level"))
+        );
+        assert_eq!(
+            parse_args(os_args(&["--unknown"])),
+            Err(CliError::UnexpectedArgument("--unknown".to_owned()))
+        );
+    }
+
+    #[test]
+    fn env_filter_accepts_explicit_directive_and_rejects_invalid_syntax() {
+        let filter = build_env_filter(Some("kestrel_desktop=debug,warn")).unwrap();
+        assert_eq!(filter.to_string(), "kestrel_desktop=debug,warn");
+
+        let err = build_env_filter(Some("kestrel_desktop=[invalid")).unwrap_err();
+        assert!(matches!(err, StartupError::InvalidLogFilter(_)));
+    }
+
+    #[test]
+    fn bootstrap_seeds_default_lemonade_once_and_shuts_down_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::resolve(Some(dir.path().to_path_buf())).unwrap();
+        let runtime = build_test_runtime();
+
+        runtime.block_on(async {
+            let ctx = bootstrap(&paths).await.unwrap();
+            assert_eq!(ctx.initial_settings, AppSettings::default());
+
+            let providers = ctx.deps.providers.list_providers().await.unwrap();
+            assert_eq!(providers.len(), 1);
+            assert_eq!(providers[0].id.as_str(), "lemonade-local");
+
+            let repaint = Arc::new(NoopRepaint);
+            let (mut core_handle, join_handle) = AppCore::spawn(ctx.deps.clone(), repaint);
+            let cmd_tx = core_handle.command_sender();
+
+            core_handle
+                .send_command(AppCommand::LoadInitialState)
+                .unwrap();
+            let loaded = core_handle.recv_control().await.unwrap();
+            assert!(matches!(
+                loaded,
+                ControlEvent::InitialStateLoaded {
+                    ref settings,
+                    ref conversations
+                } if settings == &AppSettings::default() && conversations.is_empty()
+            ));
+
+            let updated = AppSettings {
+                theme: ThemePreference::Dark,
+                window_size: [1440.0, 900.0],
+                ..AppSettings::default()
+            };
+            core_handle
+                .send_command(AppCommand::UpdateSettings(updated.clone()))
+                .unwrap();
+            let saved_evt = core_handle.recv_control().await.unwrap();
+            assert_eq!(saved_evt, ControlEvent::SettingsUpdated(updated.clone()));
+
+            drop(core_handle);
+            shutdown_composition(
+                Some(cmd_tx),
+                Some(join_handle),
+                &ctx.sqlite,
+                Duration::from_secs(3),
+            )
+            .await
+            .unwrap();
+        });
+
+        assert!(paths.db_path.is_file());
+        assert!(paths.settings_path.is_file());
+
+        // Second launch must load persisted settings and NOT duplicate or overwrite providers.
+        runtime.block_on(async {
+            let ctx = bootstrap(&paths).await.unwrap();
+            assert_eq!(ctx.initial_settings.theme, ThemePreference::Dark);
+            assert_eq!(ctx.initial_settings.window_size, [1440.0, 900.0]);
+            let providers = ctx.deps.providers.list_providers().await.unwrap();
+            assert_eq!(providers.len(), 1);
+
+            // Replace lemonade-local with a custom provider; third launch must not re-seed lemonade-local.
+            ctx.deps
+                .providers
+                .delete_provider(&ProviderId::new("lemonade-local"))
+                .await
+                .unwrap();
+            ctx.deps
+                .providers
+                .upsert_provider(ProviderConfig {
+                    id: ProviderId::new("custom-openai"),
+                    kind: ProviderKind::OpenAiCompatible,
+                    display_name: "Custom".to_owned(),
+                    base_url: "https://api.example.com".to_owned(),
+                    api_prefix: "/v1".to_owned(),
+                    enabled: true,
+                    api_key_ref: None,
+                    allow_insecure_http: false,
+                    custom_headers: BTreeMap::new(),
+                    custom_models: Vec::new(),
+                    request_timeout_secs: None,
+                    created_at: 1,
+                    updated_at: 1,
+                })
+                .await
+                .unwrap();
+
+            shutdown_composition(None, None, &ctx.sqlite, Duration::from_secs(3))
+                .await
+                .unwrap();
+        });
+
+        runtime.block_on(async {
+            let ctx = bootstrap(&paths).await.unwrap();
+            let providers = ctx.deps.providers.list_providers().await.unwrap();
+            assert_eq!(providers.len(), 1);
+            assert_eq!(providers[0].id.as_str(), "custom-openai");
+
+            shutdown_composition(None, None, &ctx.sqlite, Duration::from_secs(3))
+                .await
+                .unwrap();
+        });
+
+        runtime.shutdown_timeout(Duration::from_secs(3));
+    }
+
+    #[test]
+    fn shutdown_composition_drains_queued_update_after_ui_drop_and_checkpoints_sqlite() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::resolve(Some(dir.path().to_path_buf())).unwrap();
+        let runtime = build_test_runtime();
+
+        runtime.block_on(async {
+            let ctx = bootstrap(&paths).await.unwrap();
+            let repaint = Arc::new(NoopRepaint);
+            let (core_handle, join_handle) = AppCore::spawn(ctx.deps.clone(), repaint);
+            let cmd_tx = core_handle.command_sender();
+
+            // Simulate KestrelApp::on_exit enqueuing resized window dimensions right before
+            // eframe drops KestrelApp (and CoreHandle / control_rx) and main sends Shutdown.
+            let resized = AppSettings {
+                window_size: [1600.0, 960.0],
+                ..AppSettings::default()
+            };
+            core_handle
+                .send_command(AppCommand::UpdateSettings(resized))
+                .unwrap();
+            drop(core_handle);
+
+            shutdown_composition(
+                Some(cmd_tx),
+                Some(join_handle),
+                &ctx.sqlite,
+                Duration::from_secs(3),
+            )
+            .await
+            .unwrap();
+        });
+
+        runtime.block_on(async {
+            let ctx = bootstrap(&paths).await.unwrap();
+            assert_eq!(ctx.initial_settings.window_size, [1600.0, 960.0]);
+            shutdown_composition(None, None, &ctx.sqlite, Duration::from_secs(3))
+                .await
+                .unwrap();
+        });
+
+        runtime.shutdown_timeout(Duration::from_secs(3));
+    }
+
+    #[test]
+    fn shutdown_composition_enforces_bounded_timeout_on_stalled_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::resolve(Some(dir.path().to_path_buf())).unwrap();
+        let runtime = build_test_runtime();
+
+        runtime.block_on(async {
+            let ctx = bootstrap(&paths).await.unwrap();
+            let stalled_handle = tokio::spawn(async {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            });
+
+            let err = shutdown_composition(
+                None,
+                Some(stalled_handle),
+                &ctx.sqlite,
+                Duration::from_millis(50),
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err, super::ShutdownError::TimedOut(_)));
+
+            ctx.sqlite.shutdown().await.unwrap();
+        });
+
+        runtime.shutdown_timeout(Duration::from_secs(1));
+    }
+
+    #[test]
+    fn bootstrap_does_not_clobber_corrupt_or_unsupported_settings_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::resolve(Some(dir.path().to_path_buf())).unwrap();
+        let runtime = build_test_runtime();
+
+        let corrupt_toml = "schema_version = 1\nfont_scale = \"not-a-float\"\n";
+        std::fs::write(&paths.settings_path, corrupt_toml).unwrap();
+
+        runtime.block_on(async {
+            let err = match bootstrap(&paths).await {
+                Ok(_) => panic!("corrupt settings.toml must fail bootstrap"),
+                Err(err) => err,
+            };
+            assert!(matches!(
+                err,
+                BootstrapError::SettingsLoad {
+                    source: CoreError::Storage(StorageError::InvalidConfig(_)),
+                    ..
+                }
+            ));
+        });
+        assert_eq!(
+            std::fs::read_to_string(&paths.settings_path).unwrap(),
+            corrupt_toml
+        );
+
+        let future_toml = "schema_version = 999\n";
+        std::fs::write(&paths.settings_path, future_toml).unwrap();
+
+        runtime.block_on(async {
+            let err = match bootstrap(&paths).await {
+                Ok(_) => panic!("unsupported schema version must fail bootstrap"),
+                Err(err) => err,
+            };
+            assert!(matches!(
+                err,
+                BootstrapError::SettingsLoad {
+                    source: CoreError::Storage(StorageError::UnsupportedSchemaVersion {
+                        found: 999,
+                        supported: 1
+                    }),
+                    ..
+                }
+            ));
+        });
+        assert_eq!(
+            std::fs::read_to_string(&paths.settings_path).unwrap(),
+            future_toml
+        );
+
+        runtime.shutdown_timeout(Duration::from_secs(3));
+    }
+}

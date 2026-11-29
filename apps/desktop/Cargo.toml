@@ -1,0 +1,23 @@
+[package]
+name = "kestrel-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+dirs = { workspace = true }
+eframe = { workspace = true }
+kestrel-core = { path = "../../crates/core" }
+kestrel-providers = { path = "../../crates/providers" }
+kestrel-storage = { path = "../../crates/storage" }
+kestrel-ui = { path = "../../crates/ui-egui" }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
