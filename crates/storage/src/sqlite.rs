@@ -1,0 +1,1148 @@
+//! Dedicated SQLite worker thread implementing `kestrel-core` repository ports.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+use std::thread::JoinHandle;
+
+use kestrel_core::domain::{
+    ConversationId, ConversationRecord, ConversationSummary, Message, MessageId, MessageRole,
+    MessageStatus, ModelCapabilityOverrides, ModelId, ModelUserSettings, ProviderConfig,
+    ProviderId, ProviderKind, SamplingParams, SearchHit, SecretRef, TokenUsage,
+};
+use kestrel_core::error::StorageError;
+use kestrel_core::ports::BoxFuture;
+use kestrel_core::ports::storage::{
+    ConversationRepository, ModelSettingsRepository, ProviderRepository,
+};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::migrations::{initialize_connection, map_db_err};
+
+const SQLITE_QUEUE_CAPACITY: usize = 128;
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct ProviderExtraConfig {
+    allow_insecure_http: bool,
+    custom_headers: BTreeMap<String, String>,
+    custom_models: Vec<String>,
+    request_timeout_secs: Option<u64>,
+}
+
+enum DbRequest {
+    CreateConversation {
+        conv: ConversationRecord,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    ListConversations {
+        reply: oneshot::Sender<Result<Vec<ConversationSummary>, StorageError>>,
+    },
+    AppendMessage {
+        msg: Message,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    ListActiveBranch {
+        conversation_id: ConversationId,
+        reply: oneshot::Sender<Result<Vec<Message>, StorageError>>,
+    },
+    DeleteMessageSubtree {
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        reply: oneshot::Sender<Result<Option<MessageId>, StorageError>>,
+    },
+    SearchFts {
+        query: String,
+        limit: usize,
+        reply: oneshot::Sender<Result<Vec<SearchHit>, StorageError>>,
+    },
+    ListProviders {
+        reply: oneshot::Sender<Result<Vec<ProviderConfig>, StorageError>>,
+    },
+    UpsertProvider {
+        provider: ProviderConfig,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    DeleteProvider {
+        provider_id: ProviderId,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    GetModelSettings {
+        provider_id: ProviderId,
+        model_id: ModelId,
+        reply: oneshot::Sender<Result<Option<ModelUserSettings>, StorageError>>,
+    },
+    UpsertModelSettings {
+        settings: ModelUserSettings,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    Shutdown {
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+}
+
+/// Asynchronous SQLite adapter backed by a single dedicated OS worker thread.
+pub struct SqliteStore {
+    tx: Mutex<Option<mpsc::Sender<DbRequest>>>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl fmt::Debug for SqliteStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SqliteStore").finish_non_exhaustive()
+    }
+}
+
+impl SqliteStore {
+    /// Opens or initializes the SQLite database at `db_path` on a dedicated worker thread,
+    /// enabling WAL, verifying FTS5 at runtime, running v1 migrations, and recovering
+    /// orphaned `streaming`/`pending` messages to `stopped`.
+    pub fn open(db_path: PathBuf) -> Result<Self, StorageError> {
+        let is_file_db = db_path != Path::new(":memory:");
+        if is_file_db
+            && let Some(parent) = db_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        let (req_tx, req_rx) = mpsc::channel(SQLITE_QUEUE_CAPACITY);
+        let (init_tx, init_rx) = std::sync::mpsc::sync_channel(1);
+
+        let handle = std::thread::Builder::new()
+            .name("kestrel-sqlite-worker".to_owned())
+            .spawn(move || worker_main(db_path, is_file_db, req_rx, init_tx))?;
+
+        match init_rx.recv() {
+            Ok(Ok(())) => Ok(Self {
+                tx: Mutex::new(Some(req_tx)),
+                worker: Mutex::new(Some(handle)),
+            }),
+            Ok(Err(err)) => {
+                let _ = handle.join();
+                Err(err)
+            }
+            Err(_) => {
+                let _ = handle.join();
+                Err(StorageError::WorkerUnavailable)
+            }
+        }
+    }
+
+    /// Flushes queued requests, runs `PRAGMA wal_checkpoint(PASSIVE)`, and joins the worker thread.
+    pub async fn shutdown(&self) -> Result<(), StorageError> {
+        let maybe_tx = self
+            .tx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+
+        if let Some(tx) = maybe_tx {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if tx
+                .send(DbRequest::Shutdown { reply: reply_tx })
+                .await
+                .is_ok()
+            {
+                drop(tx);
+                let checkpoint_res = reply_rx
+                    .await
+                    .map_err(|_| StorageError::WorkerUnavailable)?;
+                self.join_worker_async().await;
+                return checkpoint_res;
+            }
+        }
+
+        self.join_worker_async().await;
+        Ok(())
+    }
+
+    async fn join_worker_async(&self) {
+        let maybe_handle = self
+            .worker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(handle) = maybe_handle {
+            let _ = tokio::task::spawn_blocking(move || handle.join()).await;
+        }
+    }
+
+    async fn call<T>(
+        &self,
+        build: impl FnOnce(oneshot::Sender<Result<T, StorageError>>) -> DbRequest,
+    ) -> Result<T, StorageError> {
+        let tx = self
+            .tx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .cloned()
+            .ok_or(StorageError::WorkerUnavailable)?;
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        tx.send(build(reply_tx))
+            .await
+            .map_err(|_| StorageError::WorkerUnavailable)?;
+
+        reply_rx
+            .await
+            .map_err(|_| StorageError::WorkerUnavailable)?
+    }
+}
+
+impl Drop for SqliteStore {
+    fn drop(&mut self) {
+        let _ = self
+            .tx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(handle) = self
+            .worker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl ConversationRepository for SqliteStore {
+    fn create_conversation(
+        &self,
+        conv: ConversationRecord,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async move {
+            self.call(|reply| DbRequest::CreateConversation { conv, reply })
+                .await
+        })
+    }
+
+    fn list_conversations(&self) -> BoxFuture<'_, Result<Vec<ConversationSummary>, StorageError>> {
+        Box::pin(async move {
+            self.call(|reply| DbRequest::ListConversations { reply })
+                .await
+        })
+    }
+
+    fn append_message(&self, msg: Message) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async move {
+            self.call(|reply| DbRequest::AppendMessage { msg, reply })
+                .await
+        })
+    }
+
+    fn list_active_branch<'a>(
+        &'a self,
+        conversation_id: &'a ConversationId,
+    ) -> BoxFuture<'a, Result<Vec<Message>, StorageError>> {
+        Box::pin(async move {
+            let conversation_id = conversation_id.clone();
+            self.call(|reply| DbRequest::ListActiveBranch {
+                conversation_id,
+                reply,
+            })
+            .await
+        })
+    }
+
+    fn delete_message_subtree<'a>(
+        &'a self,
+        conversation_id: &'a ConversationId,
+        message_id: &'a MessageId,
+    ) -> BoxFuture<'a, Result<Option<MessageId>, StorageError>> {
+        Box::pin(async move {
+            let conversation_id = conversation_id.clone();
+            let message_id = message_id.clone();
+            self.call(|reply| DbRequest::DeleteMessageSubtree {
+                conversation_id,
+                message_id,
+                reply,
+            })
+            .await
+        })
+    }
+
+    fn search_fts<'a>(
+        &'a self,
+        query: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<SearchHit>, StorageError>> {
+        Box::pin(async move {
+            let query = query.to_owned();
+            self.call(|reply| DbRequest::SearchFts {
+                query,
+                limit,
+                reply,
+            })
+            .await
+        })
+    }
+}
+
+impl ProviderRepository for SqliteStore {
+    fn list_providers(&self) -> BoxFuture<'_, Result<Vec<ProviderConfig>, StorageError>> {
+        Box::pin(async move { self.call(|reply| DbRequest::ListProviders { reply }).await })
+    }
+
+    fn upsert_provider(&self, provider: ProviderConfig) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async move {
+            self.call(|reply| DbRequest::UpsertProvider { provider, reply })
+                .await
+        })
+    }
+
+    fn delete_provider<'a>(
+        &'a self,
+        provider_id: &'a ProviderId,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async move {
+            let provider_id = provider_id.clone();
+            self.call(|reply| DbRequest::DeleteProvider { provider_id, reply })
+                .await
+        })
+    }
+}
+
+impl ModelSettingsRepository for SqliteStore {
+    fn get_model_settings<'a>(
+        &'a self,
+        provider_id: &'a ProviderId,
+        model_id: &'a ModelId,
+    ) -> BoxFuture<'a, Result<Option<ModelUserSettings>, StorageError>> {
+        Box::pin(async move {
+            let provider_id = provider_id.clone();
+            let model_id = model_id.clone();
+            self.call(|reply| DbRequest::GetModelSettings {
+                provider_id,
+                model_id,
+                reply,
+            })
+            .await
+        })
+    }
+
+    fn upsert_model_settings(
+        &self,
+        settings: ModelUserSettings,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async move {
+            self.call(|reply| DbRequest::UpsertModelSettings { settings, reply })
+                .await
+        })
+    }
+}
+
+fn worker_main(
+    db_path: PathBuf,
+    is_file_db: bool,
+    mut req_rx: mpsc::Receiver<DbRequest>,
+    init_tx: std::sync::mpsc::SyncSender<Result<(), StorageError>>,
+) {
+    let mut conn = match Connection::open(&db_path) {
+        Ok(conn) => conn,
+        Err(err) => {
+            let _ = init_tx.send(Err(map_db_err(err)));
+            return;
+        }
+    };
+
+    if let Err(err) = initialize_connection(&mut conn, is_file_db) {
+        let _ = init_tx.send(Err(err));
+        return;
+    }
+
+    let _ = init_tx.send(Ok(()));
+
+    while let Some(req) = req_rx.blocking_recv() {
+        match req {
+            DbRequest::CreateConversation { conv, reply } => {
+                let _ = reply.send(handle_create_conversation(&mut conn, conv));
+            }
+            DbRequest::ListConversations { reply } => {
+                let _ = reply.send(handle_list_conversations(&conn));
+            }
+            DbRequest::AppendMessage { msg, reply } => {
+                let _ = reply.send(handle_append_message(&mut conn, msg));
+            }
+            DbRequest::ListActiveBranch {
+                conversation_id,
+                reply,
+            } => {
+                let _ = reply.send(handle_list_active_branch(&conn, &conversation_id));
+            }
+            DbRequest::DeleteMessageSubtree {
+                conversation_id,
+                message_id,
+                reply,
+            } => {
+                let _ = reply.send(handle_delete_message_subtree(
+                    &mut conn,
+                    &conversation_id,
+                    &message_id,
+                ));
+            }
+            DbRequest::SearchFts {
+                query,
+                limit,
+                reply,
+            } => {
+                let _ = reply.send(handle_search_fts(&conn, &query, limit));
+            }
+            DbRequest::ListProviders { reply } => {
+                let _ = reply.send(handle_list_providers(&conn));
+            }
+            DbRequest::UpsertProvider { provider, reply } => {
+                let _ = reply.send(handle_upsert_provider(&mut conn, provider));
+            }
+            DbRequest::DeleteProvider { provider_id, reply } => {
+                let _ = reply.send(handle_delete_provider(&conn, &provider_id));
+            }
+            DbRequest::GetModelSettings {
+                provider_id,
+                model_id,
+                reply,
+            } => {
+                let _ = reply.send(handle_get_model_settings(&conn, &provider_id, &model_id));
+            }
+            DbRequest::UpsertModelSettings { settings, reply } => {
+                let _ = reply.send(handle_upsert_model_settings(&conn, settings));
+            }
+            DbRequest::Shutdown { reply } => {
+                let _ = reply.send(run_wal_checkpoint(&conn));
+                return;
+            }
+        }
+    }
+
+    let _ = run_wal_checkpoint(&conn);
+}
+
+fn run_wal_checkpoint(conn: &Connection) -> Result<(), StorageError> {
+    let (busy, log_frames, checkpointed): (i64, i64, i64) = conn
+        .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .map_err(map_db_err)?;
+    tracing::debug!(
+        busy,
+        log_frames,
+        checkpointed,
+        "SQLite WAL passive checkpoint completed"
+    );
+    Ok(())
+}
+
+fn serialize_json<T: Serialize>(value: &T) -> Result<String, StorageError> {
+    serde_json::to_string(value).map_err(|err| StorageError::Serialization(err.to_string()))
+}
+
+fn deserialize_json<T: for<'de> Deserialize<'de>>(raw: &str) -> Result<T, StorageError> {
+    serde_json::from_str(raw).map_err(|err| StorageError::Serialization(err.to_string()))
+}
+
+fn i64_to_u32(val: i64) -> Result<u32, StorageError> {
+    u32::try_from(val)
+        .map_err(|_| StorageError::Database(format!("integer {val} out of range for u32")))
+}
+
+fn handle_create_conversation(
+    conn: &mut Connection,
+    conv: ConversationRecord,
+) -> Result<(), StorageError> {
+    let params_json = serialize_json(&conv.params)?;
+    let tx = conn.transaction().map_err(map_db_err)?;
+
+    tx.execute(
+        "INSERT INTO conversations (
+            id, title, provider_id, model_id, assistant_id, active_leaf_message_id,
+            system_prompt, params_json, archived, created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            conv.id.as_str(),
+            conv.title,
+            conv.provider_id.as_ref().map(ProviderId::as_str),
+            conv.model_id.as_ref().map(ModelId::as_str),
+            conv.assistant_id.as_deref(),
+            conv.active_leaf_message_id.as_ref().map(MessageId::as_str),
+            conv.system_prompt,
+            params_json,
+            i64::from(conv.archived),
+            conv.created_at,
+            conv.updated_at,
+        ],
+    )
+    .map_err(map_db_err)?;
+
+    tx.execute(
+        "INSERT INTO search_fts (conversation_id, message_id, title, content)
+         VALUES (?1, NULL, ?2, '')",
+        params![conv.id.as_str(), conv.title],
+    )
+    .map_err(map_db_err)?;
+
+    tx.commit().map_err(map_db_err)?;
+    Ok(())
+}
+
+fn handle_list_conversations(conn: &Connection) -> Result<Vec<ConversationSummary>, StorageError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, title, provider_id, model_id, active_leaf_message_id, archived, created_at, updated_at
+             FROM conversations
+             ORDER BY updated_at DESC, created_at DESC, rowid DESC",
+        )
+        .map_err(map_db_err)?;
+
+    let rows = stmt
+        .query_map([], |row| {
+            let id: String = row.get(0)?;
+            let title: String = row.get(1)?;
+            let provider_id: Option<String> = row.get(2)?;
+            let model_id: Option<String> = row.get(3)?;
+            let active_leaf_message_id: Option<String> = row.get(4)?;
+            let archived: i64 = row.get(5)?;
+            let created_at: i64 = row.get(6)?;
+            let updated_at: i64 = row.get(7)?;
+            Ok(ConversationSummary {
+                id: ConversationId::new(id),
+                title,
+                provider_id: provider_id.map(ProviderId::new),
+                model_id: model_id.map(ModelId::new),
+                active_leaf_message_id: active_leaf_message_id.map(MessageId::new),
+                archived: archived != 0,
+                created_at,
+                updated_at,
+            })
+        })
+        .map_err(map_db_err)?;
+
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(map_db_err)?);
+    }
+    Ok(out)
+}
+
+fn handle_append_message(conn: &mut Connection, msg: Message) -> Result<(), StorageError> {
+    let metadata_json = serialize_json(&msg.metadata)?;
+    let tx = conn.transaction().map_err(map_db_err)?;
+
+    if let Some(ref parent_id) = msg.parent_id {
+        let parent_conv: Option<String> = tx
+            .query_row(
+                "SELECT conversation_id FROM messages WHERE id = ?1",
+                [parent_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(map_db_err)?;
+        match parent_conv {
+            Some(ref cid) if cid == msg.conversation_id.as_str() => {}
+            Some(_) => {
+                return Err(StorageError::Database(format!(
+                    "parent message '{}' belongs to a different conversation",
+                    parent_id
+                )));
+            }
+            None => {
+                return Err(StorageError::NotFound(format!(
+                    "parent message '{}'",
+                    parent_id
+                )));
+            }
+        }
+    }
+
+    let prompt_tokens = msg.usage.and_then(|u| u.prompt_tokens).map(i64::from);
+    let completion_tokens = msg.usage.and_then(|u| u.completion_tokens).map(i64::from);
+    let tokens_per_second = msg.usage.and_then(|u| u.tokens_per_second);
+
+    tx.execute(
+        "INSERT INTO messages (
+            id, conversation_id, parent_id, role, content, reasoning, status,
+            provider_id, model_id, error_code, error_message,
+            prompt_tokens, completion_tokens, tokens_per_second,
+            metadata_json, created_at, completed_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+        params![
+            msg.id.as_str(),
+            msg.conversation_id.as_str(),
+            msg.parent_id.as_ref().map(MessageId::as_str),
+            msg.role.as_str(),
+            msg.content,
+            msg.reasoning,
+            msg.status.as_str(),
+            msg.provider_id.as_ref().map(ProviderId::as_str),
+            msg.model_id.as_ref().map(ModelId::as_str),
+            msg.error_code,
+            msg.error_message,
+            prompt_tokens,
+            completion_tokens,
+            tokens_per_second,
+            metadata_json,
+            msg.created_at,
+            msg.completed_at,
+        ],
+    )
+    .map_err(map_db_err)?;
+
+    tx.execute(
+        "INSERT INTO search_fts (conversation_id, message_id, title, content)
+         VALUES (?1, ?2, '', ?3)",
+        params![msg.conversation_id.as_str(), msg.id.as_str(), msg.content],
+    )
+    .map_err(map_db_err)?;
+
+    tx.execute(
+        "UPDATE conversations
+         SET active_leaf_message_id = ?1,
+             updated_at = CASE WHEN updated_at < ?2 THEN ?2 ELSE updated_at END
+         WHERE id = ?3",
+        params![
+            msg.id.as_str(),
+            msg.created_at,
+            msg.conversation_id.as_str()
+        ],
+    )
+    .map_err(map_db_err)?;
+
+    tx.commit().map_err(map_db_err)?;
+    Ok(())
+}
+
+fn handle_list_active_branch(
+    conn: &Connection,
+    conversation_id: &ConversationId,
+) -> Result<Vec<Message>, StorageError> {
+    let active_leaf: Option<Option<String>> = conn
+        .query_row(
+            "SELECT active_leaf_message_id FROM conversations WHERE id = ?1",
+            [conversation_id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(map_db_err)?;
+
+    let leaf_id = match active_leaf {
+        None => {
+            return Err(StorageError::NotFound(format!(
+                "conversation '{}'",
+                conversation_id
+            )));
+        }
+        Some(None) => return Ok(Vec::new()),
+        Some(Some(id)) => id,
+    };
+
+    let mut stmt = conn
+        .prepare(
+            "WITH RECURSIVE branch(id, parent_id, depth) AS (
+                SELECT id, parent_id, 0
+                FROM messages
+                WHERE id = ?1 AND conversation_id = ?2
+                UNION ALL
+                SELECT m.id, m.parent_id, b.depth + 1
+                FROM messages m
+                INNER JOIN branch b ON m.id = b.parent_id
+                WHERE m.conversation_id = ?2 AND b.depth < 100000
+            )
+            SELECT m.id, m.conversation_id, m.parent_id, m.role, m.content, m.reasoning,
+                   m.status, m.provider_id, m.model_id, m.error_code, m.error_message,
+                   m.prompt_tokens, m.completion_tokens, m.tokens_per_second,
+                   m.metadata_json, m.created_at, m.completed_at
+            FROM messages m
+            INNER JOIN branch b ON m.id = b.id
+            ORDER BY b.depth DESC",
+        )
+        .map_err(map_db_err)?;
+
+    let mut rows = stmt
+        .query(params![leaf_id, conversation_id.as_str()])
+        .map_err(map_db_err)?;
+
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().map_err(map_db_err)? {
+        out.push(read_message_row(row)?);
+    }
+    Ok(out)
+}
+
+fn read_message_row(row: &rusqlite::Row<'_>) -> Result<Message, StorageError> {
+    let id: String = row.get(0).map_err(map_db_err)?;
+    let conv_id: String = row.get(1).map_err(map_db_err)?;
+    let parent_id: Option<String> = row.get(2).map_err(map_db_err)?;
+    let role_str: String = row.get(3).map_err(map_db_err)?;
+    let content: String = row.get(4).map_err(map_db_err)?;
+    let reasoning: Option<String> = row.get(5).map_err(map_db_err)?;
+    let status_str: String = row.get(6).map_err(map_db_err)?;
+    let provider_id: Option<String> = row.get(7).map_err(map_db_err)?;
+    let model_id: Option<String> = row.get(8).map_err(map_db_err)?;
+    let error_code: Option<String> = row.get(9).map_err(map_db_err)?;
+    let error_message: Option<String> = row.get(10).map_err(map_db_err)?;
+    let prompt_tokens: Option<i64> = row.get(11).map_err(map_db_err)?;
+    let completion_tokens: Option<i64> = row.get(12).map_err(map_db_err)?;
+    let tokens_per_second: Option<f64> = row.get(13).map_err(map_db_err)?;
+    let metadata_json: String = row.get(14).map_err(map_db_err)?;
+    let created_at: i64 = row.get(15).map_err(map_db_err)?;
+    let completed_at: Option<i64> = row.get(16).map_err(map_db_err)?;
+
+    let role: MessageRole = role_str.parse()?;
+    let status: MessageStatus = status_str.parse()?;
+    let metadata: serde_json::Value = deserialize_json(&metadata_json)?;
+
+    let usage = match (prompt_tokens, completion_tokens, tokens_per_second) {
+        (None, None, None) => None,
+        (p, c, tps) => Some(TokenUsage {
+            prompt_tokens: p.map(i64_to_u32).transpose()?,
+            completion_tokens: c.map(i64_to_u32).transpose()?,
+            total_tokens: None,
+            tokens_per_second: tps,
+        }),
+    };
+
+    Ok(Message {
+        id: MessageId::new(id),
+        conversation_id: ConversationId::new(conv_id),
+        parent_id: parent_id.map(MessageId::new),
+        role,
+        content,
+        reasoning,
+        status,
+        provider_id: provider_id.map(ProviderId::new),
+        model_id: model_id.map(ModelId::new),
+        error_code,
+        error_message,
+        usage,
+        metadata,
+        created_at,
+        completed_at,
+    })
+}
+
+fn handle_delete_message_subtree(
+    conn: &mut Connection,
+    conversation_id: &ConversationId,
+    message_id: &MessageId,
+) -> Result<Option<MessageId>, StorageError> {
+    let tx = conn.transaction().map_err(map_db_err)?;
+
+    let parent_id: Option<String> = tx
+        .query_row(
+            "SELECT parent_id FROM messages WHERE id = ?1 AND conversation_id = ?2",
+            params![message_id.as_str(), conversation_id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(map_db_err)?
+        .ok_or_else(|| {
+            StorageError::NotFound(format!(
+                "message '{}' in conversation '{}'",
+                message_id, conversation_id
+            ))
+        })?;
+
+    let current_active_leaf: Option<String> = tx
+        .query_row(
+            "SELECT active_leaf_message_id FROM conversations WHERE id = ?1",
+            [conversation_id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(map_db_err)?
+        .flatten();
+
+    let subtree_ids: Vec<String> = {
+        let mut stmt = tx
+            .prepare(
+                "WITH RECURSIVE subtree(id, depth) AS (
+                    SELECT id, 0
+                    FROM messages
+                    WHERE id = ?1 AND conversation_id = ?2
+                    UNION ALL
+                    SELECT m.id, s.depth + 1
+                    FROM messages m
+                    INNER JOIN subtree s ON m.parent_id = s.id
+                    WHERE m.conversation_id = ?2 AND s.depth < 100000
+                )
+                SELECT id FROM subtree",
+            )
+            .map_err(map_db_err)?;
+
+        let rows = stmt
+            .query_map(
+                params![message_id.as_str(), conversation_id.as_str()],
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(map_db_err)?;
+
+        let mut ids = Vec::new();
+        for id in rows {
+            ids.push(id.map_err(map_db_err)?);
+        }
+        ids
+    };
+
+    {
+        let mut fts_del = tx
+            .prepare("DELETE FROM search_fts WHERE conversation_id = ?1 AND message_id = ?2")
+            .map_err(map_db_err)?;
+        for id in &subtree_ids {
+            fts_del
+                .execute(params![conversation_id.as_str(), id])
+                .map_err(map_db_err)?;
+        }
+    }
+
+    tx.execute(
+        "DELETE FROM messages WHERE id = ?1 AND conversation_id = ?2",
+        params![message_id.as_str(), conversation_id.as_str()],
+    )
+    .map_err(map_db_err)?;
+
+    let new_active_leaf = select_surviving_active_leaf(
+        &tx,
+        conversation_id.as_str(),
+        current_active_leaf.as_deref(),
+        &subtree_ids,
+        parent_id.as_deref(),
+    )?;
+
+    tx.execute(
+        "UPDATE conversations SET active_leaf_message_id = ?1 WHERE id = ?2",
+        params![new_active_leaf.as_deref(), conversation_id.as_str()],
+    )
+    .map_err(map_db_err)?;
+
+    tx.commit().map_err(map_db_err)?;
+    Ok(new_active_leaf.map(MessageId::new))
+}
+
+fn select_surviving_active_leaf(
+    tx: &rusqlite::Transaction<'_>,
+    conversation_id: &str,
+    current_active_leaf: Option<&str>,
+    deleted_ids: &[String],
+    deleted_parent_id: Option<&str>,
+) -> Result<Option<String>, StorageError> {
+    if let Some(leaf) = current_active_leaf
+        && !deleted_ids.iter().any(|id| id == leaf)
+    {
+        let still_exists: Option<String> = tx
+            .query_row(
+                "SELECT id FROM messages WHERE id = ?1 AND conversation_id = ?2",
+                params![leaf, conversation_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(map_db_err)?;
+        if still_exists.is_some() {
+            return Ok(still_exists);
+        }
+    }
+
+    let surviving_sibling: Option<String> = match deleted_parent_id {
+        Some(pid) => tx
+            .query_row(
+                "SELECT id FROM messages
+                 WHERE conversation_id = ?1 AND parent_id = ?2
+                 ORDER BY created_at DESC, rowid DESC
+                 LIMIT 1",
+                params![conversation_id, pid],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(map_db_err)?,
+        None => tx
+            .query_row(
+                "SELECT id FROM messages
+                 WHERE conversation_id = ?1 AND parent_id IS NULL
+                 ORDER BY created_at DESC, rowid DESC
+                 LIMIT 1",
+                [conversation_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(map_db_err)?,
+    };
+
+    if let Some(sibling_id) = surviving_sibling {
+        let latest_descendant: Option<String> = tx
+            .query_row(
+                "WITH RECURSIVE desc_tree(id, depth, created_at, ord_rowid) AS (
+                    SELECT id, 0, created_at, rowid
+                    FROM messages
+                    WHERE id = ?1 AND conversation_id = ?2
+                    UNION ALL
+                    SELECT m.id, d.depth + 1, m.created_at, m.rowid
+                    FROM messages m
+                    INNER JOIN desc_tree d ON m.parent_id = d.id
+                    WHERE m.conversation_id = ?2 AND d.depth < 100000
+                )
+                SELECT id FROM desc_tree
+                ORDER BY created_at DESC, depth DESC, ord_rowid DESC
+                LIMIT 1",
+                params![sibling_id, conversation_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(map_db_err)?;
+
+        return Ok(latest_descendant.or(Some(sibling_id)));
+    }
+
+    Ok(deleted_parent_id.map(str::to_owned))
+}
+
+fn handle_search_fts(
+    conn: &Connection,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<SearchHit>, StorageError> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() || trimmed.chars().all(|c| c == '"' || c.is_whitespace()) || limit == 0 {
+        return Ok(Vec::new());
+    }
+
+    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+    match execute_fts_match(conn, trimmed, limit_i64) {
+        Ok(hits) => Ok(hits),
+        Err(err) if err.to_string().contains("fts5: syntax error") => {
+            let escaped = format!("\"{}\"", trimmed.replace('"', "\"\""));
+            execute_fts_match(conn, &escaped, limit_i64)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn execute_fts_match(
+    conn: &Connection,
+    fts_query: &str,
+    limit: i64,
+) -> Result<Vec<SearchHit>, StorageError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT
+                search_fts.conversation_id,
+                search_fts.message_id,
+                c.title,
+                snippet(search_fts, -1, '', '', '...', 16)
+             FROM search_fts
+             INNER JOIN conversations c ON c.id = search_fts.conversation_id
+             WHERE search_fts MATCH ?1
+             ORDER BY bm25(search_fts)
+             LIMIT ?2",
+        )
+        .map_err(map_db_err)?;
+
+    let rows = stmt
+        .query_map(params![fts_query, limit], |row| {
+            let conv_id: String = row.get(0)?;
+            let msg_id: Option<String> = row.get(1)?;
+            let title: String = row.get(2)?;
+            let snippet: String = row.get(3)?;
+            Ok(SearchHit {
+                conversation_id: ConversationId::new(conv_id),
+                message_id: msg_id.map(MessageId::new),
+                title,
+                snippet,
+            })
+        })
+        .map_err(map_db_err)?;
+
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(map_db_err)?);
+    }
+    Ok(out)
+}
+
+fn handle_list_providers(conn: &Connection) -> Result<Vec<ProviderConfig>, StorageError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, kind, display_name, base_url, api_prefix, enabled, api_key_ref,
+                    config_json, created_at, updated_at
+             FROM providers
+             ORDER BY created_at ASC, rowid ASC",
+        )
+        .map_err(map_db_err)?;
+
+    let mut rows = stmt.query([]).map_err(map_db_err)?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().map_err(map_db_err)? {
+        let id: String = row.get(0).map_err(map_db_err)?;
+        let kind_str: String = row.get(1).map_err(map_db_err)?;
+        let display_name: String = row.get(2).map_err(map_db_err)?;
+        let base_url: String = row.get(3).map_err(map_db_err)?;
+        let api_prefix: String = row.get(4).map_err(map_db_err)?;
+        let enabled: i64 = row.get(5).map_err(map_db_err)?;
+        let raw_key_ref: Option<String> = row.get(6).map_err(map_db_err)?;
+        let config_json: String = row.get(7).map_err(map_db_err)?;
+        let created_at: i64 = row.get(8).map_err(map_db_err)?;
+        let updated_at: i64 = row.get(9).map_err(map_db_err)?;
+
+        let kind: ProviderKind = kind_str.parse()?;
+        let api_key_ref = raw_key_ref.as_deref().map(SecretRef::parse).transpose()?;
+        let extra: ProviderExtraConfig = deserialize_json(&config_json)?;
+
+        out.push(ProviderConfig {
+            id: ProviderId::new(id),
+            kind,
+            display_name,
+            base_url,
+            api_prefix,
+            enabled: enabled != 0,
+            api_key_ref,
+            allow_insecure_http: extra.allow_insecure_http,
+            custom_headers: extra.custom_headers,
+            custom_models: extra.custom_models,
+            request_timeout_secs: extra.request_timeout_secs,
+            created_at,
+            updated_at,
+        });
+    }
+    Ok(out)
+}
+
+fn handle_upsert_provider(
+    conn: &mut Connection,
+    provider: ProviderConfig,
+) -> Result<(), StorageError> {
+    let stored_key_ref = match provider.api_key_ref.as_ref() {
+        Some(secret_ref) => {
+            let formatted = secret_ref.to_storage_string();
+            if let Some(ref raw) = formatted {
+                SecretRef::parse(raw)?;
+            }
+            formatted
+        }
+        None => None,
+    };
+
+    let extra = ProviderExtraConfig {
+        allow_insecure_http: provider.allow_insecure_http,
+        custom_headers: provider.custom_headers,
+        custom_models: provider.custom_models,
+        request_timeout_secs: provider.request_timeout_secs,
+    };
+    let config_json = serialize_json(&extra)?;
+
+    conn.execute(
+        "INSERT INTO providers (
+            id, kind, display_name, base_url, api_prefix, enabled, api_key_ref,
+            config_json, created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+        ON CONFLICT(id) DO UPDATE SET
+            kind = excluded.kind,
+            display_name = excluded.display_name,
+            base_url = excluded.base_url,
+            api_prefix = excluded.api_prefix,
+            enabled = excluded.enabled,
+            api_key_ref = excluded.api_key_ref,
+            config_json = excluded.config_json,
+            updated_at = excluded.updated_at",
+        params![
+            provider.id.as_str(),
+            provider.kind.as_str(),
+            provider.display_name,
+            provider.base_url,
+            provider.api_prefix,
+            i64::from(provider.enabled),
+            stored_key_ref,
+            config_json,
+            provider.created_at,
+            provider.updated_at,
+        ],
+    )
+    .map_err(map_db_err)?;
+
+    Ok(())
+}
+
+fn handle_delete_provider(conn: &Connection, provider_id: &ProviderId) -> Result<(), StorageError> {
+    conn.execute(
+        "DELETE FROM providers WHERE id = ?1",
+        [provider_id.as_str()],
+    )
+    .map_err(map_db_err)?;
+    Ok(())
+}
+
+fn handle_get_model_settings(
+    conn: &Connection,
+    provider_id: &ProviderId,
+    model_id: &ModelId,
+) -> Result<Option<ModelUserSettings>, StorageError> {
+    let row = conn
+        .query_row(
+            "SELECT sampling_params_json, capability_overrides_json, context_length_override, updated_at
+             FROM model_user_settings
+             WHERE provider_id = ?1 AND model_id = ?2",
+            params![provider_id.as_str(), model_id.as_str()],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(map_db_err)?;
+
+    match row {
+        None => Ok(None),
+        Some((sampling_json, overrides_json, ctx_override, updated_at)) => {
+            let sampling_params: SamplingParams = deserialize_json(&sampling_json)?;
+            let capability_overrides: ModelCapabilityOverrides = deserialize_json(&overrides_json)?;
+            let context_length_override = ctx_override.map(i64_to_u32).transpose()?;
+
+            Ok(Some(ModelUserSettings {
+                provider_id: provider_id.clone(),
+                model_id: model_id.clone(),
+                sampling_params,
+                capability_overrides,
+                context_length_override,
+                updated_at,
+            }))
+        }
+    }
+}
+
+fn handle_upsert_model_settings(
+    conn: &Connection,
+    settings: ModelUserSettings,
+) -> Result<(), StorageError> {
+    let sampling_json = serialize_json(&settings.sampling_params)?;
+    let overrides_json = serialize_json(&settings.capability_overrides)?;
+    let ctx_override = settings.context_length_override.map(i64::from);
+
+    conn.execute(
+        "INSERT INTO model_user_settings (
+            provider_id, model_id, sampling_params_json, capability_overrides_json,
+            context_length_override, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        ON CONFLICT(provider_id, model_id) DO UPDATE SET
+            sampling_params_json = excluded.sampling_params_json,
+            capability_overrides_json = excluded.capability_overrides_json,
+            context_length_override = excluded.context_length_override,
+            updated_at = excluded.updated_at",
+        params![
+            settings.provider_id.as_str(),
+            settings.model_id.as_str(),
+            sampling_json,
+            overrides_json,
+            ctx_override,
+            settings.updated_at,
+        ],
+    )
+    .map_err(map_db_err)?;
+
+    Ok(())
+}

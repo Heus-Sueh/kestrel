@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/core"]
+members = ["crates/core", "crates/storage"]
 resolver = "2"
 
 [workspace.package]
@@ -12,10 +12,14 @@ unsafe_code = "forbid"
 
 [workspace.dependencies]
 futures-core = "0.3"
+keyring = { version = "3", default-features = false, features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
+rusqlite = { version = "0.43", features = ["bundled", "modern_sqlite"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", default-features = false }
 tokio-util = "0.7"
+toml = "0.8"
 tracing = "0.1"
 ulid = "1"

@@ -1,0 +1,292 @@
+//! SQLite schema migrations, PRAGMA hardening, FTS5 verification, and crash recovery.
+
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use kestrel_core::error::StorageError;
+use rusqlite::Connection;
+
+/// Current SQLite schema version supported by this build.
+pub const CURRENT_DB_SCHEMA_VERSION: u32 = 1;
+
+const MIGRATION_V1_SQL: &str = r#"
+CREATE TABLE providers (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    base_url TEXT NOT NULL,
+    api_prefix TEXT NOT NULL DEFAULT '/v1',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    api_key_ref TEXT,
+    config_json TEXT NOT NULL DEFAULT '{}',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE assistants (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    system_prompt TEXT NOT NULL DEFAULT '',
+    default_provider_id TEXT,
+    default_model_id TEXT,
+    params_json TEXT NOT NULL DEFAULT '{}',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE conversations (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    provider_id TEXT,
+    model_id TEXT,
+    assistant_id TEXT,
+    active_leaf_message_id TEXT,
+    system_prompt TEXT NOT NULL DEFAULT '',
+    params_json TEXT NOT NULL DEFAULT '{}',
+    archived INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX idx_conversations_updated ON conversations(updated_at DESC);
+
+CREATE TABLE messages (
+    id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    parent_id TEXT REFERENCES messages(id) ON DELETE CASCADE,
+    role TEXT NOT NULL CHECK(role IN ('system', 'user', 'assistant', 'tool')),
+    content TEXT NOT NULL DEFAULT '',
+    reasoning TEXT,
+    status TEXT NOT NULL CHECK(status IN ('pending', 'streaming', 'completed', 'stopped', 'error')),
+    provider_id TEXT,
+    model_id TEXT,
+    error_code TEXT,
+    error_message TEXT,
+    prompt_tokens INTEGER,
+    completion_tokens INTEGER,
+    tokens_per_second REAL,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at INTEGER NOT NULL,
+    completed_at INTEGER
+);
+CREATE INDEX idx_messages_conv_created ON messages(conversation_id, created_at ASC);
+CREATE INDEX idx_messages_parent ON messages(parent_id);
+
+CREATE TABLE attachments (
+    id TEXT PRIMARY KEY,
+    message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    filename TEXT NOT NULL,
+    mime_type TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    rel_path TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE model_metadata_cache (
+    provider_id TEXT NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
+    model_id TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    recipe TEXT,
+    size_bytes INTEGER,
+    downloaded INTEGER NOT NULL DEFAULT 0,
+    capabilities_json TEXT NOT NULL DEFAULT '{}',
+    options_json TEXT NOT NULL DEFAULT '{}',
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (provider_id, model_id)
+);
+
+CREATE TABLE model_user_settings (
+    provider_id TEXT NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
+    model_id TEXT NOT NULL,
+    sampling_params_json TEXT NOT NULL DEFAULT '{}',
+    capability_overrides_json TEXT NOT NULL DEFAULT '{}',
+    context_length_override INTEGER,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (provider_id, model_id)
+);
+
+CREATE VIRTUAL TABLE search_fts USING fts5(
+    conversation_id UNINDEXED,
+    message_id UNINDEXED,
+    title,
+    content
+);
+"#;
+
+pub(crate) fn map_db_err(err: rusqlite::Error) -> StorageError {
+    StorageError::Database(err.to_string())
+}
+
+pub(crate) fn verify_fts5_flag(enabled: i64) -> Result<(), StorageError> {
+    if enabled == 0 {
+        return Err(StorageError::Fts5Unavailable);
+    }
+    Ok(())
+}
+
+/// Applies required PRAGMAs, verifies FTS5 support, executes transactional v1 DDL,
+/// and transitions orphaned `streaming`/`pending` messages to `stopped`.
+pub(crate) fn initialize_connection(
+    conn: &mut Connection,
+    is_file_db: bool,
+) -> Result<(), StorageError> {
+    let journal_mode: String = conn
+        .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+        .map_err(map_db_err)?;
+    if is_file_db && !journal_mode.eq_ignore_ascii_case("wal") {
+        return Err(StorageError::Database(format!(
+            "expected WAL journal_mode for file database, got '{journal_mode}'"
+        )));
+    }
+
+    conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")
+        .map_err(map_db_err)?;
+    conn.busy_timeout(Duration::from_millis(5000))
+        .map_err(map_db_err)?;
+
+    let fts5_flag: i64 = conn
+        .query_row(
+            "SELECT sqlite_compileoption_used('ENABLE_FTS5')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| StorageError::Fts5Unavailable)?;
+    verify_fts5_flag(fts5_flag)?;
+
+    run_migrations(conn)?;
+    recover_orphaned_streams(conn)?;
+
+    Ok(())
+}
+
+fn run_migrations(conn: &mut Connection) -> Result<(), StorageError> {
+    let tx = conn.transaction().map_err(map_db_err)?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (
+            version INTEGER PRIMARY KEY,
+            applied_at INTEGER NOT NULL
+        );",
+    )
+    .map_err(map_db_err)?;
+
+    let current_version: i64 = tx
+        .query_row(
+            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(map_db_err)?;
+
+    if current_version < 0 {
+        return Err(StorageError::Database(format!(
+            "invalid negative schema_migrations version: {current_version}"
+        )));
+    }
+
+    if current_version > i64::from(CURRENT_DB_SCHEMA_VERSION) {
+        return Err(StorageError::UnsupportedSchemaVersion {
+            found: u32::try_from(current_version).unwrap_or(u32::MAX),
+            supported: CURRENT_DB_SCHEMA_VERSION,
+        });
+    }
+
+    if current_version < 1 {
+        tx.execute_batch(MIGRATION_V1_SQL).map_err(map_db_err)?;
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let applied_at = i64::try_from(now_secs).unwrap_or(i64::MAX);
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (1, ?1)",
+            [applied_at],
+        )
+        .map_err(map_db_err)?;
+    }
+
+    tx.commit().map_err(map_db_err)?;
+    Ok(())
+}
+
+fn recover_orphaned_streams(conn: &mut Connection) -> Result<(), StorageError> {
+    let tx = conn.transaction().map_err(map_db_err)?;
+    let recovered = tx
+        .execute(
+            "UPDATE messages SET status = 'stopped' WHERE status IN ('streaming', 'pending')",
+            [],
+        )
+        .map_err(map_db_err)?;
+    tx.commit().map_err(map_db_err)?;
+
+    if recovered > 0 {
+        tracing::warn!(
+            recovered,
+            "recovered orphaned streaming/pending messages to stopped on startup"
+        );
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn verify_fts5_flag_rejects_zero_and_accepts_non_zero() {
+        assert!(matches!(
+            verify_fts5_flag(0),
+            Err(StorageError::Fts5Unavailable)
+        ));
+        assert!(verify_fts5_flag(1).is_ok());
+    }
+
+    #[test]
+    fn rejects_future_database_schema_version() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("future.db");
+        let mut conn = Connection::open(&db_path).unwrap();
+        initialize_connection(&mut conn, true).unwrap();
+        conn.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (99, 1700000000)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut reopened = Connection::open(&db_path).unwrap();
+        let err = initialize_connection(&mut reopened, true).unwrap_err();
+        assert_eq!(
+            err,
+            StorageError::UnsupportedSchemaVersion {
+                found: 99,
+                supported: 1
+            }
+        );
+    }
+
+    #[test]
+    fn enables_wal_and_foreign_keys_pragmas() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("pragmas.db");
+        let mut conn = Connection::open(&db_path).unwrap();
+        initialize_connection(&mut conn, true).unwrap();
+
+        let journal_mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        let foreign_keys: i64 = conn
+            .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+            .unwrap();
+        let fts5: i64 = conn
+            .query_row("SELECT sqlite_compileoption_used('ENABLE_FTS5')", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+
+        assert!(journal_mode.eq_ignore_ascii_case("wal"));
+        assert_eq!(foreign_keys, 1);
+        assert_ne!(fts5, 0);
+    }
+}

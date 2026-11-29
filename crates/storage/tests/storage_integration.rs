@@ -1,0 +1,834 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use kestrel_core::domain::{
+    AppSettings, CapabilitySupport, ConversationId, ConversationRecord, Message, MessageId,
+    MessageRole, MessageStatus, ModelCapabilities, ModelCapabilityOverrides, ModelId,
+    ModelLoadPolicy, ModelUserSettings, ProviderConfig, ProviderId, ProviderKind, SamplingParams,
+    SecretRef, ThemePreference, TokenUsage,
+};
+use kestrel_core::error::StorageError;
+use kestrel_core::ports::storage::{
+    ConversationRepository, ModelSettingsRepository, ProviderRepository, SecretStore, SettingsStore,
+};
+use kestrel_core::runtime::CoreDependencies;
+use kestrel_storage::{SqliteStore, StrictSecretStore, TomlSettingsStore};
+use tempfile::tempdir;
+
+fn make_conversation(id: &str, title: &str, updated_at: i64) -> ConversationRecord {
+    ConversationRecord {
+        id: ConversationId::new(id),
+        title: title.to_owned(),
+        provider_id: Some(ProviderId::new("lemonade-local")),
+        model_id: Some(ModelId::new("llama-3.2-3b")),
+        assistant_id: None,
+        active_leaf_message_id: None,
+        system_prompt: String::new(),
+        params: SamplingParams::default(),
+        archived: false,
+        created_at: updated_at,
+        updated_at,
+    }
+}
+
+fn make_message(
+    id: &str,
+    conv_id: &ConversationId,
+    parent_id: Option<&MessageId>,
+    role: MessageRole,
+    content: &str,
+    status: MessageStatus,
+    created_at: i64,
+) -> Message {
+    Message {
+        id: MessageId::new(id),
+        conversation_id: conv_id.clone(),
+        parent_id: parent_id.cloned(),
+        role,
+        content: content.to_owned(),
+        reasoning: None,
+        status,
+        provider_id: None,
+        model_id: None,
+        error_code: None,
+        error_message: None,
+        usage: None,
+        metadata: serde_json::json!({}),
+        created_at,
+        completed_at: (status == MessageStatus::Completed).then_some(created_at),
+    }
+}
+
+#[tokio::test]
+async fn sqlite_verifies_fts5_at_runtime_and_executes_match_query() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("kestrel.db");
+
+    let store =
+        SqliteStore::open(db_path.clone()).expect("SqliteStore should verify FTS5 and open");
+
+    let conv = make_conversation("conv-1", "GPU & Engine Tuning", 1_700_000_000);
+    let conv_id = conv.id.clone();
+    store.create_conversation(conv).await.unwrap();
+
+    let other_conv = make_conversation("conv-2", "Apple Silicon Notes", 1_700_000_010);
+    let other_conv_id = other_conv.id.clone();
+    store.create_conversation(other_conv).await.unwrap();
+
+    let msg = make_message(
+        "msg-1",
+        &conv_id,
+        None,
+        MessageRole::User,
+        "Running Vulkan RDNA3 llama.cpp inference locally",
+        MessageStatus::Completed,
+        1_700_000_001,
+    );
+    let msg_id = msg.id.clone();
+    store.append_message(msg).await.unwrap();
+
+    let other_msg = make_message(
+        "msg-2",
+        &other_conv_id,
+        None,
+        MessageRole::User,
+        "Metal backend benchmark",
+        MessageStatus::Completed,
+        1_700_000_011,
+    );
+    store.append_message(other_msg).await.unwrap();
+
+    let content_hits = store.search_fts("RDNA3", 10).await.unwrap();
+    assert_eq!(content_hits.len(), 1);
+    assert_eq!(content_hits[0].conversation_id, conv_id);
+    assert_eq!(content_hits[0].message_id, Some(msg_id));
+    assert_eq!(content_hits[0].title, "GPU & Engine Tuning");
+    assert!(content_hits[0].snippet.contains("RDNA3"));
+
+    let title_hits = store.search_fts("Tuning", 10).await.unwrap();
+    assert_eq!(title_hits.len(), 1);
+    assert_eq!(title_hits[0].conversation_id, conv_id);
+    assert_eq!(title_hits[0].message_id, None);
+    assert_eq!(title_hits[0].title, "GPU & Engine Tuning");
+    assert!(title_hits[0].snippet.contains("Tuning"));
+
+    let dotted_hits = store.search_fts("llama.cpp", 10).await.unwrap();
+    assert_eq!(dotted_hits.len(), 1);
+    assert_eq!(dotted_hits[0].conversation_id, conv_id);
+
+    assert!(store.search_fts("   ", 10).await.unwrap().is_empty());
+    assert!(store.search_fts("\"\"\"", 10).await.unwrap().is_empty());
+    assert!(store.search_fts("RDNA3", 0).await.unwrap().is_empty());
+
+    store.shutdown().await.unwrap();
+    // Shutdown is idempotent, and subsequent calls return WorkerUnavailable cleanly.
+    store.shutdown().await.unwrap();
+    assert!(matches!(
+        store.list_conversations().await,
+        Err(StorageError::WorkerUnavailable)
+    ));
+    assert!(db_path.exists());
+}
+
+#[tokio::test]
+async fn sqlite_startup_recovers_orphaned_streaming_rows_without_touching_completed() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("recovery.db");
+
+    let conv1 = make_conversation("conv-rec-1", "Crash Recovery 1", 1_700_000_000);
+    let conv1_id = conv1.id.clone();
+    let conv2 = make_conversation("conv-rec-2", "Crash Recovery 2", 1_700_000_010);
+    let conv2_id = conv2.id.clone();
+
+    {
+        let store = SqliteStore::open(db_path.clone()).unwrap();
+        store.create_conversation(conv1).await.unwrap();
+        store.create_conversation(conv2).await.unwrap();
+
+        let u1 = make_message(
+            "u1",
+            &conv1_id,
+            None,
+            MessageRole::User,
+            "first prompt",
+            MessageStatus::Completed,
+            100,
+        );
+        let a_done = make_message(
+            "a_done",
+            &conv1_id,
+            Some(&u1.id),
+            MessageRole::Assistant,
+            "done",
+            MessageStatus::Completed,
+            101,
+        );
+        let mut a_stream = make_message(
+            "a_stream",
+            &conv1_id,
+            Some(&a_done.id),
+            MessageRole::Assistant,
+            "partial text",
+            MessageStatus::Streaming,
+            102,
+        );
+        a_stream.reasoning = Some("half thought".to_owned());
+
+        store.append_message(u1).await.unwrap();
+        store.append_message(a_done).await.unwrap();
+        store.append_message(a_stream).await.unwrap();
+
+        let u2 = make_message(
+            "u2",
+            &conv2_id,
+            None,
+            MessageRole::User,
+            "second prompt",
+            MessageStatus::Completed,
+            200,
+        );
+        let a_pend = make_message(
+            "a_pend",
+            &conv2_id,
+            Some(&u2.id),
+            MessageRole::Assistant,
+            "queued",
+            MessageStatus::Pending,
+            201,
+        );
+        store.append_message(u2).await.unwrap();
+        store.append_message(a_pend).await.unwrap();
+
+        store.shutdown().await.unwrap();
+    }
+
+    let reopened = SqliteStore::open(db_path).unwrap();
+    let branch1 = reopened.list_active_branch(&conv1_id).await.unwrap();
+    assert_eq!(branch1.len(), 3);
+    assert_eq!(branch1[1].id, MessageId::new("a_done"));
+    assert_eq!(branch1[1].status, MessageStatus::Completed);
+    assert_eq!(branch1[1].content, "done");
+
+    assert_eq!(branch1[2].id, MessageId::new("a_stream"));
+    assert_eq!(branch1[2].status, MessageStatus::Stopped);
+    assert_eq!(branch1[2].content, "partial text");
+    assert_eq!(branch1[2].reasoning.as_deref(), Some("half thought"));
+
+    let branch2 = reopened.list_active_branch(&conv2_id).await.unwrap();
+    assert_eq!(branch2.len(), 2);
+    assert_eq!(branch2[1].id, MessageId::new("a_pend"));
+    assert_eq!(branch2[1].status, MessageStatus::Stopped);
+    assert_eq!(branch2[1].content, "queued");
+
+    reopened.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn deleting_middle_message_cascades_subtree_purges_fts_and_repoints_active_leaf() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("tree.db");
+    let store = SqliteStore::open(db_path).unwrap();
+
+    let conv = make_conversation("conv-tree", "Tree Test", 1_700_000_000);
+    let conv_id = conv.id.clone();
+    store.create_conversation(conv).await.unwrap();
+
+    // Build tree: u1 -> a1 -> u2 -> a2 (active_leaf = a2), plus sibling a1_alt under u1.
+    let u1 = make_message(
+        "u1",
+        &conv_id,
+        None,
+        MessageRole::User,
+        "root prompt alpha",
+        MessageStatus::Completed,
+        10,
+    );
+    let a1_alt = make_message(
+        "a1_alt",
+        &conv_id,
+        Some(&u1.id),
+        MessageRole::Assistant,
+        "surviving sibling beta",
+        MessageStatus::Completed,
+        20,
+    );
+    let a1 = make_message(
+        "a1",
+        &conv_id,
+        Some(&u1.id),
+        MessageRole::Assistant,
+        "deleted middle gamma",
+        MessageStatus::Completed,
+        30,
+    );
+    let u2 = make_message(
+        "u2",
+        &conv_id,
+        Some(&a1.id),
+        MessageRole::User,
+        "follow up unique_token_u2",
+        MessageStatus::Completed,
+        40,
+    );
+    let a2 = make_message(
+        "a2",
+        &conv_id,
+        Some(&u2.id),
+        MessageRole::Assistant,
+        "leaf reply unique_token_a2",
+        MessageStatus::Completed,
+        50,
+    );
+
+    store.append_message(u1.clone()).await.unwrap();
+    store.append_message(a1_alt.clone()).await.unwrap();
+    store.append_message(a1.clone()).await.unwrap();
+    store.append_message(u2).await.unwrap();
+    store.append_message(a2.clone()).await.unwrap();
+
+    let before_branch = store.list_active_branch(&conv_id).await.unwrap();
+    assert_eq!(
+        before_branch
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["u1", "a1", "u2", "a2"]
+    );
+    assert_eq!(
+        store.search_fts("unique_token_u2", 10).await.unwrap().len(),
+        1
+    );
+    assert_eq!(
+        store.search_fts("unique_token_a2", 10).await.unwrap().len(),
+        1
+    );
+
+    let new_leaf = store
+        .delete_message_subtree(&conv_id, &a1.id)
+        .await
+        .unwrap();
+    assert_eq!(new_leaf, Some(a1_alt.id.clone()));
+
+    let summaries = store.list_conversations().await.unwrap();
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].active_leaf_message_id, Some(a1_alt.id.clone()));
+
+    let after_branch = store.list_active_branch(&conv_id).await.unwrap();
+    assert_eq!(
+        after_branch
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["u1", "a1_alt"]
+    );
+
+    assert!(store.search_fts("gamma", 10).await.unwrap().is_empty());
+    assert!(
+        store
+            .search_fts("unique_token_u2", 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .search_fts("unique_token_a2", 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(store.search_fts("beta", 10).await.unwrap().len(), 1);
+
+    // Deleting the remaining child repoints active_leaf to parent u1.
+    let after_alt = store
+        .delete_message_subtree(&conv_id, &a1_alt.id)
+        .await
+        .unwrap();
+    assert_eq!(after_alt, Some(u1.id.clone()));
+    assert_eq!(
+        store
+            .list_active_branch(&conv_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect::<Vec<_>>(),
+        vec![u1.id.clone()]
+    );
+
+    // Deleting root message leaves active_leaf_message_id as None.
+    let after_root = store
+        .delete_message_subtree(&conv_id, &u1.id)
+        .await
+        .unwrap();
+    assert_eq!(after_root, None);
+    assert!(store.list_active_branch(&conv_id).await.unwrap().is_empty());
+
+    // Deleting an inactive branch leaves active leaf intact.
+    let conv2 = make_conversation("conv-inactive", "Inactive Branch", 1_700_000_100);
+    let conv2_id = conv2.id.clone();
+    store.create_conversation(conv2).await.unwrap();
+    let r1 = make_message(
+        "r1",
+        &conv2_id,
+        None,
+        MessageRole::User,
+        "root",
+        MessageStatus::Completed,
+        10,
+    );
+    let c1 = make_message(
+        "c1",
+        &conv2_id,
+        Some(&r1.id),
+        MessageRole::Assistant,
+        "inactive child",
+        MessageStatus::Completed,
+        20,
+    );
+    let c2 = make_message(
+        "c2",
+        &conv2_id,
+        Some(&r1.id),
+        MessageRole::Assistant,
+        "active child",
+        MessageStatus::Completed,
+        30,
+    );
+    store.append_message(r1).await.unwrap();
+    store.append_message(c1.clone()).await.unwrap();
+    store.append_message(c2.clone()).await.unwrap();
+
+    let kept_leaf = store
+        .delete_message_subtree(&conv2_id, &c1.id)
+        .await
+        .unwrap();
+    assert_eq!(kept_leaf, Some(c2.id));
+
+    // When surviving sibling has descendants, deleting active branch repoints to sibling's leaf.
+    let conv3 = make_conversation("conv-sib-desc", "Sibling Descendant", 1_700_000_200);
+    let conv3_id = conv3.id.clone();
+    store.create_conversation(conv3).await.unwrap();
+    let s_root = make_message(
+        "s_root",
+        &conv3_id,
+        None,
+        MessageRole::User,
+        "root",
+        MessageStatus::Completed,
+        10,
+    );
+    let sib_a = make_message(
+        "sib_a",
+        &conv3_id,
+        Some(&s_root.id),
+        MessageRole::Assistant,
+        "sib a",
+        MessageStatus::Completed,
+        20,
+    );
+    let sib_a_leaf = make_message(
+        "sib_a_leaf",
+        &conv3_id,
+        Some(&sib_a.id),
+        MessageRole::User,
+        "sib a leaf",
+        MessageStatus::Completed,
+        30,
+    );
+    let mid_b = make_message(
+        "mid_b",
+        &conv3_id,
+        Some(&s_root.id),
+        MessageRole::Assistant,
+        "mid b",
+        MessageStatus::Completed,
+        40,
+    );
+    let leaf_b = make_message(
+        "leaf_b",
+        &conv3_id,
+        Some(&mid_b.id),
+        MessageRole::User,
+        "leaf b",
+        MessageStatus::Completed,
+        50,
+    );
+    store.append_message(s_root).await.unwrap();
+    store.append_message(sib_a).await.unwrap();
+    store.append_message(sib_a_leaf.clone()).await.unwrap();
+    store.append_message(mid_b.clone()).await.unwrap();
+    store.append_message(leaf_b).await.unwrap();
+
+    let repointed_to_sib_leaf = store
+        .delete_message_subtree(&conv3_id, &mid_b.id)
+        .await
+        .unwrap();
+    assert_eq!(repointed_to_sib_leaf, Some(sib_a_leaf.id));
+
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn sqlite_provider_and_model_settings_roundtrip_and_cascade_cleanup() {
+    let dir = tempdir().unwrap();
+    let store = SqliteStore::open(dir.path().join("providers.db")).unwrap();
+
+    let mut headers = BTreeMap::new();
+    headers.insert("X-Custom-Client".to_owned(), "kestrel".to_owned());
+
+    let provider = ProviderConfig {
+        id: ProviderId::new("remote-openai"),
+        kind: ProviderKind::OpenAiCompatible,
+        display_name: "Remote OpenAI".to_owned(),
+        base_url: "https://api.example.com".to_owned(),
+        api_prefix: "/v1".to_owned(),
+        enabled: true,
+        api_key_ref: Some(SecretRef::Keyring("openai-prod".to_owned())),
+        allow_insecure_http: false,
+        custom_headers: headers.clone(),
+        custom_models: vec!["gpt-test".to_owned()],
+        request_timeout_secs: Some(60),
+        created_at: 100,
+        updated_at: 100,
+    };
+
+    store.upsert_provider(provider.clone()).await.unwrap();
+    let listed = store.list_providers().await.unwrap();
+    assert_eq!(listed, vec![provider.clone()]);
+
+    let model_id = ModelId::new("gpt-test");
+    assert!(
+        store
+            .get_model_settings(&provider.id, &model_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let settings = ModelUserSettings {
+        provider_id: provider.id.clone(),
+        model_id: model_id.clone(),
+        sampling_params: SamplingParams {
+            temperature: Some(0.35),
+            top_p: Some(0.9),
+            max_tokens: Some(2048),
+            stop: vec!["<|end|>".to_owned()],
+            ..SamplingParams::default()
+        },
+        capability_overrides: ModelCapabilityOverrides {
+            supports_assistant_prefill: Some(CapabilitySupport::Supported),
+            supports_reasoning: Some(CapabilitySupport::Unsupported),
+            ..ModelCapabilityOverrides::default()
+        },
+        context_length_override: Some(32768),
+        updated_at: 200,
+    };
+
+    store.upsert_model_settings(settings.clone()).await.unwrap();
+    let loaded_settings = store
+        .get_model_settings(&provider.id, &model_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(loaded_settings, settings);
+
+    // SessionOnly api_key_ref persists as NULL in SQLite (zero plaintext secrets on disk).
+    let mut session_provider = provider.clone();
+    session_provider.api_key_ref = Some(SecretRef::SessionOnly);
+    session_provider.updated_at = 300;
+    store.upsert_provider(session_provider).await.unwrap();
+    let listed_after_update = store.list_providers().await.unwrap();
+    assert_eq!(listed_after_update[0].api_key_ref, None);
+
+    // Invalid SecretRef must be rejected before writing.
+    let mut bad_provider = provider.clone();
+    bad_provider.id = ProviderId::new("bad-provider");
+    bad_provider.api_key_ref = Some(SecretRef::EnvVar("INVALID=NAME".to_owned()));
+    assert!(matches!(
+        store.upsert_provider(bad_provider).await,
+        Err(StorageError::InvalidSecretRef(_))
+    ));
+
+    // Deleting provider cascades deletion to model_user_settings.
+    store.delete_provider(&provider.id).await.unwrap();
+    assert!(store.list_providers().await.unwrap().is_empty());
+    assert!(
+        store
+            .get_model_settings(&provider.id, &model_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Message usage/metadata roundtrip check.
+    let conv = make_conversation("conv-meta", "Meta", 100);
+    let conv_id = conv.id.clone();
+    store.create_conversation(conv).await.unwrap();
+    let mut msg = make_message(
+        "m-meta",
+        &conv_id,
+        None,
+        MessageRole::Assistant,
+        "ok",
+        MessageStatus::Completed,
+        101,
+    );
+    msg.provider_id = Some(ProviderId::new("lemonade-local"));
+    msg.model_id = Some(ModelId::new("qwen-3"));
+    msg.usage = Some(TokenUsage {
+        prompt_tokens: Some(12),
+        completion_tokens: Some(34),
+        total_tokens: None,
+        tokens_per_second: Some(48.5),
+    });
+    msg.metadata = serde_json::json!({"backend": "vulkan"});
+    store.append_message(msg.clone()).await.unwrap();
+    let branch = store.list_active_branch(&conv_id).await.unwrap();
+    assert_eq!(branch, vec![msg]);
+
+    // Suppress unused import warning on ModelCapabilities if only used by domain verification.
+    let _caps = ModelCapabilities::default();
+
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn toml_settings_atomic_roundtrip_reset_and_rejects_corrupt_or_future_schema() {
+    let dir = tempdir().unwrap();
+    let settings_path = dir.path().join("settings.toml");
+    let sibling_db = dir.path().join("kestrel.db");
+    std::fs::write(&sibling_db, b"sqlite-sentinel").unwrap();
+
+    let store = TomlSettingsStore::new(settings_path.clone());
+
+    // Missing file returns defaults without creating a file.
+    assert_eq!(store.load().await.unwrap(), AppSettings::default());
+    assert!(!settings_path.exists());
+
+    // Save modified settings -> roundtrip -> no leftover .tmp.
+    let custom = AppSettings {
+        schema_version: AppSettings::CURRENT_SCHEMA_VERSION,
+        theme: ThemePreference::Dark,
+        font_scale: 1.25,
+        sidebar_collapsed: true,
+        window_size: [1440.0, 900.0],
+        model_load_policy: ModelLoadPolicy::ManualOnly,
+        auto_unload_on_switch: false,
+    };
+    store.save(&custom).await.unwrap();
+    assert_eq!(store.load().await.unwrap(), custom);
+    assert!(!dir.path().join("settings.toml.tmp").exists());
+
+    // Corrupt TOML must fail with InvalidConfig and MUST NOT overwrite user file.
+    let corrupt_toml = "schema_version = [\nnot valid toml";
+    std::fs::write(&settings_path, corrupt_toml).unwrap();
+    assert!(matches!(
+        store.load().await,
+        Err(StorageError::InvalidConfig(_))
+    ));
+    assert_eq!(
+        std::fs::read_to_string(&settings_path).unwrap(),
+        corrupt_toml
+    );
+
+    // Future schema_version must fail with UnsupportedSchemaVersion and MUST NOT overwrite file.
+    let future_toml = "schema_version = 99\nfuture_section = { flag = true }\n";
+    std::fs::write(&settings_path, future_toml).unwrap();
+    assert!(matches!(
+        store.load().await,
+        Err(StorageError::UnsupportedSchemaVersion {
+            found: 99,
+            supported: 1
+        })
+    ));
+    assert_eq!(
+        std::fs::read_to_string(&settings_path).unwrap(),
+        future_toml
+    );
+
+    // Out-of-bounds value on schema_version = 1 fails with InvalidConfig and MUST NOT overwrite file.
+    let invalid_bounds_toml = "schema_version = 1\nfont_scale = 99.0\n";
+    std::fs::write(&settings_path, invalid_bounds_toml).unwrap();
+    assert!(matches!(
+        store.load().await,
+        Err(StorageError::InvalidConfig(_))
+    ));
+    assert_eq!(
+        std::fs::read_to_string(&settings_path).unwrap(),
+        invalid_bounds_toml
+    );
+
+    // Attempting to save invalid settings must fail before modifying existing file.
+    let invalid_settings = AppSettings {
+        font_scale: 99.0,
+        ..AppSettings::default()
+    };
+    assert!(matches!(
+        store.save(&invalid_settings).await,
+        Err(StorageError::InvalidConfig(_))
+    ));
+    assert_eq!(
+        std::fs::read_to_string(&settings_path).unwrap(),
+        invalid_bounds_toml
+    );
+
+    // Reset restores schema_version = 1 defaults atomically without touching sibling files.
+    let reset_settings = store.reset().await.unwrap();
+    assert_eq!(reset_settings, AppSettings::default());
+    assert_eq!(store.load().await.unwrap(), AppSettings::default());
+    assert!(!dir.path().join("settings.toml.tmp").exists());
+    assert_eq!(std::fs::read(&sibling_db).unwrap(), b"sqlite-sentinel");
+}
+
+#[tokio::test]
+async fn strict_secret_store_resolves_env_and_session_and_never_writes_plaintext_files() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("kestrel.db");
+    let settings_path = dir.path().join("settings.toml");
+
+    let sqlite = Arc::new(SqliteStore::open(db_path.clone()).unwrap());
+    let settings = Arc::new(TomlSettingsStore::new(settings_path.clone()));
+    let secrets = Arc::new(StrictSecretStore::new("kestrel-storage-integration-test"));
+
+    let pid = ProviderId::new("provider-secret-test");
+
+    // EnvVar resolution using a real non-empty OS env var from the current environment
+    // (avoids unsafe std::env::set_var in Rust 2024 under unsafe_code = "forbid").
+    let (env_key, env_val) = std::env::vars()
+        .find(|(k, v)| {
+            !k.is_empty()
+                && !k.contains('=')
+                && !k.chars().any(char::is_whitespace)
+                && !v.is_empty()
+        })
+        .expect("test process should have at least one non-empty environment variable");
+    let resolved_env = secrets
+        .resolve(&pid, &SecretRef::EnvVar(env_key))
+        .await
+        .unwrap();
+    assert_eq!(resolved_env, Some(env_val));
+
+    let missing_env = secrets
+        .resolve(
+            &pid,
+            &SecretRef::EnvVar("KESTREL_UNSET_SECRET_VAR_XYZ_9876".to_owned()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_env, None);
+
+    assert!(matches!(
+        secrets
+            .resolve(&pid, &SecretRef::EnvVar("BAD=VAR".to_owned()))
+            .await,
+        Err(StorageError::InvalidSecretRef(_))
+    ));
+
+    // SessionOnly in-memory set/get/clear.
+    let session_secret = "sk-session-only-ephemeral-999";
+    assert_eq!(
+        secrets
+            .resolve(&pid, &SecretRef::SessionOnly)
+            .await
+            .unwrap(),
+        None
+    );
+    secrets
+        .set_session_secret(&pid, session_secret.to_owned())
+        .await
+        .unwrap();
+    assert_eq!(
+        secrets
+            .resolve(&pid, &SecretRef::SessionOnly)
+            .await
+            .unwrap(),
+        Some(session_secret.to_owned())
+    );
+    secrets.clear_session_secret(&pid).await.unwrap();
+    assert_eq!(
+        secrets
+            .resolve(&pid, &SecretRef::SessionOnly)
+            .await
+            .unwrap(),
+        None
+    );
+
+    // Keyring validation + daemon/headless handling.
+    assert!(matches!(
+        secrets.store_keyring("", "secret").await,
+        Err(StorageError::InvalidSecretRef(_))
+    ));
+    let keyring_secret = "sk-keyring-ephemeral-888";
+    match secrets
+        .store_keyring("kestrel-integration-test-key", keyring_secret)
+        .await
+    {
+        Ok(()) => {
+            let loaded = secrets
+                .resolve(
+                    &pid,
+                    &SecretRef::Keyring("kestrel-integration-test-key".to_owned()),
+                )
+                .await
+                .unwrap();
+            assert_eq!(loaded, Some(keyring_secret.to_owned()));
+            secrets
+                .delete_keyring("kestrel-integration-test-key")
+                .await
+                .unwrap();
+            let after_del = secrets
+                .resolve(
+                    &pid,
+                    &SecretRef::Keyring("kestrel-integration-test-key".to_owned()),
+                )
+                .await
+                .unwrap();
+            assert_eq!(after_del, None);
+        }
+        Err(StorageError::KeyringUnavailable(_)) => {
+            // Headless Linux without Secret Service must map cleanly to KeyringUnavailable
+            // and never fall back to writing files on disk.
+            assert!(matches!(
+                secrets
+                    .resolve(
+                        &pid,
+                        &SecretRef::Keyring("kestrel-integration-test-key".to_owned()),
+                    )
+                    .await,
+                Err(StorageError::KeyringUnavailable(_))
+            ));
+        }
+        Err(other) => panic!("unexpected keyring error: {other:?}"),
+    }
+
+    // Verify all adapters compose into CoreDependencies as trait objects.
+    let _deps = CoreDependencies {
+        settings: settings.clone(),
+        conversations: sqlite.clone(),
+        providers: sqlite.clone(),
+        secrets: secrets.clone(),
+    };
+    let _model_repo: Arc<dyn ModelSettingsRepository> = sqlite.clone();
+
+    settings.save(&AppSettings::default()).await.unwrap();
+    sqlite.shutdown().await.unwrap();
+
+    // Ensure no unexpected secret files or plaintext secrets exist inside TempDir.
+    for entry in std::fs::read_dir(dir.path()).unwrap() {
+        let entry = entry.unwrap();
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy();
+        assert!(
+            name == "kestrel.db"
+                || name == "kestrel.db-wal"
+                || name == "kestrel.db-shm"
+                || name == "settings.toml",
+            "unexpected file created in storage dir: {name}"
+        );
+        let bytes = std::fs::read(entry.path()).unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(!text.contains(session_secret));
+        assert!(!text.contains(keyring_secret));
+    }
+}
