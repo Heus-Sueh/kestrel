@@ -92,6 +92,14 @@ impl CoreHandle {
     }
 
     /// Non-blocking poll for the next mandatory [`ControlEvent`].
+    ///
+    /// **Consumer ordering contract:** Always drain all pending control events
+    /// *before* calling [`Self::drain_stream_deltas`] (or prefer
+    /// [`Self::poll_frame_updates`]), then apply deltas before control events.
+    /// Because background producers call `StreamDeltaCoalescer::flush_stream`
+    /// before sending terminal `ControlEvent`s, polling controls first establishes
+    /// a happens-before barrier guaranteeing every delta for an observed terminal
+    /// event is already included in the subsequent delta drain.
     pub fn try_recv_control(&mut self) -> Option<ControlEvent> {
         self.control_rx.try_recv().ok()
     }
@@ -102,9 +110,29 @@ impl CoreHandle {
     }
 
     /// Drains all buffered coalesced [`StreamDelta`] items in deterministic stream order.
+    ///
+    /// Callers polling manually must drain [`Self::try_recv_control`] *before*
+    /// calling this method (or use [`Self::poll_frame_updates`]) so no terminal
+    /// control event is observed ahead of its pre-flush deltas.
     #[must_use]
     pub fn drain_stream_deltas(&self) -> Vec<StreamDelta> {
         self.coalescer.drain_ready()
+    }
+
+    /// Polls all currently queued frame updates in race-free order.
+    ///
+    /// Drains all pending [`ControlEvent`]s first and then drains coalesced
+    /// [`StreamDelta`]s, returning `(deltas, controls)` so the UI applies all
+    /// deltas before folding terminal control events without risking a race
+    /// between `push_* + flush_stream` and `emit_control_event`.
+    #[must_use]
+    pub fn poll_frame_updates(&mut self) -> (Vec<StreamDelta>, Vec<ControlEvent>) {
+        let mut controls = Vec::new();
+        while let Some(evt) = self.try_recv_control() {
+            controls.push(evt);
+        }
+        let deltas = self.drain_stream_deltas();
+        (deltas, controls)
     }
 
     /// Borrows the shared [`StreamDeltaCoalescer`] for background streaming tasks.
@@ -256,4 +284,77 @@ async fn load_initial_state(
     let settings = settings_service.load().await?;
     let conversations = deps.conversations.list_conversations().await?;
     Ok((settings, conversations))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+    use crate::domain::{ConversationId, MessageId};
+
+    struct NoopRepaint;
+
+    impl RepaintSignal for NoopRepaint {
+        fn request_repaint(&self) {}
+    }
+
+    #[test]
+    fn poll_frame_updates_never_observes_terminal_control_ahead_of_pre_flush_deltas() {
+        let repaint: Arc<dyn RepaintSignal> = Arc::new(NoopRepaint);
+        let coalescer = StreamDeltaCoalescer::new(repaint);
+        let (command_tx, _command_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
+        let (control_tx, control_rx) = mpsc::channel(CONTROL_CHANNEL_CAPACITY);
+
+        let mut handle = CoreHandle {
+            command_tx,
+            control_rx,
+            coalescer: coalescer.clone(),
+            shutdown_token: CancellationToken::new(),
+        };
+
+        let conv_id = ConversationId::new_ulid();
+        let prod_conv = conv_id.clone();
+        let producer = std::thread::spawn(move || {
+            for i in 0..500 {
+                let msg_id = MessageId::new(format!("msg-{i}"));
+                coalescer.push_content(&prod_conv, &msg_id, "head-");
+                coalescer.push_content(&prod_conv, &msg_id, "tail");
+                coalescer.flush_stream(&prod_conv, &msg_id);
+                control_tx
+                    .blocking_send(ControlEvent::GenerationCompleted {
+                        conversation_id: prod_conv.clone(),
+                        message_id: msg_id,
+                    })
+                    .unwrap();
+            }
+        });
+
+        let mut buffered_text: HashMap<MessageId, String> = HashMap::new();
+        let mut completed_count = 0usize;
+
+        while completed_count < 500 {
+            let (deltas, controls) = handle.poll_frame_updates();
+            for delta in deltas {
+                buffered_text
+                    .entry(delta.message_id)
+                    .or_default()
+                    .push_str(&delta.content_append);
+            }
+            for evt in controls {
+                if let ControlEvent::GenerationCompleted { message_id, .. } = evt {
+                    assert_eq!(
+                        buffered_text.get(&message_id).map(String::as_str),
+                        Some("head-tail"),
+                        "terminal event observed before pre-flush tail delta for {message_id}"
+                    );
+                    completed_count += 1;
+                }
+            }
+            std::thread::yield_now();
+        }
+
+        producer.join().unwrap();
+        assert_eq!(completed_count, 500);
+    }
 }

@@ -290,17 +290,17 @@ async fn coalescer_merges_burst_in_exact_order_before_terminal_control_event() {
     .await
     .unwrap();
 
-    // Consumer drains stream deltas first, then processes control events (matching UI update order).
+    // Consumer polls control events FIRST, then drains stream deltas, and applies deltas
+    // before folding control events (race-free happens-before UI update order).
+    let evt = control_rx
+        .try_recv()
+        .expect("terminal event must be queued");
     let drained: Vec<StreamDelta> = coalescer.drain_ready();
     assert_eq!(drained.len(), 1);
     assert_eq!(drained[0].conversation_id, conv_id);
     assert_eq!(drained[0].message_id, msg_id);
     assert_eq!(drained[0].content_append, expected_content);
     assert_eq!(drained[0].reasoning_append, expected_reasoning);
-
-    let evt = control_rx
-        .try_recv()
-        .expect("terminal event must be queued");
     assert_eq!(
         evt,
         ControlEvent::GenerationCompleted {
@@ -729,6 +729,64 @@ async fn app_core_surfaces_load_and_reset_errors_and_exposes_coalescer_and_try_r
             .unwrap(),
         ControlEvent::ShutdownComplete
     );
+    tokio::time::timeout(Duration::from_secs(1), join_handle)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn core_handle_poll_frame_updates_drains_controls_and_deltas_cleanly() {
+    let settings_store = Arc::new(FakeSettingsStore::new(AppSettings::default()));
+    let repaint = Arc::new(CountingRepaintSignal::default());
+    let (mut handle, join_handle) = AppCore::spawn(make_deps(settings_store, vec![]), repaint);
+
+    let conv_id = ConversationId::new_ulid();
+    let msg_id = MessageId::new_ulid();
+    let updated = AppSettings {
+        theme: ThemePreference::Light,
+        font_scale: 1.2,
+        ..Default::default()
+    };
+
+    handle
+        .send_command(AppCommand::UpdateSettings(updated.clone()))
+        .unwrap();
+    handle.send_command(AppCommand::ResetSettings).unwrap();
+
+    // Wait until AppCore has queued both ControlEvents.
+    let mut collected_deltas = Vec::new();
+    let mut collected_controls = Vec::new();
+    handle.coalescer().push_content(&conv_id, &msg_id, "part1 ");
+    handle.coalescer().push_content(&conv_id, &msg_id, "part2");
+    handle.coalescer().flush_stream(&conv_id, &msg_id);
+
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while collected_controls.len() < 2 {
+            let (deltas, controls) = handle.poll_frame_updates();
+            collected_deltas.extend(deltas);
+            collected_controls.extend(controls);
+            if collected_controls.len() < 2 {
+                tokio::task::yield_now().await;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(collected_deltas.len(), 1);
+    assert_eq!(collected_deltas[0].content_append, "part1 part2");
+    assert_eq!(
+        collected_controls,
+        vec![
+            ControlEvent::SettingsUpdated(updated),
+            ControlEvent::SettingsUpdated(AppSettings::default()),
+        ]
+    );
+    assert_eq!(handle.poll_frame_updates(), (Vec::new(), Vec::new()));
+
+    handle.send_command(AppCommand::Shutdown).unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(1), handle.recv_control()).await;
     tokio::time::timeout(Duration::from_secs(1), join_handle)
         .await
         .unwrap()
