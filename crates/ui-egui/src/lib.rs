@@ -1,0 +1,11 @@
+//! Minimal event-driven `egui`/`eframe` shell and design system for Kestrel.
+
+pub mod app;
+pub mod repaint;
+pub mod state;
+pub mod theme;
+
+pub use app::{KestrelApp, UiLaunchInfo};
+pub use repaint::EguiRepaintSignal;
+pub use state::{ActiveView, SettingsTab, UiViewState};
+pub use theme::{ThemeTokens, apply_theme, dark_visuals, light_visuals};

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/core", "crates/storage", "crates/providers"]
+members = ["crates/core", "crates/storage", "crates/providers", "crates/ui-egui"]
 resolver = "2"
 
 [workspace.package]
@@ -11,6 +11,8 @@ rust-version = "1.95"
 unsafe_code = "forbid"
 
 [workspace.dependencies]
+eframe = { version = "0.37", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
+egui = "0.37"
 futures-core = "0.3"
 keyring = { version = "3", default-features = false, features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 rusqlite = { version = "0.43", features = ["bundled", "modern_sqlite"] }

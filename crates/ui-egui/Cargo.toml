@@ -1,0 +1,14 @@
+[package]
+name = "kestrel-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+eframe = { workspace = true }
+egui = { workspace = true }
+kestrel-core = { path = "../core" }
+tracing = { workspace = true }
