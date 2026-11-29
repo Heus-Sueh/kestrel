@@ -63,19 +63,19 @@ Every baseline entry MUST record: commit SHA, build profile (`--release`), displ
 
 ## 5. Recorded Baselines Log
 
-*GUI/Wayland measurements for M1 are pending live execution on the desktop host (the sandbox where commit `cdb4c1a` was built and verified has no accessible display socket).*
+*GUI/Wayland measurements for M1 are pending live execution on the desktop host (the sandbox where commit `659a544` was built and verified has no accessible display socket).*
 
 | Date | Milestone | Commit | Env (OS / Compositor / Backend / Scale) | Cold Start (ms) | Warm Start (ms) | Idle CPU (%) | Idle RSS (MiB) | Stream p99 @ 500m (ms) | Load 500m (ms) |
 |---|---|---|---|---|---|---|---|---|---|
-| 2026-11-29 | M1 | `cdb4c1a` | Linux / Hyprland / `glow` / TBD | *Pending live Wayland desktop run (built & verified binary at commit `cdb4c1a`; sandbox has no display socket)* | *Pending live Wayland desktop run* | *Pending live Wayland desktop run* | *Pending live Wayland desktop run* | N/A | N/A |
+| 2026-11-29 | M1 | `659a544` | Linux / Hyprland / `glow` / TBD | *Pending live Wayland desktop run (built & verified binary at commit `659a544`; sandbox has no display socket)* | *Pending live Wayland desktop run* | *Pending live Wayland desktop run* | *Pending live Wayland desktop run* | N/A | N/A |
 | *TBD* | M3 | — | Linux / Hyprland / TBD / 1.0× | *Not measured* | *Not measured* | *Not measured* | *Not measured* | *Not measured* | *Not measured* |
 | *TBD* | M6 | — | Linux / Hyprland / TBD / 1.0× | *Not measured* | *Not measured* | *Not measured* | *Not measured* | *Not measured* | *Not measured* |
 
-### M1 Build & Sandbox Verification Notes (`cdb4c1a`)
+### M1 Build & Sandbox Verification Notes (`659a544`)
 
-- **Release binary (`cargo build --release -p kestrel-desktop`):** `target/release/kestrel-desktop`, `24,436,368 bytes` (`23.30 MiB`), built with `rustc 1.98.1` (`48a229cea 2026-09-01`).
-- **Automated suite verified (`cargo test --workspace`):** 56 passing tests (17 `kestrel-core`, 13 `kestrel-desktop`, 7 `kestrel-providers`, 9 `kestrel-storage`, 10 `kestrel-ui`), including runtime FTS5 `MATCH`, SQLite WAL + clean checkpoint shutdown, atomic `settings.toml` persistence without clobbering corrupt/unsupported configs, default Lemonade idempotent seeding, and UI `AppCore` event/delta ordering.
-- **Sandbox display constraint:** `XDG_RUNTIME_DIR` was unset inside the build sandbox, so `./target/release/kestrel-desktop --data-dir <temp> --measure-startup` cleanly failed at `winit` Wayland compositor lookup after completing path resolution, SQLite initialization + Lemonade seed (~3.1 ms single-run pre-UI trace delta), and clean `SqliteStore::shutdown()` WAL checkpointing.
+- **Release binary (`cargo build --release -p kestrel-desktop --offline`):** `target/release/kestrel-desktop`, `24,504,536 bytes` (`23.37 MiB`), built with `rustc 1.98.1` (`48a229cea 2026-09-01`).
+- **Automated suite verified (`cargo test --workspace --offline`):** 62 passing tests (17 `kestrel-core`, 13 `kestrel-desktop`, 9 `kestrel-providers`, 12 `kestrel-storage`, 11 `kestrel-ui`), including runtime FTS5 `MATCH` with colon/URL queries, SQLite `busy_timeout` before WAL + clean checkpoint shutdown (including bounded best-effort checkpoint on stalled `AppCore` timeout), `StrictSecretStore` debug redaction, endpoint userinfo/query redaction and query/fragment rejection, atomic `settings.toml` persistence without clobbering corrupt/unsupported configs, default Lemonade idempotent seeding, scrollable `320x240` @ `1.40x` workspace layout with zero idle repaints, and UI `AppCore` event/delta ordering.
+- **Sandbox display constraint:** `XDG_RUNTIME_DIR` was unset inside the build sandbox, so `./target/release/kestrel-desktop --data-dir <temp> --measure-startup` cleanly failed at `winit` Wayland compositor lookup after completing path resolution, SQLite initialization + Lemonade seed (~3.7 ms single-run pre-UI trace delta), and clean `SqliteStore::shutdown()` WAL checkpointing (no leftover `-wal`/`-shm` files).
 
 ### Commands to Capture Live M1 Desktop Baseline (Run on Host Wayland Session)
 
