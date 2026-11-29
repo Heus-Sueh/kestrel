@@ -86,6 +86,7 @@ pub enum ControlEvent {
     ProviderHealthUpdated {
         provider_id: ProviderId,
         status: Result<ProviderStatus, String>,
+        unreachable_hint: Option<String>,
     },
     /// Updated model catalog/installed list fetched from a provider.
     ModelsListed {

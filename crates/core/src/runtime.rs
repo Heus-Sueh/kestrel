@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 use crate::domain::{
     AppSettings, ChatMessage, ChatRequest, ChatStreamEvent, ConversationId, ConversationSummary,
     InferenceStats, LoadOptions, MessageId, MessageRole, ModelId, ModelListFilter, ModelLoadState,
-    ProviderConfig, ProviderId, SamplingParams, TokenUsage,
+    ProviderConfig, ProviderId, ProviderKind, SamplingParams, TokenUsage,
 };
 use crate::error::{CoreError, ProviderError};
 use crate::events::{
@@ -693,6 +693,7 @@ async fn run_probe_provider(
             ControlEvent::ProviderHealthUpdated {
                 provider_id,
                 status: Err("provider is not configured or is disabled".to_owned()),
+                unreachable_hint: None,
             },
         )
         .await;
@@ -705,14 +706,33 @@ async fn run_probe_provider(
         return;
     }
 
+    let unreachable_hint = match &res {
+        Err(ProviderError::Unreachable { endpoint, .. }) => {
+            Some(unreachable_guidance(provider.kind(), endpoint))
+        }
+        _ => None,
+    };
+
     emit_ignoring_closed(
         &ctx,
         ControlEvent::ProviderHealthUpdated {
             provider_id,
             status: res.map_err(|err| err.to_string()),
+            unreachable_hint,
         },
     )
     .await;
+}
+
+fn unreachable_guidance(kind: ProviderKind, endpoint: &str) -> String {
+    match kind {
+        ProviderKind::Lemonade => format!(
+            "Unable to reach Lemonade Server at {endpoint}. Start local `lemond` / `lemonade-server serve` or verify the Base URL and API prefix."
+        ),
+        ProviderKind::OpenAiCompatible => format!(
+            "Unable to reach endpoint at {endpoint}. Verify the server is running and the Base URL is correct."
+        ),
+    }
 }
 
 async fn run_refresh_models(
@@ -958,10 +978,20 @@ async fn run_quick_prompt(
         },
     };
 
-    let emitted_ok = emit_control_event(&ctx.control_tx, ctx.repaint.as_ref(), terminal_event)
-        .await
-        .is_ok();
-    guard.release();
+    let emitted_ok = match ctx.control_tx.reserve().await {
+        Ok(permit) => {
+            // Release active-stream tracking strictly before publishing the terminal event so callers
+            // waking on that event can immediately issue SendQuickPrompt or UnloadModel without racing.
+            guard.release();
+            permit.send(terminal_event);
+            ctx.repaint.request_repaint();
+            true
+        }
+        Err(_) => {
+            guard.release();
+            false
+        }
+    };
 
     if emitted_ok
         && is_completed

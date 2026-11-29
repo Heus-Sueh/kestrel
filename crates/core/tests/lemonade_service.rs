@@ -1266,7 +1266,7 @@ async fn offline_provider_probe_and_update_config_keep_core_responsive() {
 
     let (mut handle, join_handle) = AppCore::spawn(deps, Arc::new(CountingRepaint::default()));
 
-    // 1. Offline probe emits ProviderHealthUpdated(Err(...)) cleanly without crashing.
+    // 1. Offline probe emits ProviderHealthUpdated(Err(...)) with unreachable_hint cleanly without crashing.
     handle
         .send_command(AppCommand::ProbeProvider {
             provider_id: provider_id.clone(),
@@ -1280,12 +1280,62 @@ async fn offline_provider_probe_and_update_config_keep_core_responsive() {
         ControlEvent::ProviderHealthUpdated {
             provider_id: pid,
             status: Err(msg),
+            unreachable_hint,
         } => {
             assert_eq!(pid, provider_id);
             assert!(msg.contains("connection refused"));
+            assert!(
+                unreachable_hint
+                    .as_deref()
+                    .is_some_and(|hint| hint.contains("lemond")),
+                "expected lemond startup hint, got {unreachable_hint:?}"
+            );
         }
         other => panic!("expected ProviderHealthUpdated(Err), got {other:?}"),
     }
+
+    // 1b. Non-unreachable error (Unauthorized) keeps unreachable_hint as None.
+    let auth_provider = FakeProvider::local(
+        "auth-err",
+        FakeProviderState {
+            health_error: Some(ProviderError::Unauthorized { status: 401 }),
+            ..Default::default()
+        },
+    );
+    let auth_clone = auth_provider.clone();
+    let auth_factory = Arc::new(FakeProviderFactory::new(move |_cfg, _secret| {
+        Ok(auth_clone.clone() as Arc<dyn AiProvider>)
+    }));
+    let (auth_deps, _) = make_core_deps(
+        AppSettings::default(),
+        vec![sample_provider_config(
+            "auth-err",
+            "https://api.example.com",
+        )],
+        Arc::new(FakeSecretStore::default()),
+        auth_factory,
+    );
+    let (mut auth_handle, auth_join) =
+        AppCore::spawn(auth_deps, Arc::new(CountingRepaint::default()));
+    auth_handle
+        .send_command(AppCommand::ProbeProvider {
+            provider_id: ProviderId::new("auth-err"),
+        })
+        .unwrap();
+    let auth_probe = tokio::time::timeout(Duration::from_secs(1), auth_handle.recv_control())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        auth_probe,
+        ControlEvent::ProviderHealthUpdated {
+            status: Err(_),
+            unreachable_hint: None,
+            ..
+        }
+    ));
+    auth_handle.send_command(AppCommand::Shutdown).unwrap();
+    auth_join.await.unwrap();
 
     // 2. Flip server reachable, UpdateProviderConfig with secret ref, verify persistence + secret resolve + save event + non-blocking probe.
     reachable_flag.store(true, Ordering::SeqCst);
@@ -1314,6 +1364,7 @@ async fn offline_provider_probe_and_update_config_keep_core_responsive() {
         ControlEvent::ProviderHealthUpdated {
             provider_id: ref pid,
             status: Ok(ref status),
+            unreachable_hint: None,
         } if pid == &provider_id && status.healthy
     ));
     assert_eq!(
@@ -1666,8 +1717,176 @@ async fn app_core_manual_only_explicit_load_unload_and_disable_provider_lifecycl
         ControlEvent::ProviderHealthUpdated {
             provider_id: ref pid,
             status: Err(_),
+            unreachable_hint: None,
         } if pid == &provider_id
     ));
+
+    handle.send_command(AppCommand::Shutdown).unwrap();
+    join_handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn consecutive_quick_prompts_and_unload_immediately_after_terminal_event_never_race() {
+    let provider_id = ProviderId::new("lemonade-local");
+    let model_id = ModelId::new("qwen3-4b");
+
+    let provider = FakeProvider::local(
+        provider_id.as_str(),
+        FakeProviderState {
+            loaded_models: vec![model_id.clone()],
+            stream_behavior: StreamBehavior::Scripted(vec![
+                Ok(ChatStreamEvent::ContentDelta("ok".to_owned())),
+                Ok(ChatStreamEvent::Finished {
+                    finish_reason: FinishReason::Stop,
+                }),
+            ]),
+            ..Default::default()
+        },
+    );
+    let p_clone = provider.clone();
+    let factory = Arc::new(FakeProviderFactory::new(move |_cfg, _secret| {
+        Ok(p_clone.clone() as Arc<dyn AiProvider>)
+    }));
+    let (deps, _) = make_core_deps(
+        AppSettings::default(),
+        vec![sample_provider_config(
+            provider_id.as_str(),
+            "http://127.0.0.1:13305",
+        )],
+        Arc::new(FakeSecretStore::default()),
+        factory,
+    );
+    let (mut handle, join_handle) = AppCore::spawn(deps, Arc::new(CountingRepaint::default()));
+    let conv_id = ConversationId::new("quick-chat-reused");
+
+    // Repeatedly dispatch the next SendQuickPrompt on the same ConversationId immediately upon
+    // observing GenerationCompleted — ActiveStreamGuard must already be released before emission.
+    for turn in 0..20 {
+        handle
+            .send_command(AppCommand::SendQuickPrompt {
+                conversation_id: conv_id.clone(),
+                provider_id: provider_id.clone(),
+                model_id: model_id.clone(),
+                prompt: format!("turn-{turn}"),
+            })
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                match handle.recv_control().await.unwrap() {
+                    ControlEvent::GenerationStarted { .. } => {}
+                    ControlEvent::GenerationCompleted { .. } => break,
+                    ControlEvent::ErrorBanner(err) => {
+                        panic!("unexpected ErrorBanner on turn {turn}: {err}");
+                    }
+                    other => panic!("unexpected event on turn {turn}: {other:?}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    // Immediately unload the model right after GenerationCompleted — must not hit UnloadConflict.
+    handle
+        .send_command(AppCommand::UnloadModel {
+            provider_id: provider_id.clone(),
+            model_id: Some(model_id.clone()),
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            match handle.recv_control().await.unwrap() {
+                ControlEvent::ModelLoadStateChanged {
+                    state: ModelLoadState::Unloading,
+                    ..
+                } => {}
+                ControlEvent::ModelLoadStateChanged {
+                    state: ModelLoadState::Unloaded,
+                    ..
+                } => break,
+                ControlEvent::ModelLoadStateChanged {
+                    state: ModelLoadState::Failed(err),
+                    ..
+                } => panic!("unexpected unload conflict after GenerationCompleted: {err}"),
+                other => panic!("unexpected event during unload: {other:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    // Also verify immediate UnloadModel right after GenerationStopped (mid-stream cancel).
+    let started_signal = Arc::new(Notify::new());
+    let release_trailing = Arc::new(Notify::new());
+    {
+        let mut guard = provider.state.lock().unwrap();
+        guard.loaded_models = vec![model_id.clone()];
+        guard.stream_behavior = StreamBehavior::CancellableHold {
+            initial_chunks: vec![ChatStreamEvent::ContentDelta("part".to_owned())],
+            started_signal: Arc::clone(&started_signal),
+            release_trailing: Arc::clone(&release_trailing),
+            trailing_chunk: "ignored".to_owned(),
+        };
+    }
+
+    let wait_started = started_signal.notified();
+    handle
+        .send_command(AppCommand::SendQuickPrompt {
+            conversation_id: conv_id.clone(),
+            provider_id: provider_id.clone(),
+            model_id: model_id.clone(),
+            prompt: "cancel-then-unload".to_owned(),
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(1), wait_started)
+        .await
+        .unwrap();
+    handle
+        .send_command(AppCommand::CancelGeneration {
+            conversation_id: conv_id,
+        })
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            match handle.recv_control().await.unwrap() {
+                ControlEvent::GenerationStarted { .. } => {}
+                ControlEvent::GenerationStopped { .. } => break,
+                other => panic!("unexpected event waiting for GenerationStopped: {other:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    handle
+        .send_command(AppCommand::UnloadModel {
+            provider_id,
+            model_id: Some(model_id),
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            match handle.recv_control().await.unwrap() {
+                ControlEvent::ModelLoadStateChanged {
+                    state: ModelLoadState::Unloading,
+                    ..
+                } => {}
+                ControlEvent::ModelLoadStateChanged {
+                    state: ModelLoadState::Unloaded,
+                    ..
+                } => break,
+                ControlEvent::ModelLoadStateChanged {
+                    state: ModelLoadState::Failed(err),
+                    ..
+                } => panic!("unexpected unload conflict after GenerationStopped: {err}"),
+                other => panic!("unexpected event during unload after stop: {other:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
 
     handle.send_command(AppCommand::Shutdown).unwrap();
     join_handle.await.unwrap();
