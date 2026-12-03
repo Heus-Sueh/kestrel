@@ -1,8 +1,8 @@
 //! Persistence and secret-management port traits implemented by `kestrel-storage`.
 
 use crate::domain::{
-    AppSettings, ConversationId, ConversationRecord, ConversationSummary, Message, MessageId,
-    ModelId, ModelUserSettings, ProviderConfig, ProviderId, SearchHit, SecretRef,
+    AppSettings, ConversationId, ConversationRecord, ConversationSummary, Message, MessageFinalize,
+    MessageId, ModelId, ModelUserSettings, ProviderConfig, ProviderId, SearchHit, SecretRef,
 };
 use crate::error::StorageError;
 use crate::ports::BoxFuture;
@@ -14,9 +14,45 @@ pub trait ConversationRepository: Send + Sync {
         conv: ConversationRecord,
     ) -> BoxFuture<'_, Result<(), StorageError>>;
 
+    fn get_conversation<'a>(
+        &'a self,
+        conversation_id: &'a ConversationId,
+    ) -> BoxFuture<'a, Result<Option<ConversationRecord>, StorageError>>;
+
+    fn update_conversation(
+        &self,
+        conv: ConversationRecord,
+    ) -> BoxFuture<'_, Result<(), StorageError>>;
+
+    fn delete_conversation<'a>(
+        &'a self,
+        conversation_id: &'a ConversationId,
+    ) -> BoxFuture<'a, Result<(), StorageError>>;
+
     fn list_conversations(&self) -> BoxFuture<'_, Result<Vec<ConversationSummary>, StorageError>>;
 
     fn append_message(&self, msg: Message) -> BoxFuture<'_, Result<(), StorageError>>;
+
+    /// Persists an in-progress streaming checkpoint (`content` and `reasoning`)
+    /// without altering `status` or mutating `search_fts`.
+    fn checkpoint_message<'a>(
+        &'a self,
+        message_id: &'a MessageId,
+        content: &'a str,
+        reasoning: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<(), StorageError>>;
+
+    /// Atomically commits terminal message state (`completed`, `stopped`, or `error`),
+    /// updates conversation `updated_at`, and synchronizes `search_fts`.
+    fn finalize_message(&self, update: MessageFinalize) -> BoxFuture<'_, Result<(), StorageError>>;
+
+    /// Atomically transitions a `stopped` assistant message back to `streaming` for
+    /// capability-gated continuation and sets `active_leaf_message_id` to `message_id`.
+    fn reopen_stopped_message<'a>(
+        &'a self,
+        conversation_id: &'a ConversationId,
+        message_id: &'a MessageId,
+    ) -> BoxFuture<'a, Result<Message, StorageError>>;
 
     fn list_active_branch<'a>(
         &'a self,

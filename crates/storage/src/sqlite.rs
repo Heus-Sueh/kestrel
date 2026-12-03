@@ -7,9 +7,9 @@ use std::sync::{Mutex, PoisonError};
 use std::thread::JoinHandle;
 
 use kestrel_core::domain::{
-    ConversationId, ConversationRecord, ConversationSummary, Message, MessageId, MessageRole,
-    MessageStatus, ModelCapabilityOverrides, ModelId, ModelUserSettings, ProviderConfig,
-    ProviderId, ProviderKind, SamplingParams, SearchHit, SecretRef, TokenUsage,
+    ConversationId, ConversationRecord, ConversationSummary, Message, MessageFinalize, MessageId,
+    MessageRole, MessageStatus, ModelCapabilityOverrides, ModelId, ModelUserSettings,
+    ProviderConfig, ProviderId, ProviderKind, SamplingParams, SearchHit, SecretRef, TokenUsage,
 };
 use kestrel_core::error::StorageError;
 use kestrel_core::ports::BoxFuture;
@@ -38,12 +38,39 @@ enum DbRequest {
         conv: ConversationRecord,
         reply: oneshot::Sender<Result<(), StorageError>>,
     },
+    GetConversation {
+        conversation_id: ConversationId,
+        reply: oneshot::Sender<Result<Option<ConversationRecord>, StorageError>>,
+    },
+    UpdateConversation {
+        conv: ConversationRecord,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    DeleteConversation {
+        conversation_id: ConversationId,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
     ListConversations {
         reply: oneshot::Sender<Result<Vec<ConversationSummary>, StorageError>>,
     },
     AppendMessage {
         msg: Message,
         reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    CheckpointMessage {
+        message_id: MessageId,
+        content: String,
+        reasoning: Option<String>,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    FinalizeMessage {
+        update: MessageFinalize,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    ReopenStoppedMessage {
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        reply: oneshot::Sender<Result<Message, StorageError>>,
     },
     ListActiveBranch {
         conversation_id: ConversationId,
@@ -223,6 +250,44 @@ impl ConversationRepository for SqliteStore {
         })
     }
 
+    fn get_conversation<'a>(
+        &'a self,
+        conversation_id: &'a ConversationId,
+    ) -> BoxFuture<'a, Result<Option<ConversationRecord>, StorageError>> {
+        Box::pin(async move {
+            let conversation_id = conversation_id.clone();
+            self.call(|reply| DbRequest::GetConversation {
+                conversation_id,
+                reply,
+            })
+            .await
+        })
+    }
+
+    fn update_conversation(
+        &self,
+        conv: ConversationRecord,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async move {
+            self.call(|reply| DbRequest::UpdateConversation { conv, reply })
+                .await
+        })
+    }
+
+    fn delete_conversation<'a>(
+        &'a self,
+        conversation_id: &'a ConversationId,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async move {
+            let conversation_id = conversation_id.clone();
+            self.call(|reply| DbRequest::DeleteConversation {
+                conversation_id,
+                reply,
+            })
+            .await
+        })
+    }
+
     fn list_conversations(&self) -> BoxFuture<'_, Result<Vec<ConversationSummary>, StorageError>> {
         Box::pin(async move {
             self.call(|reply| DbRequest::ListConversations { reply })
@@ -234,6 +299,50 @@ impl ConversationRepository for SqliteStore {
         Box::pin(async move {
             self.call(|reply| DbRequest::AppendMessage { msg, reply })
                 .await
+        })
+    }
+
+    fn checkpoint_message<'a>(
+        &'a self,
+        message_id: &'a MessageId,
+        content: &'a str,
+        reasoning: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async move {
+            let message_id = message_id.clone();
+            let content = content.to_owned();
+            let reasoning = reasoning.map(str::to_owned);
+            self.call(|reply| DbRequest::CheckpointMessage {
+                message_id,
+                content,
+                reasoning,
+                reply,
+            })
+            .await
+        })
+    }
+
+    fn finalize_message(&self, update: MessageFinalize) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async move {
+            self.call(|reply| DbRequest::FinalizeMessage { update, reply })
+                .await
+        })
+    }
+
+    fn reopen_stopped_message<'a>(
+        &'a self,
+        conversation_id: &'a ConversationId,
+        message_id: &'a MessageId,
+    ) -> BoxFuture<'a, Result<Message, StorageError>> {
+        Box::pin(async move {
+            let conversation_id = conversation_id.clone();
+            let message_id = message_id.clone();
+            self.call(|reply| DbRequest::ReopenStoppedMessage {
+                conversation_id,
+                message_id,
+                reply,
+            })
+            .await
         })
     }
 
@@ -364,11 +473,53 @@ fn worker_main(
             DbRequest::CreateConversation { conv, reply } => {
                 let _ = reply.send(handle_create_conversation(&mut conn, conv));
             }
+            DbRequest::GetConversation {
+                conversation_id,
+                reply,
+            } => {
+                let _ = reply.send(handle_get_conversation(&conn, &conversation_id));
+            }
+            DbRequest::UpdateConversation { conv, reply } => {
+                let _ = reply.send(handle_update_conversation(&mut conn, conv));
+            }
+            DbRequest::DeleteConversation {
+                conversation_id,
+                reply,
+            } => {
+                let _ = reply.send(handle_delete_conversation(&mut conn, &conversation_id));
+            }
             DbRequest::ListConversations { reply } => {
                 let _ = reply.send(handle_list_conversations(&conn));
             }
             DbRequest::AppendMessage { msg, reply } => {
                 let _ = reply.send(handle_append_message(&mut conn, msg));
+            }
+            DbRequest::CheckpointMessage {
+                message_id,
+                content,
+                reasoning,
+                reply,
+            } => {
+                let _ = reply.send(handle_checkpoint_message(
+                    &conn,
+                    &message_id,
+                    &content,
+                    reasoning.as_deref(),
+                ));
+            }
+            DbRequest::FinalizeMessage { update, reply } => {
+                let _ = reply.send(handle_finalize_message(&mut conn, update));
+            }
+            DbRequest::ReopenStoppedMessage {
+                conversation_id,
+                message_id,
+                reply,
+            } => {
+                let _ = reply.send(handle_reopen_stopped_message(
+                    &mut conn,
+                    &conversation_id,
+                    &message_id,
+                ));
             }
             DbRequest::ListActiveBranch {
                 conversation_id,
@@ -488,6 +639,347 @@ fn handle_create_conversation(
 
     tx.commit().map_err(map_db_err)?;
     Ok(())
+}
+
+fn handle_get_conversation(
+    conn: &Connection,
+    conversation_id: &ConversationId,
+) -> Result<Option<ConversationRecord>, StorageError> {
+    let row = conn
+        .query_row(
+            "SELECT id, title, provider_id, model_id, assistant_id, active_leaf_message_id,
+                    system_prompt, params_json, archived, created_at, updated_at
+             FROM conversations
+             WHERE id = ?1",
+            [conversation_id.as_str()],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, i64>(8)?,
+                    row.get::<_, i64>(9)?,
+                    row.get::<_, i64>(10)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(map_db_err)?;
+
+    let Some((
+        id,
+        title,
+        provider_id,
+        model_id,
+        assistant_id,
+        active_leaf_message_id,
+        system_prompt,
+        params_json,
+        archived,
+        created_at,
+        updated_at,
+    )) = row
+    else {
+        return Ok(None);
+    };
+
+    let params: SamplingParams = deserialize_json(&params_json)?;
+    Ok(Some(ConversationRecord {
+        id: ConversationId::new(id),
+        title,
+        provider_id: provider_id.map(ProviderId::new),
+        model_id: model_id.map(ModelId::new),
+        assistant_id,
+        active_leaf_message_id: active_leaf_message_id.map(MessageId::new),
+        system_prompt,
+        params,
+        archived: archived != 0,
+        created_at,
+        updated_at,
+    }))
+}
+
+fn handle_update_conversation(
+    conn: &mut Connection,
+    conv: ConversationRecord,
+) -> Result<(), StorageError> {
+    let params_json = serialize_json(&conv.params)?;
+    let tx = conn.transaction().map_err(map_db_err)?;
+
+    let changed = tx
+        .execute(
+            "UPDATE conversations
+             SET title = ?1,
+                 provider_id = ?2,
+                 model_id = ?3,
+                 assistant_id = ?4,
+                 system_prompt = ?5,
+                 params_json = ?6,
+                 archived = ?7,
+                 updated_at = ?8
+             WHERE id = ?9",
+            params![
+                conv.title,
+                conv.provider_id.as_ref().map(ProviderId::as_str),
+                conv.model_id.as_ref().map(ModelId::as_str),
+                conv.assistant_id.as_deref(),
+                conv.system_prompt,
+                params_json,
+                i64::from(conv.archived),
+                conv.updated_at,
+                conv.id.as_str(),
+            ],
+        )
+        .map_err(map_db_err)?;
+
+    if changed == 0 {
+        return Err(StorageError::NotFound(format!(
+            "conversation '{}'",
+            conv.id
+        )));
+    }
+
+    tx.execute(
+        "DELETE FROM search_fts WHERE conversation_id = ?1 AND message_id IS NULL",
+        [conv.id.as_str()],
+    )
+    .map_err(map_db_err)?;
+
+    tx.execute(
+        "INSERT INTO search_fts (conversation_id, message_id, title, content)
+         VALUES (?1, NULL, ?2, '')",
+        params![conv.id.as_str(), conv.title],
+    )
+    .map_err(map_db_err)?;
+
+    tx.commit().map_err(map_db_err)?;
+    Ok(())
+}
+
+fn handle_delete_conversation(
+    conn: &mut Connection,
+    conversation_id: &ConversationId,
+) -> Result<(), StorageError> {
+    let tx = conn.transaction().map_err(map_db_err)?;
+
+    tx.execute(
+        "DELETE FROM search_fts WHERE conversation_id = ?1",
+        [conversation_id.as_str()],
+    )
+    .map_err(map_db_err)?;
+
+    let deleted = tx
+        .execute(
+            "DELETE FROM conversations WHERE id = ?1",
+            [conversation_id.as_str()],
+        )
+        .map_err(map_db_err)?;
+
+    if deleted == 0 {
+        return Err(StorageError::NotFound(format!(
+            "conversation '{conversation_id}'"
+        )));
+    }
+
+    tx.commit().map_err(map_db_err)?;
+    Ok(())
+}
+
+fn handle_checkpoint_message(
+    conn: &Connection,
+    message_id: &MessageId,
+    content: &str,
+    reasoning: Option<&str>,
+) -> Result<(), StorageError> {
+    let status: Option<String> = conn
+        .query_row(
+            "SELECT status FROM messages WHERE id = ?1",
+            [message_id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(map_db_err)?;
+
+    match status.as_deref() {
+        None => Err(StorageError::NotFound(format!("message '{message_id}'"))),
+        Some("streaming") => {
+            conn.execute(
+                "UPDATE messages SET content = ?1, reasoning = ?2 WHERE id = ?3 AND status = 'streaming'",
+                params![content, reasoning, message_id.as_str()],
+            )
+            .map_err(map_db_err)?;
+            Ok(())
+        }
+        Some(other) => Err(StorageError::Database(format!(
+            "cannot checkpoint message '{message_id}' with non-streaming status '{other}'"
+        ))),
+    }
+}
+
+fn handle_finalize_message(
+    conn: &mut Connection,
+    update: MessageFinalize,
+) -> Result<(), StorageError> {
+    if matches!(
+        update.status,
+        MessageStatus::Pending | MessageStatus::Streaming
+    ) {
+        return Err(StorageError::Database(format!(
+            "finalize_message requires terminal status, got '{}'",
+            update.status
+        )));
+    }
+
+    let metadata_json = serialize_json(&update.metadata)?;
+    let prompt_tokens = update.usage.and_then(|u| u.prompt_tokens).map(i64::from);
+    let completion_tokens = update
+        .usage
+        .and_then(|u| u.completion_tokens)
+        .map(i64::from);
+    let tokens_per_second = update.usage.and_then(|u| u.tokens_per_second);
+
+    let tx = conn.transaction().map_err(map_db_err)?;
+
+    let changed = tx
+        .execute(
+            "UPDATE messages
+             SET content = ?1,
+                 reasoning = ?2,
+                 status = ?3,
+                 error_code = ?4,
+                 error_message = ?5,
+                 prompt_tokens = ?6,
+                 completion_tokens = ?7,
+                 tokens_per_second = ?8,
+                 metadata_json = ?9,
+                 completed_at = ?10
+             WHERE id = ?11 AND conversation_id = ?12",
+            params![
+                update.content,
+                update.reasoning,
+                update.status.as_str(),
+                update.error_code,
+                update.error_message,
+                prompt_tokens,
+                completion_tokens,
+                tokens_per_second,
+                metadata_json,
+                update.completed_at,
+                update.message_id.as_str(),
+                update.conversation_id.as_str(),
+            ],
+        )
+        .map_err(map_db_err)?;
+
+    if changed == 0 {
+        return Err(StorageError::NotFound(format!(
+            "message '{}' in conversation '{}'",
+            update.message_id, update.conversation_id
+        )));
+    }
+
+    tx.execute(
+        "UPDATE conversations
+         SET updated_at = CASE WHEN updated_at < ?1 THEN ?1 ELSE updated_at END
+         WHERE id = ?2",
+        params![update.completed_at, update.conversation_id.as_str()],
+    )
+    .map_err(map_db_err)?;
+
+    tx.execute(
+        "DELETE FROM search_fts WHERE conversation_id = ?1 AND message_id = ?2",
+        params![update.conversation_id.as_str(), update.message_id.as_str()],
+    )
+    .map_err(map_db_err)?;
+
+    tx.execute(
+        "INSERT INTO search_fts (conversation_id, message_id, title, content)
+         VALUES (?1, ?2, '', ?3)",
+        params![
+            update.conversation_id.as_str(),
+            update.message_id.as_str(),
+            update.content,
+        ],
+    )
+    .map_err(map_db_err)?;
+
+    tx.commit().map_err(map_db_err)?;
+    Ok(())
+}
+
+fn handle_reopen_stopped_message(
+    conn: &mut Connection,
+    conversation_id: &ConversationId,
+    message_id: &MessageId,
+) -> Result<Message, StorageError> {
+    let tx = conn.transaction().map_err(map_db_err)?;
+
+    let existing = tx
+        .query_row(
+            "SELECT id, conversation_id, parent_id, role, content, reasoning,
+                    status, provider_id, model_id, error_code, error_message,
+                    prompt_tokens, completion_tokens, tokens_per_second,
+                    metadata_json, created_at, completed_at
+             FROM messages
+             WHERE id = ?1 AND conversation_id = ?2",
+            params![message_id.as_str(), conversation_id.as_str()],
+            |row| Ok(read_message_row(row)),
+        )
+        .optional()
+        .map_err(map_db_err)?
+        .transpose()?
+        .ok_or_else(|| {
+            StorageError::NotFound(format!(
+                "message '{message_id}' in conversation '{conversation_id}'"
+            ))
+        })?;
+
+    if existing.role != MessageRole::Assistant {
+        return Err(StorageError::Database(format!(
+            "cannot reopen non-assistant message '{message_id}' (role: '{}')",
+            existing.role
+        )));
+    }
+
+    if existing.status != MessageStatus::Stopped {
+        return Err(StorageError::Database(format!(
+            "cannot reopen message '{message_id}' with status '{}' (expected 'stopped')",
+            existing.status
+        )));
+    }
+
+    tx.execute(
+        "UPDATE messages
+         SET status = 'streaming',
+             error_code = NULL,
+             error_message = NULL,
+             completed_at = NULL
+         WHERE id = ?1 AND conversation_id = ?2",
+        params![message_id.as_str(), conversation_id.as_str()],
+    )
+    .map_err(map_db_err)?;
+
+    tx.execute(
+        "UPDATE conversations
+         SET active_leaf_message_id = ?1
+         WHERE id = ?2",
+        params![message_id.as_str(), conversation_id.as_str()],
+    )
+    .map_err(map_db_err)?;
+
+    tx.commit().map_err(map_db_err)?;
+
+    let mut reopened = existing;
+    reopened.status = MessageStatus::Streaming;
+    reopened.error_code = None;
+    reopened.error_message = None;
+    reopened.completed_at = None;
+    Ok(reopened)
 }
 
 fn handle_list_conversations(conn: &Connection) -> Result<Vec<ConversationSummary>, StorageError> {

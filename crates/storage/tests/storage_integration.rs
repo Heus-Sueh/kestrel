@@ -615,6 +615,13 @@ async fn toml_settings_atomic_roundtrip_reset_and_rejects_corrupt_or_future_sche
         window_size: [1440.0, 900.0],
         model_load_policy: ModelLoadPolicy::ManualOnly,
         auto_unload_on_switch: false,
+        default_sampling: SamplingParams {
+            temperature: Some(0.6),
+            top_p: Some(0.9),
+            max_tokens: Some(1024),
+            ..Default::default()
+        },
+        default_system_prompt: "Default concise prompt.".into(),
     };
     store.save(&custom).await.unwrap();
     assert_eq!(store.load().await.unwrap(), custom);
@@ -878,6 +885,240 @@ async fn sqlite_search_fts_handles_colon_and_url_queries() {
     assert_eq!(url_hits.len(), 1);
     assert_eq!(url_hits[0].conversation_id, conv_id);
     assert_eq!(url_hits[0].message_id, Some(url_msg_id));
+
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn sqlite_conversation_crud_checkpoint_finalize_and_reopen_roundtrip() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("chat-crud.db");
+    let store = SqliteStore::open(db_path.clone()).unwrap();
+
+    let mut conv = make_conversation("conv-crud", "Initial Title", 1_700_000_000);
+    conv.system_prompt = "Be concise.".into();
+    conv.params.temperature = Some(0.35);
+    let conv_id = conv.id.clone();
+    store.create_conversation(conv.clone()).await.unwrap();
+
+    let fetched = store
+        .get_conversation(&conv_id)
+        .await
+        .unwrap()
+        .expect("created conversation should be returned");
+    assert_eq!(fetched.title, "Initial Title");
+    assert_eq!(fetched.system_prompt, "Be concise.");
+    assert_eq!(fetched.params.temperature, Some(0.35));
+
+    conv.title = "Updated Title".into();
+    conv.system_prompt = "Answer in Rust.".into();
+    conv.params.max_tokens = Some(512);
+    conv.updated_at = 1_700_000_050;
+    store.update_conversation(conv).await.unwrap();
+
+    let updated = store.get_conversation(&conv_id).await.unwrap().unwrap();
+    assert_eq!(updated.title, "Updated Title");
+    assert_eq!(updated.system_prompt, "Answer in Rust.");
+    assert_eq!(updated.params.max_tokens, Some(512));
+    assert_eq!(updated.updated_at, 1_700_000_050);
+
+    let user = make_message(
+        "u1",
+        &conv_id,
+        None,
+        MessageRole::User,
+        "Hello",
+        MessageStatus::Completed,
+        1_700_000_060,
+    );
+    let assistant = make_message(
+        "a1",
+        &conv_id,
+        Some(&user.id),
+        MessageRole::Assistant,
+        "",
+        MessageStatus::Streaming,
+        1_700_000_061,
+    );
+    store.append_message(user.clone()).await.unwrap();
+    store.append_message(assistant.clone()).await.unwrap();
+
+    store
+        .checkpoint_message(&assistant.id, "Partial text", Some("step 1"))
+        .await
+        .unwrap();
+
+    let mid_branch = store.list_active_branch(&conv_id).await.unwrap();
+    assert_eq!(mid_branch[1].status, MessageStatus::Streaming);
+    assert_eq!(mid_branch[1].content, "Partial text");
+    assert_eq!(mid_branch[1].reasoning.as_deref(), Some("step 1"));
+
+    store
+        .finalize_message(kestrel_core::domain::MessageFinalize {
+            conversation_id: conv_id.clone(),
+            message_id: assistant.id.clone(),
+            content: "Partial text before stop".into(),
+            reasoning: Some("step 1 + 2".into()),
+            status: MessageStatus::Stopped,
+            error_code: None,
+            error_message: None,
+            usage: Some(kestrel_core::domain::TokenUsage {
+                prompt_tokens: Some(12),
+                completion_tokens: Some(24),
+                total_tokens: Some(36),
+                tokens_per_second: Some(42.5),
+            }),
+            metadata: serde_json::json!({"finish_reason": "cancelled"}),
+            completed_at: 1_700_000_070,
+        })
+        .await
+        .unwrap();
+
+    // Checkpointing a non-streaming row must fail.
+    assert!(
+        store
+            .checkpoint_message(&assistant.id, "Should fail", None)
+            .await
+            .is_err()
+    );
+
+    // Reopening a user message must fail; reopening the stopped assistant row succeeds.
+    assert!(
+        store
+            .reopen_stopped_message(&conv_id, &user.id)
+            .await
+            .is_err()
+    );
+    let reopened = store
+        .reopen_stopped_message(&conv_id, &assistant.id)
+        .await
+        .unwrap();
+    assert_eq!(reopened.status, MessageStatus::Streaming);
+    assert_eq!(reopened.content, "Partial text before stop");
+    assert_eq!(reopened.reasoning.as_deref(), Some("step 1 + 2"));
+    assert_eq!(reopened.completed_at, None);
+
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn sqlite_fts5_stays_consistent_across_rename_finalize_reopen_and_delete() {
+    let dir = tempdir().unwrap();
+    let store = SqliteStore::open(dir.path().join("fts-sync.db")).unwrap();
+
+    let mut conv = make_conversation("conv-fts-sync", "AlphaTitleUnique", 1_700_000_000);
+    let conv_id = conv.id.clone();
+    store.create_conversation(conv.clone()).await.unwrap();
+    assert_eq!(
+        store
+            .search_fts("AlphaTitleUnique", 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    conv.title = "BetaRenamedUnique".into();
+    conv.updated_at = 1_700_000_010;
+    store.update_conversation(conv).await.unwrap();
+    assert!(
+        store
+            .search_fts("AlphaTitleUnique", 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .search_fts("BetaRenamedUnique", 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let assistant = make_message(
+        "a-fts",
+        &conv_id,
+        None,
+        MessageRole::Assistant,
+        "",
+        MessageStatus::Streaming,
+        1_700_000_020,
+    );
+    store.append_message(assistant.clone()).await.unwrap();
+
+    store
+        .finalize_message(kestrel_core::domain::MessageFinalize {
+            conversation_id: conv_id.clone(),
+            message_id: assistant.id.clone(),
+            content: "FirstPassKeyword".into(),
+            reasoning: None,
+            status: MessageStatus::Stopped,
+            error_code: None,
+            error_message: None,
+            usage: None,
+            metadata: serde_json::json!({}),
+            completed_at: 1_700_000_025,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .search_fts("FirstPassKeyword", 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    store
+        .reopen_stopped_message(&conv_id, &assistant.id)
+        .await
+        .unwrap();
+    store
+        .finalize_message(kestrel_core::domain::MessageFinalize {
+            conversation_id: conv_id.clone(),
+            message_id: assistant.id.clone(),
+            content: "FirstPassKeyword SecondPassKeyword".into(),
+            reasoning: None,
+            status: MessageStatus::Completed,
+            error_code: None,
+            error_message: None,
+            usage: None,
+            metadata: serde_json::json!({}),
+            completed_at: 1_700_000_030,
+        })
+        .await
+        .unwrap();
+    // Exactly one FTS hit (no duplicate row created by reopen + finalize).
+    let hits = store.search_fts("FirstPassKeyword", 10).await.unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(
+        store
+            .search_fts("SecondPassKeyword", 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    store.delete_conversation(&conv_id).await.unwrap();
+    assert!(store.get_conversation(&conv_id).await.unwrap().is_none());
+    assert!(
+        store
+            .search_fts("BetaRenamedUnique", 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .search_fts("SecondPassKeyword", 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     store.shutdown().await.unwrap();
 }

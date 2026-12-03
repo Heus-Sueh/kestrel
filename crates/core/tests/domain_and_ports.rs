@@ -104,12 +104,57 @@ impl ConversationRepository for StubStorage {
         Box::pin(async { Ok(()) })
     }
 
+    fn get_conversation<'a>(
+        &'a self,
+        _conversation_id: &'a ConversationId,
+    ) -> BoxFuture<'a, Result<Option<ConversationRecord>, StorageError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn update_conversation(
+        &self,
+        _conv: ConversationRecord,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn delete_conversation<'a>(
+        &'a self,
+        _conversation_id: &'a ConversationId,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn list_conversations(&self) -> BoxFuture<'_, Result<Vec<ConversationSummary>, StorageError>> {
         Box::pin(async { Ok(Vec::new()) })
     }
 
     fn append_message(&self, _msg: Message) -> BoxFuture<'_, Result<(), StorageError>> {
         Box::pin(async { Ok(()) })
+    }
+
+    fn checkpoint_message<'a>(
+        &'a self,
+        _message_id: &'a MessageId,
+        _content: &'a str,
+        _reasoning: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn finalize_message(
+        &self,
+        _update: kestrel_core::domain::MessageFinalize,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn reopen_stopped_message<'a>(
+        &'a self,
+        _conversation_id: &'a ConversationId,
+        _message_id: &'a MessageId,
+    ) -> BoxFuture<'a, Result<Message, StorageError>> {
+        Box::pin(async { Err(StorageError::NotFound("stub".into())) })
     }
 
     fn list_active_branch<'a>(
@@ -325,6 +370,36 @@ fn settings_validate_schema_version() {
     };
     assert!(matches!(
         bad_scale.validate(),
+        Err(StorageError::InvalidConfig(_))
+    ));
+}
+
+#[test]
+fn settings_validate_default_sampling_and_backward_compat_toml() {
+    let legacy: AppSettings =
+        serde_json::from_str(r#"{"schema_version": 1, "theme": "dark"}"#).unwrap();
+    assert_eq!(legacy.default_sampling, SamplingParams::default());
+    assert!(legacy.default_system_prompt.is_empty());
+    assert!(legacy.validate().is_ok());
+
+    let mut bad_temp = AppSettings::default();
+    bad_temp.default_sampling.temperature = Some(f32::NAN);
+    assert!(matches!(
+        bad_temp.validate(),
+        Err(StorageError::InvalidConfig(_))
+    ));
+
+    let mut bad_top_p = AppSettings::default();
+    bad_top_p.default_sampling.top_p = Some(1.5);
+    assert!(matches!(
+        bad_top_p.validate(),
+        Err(StorageError::InvalidConfig(_))
+    ));
+
+    let mut bad_max_tokens = AppSettings::default();
+    bad_max_tokens.default_sampling.max_tokens = Some(0);
+    assert!(matches!(
+        bad_max_tokens.validate(),
         Err(StorageError::InvalidConfig(_))
     ));
 }

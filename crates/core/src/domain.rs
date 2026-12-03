@@ -216,6 +216,10 @@ pub struct AppSettings {
     pub model_load_policy: ModelLoadPolicy,
     #[serde(default = "default_true")]
     pub auto_unload_on_switch: bool,
+    #[serde(default)]
+    pub default_sampling: SamplingParams,
+    #[serde(default)]
+    pub default_system_prompt: String,
 }
 
 impl AppSettings {
@@ -245,6 +249,8 @@ impl AppSettings {
             )));
         }
 
+        self.default_sampling.validate()?;
+
         Ok(())
     }
 }
@@ -259,6 +265,8 @@ impl Default for AppSettings {
             window_size: default_window_size(),
             model_load_policy: ModelLoadPolicy::SingleActiveAutoUnload,
             auto_unload_on_switch: true,
+            default_sampling: SamplingParams::default(),
+            default_system_prompt: String::new(),
         }
     }
 }
@@ -382,6 +390,69 @@ pub struct SamplingParams {
     pub frequency_penalty: Option<f32>,
     pub presence_penalty: Option<f32>,
     pub stop: Vec<String>,
+}
+
+impl SamplingParams {
+    /// Validates finite numeric bounds for configured sampling parameters.
+    pub fn validate(&self) -> Result<(), StorageError> {
+        if let Some(temperature) = self.temperature
+            && (!temperature.is_finite() || temperature < 0.0 || temperature > 2.0)
+        {
+            return Err(StorageError::InvalidConfig(format!(
+                "temperature must be finite and within [0.0, 2.0], got {temperature}"
+            )));
+        }
+        if let Some(top_p) = self.top_p
+            && (!top_p.is_finite() || top_p <= 0.0 || top_p > 1.0)
+        {
+            return Err(StorageError::InvalidConfig(format!(
+                "top_p must be finite and within (0.0, 1.0], got {top_p}"
+            )));
+        }
+        if let Some(max_tokens) = self.max_tokens
+            && max_tokens == 0
+        {
+            return Err(StorageError::InvalidConfig(
+                "max_tokens must be >= 1 when specified".into(),
+            ));
+        }
+        if let Some(top_k) = self.top_k
+            && top_k == 0
+        {
+            return Err(StorageError::InvalidConfig(
+                "top_k must be >= 1 when specified".into(),
+            ));
+        }
+        if let Some(min_p) = self.min_p
+            && (!min_p.is_finite() || min_p < 0.0 || min_p > 1.0)
+        {
+            return Err(StorageError::InvalidConfig(format!(
+                "min_p must be finite and within [0.0, 1.0], got {min_p}"
+            )));
+        }
+        if let Some(repeat_penalty) = self.repeat_penalty
+            && (!repeat_penalty.is_finite() || repeat_penalty <= 0.0)
+        {
+            return Err(StorageError::InvalidConfig(format!(
+                "repeat_penalty must be finite and > 0.0, got {repeat_penalty}"
+            )));
+        }
+        if let Some(frequency_penalty) = self.frequency_penalty
+            && (!frequency_penalty.is_finite() || !(-2.0..=2.0).contains(&frequency_penalty))
+        {
+            return Err(StorageError::InvalidConfig(format!(
+                "frequency_penalty must be finite and within [-2.0, 2.0], got {frequency_penalty}"
+            )));
+        }
+        if let Some(presence_penalty) = self.presence_penalty
+            && (!presence_penalty.is_finite() || !(-2.0..=2.0).contains(&presence_penalty))
+        {
+            return Err(StorageError::InvalidConfig(format!(
+                "presence_penalty must be finite and within [-2.0, 2.0], got {presence_penalty}"
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Model catalog/installed entry reported by a provider.
@@ -587,6 +658,21 @@ pub struct Message {
     pub metadata: serde_json::Value,
     pub created_at: i64,
     pub completed_at: Option<i64>,
+}
+
+/// Atomic terminal state commit payload for a streamed assistant message.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MessageFinalize {
+    pub conversation_id: ConversationId,
+    pub message_id: MessageId,
+    pub content: String,
+    pub reasoning: Option<String>,
+    pub status: MessageStatus,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+    pub usage: Option<TokenUsage>,
+    pub metadata: serde_json::Value,
+    pub completed_at: i64,
 }
 
 /// Full-text search hit returned by `ConversationRepository::search_fts`.

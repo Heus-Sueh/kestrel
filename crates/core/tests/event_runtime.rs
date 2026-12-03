@@ -137,6 +137,27 @@ impl ConversationRepository for FakeConversationRepo {
         Box::pin(async { Ok(()) })
     }
 
+    fn get_conversation<'a>(
+        &'a self,
+        _conversation_id: &'a ConversationId,
+    ) -> BoxFuture<'a, Result<Option<ConversationRecord>, StorageError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn update_conversation(
+        &self,
+        _conv: ConversationRecord,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn delete_conversation<'a>(
+        &'a self,
+        _conversation_id: &'a ConversationId,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn list_conversations(&self) -> BoxFuture<'_, Result<Vec<ConversationSummary>, StorageError>> {
         let items = self.summaries.clone();
         Box::pin(async move { Ok(items) })
@@ -144,6 +165,30 @@ impl ConversationRepository for FakeConversationRepo {
 
     fn append_message(&self, _msg: Message) -> BoxFuture<'_, Result<(), StorageError>> {
         Box::pin(async { Ok(()) })
+    }
+
+    fn checkpoint_message<'a>(
+        &'a self,
+        _message_id: &'a MessageId,
+        _content: &'a str,
+        _reasoning: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn finalize_message(
+        &self,
+        _update: kestrel_core::domain::MessageFinalize,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn reopen_stopped_message<'a>(
+        &'a self,
+        _conversation_id: &'a ConversationId,
+        _message_id: &'a MessageId,
+    ) -> BoxFuture<'a, Result<Message, StorageError>> {
+        Box::pin(async { Err(StorageError::NotFound("fake".into())) })
     }
 
     fn list_active_branch<'a>(
