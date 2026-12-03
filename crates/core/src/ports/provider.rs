@@ -7,9 +7,10 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 use crate::domain::{
-    ChatRequest, ChatStreamEvent, InferenceStats, LoadOptions, ModelId, ModelInfo, ModelListFilter,
-    ModelLoadOptions, ProviderCapabilities, ProviderConfig, ProviderId, ProviderKind,
-    ProviderStatus, PullProgressEvent, PullRequest, SystemInfo, SystemStats,
+    ChatRequest, ChatStreamEvent, DownloadAction, DownloadInfo, InferenceStats, LoadOptions,
+    ModelId, ModelInfo, ModelListFilter, ModelLoadOptions, ModelServerOptions,
+    ProviderCapabilities, ProviderConfig, ProviderId, ProviderKind, ProviderStatus,
+    PullProgressEvent, PullRequest, SystemInfo, SystemStats,
 };
 use crate::error::ProviderError;
 use crate::ports::{BoxFuture, BoxStream};
@@ -91,10 +92,46 @@ pub trait ModelCatalog: Send + Sync {
         confirm: bool,
         cancel: CancellationToken,
     ) -> BoxFuture<'a, Result<(), ProviderError>>;
+
+    fn list_downloads(
+        &self,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<Vec<DownloadInfo>, ProviderError>> {
+        Box::pin(async {
+            Err(ProviderError::Unsupported {
+                capability: "downloads listing",
+            })
+        })
+    }
+
+    fn control_download<'a>(
+        &'a self,
+        _download_id: &'a str,
+        _action: DownloadAction,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<(), ProviderError>> {
+        Box::pin(async {
+            Err(ProviderError::Unsupported {
+                capability: "download control",
+            })
+        })
+    }
 }
 
-/// Optional provider capability port for saving per-model runtime options.
+/// Optional provider capability port for inspecting and saving per-model runtime options.
 pub trait ModelOptions: Send + Sync {
+    fn get_model_options<'a>(
+        &'a self,
+        _model_id: &'a ModelId,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<ModelServerOptions, ProviderError>> {
+        Box::pin(async {
+            Err(ProviderError::Unsupported {
+                capability: "get model options",
+            })
+        })
+    }
+
     fn save_model_options<'a>(
         &'a self,
         model_id: &'a ModelId,

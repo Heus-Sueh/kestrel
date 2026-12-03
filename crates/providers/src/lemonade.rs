@@ -796,6 +796,8 @@ fn map_system_info(dto: SystemInfoDto, raw: serde_json::Value) -> SystemInfo {
         os,
         cpu,
         total_ram_bytes,
+        gpus: Vec::new(),
+        model_storage: None,
         recipes,
         raw,
     }

@@ -8,9 +8,11 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use crate::domain::{
-    AppSettings, ConversationId, ConversationRecord, ConversationSummary, InferenceStats,
-    LoadOptions, Message, MessageId, ModelId, ModelInfo, ModelListFilter, ModelLoadState,
-    ProviderConfig, ProviderId, ProviderStatus, SamplingParams,
+    AppSettings, ConversationId, ConversationRecord, ConversationSummary, DownloadAction,
+    DownloadInfo, InferenceStats, LoadOptions, Message, MessageId, ModelId, ModelInfo,
+    ModelListFilter, ModelLoadOptions, ModelLoadState, ModelServerOptions, ModelUserSettings,
+    ProviderConfig, ProviderId, ProviderStatus, PullProgressEvent, PullRequest, SamplingParams,
+    SystemInfo, SystemStats,
 };
 use crate::error::CoreError;
 
@@ -120,6 +122,48 @@ pub enum AppCommand {
     CancelGeneration { conversation_id: ConversationId },
     /// Validates, persists, and rebuilds an updated provider configuration.
     UpdateProviderConfig(ProviderConfig),
+    /// Starts a streaming model download via a catalog-capable provider (`POST /pull`).
+    PullModel {
+        provider_id: ProviderId,
+        request: PullRequest,
+    },
+    /// Cancels an active model download for `(provider_id, model_id)`.
+    CancelPull {
+        provider_id: ProviderId,
+        model_id: ModelId,
+    },
+    /// Issues pause/resume/cancel against a server-tracked download ID (`/downloads/control`).
+    ControlDownload {
+        provider_id: ProviderId,
+        download_id: String,
+        action: DownloadAction,
+    },
+    /// Deletes a downloaded model after explicit user confirmation (`confirm == true`).
+    DeleteModel {
+        provider_id: ProviderId,
+        model_id: ModelId,
+        confirm: bool,
+    },
+    /// Fetches server-side model options and persisted SQLite `model_user_settings`.
+    LoadModelOptions {
+        provider_id: ProviderId,
+        model_id: ModelId,
+    },
+    /// Persists server-side `ModelLoadOptions` (when supported) and SQLite `ModelUserSettings`.
+    SaveModelOptions {
+        provider_id: ProviderId,
+        model_id: ModelId,
+        server_options: Option<ModelLoadOptions>,
+        user_settings: ModelUserSettings,
+    },
+    /// Fetches host hardware/recipe/backend inventory via `HardwareTelemetry::system_info`.
+    FetchSystemInfo { provider_id: ProviderId },
+    /// Starts (when `visible == true`) or immediately cancels (`visible == false`) the 5 s
+    /// visible-only `/system-stats` telemetry poller.
+    SetHardwareTelemetryVisible {
+        provider_id: Option<ProviderId>,
+        visible: bool,
+    },
     /// Cancels active background work and cleanly shuts down the core runtime.
     Shutdown,
 }
@@ -202,6 +246,62 @@ pub enum ControlEvent {
     },
     /// Provider configuration saved and applied cleanly.
     ProviderConfigSaved(ProviderConfig),
+    /// Incremental download progress emitted during `AppCommand::PullModel`.
+    ModelPullProgress {
+        provider_id: ProviderId,
+        model_id: ModelId,
+        event: PullProgressEvent,
+    },
+    /// Model pull finished cleanly and refreshed the catalog.
+    ModelPullCompleted {
+        provider_id: ProviderId,
+        model_id: ModelId,
+    },
+    /// Model pull was cancelled by user or shutdown.
+    ModelPullCancelled {
+        provider_id: ProviderId,
+        model_id: ModelId,
+    },
+    /// Model pull failed with a typed/actionable error message.
+    ModelPullFailed {
+        provider_id: ProviderId,
+        model_id: ModelId,
+        error: String,
+    },
+    /// Active/paused downloads snapshot returned by a catalog provider.
+    DownloadsListed {
+        provider_id: ProviderId,
+        downloads: Vec<DownloadInfo>,
+    },
+    /// Confirmation that a model was deleted from disk and cleaned up in SQLite.
+    ModelDeleted {
+        provider_id: ProviderId,
+        model_id: ModelId,
+    },
+    /// Loaded server-side and local SQLite options for a specific model.
+    ModelOptionsLoaded {
+        provider_id: ProviderId,
+        model_id: ModelId,
+        server_options: Option<ModelServerOptions>,
+        user_settings: Option<ModelUserSettings>,
+    },
+    /// Saved server-side and/or local SQLite options for a model.
+    ModelOptionsSaved {
+        provider_id: ProviderId,
+        model_id: ModelId,
+        reload_required: bool,
+        user_settings: ModelUserSettings,
+    },
+    /// Result of a host hardware & recipe/backend discovery fetch.
+    SystemInfoUpdated {
+        provider_id: ProviderId,
+        info: Result<SystemInfo, String>,
+    },
+    /// Live hardware telemetry snapshot from visible-only polling.
+    SystemStatsUpdated {
+        provider_id: ProviderId,
+        stats: Result<SystemStats, String>,
+    },
     /// Non-fatal operational or validation error banner surfaced to the UI.
     ErrorBanner(String),
     /// Core runtime loop has cancelled child tasks and is ready to join.

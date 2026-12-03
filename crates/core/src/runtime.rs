@@ -654,6 +654,20 @@ async fn dispatch_command(
             ensure_registry_hydrated(ctx, registry_hydrated).await;
             handle_update_provider_config(ctx, config, tasks).await;
         }
+        AppCommand::PullModel { .. }
+        | AppCommand::CancelPull { .. }
+        | AppCommand::ControlDownload { .. }
+        | AppCommand::DeleteModel { .. }
+        | AppCommand::LoadModelOptions { .. }
+        | AppCommand::SaveModelOptions { .. }
+        | AppCommand::FetchSystemInfo { .. }
+        | AppCommand::SetHardwareTelemetryVisible { .. } => {
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::ErrorBanner("M4 command handler not yet wired".to_owned()),
+            )
+            .await;
+        }
         AppCommand::Shutdown => {}
     }
 }

@@ -624,3 +624,138 @@ async fn port_traits_are_object_safe_and_invocable_via_arc_dyn() {
     }
     .into();
 }
+
+struct MinimalCatalogAndOptions;
+
+impl ModelCatalog for MinimalCatalogAndOptions {
+    fn pull_model(
+        &self,
+        _request: PullRequest,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<kestrel_core::ports::provider::PullProgressStream, ProviderError>>
+    {
+        Box::pin(async {
+            Err(ProviderError::Unsupported {
+                capability: "pull_model",
+            })
+        })
+    }
+
+    fn delete_model<'a>(
+        &'a self,
+        _model_id: &'a ModelId,
+        _confirm: bool,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<(), ProviderError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+impl ModelOptions for MinimalCatalogAndOptions {
+    fn save_model_options<'a>(
+        &'a self,
+        _model_id: &'a ModelId,
+        _options: ModelLoadOptions,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<(), ProviderError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test]
+async fn m4_domain_types_and_port_defaults_roundtrip() {
+    use kestrel_core::domain::{
+        DownloadAction, DownloadInfo, GpuDeviceInfo, ModelServerOptions, PullProgressEvent,
+        StorageInfo,
+    };
+
+    assert_eq!(DownloadAction::Pause.as_str(), "pause");
+    assert_eq!(DownloadAction::Resume.as_str(), "resume");
+    assert_eq!(DownloadAction::Cancel.as_str(), "cancel");
+
+    let server_opts = ModelServerOptions {
+        model_id: ModelId::new("Gemma-4-E4B-it-GGUF"),
+        recipe: Some(RecipeId::new("llamacpp")),
+        ctx_size: Some(-1),
+        resolved_ctx_size: Some(4096),
+        backend: Some(BackendId::new("vulkan")),
+        device: Some(String::new()),
+        extra_args: Some("--parallel 1".into()),
+        merge_args: Some(true),
+        saved: serde_json::json!({}),
+        defaults: serde_json::json!({"llamacpp_backend": "vulkan"}),
+    };
+    let roundtripped: ModelServerOptions =
+        serde_json::from_str(&serde_json::to_string(&server_opts).unwrap()).unwrap();
+    assert_eq!(roundtripped, server_opts);
+
+    let dl = DownloadInfo {
+        id: "dl-1".into(),
+        model_id: Some(ModelId::new("Qwen3-4B-GGUF")),
+        status: "downloading".into(),
+        file: Some("qwen3.gguf".into()),
+        downloaded_bytes: Some(512),
+        total_bytes: Some(1024),
+        percent: Some(50.0),
+        paused: false,
+    };
+    let dl_rt: DownloadInfo = serde_json::from_str(&serde_json::to_string(&dl).unwrap()).unwrap();
+    assert_eq!(dl_rt, dl);
+
+    let progress = PullProgressEvent {
+        status: "downloading".into(),
+        download_id: Some("dl-1".into()),
+        file: Some("model.gguf".into()),
+        downloaded_bytes: Some(100),
+        total_bytes: Some(200),
+        percent: Some(50.0),
+        done: false,
+    };
+    let progress_rt: PullProgressEvent =
+        serde_json::from_str(&serde_json::to_string(&progress).unwrap()).unwrap();
+    assert_eq!(progress_rt, progress);
+
+    let sys = SystemInfo {
+        os: Some("Linux".into()),
+        cpu: Some("i7-8700K".into()),
+        total_ram_bytes: Some(16_000_000_000),
+        gpus: vec![GpuDeviceInfo {
+            name: "AMD Radeon RX 7600 (gfx1102)".into(),
+            vendor: "amd_gpu".into(),
+            family: Some("gfx1102".into()),
+            vram_bytes: Some(8_589_934_592),
+            virtual_mem_bytes: Some(8_375_186_227),
+            integrated: Some(false),
+            available: true,
+        }],
+        model_storage: Some(StorageInfo {
+            path: "/home/user/.cache/huggingface/hub".into(),
+            free_bytes: 200_000_000_000,
+            used_bytes: 300_000_000_000,
+            total_bytes: 500_000_000_000,
+        }),
+        recipes: Vec::new(),
+        raw: serde_json::json!({}),
+    };
+    let sys_rt: SystemInfo = serde_json::from_str(&serde_json::to_string(&sys).unwrap()).unwrap();
+    assert_eq!(sys_rt, sys);
+
+    let catalog: Arc<dyn ModelCatalog> = Arc::new(MinimalCatalogAndOptions);
+    assert!(matches!(
+        catalog.list_downloads(CancellationToken::new()).await,
+        Err(ProviderError::Unsupported { .. })
+    ));
+    assert!(matches!(
+        catalog
+            .control_download("dl-1", DownloadAction::Pause, CancellationToken::new())
+            .await,
+        Err(ProviderError::Unsupported { .. })
+    ));
+
+    let opts: Arc<dyn ModelOptions> = Arc::new(MinimalCatalogAndOptions);
+    assert!(matches!(
+        opts.get_model_options(&ModelId::new("m1"), CancellationToken::new())
+            .await,
+        Err(ProviderError::Unsupported { .. })
+    ));
+}

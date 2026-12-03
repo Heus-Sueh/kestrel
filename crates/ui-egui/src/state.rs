@@ -1157,6 +1157,16 @@ impl UiViewState {
                     self.active_chat.refresh_last_turn_tokens();
                 }
             }
+            ControlEvent::ModelPullProgress { .. }
+            | ControlEvent::ModelPullCompleted { .. }
+            | ControlEvent::ModelPullCancelled { .. }
+            | ControlEvent::ModelPullFailed { .. }
+            | ControlEvent::DownloadsListed { .. }
+            | ControlEvent::ModelDeleted { .. }
+            | ControlEvent::ModelOptionsLoaded { .. }
+            | ControlEvent::ModelOptionsSaved { .. }
+            | ControlEvent::SystemInfoUpdated { .. }
+            | ControlEvent::SystemStatsUpdated { .. } => {}
             ControlEvent::ErrorBanner(message) => {
                 if let Some(provider) = self.active_provider_mut() {
                     provider.probing = false;

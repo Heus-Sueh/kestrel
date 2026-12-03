@@ -737,6 +737,32 @@ pub struct ModelLoadOptions {
     pub backend: Option<BackendId>,
     pub device: Option<String>,
     pub extra_args: Option<String>,
+    #[serde(default)]
+    pub merge_args: Option<bool>,
+}
+
+/// Server-reported effective/saved/default options returned by `ModelOptions::get_model_options`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelServerOptions {
+    pub model_id: ModelId,
+    #[serde(default)]
+    pub recipe: Option<RecipeId>,
+    #[serde(default)]
+    pub ctx_size: Option<i32>,
+    #[serde(default)]
+    pub resolved_ctx_size: Option<u32>,
+    #[serde(default)]
+    pub backend: Option<BackendId>,
+    #[serde(default)]
+    pub device: Option<String>,
+    #[serde(default)]
+    pub extra_args: Option<String>,
+    #[serde(default)]
+    pub merge_args: Option<bool>,
+    #[serde(default)]
+    pub saved: serde_json::Value,
+    #[serde(default)]
+    pub defaults: serde_json::Value,
 }
 
 /// Request payload for pulling/downloading a model via `ModelCatalog::pull_model`.
@@ -751,10 +777,80 @@ pub struct PullRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PullProgressEvent {
     pub status: String,
+    #[serde(default)]
+    pub download_id: Option<String>,
+    #[serde(default)]
+    pub file: Option<String>,
     pub downloaded_bytes: Option<u64>,
     pub total_bytes: Option<u64>,
     pub percent: Option<f32>,
     pub done: bool,
+}
+
+/// Control action sent to a provider's active download manager (`/downloads/control`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DownloadAction {
+    Pause,
+    Resume,
+    Cancel,
+}
+
+impl DownloadAction {
+    /// Wire string expected by Lemonade `/downloads/control`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pause => "pause",
+            Self::Resume => "resume",
+            Self::Cancel => "cancel",
+        }
+    }
+}
+
+/// Active or paused download entry reported by `ModelCatalog::list_downloads`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DownloadInfo {
+    pub id: String,
+    #[serde(default)]
+    pub model_id: Option<ModelId>,
+    pub status: String,
+    #[serde(default)]
+    pub file: Option<String>,
+    #[serde(default)]
+    pub downloaded_bytes: Option<u64>,
+    #[serde(default)]
+    pub total_bytes: Option<u64>,
+    #[serde(default)]
+    pub percent: Option<f32>,
+    #[serde(default)]
+    pub paused: bool,
+}
+
+/// Structured GPU device summary parsed from `/system-info`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuDeviceInfo {
+    pub name: String,
+    pub vendor: String,
+    #[serde(default)]
+    pub family: Option<String>,
+    #[serde(default)]
+    pub vram_bytes: Option<u64>,
+    #[serde(default)]
+    pub virtual_mem_bytes: Option<u64>,
+    #[serde(default)]
+    pub integrated: Option<bool>,
+    #[serde(default)]
+    pub available: bool,
+}
+
+/// Model storage disk capacity reported by `/system-info`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageInfo {
+    pub path: String,
+    pub free_bytes: u64,
+    pub used_bytes: u64,
+    pub total_bytes: u64,
 }
 
 /// Open descriptor for a backend advertised under a recipe in `/system-info`.
@@ -780,6 +876,10 @@ pub struct SystemInfo {
     pub os: Option<String>,
     pub cpu: Option<String>,
     pub total_ram_bytes: Option<u64>,
+    #[serde(default)]
+    pub gpus: Vec<GpuDeviceInfo>,
+    #[serde(default)]
+    pub model_storage: Option<StorageInfo>,
     pub recipes: Vec<RecipeBackends>,
     pub raw: serde_json::Value,
 }
