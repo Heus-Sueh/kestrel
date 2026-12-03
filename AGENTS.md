@@ -16,8 +16,9 @@ Build a native, high-performance desktop AI client in Rust + `egui`/`eframe` ins
   - `M0 — Research and Specification`
   - `M1 — Foundations` (merged to `main` at `ef520bf`; live Hyprland/Wayland first-frame paint verified at `501.14 ms` with clean shutdown).
   - `M2 — Lemonade Provider` (merged to `main` at `176b6b5`; 98 workspace tests + `fmt` + `clippy -D warnings` passing; live `lemond` `2026.42.1` integration test `lemonade_live_server_smoke_lifecycle_stream_cancel_and_stats` passed in `26.64s` and live Hyprland/Wayland GUI streaming verified with `Gemma-4-E4B-it-GGUF` at `48.9 tok/s`, `TTFT 483 ms`).
-- **Active milestone:** `M3 — Functional Chat & Conversation Persistence` (full conversation CRUD, deterministic auto-titling, SQLite persistence with verifiable 2 s / 2 KiB streaming checkpoints, non-destructive `parent_id` tree Edit/Regenerate/Delete + FTS5 sync, incremental block-cached Markdown + `syntect`, collapsible reasoning, capability-gated Continue, sampling precedence, and M3 performance baselines).
-- **Next milestone:** `M4 — Model Management & Hardware Telemetry`.
+  - `M3 — Functional Chat & Conversation Persistence` (merged to `main` at `4ddf5e4`; 136 workspace tests + `fmt` + `clippy -D warnings` passing; live `lemond` `2026.42.1` integration test passed in `49.56s`; live Hyprland/Wayland GUI verified with `Gemma-4-E4B-it-GGUF` at `46.0 tok/s`, collapsible reasoning, server context gauge `332 / 131072 tokens`, and warm Claude/ChatGPT desktop layout).
+- **Active milestone:** `M4 — Model Management & Hardware Telemetry` (installed/catalog models view, live Lemonade pull/download progress & pause/cancel/delete, hardware telemetry polling via `/v1/system-info` & `/v1/health`, and per-model settings UI).
+- **Next milestone:** `M5 — Remote OpenAI-Compatible Providers & Assistants`.
 - **Rule:** Do not start implementing a milestone before the preceding milestone's acceptance criteria are verified. Never claim M2+ Lemonade milestones complete using only mocked HTTP servers; live Lemonade server verification is mandatory for sign-off.
 
 ## 3. Workspace & Crate Responsibilities *(Target M1+ Layout)*
