@@ -221,8 +221,11 @@ fn code_block_copy_button_triggers_clipboard_copy() {
     let copy_node = tree
         .nodes
         .iter()
-        .find(|(_, node)| node.label().is_some_and(|l| l.contains("Copy")))
-        .expect("code block must expose an AccessKit-labeled Copy button");
+        .find(|(_, node)| {
+            node.label()
+                .is_some_and(|l| l == "Copy rust code block 0 in message msg-copy")
+        })
+        .expect("code block must expose a message-scoped AccessKit Copy button");
     let bounds = copy_node.1.bounds().expect("copy button bounds");
     let center = pos2(
         ((bounds.x0 + bounds.x1) * 0.5) as f32,

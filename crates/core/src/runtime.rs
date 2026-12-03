@@ -893,11 +893,27 @@ async fn run_refresh_models(
                     cache.insert((provider_id.clone(), model.id.clone()), model.clone());
                 }
             }
+            let mut hydrated_models = Vec::with_capacity(models.len());
+            for mut model in models {
+                if let Ok(Some(user_settings)) = ctx
+                    .deps
+                    .model_settings
+                    .get_model_settings(&provider_id, &model.id)
+                    .await
+                {
+                    model.capabilities = resolve_model_capabilities(
+                        model.capabilities,
+                        Some(&user_settings.capability_overrides),
+                        user_settings.context_length_override,
+                    );
+                }
+                hydrated_models.push(model);
+            }
             emit_ignoring_closed(
                 &ctx,
                 ControlEvent::ModelsListed {
                     provider_id,
-                    models,
+                    models: hydrated_models,
                 },
             )
             .await;

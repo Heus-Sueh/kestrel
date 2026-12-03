@@ -742,6 +742,9 @@ fn parse_markdown_blocks(
     if let Some((language, mut code)) = active_code.take() {
         if code.ends_with('\n') {
             code.pop();
+            if code.ends_with('\r') {
+                code.pop();
+            }
         }
         let job = highlight_code_job(&language, &code, tokens, style);
         containers
@@ -930,10 +933,10 @@ fn render_block(
             };
 
             Frame::new()
-                .fill(tokens.bg_elevated)
+                .fill(tokens.bg_sidebar)
                 .stroke(Stroke::new(1.0, tokens.border_subtle))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::symmetric(10, 8))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(12, 10))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(
@@ -943,8 +946,17 @@ fn render_block(
                                 .color(tokens.text_secondary),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let btn = ui.small_button("Copy");
-                            let access_label = format!("Copy {lang_label} code block {idx}");
+                            let btn = ui.add(
+                                egui::Button::new(
+                                    egui::RichText::new("Copy")
+                                        .small()
+                                        .color(tokens.text_secondary),
+                                )
+                                .frame(false),
+                            );
+                            let access_label = format!(
+                                "Copy {lang_label} code block {idx} in message {message_id}"
+                            );
                             btn.widget_info(|| {
                                 egui::WidgetInfo::labeled(
                                     egui::Role::Button,

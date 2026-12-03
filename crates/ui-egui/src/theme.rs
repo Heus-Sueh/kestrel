@@ -33,45 +33,65 @@ pub struct ThemeTokens {
 }
 
 impl ThemeTokens {
-    /// Default WCAG AA dark theme tokens.
+    /// Default WCAG AA dark theme tokens (warm Claude/ChatGPT charcoal + terracotta accent).
     #[must_use]
     pub const fn dark() -> Self {
         Self {
-            bg_canvas: Color32::from_rgb(18, 20, 23),
-            bg_sidebar: Color32::from_rgb(24, 27, 32),
-            bg_elevated: Color32::from_rgb(31, 36, 43),
-            bg_input: Color32::from_rgb(14, 16, 19),
-            text_primary: Color32::from_rgb(241, 244, 248),
-            text_secondary: Color32::from_rgb(182, 192, 204),
-            text_muted: Color32::from_rgb(148, 160, 176),
-            accent_primary: Color32::from_rgb(37, 99, 235),
-            accent_text: Color32::from_rgb(255, 255, 255),
-            status_ok: Color32::from_rgb(74, 222, 128),
-            status_warn: Color32::from_rgb(251, 191, 36),
-            status_error: Color32::from_rgb(248, 113, 113),
-            border_subtle: Color32::from_rgb(46, 53, 64),
-            border_focus: Color32::from_rgb(122, 184, 255),
+            bg_canvas: Color32::from_rgb(33, 33, 32),
+            bg_sidebar: Color32::from_rgb(24, 24, 23),
+            bg_elevated: Color32::from_rgb(45, 45, 43),
+            bg_input: Color32::from_rgb(45, 45, 43),
+            text_primary: Color32::from_rgb(238, 237, 233),
+            text_secondary: Color32::from_rgb(174, 172, 165),
+            text_muted: Color32::from_rgb(142, 140, 133),
+            accent_primary: Color32::from_rgb(217, 119, 87),
+            accent_text: Color32::from_rgb(24, 24, 23),
+            status_ok: Color32::from_rgb(110, 214, 150),
+            status_warn: Color32::from_rgb(245, 194, 107),
+            status_error: Color32::from_rgb(242, 129, 129),
+            border_subtle: Color32::from_rgb(60, 60, 56),
+            border_focus: Color32::from_rgb(217, 119, 87),
         }
     }
 
-    /// WCAG AA light theme tokens.
+    /// WCAG AA light theme tokens (warm Claude alabaster + terracotta accent).
     #[must_use]
     pub const fn light() -> Self {
         Self {
-            bg_canvas: Color32::from_rgb(248, 250, 252),
-            bg_sidebar: Color32::from_rgb(239, 243, 248),
+            bg_canvas: Color32::from_rgb(250, 249, 245),
+            bg_sidebar: Color32::from_rgb(243, 242, 236),
             bg_elevated: Color32::from_rgb(255, 255, 255),
             bg_input: Color32::from_rgb(255, 255, 255),
-            text_primary: Color32::from_rgb(17, 24, 39),
-            text_secondary: Color32::from_rgb(55, 65, 81),
-            text_muted: Color32::from_rgb(75, 85, 99),
-            accent_primary: Color32::from_rgb(29, 78, 216),
+            text_primary: Color32::from_rgb(31, 30, 28),
+            text_secondary: Color32::from_rgb(92, 89, 82),
+            text_muted: Color32::from_rgb(114, 110, 102),
+            accent_primary: Color32::from_rgb(184, 83, 48),
             accent_text: Color32::from_rgb(255, 255, 255),
-            status_ok: Color32::from_rgb(21, 128, 61),
-            status_warn: Color32::from_rgb(154, 52, 18),
-            status_error: Color32::from_rgb(185, 28, 28),
-            border_subtle: Color32::from_rgb(203, 213, 225),
-            border_focus: Color32::from_rgb(29, 78, 216),
+            status_ok: Color32::from_rgb(26, 127, 75),
+            status_warn: Color32::from_rgb(161, 79, 14),
+            status_error: Color32::from_rgb(185, 45, 45),
+            border_subtle: Color32::from_rgb(227, 224, 215),
+            border_focus: Color32::from_rgb(184, 83, 48),
+        }
+    }
+
+    /// Subtle warm fill for user chat message bubbles (Claude/ChatGPT pill style).
+    #[must_use]
+    pub const fn user_bubble_fill(dark_mode: bool) -> Color32 {
+        if dark_mode {
+            Color32::from_rgb(47, 47, 44)
+        } else {
+            Color32::from_rgb(240, 238, 231)
+        }
+    }
+
+    /// Subtle neutral surface fill for selected sidebar rows and quiet pills.
+    #[must_use]
+    pub const fn surface_selected(dark_mode: bool) -> Color32 {
+        if dark_mode {
+            Color32::from_rgb(52, 52, 49)
+        } else {
+            Color32::from_rgb(233, 231, 223)
         }
     }
 
@@ -95,19 +115,19 @@ impl ThemeTokens {
 
         let (hover_bg, active_bg, open_bg, selection_bg, hyperlink) = if dark_mode {
             (
-                Color32::from_rgb(43, 50, 61),
-                Color32::from_rgb(52, 62, 77),
-                Color32::from_rgb(38, 44, 53),
-                Color32::from_rgb(30, 58, 138),
-                Color32::from_rgb(122, 184, 255),
+                Color32::from_rgb(56, 56, 52),
+                Color32::from_rgb(66, 66, 61),
+                Color32::from_rgb(50, 50, 47),
+                Color32::from_rgb(92, 54, 41),
+                Color32::from_rgb(232, 149, 118),
             )
         } else {
             (
-                Color32::from_rgb(226, 232, 240),
-                Color32::from_rgb(203, 213, 225),
-                Color32::from_rgb(226, 232, 240),
-                Color32::from_rgb(219, 234, 254),
-                Color32::from_rgb(29, 78, 216),
+                Color32::from_rgb(236, 234, 226),
+                Color32::from_rgb(226, 223, 213),
+                Color32::from_rgb(240, 238, 231),
+                Color32::from_rgb(245, 224, 214),
+                Color32::from_rgb(184, 83, 48),
             )
         };
 
@@ -124,8 +144,8 @@ impl ThemeTokens {
         visuals.panel_fill = self.bg_canvas;
         visuals.window_fill = self.bg_elevated;
         visuals.window_stroke = Stroke::new(1.0, self.border_subtle);
-        visuals.window_corner_radius = CornerRadius::same(12);
-        visuals.menu_corner_radius = CornerRadius::same(8);
+        visuals.window_corner_radius = CornerRadius::same(14);
+        visuals.menu_corner_radius = CornerRadius::same(10);
         visuals.button_frame = true;
 
         visuals.selection = Selection {
@@ -143,7 +163,7 @@ impl ThemeTokens {
                 bg_fill: self.bg_canvas,
                 bg_stroke: Stroke::new(1.0, self.border_subtle),
                 fg_stroke: Stroke::new(1.0, self.text_primary),
-                corner_radius: CornerRadius::same(6),
+                corner_radius: CornerRadius::same(8),
                 expansion: 0.0,
             },
             inactive: WidgetVisuals {
@@ -151,23 +171,23 @@ impl ThemeTokens {
                 bg_fill: self.bg_elevated,
                 bg_stroke: Stroke::new(1.0, self.border_subtle),
                 fg_stroke: Stroke::new(1.0, self.text_primary),
-                corner_radius: CornerRadius::same(6),
+                corner_radius: CornerRadius::same(8),
                 expansion: 0.0,
             },
             hovered: WidgetVisuals {
                 weak_bg_fill: hover_bg,
                 bg_fill: hover_bg,
-                bg_stroke: Stroke::new(1.0, self.border_focus),
-                fg_stroke: Stroke::new(1.5, self.text_primary),
-                corner_radius: CornerRadius::same(6),
+                bg_stroke: Stroke::new(1.0, self.border_subtle),
+                fg_stroke: Stroke::new(1.0, self.text_primary),
+                corner_radius: CornerRadius::same(8),
                 expansion: 0.0,
             },
             active: WidgetVisuals {
                 weak_bg_fill: active_bg,
                 bg_fill: active_bg,
-                bg_stroke: Stroke::new(1.5, self.border_focus),
-                fg_stroke: Stroke::new(1.5, self.text_primary),
-                corner_radius: CornerRadius::same(6),
+                bg_stroke: Stroke::new(1.0, self.border_focus),
+                fg_stroke: Stroke::new(1.0, self.text_primary),
+                corner_radius: CornerRadius::same(8),
                 expansion: 0.0,
             },
             open: WidgetVisuals {
@@ -175,7 +195,7 @@ impl ThemeTokens {
                 bg_fill: open_bg,
                 bg_stroke: Stroke::new(1.0, self.border_subtle),
                 fg_stroke: Stroke::new(1.0, self.text_primary),
-                corner_radius: CornerRadius::same(6),
+                corner_radius: CornerRadius::same(8),
                 expansion: 0.0,
             },
         };

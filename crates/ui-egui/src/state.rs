@@ -714,6 +714,7 @@ impl UiViewState {
                 entry.apply_models_listed(models);
 
                 if !self.is_streaming()
+                    && !self.active_conversation_streaming()
                     && let Some((selected_pid, selected_mid)) = &self.selected_model
                     && selected_pid == &provider_id
                     && let Some(provider) = self.providers.get(selected_pid)
@@ -1629,6 +1630,7 @@ impl UiViewState {
             return;
         };
         self.active_chat.sticky_scroll = true;
+        self.active_chat.jump_to_bottom_visible = false;
         commands.push(AppCommand::RegenerateMessage {
             conversation_id,
             message_id,
@@ -1645,6 +1647,7 @@ impl UiViewState {
             return;
         };
         self.active_chat.sticky_scroll = true;
+        self.active_chat.jump_to_bottom_visible = false;
         commands.push(AppCommand::ContinueMessage {
             conversation_id,
             message_id,

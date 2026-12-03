@@ -1,12 +1,14 @@
-//! Full M3 chat workspace: conversation header, lazy model picker, system prompt & sampling
-//! drawer, sticky-scroll Markdown message stream, collapsible reasoning, per-message actions,
-//! inline error card, server-reported context gauge, and IME-safe composer.
+//! Full M3 chat workspace styled after Claude Desktop & ChatGPT Desktop:
+//! calm minimal header, centered 760px reading column, docked floating composer,
+//! right-aligned user pills, borderless editorial assistant prose, collapsible
+//! reasoning, per-message ghost actions, inline error card, server-reported
+//! context gauge, and IME-safe composer.
 
 use std::collections::HashSet;
 
 use egui::{
-    Align, Button, ComboBox, CornerRadius, Frame, Key, Label, Layout, Margin, Modifiers, RichText,
-    Role, Stroke, TextEdit, Ui, WidgetInfo,
+    Align, Button, Color32, ComboBox, CornerRadius, Frame, Id, Key, Label, Layout, Margin,
+    Modifiers, Panel, RichText, Role, Stroke, TextEdit, Ui, WidgetInfo,
 };
 use kestrel_core::domain::{
     CapabilitySupport, InferenceStats, MessageId, MessageRole, MessageStatus, ModelId, ProviderId,
@@ -17,6 +19,9 @@ use kestrel_core::events::AppCommand;
 use crate::markdown::{MarkdownBlockCache, MarkdownRenderStyle};
 use crate::state::{QuickStreamStatus, UiViewState};
 use crate::theme::ThemeTokens;
+
+const MAX_CHAT_WIDTH: f32 = 760.0;
+const COMPACT_HEIGHT_THRESHOLD: f32 = 360.0;
 
 struct PickerEntry {
     provider_id: ProviderId,
@@ -48,29 +53,171 @@ pub fn render_chat_view(
         state.active_chat.conversation.is_some() || !state.active_chat.messages.is_empty();
 
     if has_persisted_chat {
-        render_active_conversation_header(ui, state, tokens, on_command);
-        if state.active_chat.params_drawer_open {
-            ui.add_space(8.0);
-            render_params_drawer(ui, state, tokens, on_command);
-        }
-        ui.add_space(10.0);
-        render_message_stream(ui, state, tokens, md_cache, on_command);
-        ui.add_space(10.0);
-        render_chat_composer(ui, state, tokens, ime_composing, on_command);
+        render_active_chat_layout(ui, state, tokens, md_cache, ime_composing, on_command);
     } else {
         render_empty_chat_view(ui, state, tokens, ime_composing, on_command);
     }
+}
+
+fn render_active_chat_layout(
+    ui: &mut Ui,
+    state: &mut UiViewState,
+    tokens: &ThemeTokens,
+    md_cache: &mut MarkdownBlockCache,
+    ime_composing: bool,
+    on_command: &mut dyn FnMut(AppCommand),
+) {
+    let is_compact = ui.available_height() < COMPACT_HEIGHT_THRESHOLD;
+    if is_compact {
+        // Ultra-compact viewport fallback (e.g., 320x240 @ 1.40x): keep everything scrollable.
+        egui::ScrollArea::vertical()
+            .id_salt("kestrel_compact_chat_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                Frame::NONE.inner_margin(Margin::same(12)).show(ui, |ui| {
+                    render_active_conversation_header_contents(ui, state, tokens, on_command);
+                    if state.active_chat.params_drawer_open {
+                        ui.add_space(8.0);
+                        render_params_drawer(ui, state, tokens, on_command);
+                    }
+                    ui.add_space(8.0);
+                    render_message_stream(ui, state, tokens, md_cache, Some(140.0), on_command);
+                    ui.add_space(8.0);
+                    render_floating_composer(ui, state, tokens, ime_composing, false, on_command);
+                });
+            });
+        return;
+    }
+
+    // 1. Minimal full-width top header bar.
+    let header_frame = Frame::NONE
+        .fill(tokens.bg_canvas)
+        .inner_margin(Margin::symmetric(20, 10));
+    Panel::top("kestrel_chat_header")
+        .frame(header_frame)
+        .show_separator_line(true)
+        .show(ui, |ui| {
+            render_active_conversation_header_contents(ui, state, tokens, on_command);
+        });
+
+    // 2. Optional collapsible system prompt & sampling drawer directly beneath header.
+    if state.active_chat.params_drawer_open {
+        let drawer_frame = Frame::NONE
+            .fill(tokens.bg_canvas)
+            .inner_margin(Margin::symmetric(20, 8));
+        Panel::top("kestrel_chat_params_drawer")
+            .frame(drawer_frame)
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                render_centered_column(ui, MAX_CHAT_WIDTH, 0.0, |ui| {
+                    render_params_drawer(ui, state, tokens, on_command);
+                });
+            });
+    }
+
+    // 3. Docked floating composer at bottom (always visible, never clipped).
+    let dock_frame = Frame::NONE.fill(tokens.bg_canvas).inner_margin(Margin {
+        left: 20,
+        right: 20,
+        top: 6,
+        bottom: 14,
+    });
+    Panel::bottom("kestrel_chat_composer_dock")
+        .frame(dock_frame)
+        .show_separator_line(false)
+        .show(ui, |ui| {
+            render_centered_column(ui, MAX_CHAT_WIDTH, 0.0, |ui| {
+                if state.active_chat.jump_to_bottom_visible {
+                    ui.vertical_centered(|ui| {
+                        let jump_btn = ui.add(
+                            Button::new(
+                                RichText::new("Jump to latest v")
+                                    .small()
+                                    .color(tokens.text_primary),
+                            )
+                            .fill(tokens.bg_elevated)
+                            .stroke(Stroke::new(1.0, tokens.border_subtle))
+                            .corner_radius(CornerRadius::same(12)),
+                        );
+                        jump_btn.widget_info(|| {
+                            WidgetInfo::labeled(Role::Button, true, "Jump to latest")
+                        });
+                        if jump_btn.clicked() {
+                            state.active_chat.sticky_scroll = true;
+                            state.active_chat.jump_to_bottom_visible = false;
+                        }
+                    });
+                    ui.add_space(6.0);
+                }
+                render_floating_composer(ui, state, tokens, ime_composing, false, on_command);
+            });
+        });
+
+    // 4. Middle message stream fills 100% of remaining vertical space between header and composer.
+    render_message_stream(ui, state, tokens, md_cache, None, on_command);
+}
+
+fn render_centered_column(
+    ui: &mut Ui,
+    max_width: f32,
+    horizontal_pad: f32,
+    add_contents: impl FnOnce(&mut Ui),
+) {
+    let available_w = ui.available_width();
+    let col_w = (available_w - 2.0 * horizontal_pad)
+        .min(max_width)
+        .max(160.0)
+        .min(available_w);
+    let side_pad = ((available_w - col_w) * 0.5).max(0.0);
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        if side_pad > 0.0 {
+            ui.add_space(side_pad);
+        }
+        ui.vertical(|ui| {
+            ui.set_width(col_w);
+            add_contents(ui);
+        });
+    });
 }
 
 fn card_frame(tokens: &ThemeTokens) -> Frame {
     Frame::NONE
         .fill(tokens.bg_elevated)
         .stroke(Stroke::new(1.0, tokens.border_subtle))
-        .corner_radius(CornerRadius::same(8))
+        .corner_radius(CornerRadius::same(12))
         .inner_margin(Margin::same(14))
 }
 
-fn render_active_conversation_header(
+fn render_expand_sidebar_button(
+    ui: &mut Ui,
+    state: &mut UiViewState,
+    tokens: &ThemeTokens,
+    on_command: &mut dyn FnMut(AppCommand),
+) {
+    if state.settings.sidebar_collapsed {
+        let expand_resp = ui
+            .add(
+                Button::new(
+                    RichText::new("Sidebar")
+                        .small()
+                        .color(tokens.text_secondary),
+                )
+                .fill(tokens.bg_elevated)
+                .stroke(Stroke::new(1.0, tokens.border_subtle))
+                .corner_radius(CornerRadius::same(8)),
+            )
+            .on_hover_text("Expand sidebar (Ctrl+B)");
+        expand_resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Expand sidebar"));
+        if expand_resp.clicked() {
+            on_command(state.toggle_sidebar());
+        }
+        ui.add_space(6.0);
+    }
+}
+
+fn render_active_conversation_header_contents(
     ui: &mut Ui,
     state: &mut UiViewState,
     tokens: &ThemeTokens,
@@ -89,10 +236,12 @@ fn render_active_conversation_header(
         .unwrap_or_else(|| "New Chat".to_owned());
 
     ui.horizontal_wrapped(|ui| {
+        render_expand_sidebar_button(ui, state, tokens, on_command);
+
         if let Some(ref mut draft) = state.active_chat.renaming_title {
             let edit = ui.add(
                 TextEdit::singleline(draft)
-                    .desired_width(240.0)
+                    .desired_width(220.0)
                     .hint_text("Conversation title"),
             );
             edit.widget_info(|| {
@@ -119,9 +268,19 @@ fn render_active_conversation_header(
                 state.active_chat.renaming_title = None;
             }
         } else {
-            ui.heading(RichText::new(&current_title).color(tokens.text_primary));
+            ui.label(
+                RichText::new(&current_title)
+                    .size(15.0 * state.settings.font_scale.clamp(0.85, 1.40))
+                    .strong()
+                    .color(tokens.text_primary),
+            );
             if conv_id.is_some() {
-                let rename_btn = ui.small_button("✎").on_hover_text("Rename conversation");
+                let rename_btn = ui
+                    .add(
+                        Button::new(RichText::new("Rename").small().color(tokens.text_muted))
+                            .frame(false),
+                    )
+                    .on_hover_text("Rename conversation");
                 rename_btn.widget_info(|| {
                     WidgetInfo::labeled(Role::Button, true, "Rename active conversation")
                 });
@@ -131,19 +290,31 @@ fn render_active_conversation_header(
             }
         }
 
-        ui.add_space(8.0);
+        ui.add_space(10.0);
         render_model_picker_combo(ui, state, tokens, "kestrel_chat_model_picker", on_command);
 
         let params_label = if state.active_chat.params_drawer_open {
-            "Params ▾"
+            "Params v"
         } else {
-            "Params ▸"
+            "Params >"
         };
         let params_btn = ui
-            .add(Button::selectable(
-                state.active_chat.params_drawer_open,
-                params_label,
-            ))
+            .add(
+                Button::new(RichText::new(params_label).small().color(
+                    if state.active_chat.params_drawer_open {
+                        tokens.text_primary
+                    } else {
+                        tokens.text_secondary
+                    },
+                ))
+                .fill(if state.active_chat.params_drawer_open {
+                    ThemeTokens::surface_selected(ui.visuals().dark_mode)
+                } else {
+                    Color32::TRANSPARENT
+                })
+                .stroke(Stroke::new(1.0, tokens.border_subtle))
+                .corner_radius(CornerRadius::same(8)),
+            )
             .on_hover_text("System prompt and sampling parameters");
         params_btn.widget_info(|| {
             WidgetInfo::selected(
@@ -157,8 +328,6 @@ fn render_active_conversation_header(
             state.active_chat.params_drawer_open = !state.active_chat.params_drawer_open;
         }
     });
-
-    ui.separator();
 }
 
 fn render_params_drawer(
@@ -218,8 +387,10 @@ fn render_params_drawer(
             m.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Conversation max tokens"));
 
             let save_btn = ui.add(
-                Button::new(RichText::new("Save").color(tokens.accent_text))
-                    .fill(tokens.accent_primary),
+                Button::new(RichText::new("Save").strong().color(tokens.accent_text))
+                    .fill(tokens.accent_primary)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(8)),
             );
             save_btn.widget_info(|| {
                 WidgetInfo::labeled(Role::Button, true, "Save conversation parameters")
@@ -245,6 +416,7 @@ fn render_message_stream(
     state: &mut UiViewState,
     tokens: &ThemeTokens,
     md_cache: &mut MarkdownBlockCache,
+    explicit_max_height: Option<f32>,
     on_command: &mut dyn FnMut(AppCommand),
 ) {
     let dark_mode = ui.visuals().dark_mode;
@@ -265,30 +437,31 @@ fn render_message_stream(
     let mut request_regen: Option<MessageId> = None;
     let mut request_continue: Option<MessageId> = None;
 
-    let stream_height = (ui.available_height() - 160.0).max(120.0);
-    let scroll_output = egui::ScrollArea::vertical()
+    let mut scroll_area = egui::ScrollArea::vertical()
         .id_salt("kestrel_chat_messages_scroll")
-        .max_height(stream_height)
         .auto_shrink([false, false])
-        .stick_to_bottom(state.active_chat.sticky_scroll)
-        .show(ui, |ui| {
+        .stick_to_bottom(state.active_chat.sticky_scroll);
+    if let Some(max_h) = explicit_max_height {
+        scroll_area = scroll_area.max_height(max_h);
+    }
+
+    let scroll_output = scroll_area.show(ui, |ui| {
+        ui.add_space(14.0);
+        render_centered_column(ui, MAX_CHAT_WIDTH, 20.0, |ui| {
             if state.active_chat.messages.is_empty() {
-                ui.add_space(12.0);
-                ui.label(
-                    RichText::new("Send a message below to start this conversation.")
-                        .color(tokens.text_secondary),
-                );
+                ui.add_space(32.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new("Send a message below to start this conversation.")
+                            .color(tokens.text_secondary),
+                    );
+                });
                 return;
             }
 
-            let wrap_width = (ui.available_width() - 32.0).max(160.0);
-            let md_style = MarkdownRenderStyle {
-                dark_mode,
-                font_scale,
-                wrap_width,
-            };
-
+            let col_width = ui.available_width();
             let msg_count = state.active_chat.messages.len();
+
             for idx in 0..msg_count {
                 let msg_id = state.active_chat.messages[idx].message.id.clone();
                 let role = state.active_chat.messages[idx].message.role;
@@ -338,31 +511,116 @@ fn render_message_stream(
                         _ => false,
                     };
 
-                let bubble_fill = match role {
-                    MessageRole::User => tokens.bg_elevated,
-                    _ => tokens.bg_canvas,
-                };
-                let bubble_stroke = match role {
-                    MessageRole::User => Stroke::new(1.0, tokens.border_subtle),
-                    _ => Stroke::NONE,
+                let is_editing_this = state
+                    .active_chat
+                    .editing_message
+                    .as_ref()
+                    .is_some_and(|(id, _)| id == &msg_id);
+
+                if role == MessageRole::User {
+                    // ChatGPT/Claude-inspired right-aligned warm rounded user bubble.
+                    let max_user_w = if is_editing_this {
+                        col_width
+                    } else {
+                        (col_width * 0.82).max(200.0).min(col_width)
+                    };
+                    let md_style = MarkdownRenderStyle {
+                        dark_mode,
+                        font_scale,
+                        wrap_width: (max_user_w - 32.0).max(140.0),
+                    };
+
+                    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                        Frame::NONE
+                            .fill(ThemeTokens::user_bubble_fill(dark_mode))
+                            .stroke(Stroke::new(1.0, tokens.border_subtle))
+                            .corner_radius(CornerRadius::same(16))
+                            .inner_margin(Margin::symmetric(16, 12))
+                            .show(ui, |ui| {
+                                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                                    ui.set_max_width((max_user_w - 32.0).max(140.0));
+                                    if is_editing_this {
+                                        render_inline_message_editor(
+                                            ui,
+                                            state,
+                                            &msg_id,
+                                            role,
+                                            &mut commit_edit,
+                                            &mut cancel_edit,
+                                        );
+                                    } else if !content.is_empty() {
+                                        let _ = md_cache.render_message(
+                                            ui, tokens, &msg_id, rev, &content, md_style,
+                                        );
+                                    }
+                                });
+                            });
+                    });
+
+                    if !is_editing_this {
+                        ui.add_space(3.0);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if let Some(ref cid) = conv_id {
+                                let del_btn = ghost_action_button(
+                                    ui,
+                                    "Delete",
+                                    !is_streaming,
+                                    tokens,
+                                    format!("Delete message {msg_id}"),
+                                );
+                                if del_btn.clicked() {
+                                    request_delete = Some((cid.clone(), msg_id.clone()));
+                                }
+                            }
+                            let edit_btn = ghost_action_button(
+                                ui,
+                                "Edit",
+                                !is_streaming,
+                                tokens,
+                                format!("Edit message {msg_id}"),
+                            );
+                            if edit_btn.clicked() {
+                                start_edit = Some((msg_id.clone(), content.clone()));
+                            }
+                            let copy_btn = ghost_action_button(
+                                ui,
+                                "Copy",
+                                true,
+                                tokens,
+                                format!("Copy message {msg_id}"),
+                            );
+                            if copy_btn.clicked() {
+                                ui.ctx().copy_text(content.clone());
+                            }
+                        });
+                    }
+
+                    ui.add_space(16.0);
+                    continue;
+                }
+
+                // Assistant / System / Tool: full-width calm editorial prose directly on canvas.
+                let md_style = MarkdownRenderStyle {
+                    dark_mode,
+                    font_scale,
+                    wrap_width: (col_width - 8.0).max(160.0),
                 };
 
                 Frame::NONE
-                    .fill(bubble_fill)
-                    .stroke(bubble_stroke)
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::symmetric(12, 10))
+                    .fill(Color32::TRANSPARENT)
+                    .inner_margin(Margin::symmetric(4, 2))
                     .show(ui, |ui| {
-                        // Role header
+                        // Subtle role/model header
                         ui.horizontal_wrapped(|ui| {
                             let role_text = match role {
-                                MessageRole::User => "You".to_owned(),
                                 MessageRole::Assistant => match model_label {
                                     Some(ref m) => format!("Assistant · {m}"),
                                     None => "Assistant".to_owned(),
                                 },
                                 MessageRole::System => "System".to_owned(),
                                 MessageRole::Tool => "Tool".to_owned(),
+                                MessageRole::User => "You".to_owned(),
                             };
                             ui.label(
                                 RichText::new(role_text)
@@ -378,25 +636,32 @@ fn render_message_stream(
                                 );
                             } else if status == MessageStatus::Stopped {
                                 ui.label(
-                                    RichText::new("Stopped")
-                                        .small()
-                                        .color(tokens.status_warn),
+                                    RichText::new("Stopped").small().color(tokens.status_warn),
                                 );
                             }
                         });
 
-                        // Collapsible reasoning block
+                        // Collapsible reasoning disclosure (crisp ASCII chevron, zero tofu glyphs)
                         if let Some(ref reasoning_text) = reasoning
                             && !reasoning_text.is_empty()
                         {
-                            ui.add_space(4.0);
+                            ui.add_space(6.0);
                             let expanded = state.active_chat.messages[idx].reasoning_expanded;
                             let toggle_text = if expanded {
-                                "▾ Reasoning"
+                                "v Reasoning"
                             } else {
-                                "▸ Reasoning"
+                                "> Reasoning"
                             };
-                            let toggle_btn = ui.small_button(toggle_text);
+                            let toggle_btn = ui.add(
+                                Button::new(
+                                    RichText::new(toggle_text)
+                                        .small()
+                                        .color(tokens.text_secondary),
+                                )
+                                .fill(tokens.bg_elevated)
+                                .stroke(Stroke::new(1.0, tokens.border_subtle))
+                                .corner_radius(CornerRadius::same(8)),
+                            );
                             let toggle_label = format!("Toggle reasoning for message {msg_id}");
                             toggle_btn.widget_info(|| {
                                 WidgetInfo::selected(
@@ -410,11 +675,12 @@ fn render_message_stream(
                                 state.active_chat.messages[idx].reasoning_expanded = !expanded;
                             }
                             if state.active_chat.messages[idx].reasoning_expanded {
+                                ui.add_space(4.0);
                                 Frame::NONE
                                     .fill(tokens.bg_sidebar)
                                     .stroke(Stroke::new(1.0, tokens.border_subtle))
-                                    .corner_radius(CornerRadius::same(6))
-                                    .inner_margin(Margin::same(8))
+                                    .corner_radius(CornerRadius::same(10))
+                                    .inner_margin(Margin::symmetric(12, 10))
                                     .show(ui, |ui| {
                                         ui.add(
                                             Label::new(
@@ -428,70 +694,30 @@ fn render_message_stream(
                             }
                         }
 
-                        ui.add_space(4.0);
+                        ui.add_space(6.0);
 
-                        // Body or inline editor
-                        let is_editing_this = state
-                            .active_chat
-                            .editing_message
-                            .as_ref()
-                            .is_some_and(|(id, _)| id == &msg_id);
                         if is_editing_this {
-                            if let Some((_, ref mut draft)) = state.active_chat.editing_message {
-                                let edit = ui.add(
-                                    TextEdit::multiline(draft)
-                                        .desired_rows(3)
-                                        .desired_width(f32::INFINITY),
-                                );
-                                edit.widget_info(|| {
-                                    WidgetInfo::labeled(
-                                        Role::TextInput,
-                                        true,
-                                        format!("Edit content for message {msg_id}"),
-                                    )
-                                });
-                            }
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                let save_text = if role == MessageRole::User {
-                                    "Save & Re-run"
-                                } else {
-                                    "Save Edit"
-                                };
-                                let save_btn = ui.small_button(save_text);
-                                save_btn.widget_info(|| {
-                                    WidgetInfo::labeled(
-                                        Role::Button,
-                                        true,
-                                        format!("Save edit for message {msg_id}"),
-                                    )
-                                });
-                                if save_btn.clicked() {
-                                    commit_edit = true;
-                                }
-                                let cancel_btn = ui.small_button("Cancel");
-                                cancel_btn.widget_info(|| {
-                                    WidgetInfo::labeled(Role::Button, true, "Cancel message edit")
-                                });
-                                if cancel_btn.clicked() {
-                                    cancel_edit = true;
-                                }
-                            });
+                            render_inline_message_editor(
+                                ui,
+                                state,
+                                &msg_id,
+                                role,
+                                &mut commit_edit,
+                                &mut cancel_edit,
+                            );
                         } else if !content.is_empty() {
                             let _ = md_cache.render_message(
                                 ui, tokens, &msg_id, rev, &content, md_style,
                             );
                         } else if status == MessageStatus::Streaming {
                             ui.label(
-                                RichText::new("Waiting for tokens…")
-                                    .small()
-                                    .color(tokens.text_muted),
+                                RichText::new("Thinking…").small().color(tokens.text_muted),
                             );
                         }
 
                         // Inline error card
                         if status == MessageStatus::Error {
-                            ui.add_space(6.0);
+                            ui.add_space(8.0);
                             let code_str = error_code.as_deref().unwrap_or("provider_error");
                             let msg_str = error_message
                                 .as_deref()
@@ -499,8 +725,8 @@ fn render_message_stream(
                             Frame::NONE
                                 .fill(tokens.bg_elevated)
                                 .stroke(Stroke::new(1.0, tokens.status_error))
-                                .corner_radius(CornerRadius::same(6))
-                                .inner_margin(Margin::same(10))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(Margin::same(12))
                                 .show(ui, |ui| {
                                     ui.label(
                                         RichText::new(format!("Generation failed ({code_str})"))
@@ -513,7 +739,7 @@ fn render_message_stream(
                                             .small()
                                             .color(tokens.text_primary),
                                     );
-                                    ui.add_space(4.0);
+                                    ui.add_space(6.0);
                                     ui.horizontal_wrapped(|ui| {
                                         let retry_btn = ui.add_enabled(
                                             !is_streaming,
@@ -539,64 +765,66 @@ fn render_message_stream(
                                             )
                                         });
                                         if diag_btn.clicked() {
-                                            ui.ctx().copy_text(format!(
-                                                "message_id={msg_id}\nerror_code={code_str}\nerror_message={msg_str}"
-                                            ));
+                                            let diag = format!(
+                                                "message_id={msg_id}\nerror_code={code_str}\nerror={msg_str}"
+                                            );
+                                            ui.ctx().copy_text(diag);
                                         }
                                     });
                                 });
                         }
 
-                        // Per-message action bar & reported telemetry
+                        // Quiet ghost per-message action bar + subtle stats footer
                         if !is_editing_this {
                             ui.add_space(4.0);
                             ui.horizontal_wrapped(|ui| {
-                                let copy_btn = ui.small_button("Copy");
-                                copy_btn.widget_info(|| {
-                                    WidgetInfo::labeled(
-                                        Role::Button,
-                                        true,
-                                        format!("Copy message {msg_id}"),
-                                    )
-                                });
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let copy_btn = ghost_action_button(
+                                    ui,
+                                    "Copy",
+                                    true,
+                                    tokens,
+                                    format!("Copy message {msg_id}"),
+                                );
                                 if copy_btn.clicked() {
                                     ui.ctx().copy_text(content.clone());
                                 }
 
-                                if matches!(role, MessageRole::User | MessageRole::Assistant) {
-                                    let edit_btn =
-                                        ui.add_enabled(!is_streaming, Button::new("Edit").small());
-                                    edit_btn.widget_info(|| {
-                                        WidgetInfo::labeled(
-                                            Role::Button,
-                                            !is_streaming,
-                                            format!("Edit message {msg_id}"),
-                                        )
-                                    });
-                                    if edit_btn.clicked() {
-                                        start_edit = Some((msg_id.clone(), content.clone()));
-                                    }
+                                let edit_btn = ghost_action_button(
+                                    ui,
+                                    "Edit",
+                                    !is_streaming,
+                                    tokens,
+                                    format!("Edit message {msg_id}"),
+                                );
+                                if edit_btn.clicked() {
+                                    start_edit = Some((msg_id.clone(), content.clone()));
                                 }
 
                                 if role == MessageRole::Assistant {
-                                    let regen_btn = ui.add_enabled(
+                                    let regen_btn = ghost_action_button(
+                                        ui,
+                                        "Regenerate",
                                         !is_streaming,
-                                        Button::new("Regenerate").small(),
+                                        tokens,
+                                        format!("Regenerate message {msg_id}"),
                                     );
-                                    regen_btn.widget_info(|| {
-                                        WidgetInfo::labeled(
-                                            Role::Button,
-                                            !is_streaming,
-                                            format!("Regenerate message {msg_id}"),
-                                        )
-                                    });
                                     if regen_btn.clicked() {
                                         request_regen = Some(msg_id.clone());
                                     }
                                 }
 
                                 if can_continue {
-                                    let cont_btn = ui.small_button("Continue");
+                                    let cont_btn = ui.add(
+                                        Button::new(
+                                            RichText::new("Continue")
+                                                .small()
+                                                .color(tokens.accent_text),
+                                        )
+                                        .fill(tokens.accent_primary)
+                                        .stroke(Stroke::NONE)
+                                        .corner_radius(CornerRadius::same(8)),
+                                    );
                                     cont_btn.widget_info(|| {
                                         WidgetInfo::labeled(
                                             Role::Button,
@@ -610,41 +838,46 @@ fn render_message_stream(
                                 }
 
                                 if let Some(ref cid) = conv_id {
-                                    let del_btn = ui.add_enabled(
+                                    let del_btn = ghost_action_button(
+                                        ui,
+                                        "Delete",
                                         !is_streaming,
-                                        Button::new("Delete").small(),
+                                        tokens,
+                                        format!("Delete message {msg_id}"),
                                     );
-                                    del_btn.widget_info(|| {
-                                        WidgetInfo::labeled(
-                                            Role::Button,
-                                            !is_streaming,
-                                            format!("Delete message {msg_id}"),
-                                        )
-                                    });
                                     if del_btn.clicked() {
                                         request_delete = Some((cid.clone(), msg_id.clone()));
                                     }
                                 }
 
                                 if let Some(usage_summary) = usage.and_then(format_usage_footer) {
+                                    ui.add_space(6.0);
                                     ui.label(
                                         RichText::new(usage_summary)
                                             .small()
-                                            .color(tokens.text_secondary),
+                                            .color(tokens.text_muted),
                                     );
                                 }
                             });
                         }
                     });
-                ui.add_space(8.0);
+                ui.add_space(18.0);
             }
         });
+        ui.add_space(10.0);
+    });
 
-    // Detect upward user scroll to detach sticky auto-scroll and reveal Jump-to-latest.
+    // Detect upward wheel scroll OR manual scrollbar drag upward to detach sticky auto-scroll.
     let max_offset_y = (scroll_output.content_size.y - scroll_output.inner_rect.height()).max(0.0);
-    let scrolled_up = ui.input(|i| i.smooth_scroll_delta.y > 0.5);
     let scroll_offset_y = scroll_output.state.clamped_offset().y;
-    if scrolled_up && scroll_offset_y + 8.0 < max_offset_y {
+    let prev_offset_key = Id::unique("kestrel_chat_prev_scroll_y");
+    let prev_offset_y = ui.ctx().data(|d| d.get_temp::<f32>(prev_offset_key));
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(prev_offset_key, scroll_offset_y));
+
+    let wheel_scrolled_up = ui.input(|i| i.smooth_scroll_delta.y > 0.5);
+    let dragged_up = prev_offset_y.is_some_and(|prev| prev - scroll_offset_y > 1.5);
+    if (wheel_scrolled_up || dragged_up) && scroll_offset_y + 8.0 < max_offset_y {
         state.active_chat.sticky_scroll = false;
         state.active_chat.jump_to_bottom_visible = true;
     } else if !state.active_chat.sticky_scroll
@@ -653,17 +886,6 @@ fn render_message_stream(
     {
         state.active_chat.sticky_scroll = true;
         state.active_chat.jump_to_bottom_visible = false;
-    }
-
-    if state.active_chat.jump_to_bottom_visible {
-        ui.horizontal(|ui| {
-            let jump_btn = ui.small_button("Jump to latest ↓");
-            jump_btn.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Jump to latest"));
-            if jump_btn.clicked() {
-                state.active_chat.sticky_scroll = true;
-                state.active_chat.jump_to_bottom_visible = false;
-            }
-        });
     }
 
     if let Some(edit) = start_edit {
@@ -688,38 +910,93 @@ fn render_message_stream(
     }
 }
 
-fn render_chat_composer(
+fn ghost_action_button(
+    ui: &mut Ui,
+    label: &str,
+    enabled: bool,
+    tokens: &ThemeTokens,
+    access_label: String,
+) -> egui::Response {
+    let color = if enabled {
+        tokens.text_muted
+    } else {
+        tokens.border_subtle
+    };
+    let resp = ui.add_enabled(
+        enabled,
+        Button::new(RichText::new(label).small().color(color)).frame(false),
+    );
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, access_label.clone()));
+    resp
+}
+
+fn render_inline_message_editor(
+    ui: &mut Ui,
+    state: &mut UiViewState,
+    msg_id: &MessageId,
+    role: MessageRole,
+    commit_edit: &mut bool,
+    cancel_edit: &mut bool,
+) {
+    if let Some((_, ref mut draft)) = state.active_chat.editing_message {
+        let edit = ui.add(
+            TextEdit::multiline(draft)
+                .desired_rows(3)
+                .desired_width(f32::INFINITY),
+        );
+        edit.widget_info(|| {
+            WidgetInfo::labeled(
+                Role::TextInput,
+                true,
+                format!("Edit content for message {msg_id}"),
+            )
+        });
+    }
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        let save_text = if role == MessageRole::User {
+            "Save & Re-run"
+        } else {
+            "Save Edit"
+        };
+        let save_btn = ui.small_button(save_text);
+        save_btn.widget_info(|| {
+            WidgetInfo::labeled(
+                Role::Button,
+                true,
+                format!("Save edit for message {msg_id}"),
+            )
+        });
+        if save_btn.clicked() {
+            *commit_edit = true;
+        }
+        let cancel_btn = ui.small_button("Cancel");
+        cancel_btn.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Cancel message edit"));
+        if cancel_btn.clicked() {
+            *cancel_edit = true;
+        }
+    });
+}
+
+fn render_floating_composer(
     ui: &mut Ui,
     state: &mut UiViewState,
     tokens: &ThemeTokens,
     ime_composing: bool,
+    include_inline_model_picker: bool,
     on_command: &mut dyn FnMut(AppCommand),
 ) {
     let is_streaming = state.active_conversation_streaming() || state.is_streaming();
-    let can_send = !is_streaming
-        && state.selected_model.is_some()
-        && !state.active_chat.composer_text.trim().is_empty();
+    let has_model = state.selected_model.is_some();
+    let can_send = has_model && !is_streaming && !state.active_chat.composer_text.trim().is_empty();
 
-    card_frame(tokens).show(ui, |ui| {
-        // Context usage gauge (never fabricated; displayed only when server reported usage)
-        if let Some(tokens_used) = state.active_chat.last_turn_tokens {
-            let gauge_text = match state.active_chat.known_context_length {
-                Some(ctx) => format!("Context: {tokens_used} / {ctx} tokens"),
-                None => format!("Context: {tokens_used} tokens"),
-            };
-            ui.horizontal(|ui| {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let lbl = ui.label(
-                        RichText::new(gauge_text.clone())
-                            .small()
-                            .color(tokens.text_secondary),
-                    );
-                    lbl.widget_info(|| WidgetInfo::labeled(Role::Label, true, gauge_text.clone()));
-                });
-            });
-            ui.add_space(4.0);
-        }
+    let composer_frame = Frame::NONE
+        .fill(tokens.bg_elevated)
+        .stroke(Stroke::new(1.0, tokens.border_subtle))
+        .corner_radius(CornerRadius::same(16))
+        .inner_margin(Margin::symmetric(14, 12));
 
+    composer_frame.show(ui, |ui| {
         let prompt_id = ui.make_persistent_id("kestrel_chat_composer_input");
         let composer_focused = ui.memory(|m| m.has_focus(prompt_id));
         let enter_should_send = composer_focused
@@ -747,9 +1024,10 @@ fn render_chat_composer(
         let composer_resp = ui.add(
             TextEdit::multiline(&mut state.active_chat.composer_text)
                 .id(prompt_id)
-                .desired_rows(3)
+                .frame(Frame::NONE)
+                .desired_rows(2)
                 .desired_width(f32::INFINITY)
-                .hint_text("Type a message… (Enter sends, Shift+Enter inserts newline)"),
+                .hint_text("Message Kestrel… (Enter sends, Shift+Enter inserts newline)"),
         );
         composer_resp.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Prompt input"));
         if state.active_chat.focus_composer_requested {
@@ -758,41 +1036,77 @@ fn render_chat_composer(
         }
 
         ui.add_space(8.0);
+
+        // Integrated bottom toolbar inside the floating card (Claude/ChatGPT pattern).
+        let mut submit_now = enter_should_send;
         ui.horizontal_wrapped(|ui| {
-            let mut submit_now = enter_should_send;
-
-            let send_btn = ui.add_enabled(
-                can_send,
-                Button::new(RichText::new("Send").color(tokens.accent_text))
-                    .fill(tokens.accent_primary),
-            );
-            send_btn.widget_info(|| WidgetInfo::labeled(Role::Button, can_send, "Send prompt"));
-            if send_btn.clicked() {
-                submit_now = true;
+            if include_inline_model_picker {
+                render_model_picker_combo(
+                    ui,
+                    state,
+                    tokens,
+                    "kestrel_empty_model_picker",
+                    on_command,
+                );
+            } else if let Some(tokens_used) = state.active_chat.last_turn_tokens {
+                let gauge_text = match state.active_chat.known_context_length {
+                    Some(window) => format!("Context: {tokens_used} / {window} tokens"),
+                    None => format!("Context: {tokens_used} tokens"),
+                };
+                let lbl = ui.label(
+                    RichText::new(gauge_text.clone())
+                        .small()
+                        .color(tokens.text_muted),
+                );
+                lbl.widget_info(|| WidgetInfo::labeled(Role::Label, true, gauge_text.clone()));
+            } else if !has_model {
+                ui.label(
+                    RichText::new("Select a model to send.")
+                        .small()
+                        .color(tokens.text_muted),
+                );
             }
 
-            if is_streaming {
-                let stop_btn = ui
-                    .add(Button::new(
-                        RichText::new("Stop").color(tokens.status_error),
-                    ))
-                    .on_hover_text("Stop generation (Esc)");
-                stop_btn.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Stop generation"));
-                if stop_btn.clicked()
-                    && let Some(cmd) = state.cancel_active_generation()
-                {
-                    on_command(cmd);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let send_btn = ui.add_enabled(
+                    can_send,
+                    Button::new(RichText::new("Send").strong().color(tokens.accent_text))
+                        .fill(tokens.accent_primary)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(10)),
+                );
+                send_btn.widget_info(|| WidgetInfo::labeled(Role::Button, can_send, "Send prompt"));
+                if send_btn.clicked() {
+                    submit_now = true;
                 }
-            }
 
-            if submit_now {
-                let mut cmds = Vec::new();
-                state.submit_composer(&mut cmds);
-                for cmd in cmds {
-                    on_command(cmd);
+                if is_streaming {
+                    let stop_btn = ui
+                        .add(
+                            Button::new(RichText::new("Stop").strong().color(tokens.status_error))
+                                .fill(tokens.bg_sidebar)
+                                .stroke(Stroke::new(1.0, tokens.status_error))
+                                .corner_radius(CornerRadius::same(10)),
+                        )
+                        .on_hover_text("Stop generation (Esc)");
+                    stop_btn
+                        .widget_info(|| WidgetInfo::labeled(Role::Button, true, "Stop generation"));
+                    if stop_btn.clicked()
+                        && let Some(cmd) = state.cancel_active_generation()
+                    {
+                        on_command(cmd);
+                    }
                 }
-            }
+            });
         });
+
+        if submit_now {
+            let mut cmds = Vec::new();
+            state.submit_composer(&mut cmds);
+            for cmd in cmds {
+                on_command(cmd);
+            }
+        }
     });
 }
 
@@ -803,66 +1117,118 @@ fn render_empty_chat_view(
     ime_composing: bool,
     on_command: &mut dyn FnMut(AppCommand),
 ) {
-    ui.heading(RichText::new("Kestrel").color(tokens.text_primary));
-    ui.add_space(4.0);
-    ui.label(
-        RichText::new("Start a local or remote AI conversation.").color(tokens.text_secondary),
-    );
-    ui.add_space(12.0);
+    let available_h = ui.available_height();
+    let font_scale = state.settings.font_scale.clamp(0.85, 1.40);
 
-    let installed = collect_picker_entries(state);
-    card_frame(tokens).show(ui, |ui| {
-        ui.label(RichText::new("Model").strong().color(tokens.text_primary));
-        ui.add_space(4.0);
-        render_model_picker_combo(ui, state, tokens, "kestrel_empty_model_picker", on_command);
-
-        if installed.is_empty() {
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new("No installed models available yet.")
-                        .small()
-                        .color(tokens.text_secondary),
-                );
-                let providers_btn = ui.button("Open Providers");
-                providers_btn.widget_info(|| {
-                    WidgetInfo::labeled(Role::Button, true, "Open Providers from Home")
-                });
-                if providers_btn.clicked() {
-                    state.open_providers();
+    egui::ScrollArea::vertical()
+        .id_salt("kestrel_empty_chat_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            Frame::NONE.inner_margin(Margin::same(16)).show(ui, |ui| {
+                if state.settings.sidebar_collapsed {
+                    ui.horizontal(|ui| {
+                        render_expand_sidebar_button(ui, state, tokens, on_command);
+                    });
                 }
+
+                // Harmonious vertical centering on full desktop viewports, compact on small screens.
+                if available_h >= 420.0 {
+                    let top_pad = ((available_h - 320.0) * 0.28).clamp(24.0, 150.0);
+                    ui.add_space(top_pad);
+                } else {
+                    ui.add_space(8.0);
+                }
+
+                render_centered_column(ui, MAX_CHAT_WIDTH, 16.0, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new("How can I help you today?")
+                                .size(26.0 * font_scale)
+                                .strong()
+                                .color(tokens.text_primary),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("Local-first AI chat with Lemonade Server.")
+                                .color(tokens.text_secondary),
+                        );
+                    });
+
+                    ui.add_space(20.0);
+
+                    // Unified Claude/ChatGPT-style floating composer with integrated model picker.
+                    render_floating_composer(ui, state, tokens, ime_composing, true, on_command);
+
+                    let installed = collect_picker_entries(state);
+                    if installed.is_empty() {
+                        ui.add_space(10.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new("No installed models available yet.")
+                                    .small()
+                                    .color(tokens.text_secondary),
+                            );
+                            let providers_btn = ui.small_button("Open Providers");
+                            providers_btn.widget_info(|| {
+                                WidgetInfo::labeled(Role::Button, true, "Open Providers from Home")
+                            });
+                            if providers_btn.clicked() {
+                                state.open_providers();
+                            }
+                        });
+                    }
+
+                    // Backward-compatible rendering when a legacy quick_stream state is active (M2 tests).
+                    if state.quick_stream.status != QuickStreamStatus::Idle
+                        || !state.quick_stream.content.is_empty()
+                        || !state.quick_stream.reasoning.is_empty()
+                    {
+                        ui.add_space(14.0);
+                        render_legacy_quick_stream_card(ui, state, tokens);
+                    }
+
+                    ui.add_space(16.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let providers_btn = ui.add(
+                            Button::new(
+                                RichText::new("Providers")
+                                    .small()
+                                    .color(tokens.text_secondary),
+                            )
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::new(1.0, tokens.border_subtle))
+                            .corner_radius(CornerRadius::same(8)),
+                        );
+                        providers_btn.widget_info(|| {
+                            WidgetInfo::labeled(
+                                Role::Button,
+                                true,
+                                "Open Providers shortcut from Home",
+                            )
+                        });
+                        if providers_btn.clicked() {
+                            state.open_providers();
+                        }
+                        let settings_btn = ui.add(
+                            Button::new(
+                                RichText::new("Open Settings")
+                                    .small()
+                                    .color(tokens.text_secondary),
+                            )
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::new(1.0, tokens.border_subtle))
+                            .corner_radius(CornerRadius::same(8)),
+                        );
+                        settings_btn.widget_info(|| {
+                            WidgetInfo::labeled(Role::Button, true, "Open Settings from Home")
+                        });
+                        if settings_btn.clicked() {
+                            state.open_last_settings();
+                        }
+                    });
+                });
             });
-        }
-    });
-
-    ui.add_space(10.0);
-    render_chat_composer(ui, state, tokens, ime_composing, on_command);
-
-    // Backward-compatible rendering when a legacy quick_stream state is active (M2 tests).
-    if state.quick_stream.status != QuickStreamStatus::Idle
-        || !state.quick_stream.content.is_empty()
-        || !state.quick_stream.reasoning.is_empty()
-    {
-        ui.add_space(10.0);
-        render_legacy_quick_stream_card(ui, state, tokens);
-    }
-
-    ui.add_space(12.0);
-    ui.horizontal_wrapped(|ui| {
-        let providers_btn = ui.button("Providers");
-        providers_btn.widget_info(|| {
-            WidgetInfo::labeled(Role::Button, true, "Open Providers shortcut from Home")
         });
-        if providers_btn.clicked() {
-            state.open_providers();
-        }
-        let settings_btn = ui.button("Open Settings");
-        settings_btn
-            .widget_info(|| WidgetInfo::labeled(Role::Button, true, "Open Settings from Home"));
-        if settings_btn.clicked() {
-            state.open_last_settings();
-        }
-    });
 }
 
 fn render_legacy_quick_stream_card(ui: &mut Ui, state: &mut UiViewState, tokens: &ThemeTokens) {
@@ -942,7 +1308,7 @@ fn render_model_picker_combo(
 
     let mut newly_selected: Option<(ProviderId, ModelId)> = None;
     let combo_resp = ComboBox::from_id_salt(salt)
-        .width(ui.available_width().min(360.0))
+        .width(ui.available_width().min(300.0))
         .selected_text(selected_text)
         .show_ui(ui, |ui| {
             if installed.is_empty() {
@@ -1005,15 +1371,15 @@ fn collect_picker_entries(state: &UiViewState) -> Vec<PickerEntry> {
                 provider_name: provider.config.display_name.clone(),
                 model_id: model.id.clone(),
                 display_name,
-                loaded: provider.is_model_loaded(&model.id),
+                loaded: model.loaded,
             }
         })
         .collect()
 }
 
-fn format_picker_entry_label(entry: &PickerEntry, show_provider_prefix: bool) -> String {
-    let base = if show_provider_prefix {
-        format!("{} · {}", entry.provider_name, entry.display_name)
+fn format_picker_entry_label(entry: &PickerEntry, include_provider: bool) -> String {
+    let base = if include_provider {
+        format!("{} / {}", entry.provider_name, entry.display_name)
     } else {
         entry.display_name.clone()
     };
@@ -1026,28 +1392,31 @@ fn format_picker_entry_label(entry: &PickerEntry, show_provider_prefix: bool) ->
 
 fn format_selected_model_label(
     selected: Option<&(ProviderId, ModelId)>,
-    installed: &[PickerEntry],
-    show_provider_prefix: bool,
+    entries: &[PickerEntry],
+    include_provider: bool,
 ) -> String {
     match selected {
-        None => "Select a model…".to_owned(),
-        Some((pid, mid)) => installed
+        Some((pid, mid)) => entries
             .iter()
-            .find(|entry| &entry.provider_id == pid && &entry.model_id == mid)
-            .map(|entry| format_picker_entry_label(entry, show_provider_prefix))
+            .find(|e| &e.provider_id == pid && &e.model_id == mid)
+            .map(|e| format_picker_entry_label(e, include_provider))
             .unwrap_or_else(|| mid.to_string()),
+        None => "Select a model…".to_owned(),
     }
 }
 
 fn format_usage_footer(usage: TokenUsage) -> Option<String> {
     let mut parts = Vec::new();
-    if let Some(tps) = usage.tokens_per_second {
+    if let Some(tps) = usage.tokens_per_second
+        && tps.is_finite()
+        && tps > 0.0
+    {
         parts.push(format!("{tps:.1} tok/s"));
     }
     match (usage.prompt_tokens, usage.completion_tokens) {
-        (Some(prompt), Some(comp)) => parts.push(format!("{prompt} prompt / {comp} completion")),
-        (Some(prompt), None) => parts.push(format!("{prompt} prompt tokens")),
-        (None, Some(comp)) => parts.push(format!("{comp} completion tokens")),
+        (Some(p), Some(c)) => parts.push(format!("{p} prompt / {c} completion")),
+        (Some(p), None) => parts.push(format!("{p} prompt")),
+        (None, Some(c)) => parts.push(format!("{c} completion")),
         (None, None) => {}
     }
     (!parts.is_empty()).then(|| parts.join(" · "))
@@ -1055,18 +1424,22 @@ fn format_usage_footer(usage: TokenUsage) -> Option<String> {
 
 fn format_inference_stats(stats: &InferenceStats) -> Option<String> {
     let mut parts = Vec::new();
-    if let Some(tps) = stats.tokens_per_second {
+    if let Some(tps) = stats.tokens_per_second
+        && tps.is_finite()
+        && tps > 0.0
+    {
         parts.push(format!("{tps:.1} tok/s"));
     }
     match (stats.prompt_tokens, stats.completion_tokens) {
-        (Some(prompt), Some(comp)) => {
-            parts.push(format!("{prompt} prompt / {comp} completion tokens"));
-        }
-        (Some(prompt), None) => parts.push(format!("{prompt} prompt tokens")),
-        (None, Some(comp)) => parts.push(format!("{comp} completion tokens")),
+        (Some(p), Some(c)) => parts.push(format!("{p} prompt / {c} completion tokens")),
+        (Some(p), None) => parts.push(format!("{p} prompt tokens")),
+        (None, Some(c)) => parts.push(format!("{c} completion tokens")),
         (None, None) => {}
     }
-    if let Some(ttft) = stats.time_to_first_token_ms {
+    if let Some(ttft) = stats.time_to_first_token_ms
+        && ttft.is_finite()
+        && ttft >= 0.0
+    {
         parts.push(format!("TTFT {ttft:.0} ms"));
     }
     (!parts.is_empty()).then(|| parts.join(" · "))

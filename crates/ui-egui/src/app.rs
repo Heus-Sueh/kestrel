@@ -397,51 +397,77 @@ fn render_central_workspace(
     ime_composing: bool,
     on_command: &mut dyn FnMut(AppCommand),
 ) {
-    let central_frame = Frame::NONE
-        .fill(tokens.bg_canvas)
-        .inner_margin(Margin::same(24));
-
-    CentralPanel::default().frame(central_frame).show(ui, |ui| {
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                if state.settings.sidebar_collapsed {
-                    ui.horizontal(|ui| {
-                        let expand_resp = ui
-                            .button("Sidebar")
-                            .on_hover_text("Expand sidebar (Ctrl+B)");
-                        expand_resp.widget_info(|| {
-                            WidgetInfo::labeled(Role::Button, true, "Expand sidebar")
-                        });
-                        if expand_resp.clicked() {
-                            on_command(state.toggle_sidebar());
-                        }
-                    });
-                    ui.add_space(12.0);
-                }
-
-                ui.set_max_width(ui.available_width().min(READABLE_MAX_WIDTH));
-
-                match state.active_view {
-                    ActiveView::Home => {
-                        render_chat_view(ui, state, tokens, md_cache, ime_composing, on_command);
-                    }
-                    ActiveView::Providers => {
-                        render_providers_pane(ui, state, info, tokens, on_command);
-                    }
-                    ActiveView::Settings(tab) => {
-                        render_settings_pane(ui, state, info, tokens, tab, on_command);
-                    }
-                }
+    match state.active_view {
+        ActiveView::Home => {
+            let chat_frame = Frame::NONE
+                .fill(tokens.bg_canvas)
+                .inner_margin(Margin::ZERO);
+            CentralPanel::default().frame(chat_frame).show(ui, |ui| {
+                render_chat_view(ui, state, tokens, md_cache, ime_composing, on_command);
             });
-    });
+        }
+        ActiveView::Providers | ActiveView::Settings(_) => {
+            let central_frame = Frame::NONE
+                .fill(tokens.bg_canvas)
+                .inner_margin(Margin::same(24));
+
+            CentralPanel::default().frame(central_frame).show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let available_w = ui.available_width();
+                        let col_w = available_w.min(READABLE_MAX_WIDTH);
+                        let side_pad = ((available_w - col_w) * 0.5).max(0.0);
+
+                        ui.horizontal(|ui| {
+                            if side_pad > 0.0 {
+                                ui.add_space(side_pad);
+                            }
+                            ui.vertical(|ui| {
+                                ui.set_width(col_w);
+                                if state.settings.sidebar_collapsed {
+                                    ui.horizontal(|ui| {
+                                        let expand_resp = ui
+                                            .button("Sidebar")
+                                            .on_hover_text("Expand sidebar (Ctrl+B)");
+                                        expand_resp.widget_info(|| {
+                                            WidgetInfo::labeled(
+                                                Role::Button,
+                                                true,
+                                                "Expand sidebar",
+                                            )
+                                        });
+                                        if expand_resp.clicked() {
+                                            on_command(state.toggle_sidebar());
+                                        }
+                                    });
+                                    ui.add_space(12.0);
+                                }
+
+                                match state.active_view {
+                                    ActiveView::Providers => {
+                                        render_providers_pane(ui, state, info, tokens, on_command);
+                                    }
+                                    ActiveView::Settings(tab) => {
+                                        render_settings_pane(
+                                            ui, state, info, tokens, tab, on_command,
+                                        );
+                                    }
+                                    ActiveView::Home => {}
+                                }
+                            });
+                        });
+                    });
+            });
+        }
+    }
 }
 
 fn standard_card_frame(tokens: &ThemeTokens) -> Frame {
     Frame::NONE
         .fill(tokens.bg_elevated)
         .stroke(Stroke::new(1.0, tokens.border_subtle))
-        .corner_radius(CornerRadius::same(8))
+        .corner_radius(CornerRadius::same(12))
         .inner_margin(Margin::same(16))
 }
 

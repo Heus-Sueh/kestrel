@@ -1182,3 +1182,59 @@ fn header_model_picker_persists_model_lazily_and_continue_is_leaf_only() {
         "Unsaved draft prompt"
     );
 }
+
+#[test]
+fn regenerate_and_continue_clear_jump_pill_and_models_listed_preserves_streaming_selection() {
+    let mut state = UiViewState::default();
+    state.apply_control_event(ControlEvent::InitialStateLoaded {
+        settings: Default::default(),
+        conversations: Vec::new(),
+        providers: vec![provider_config()],
+    });
+    state.apply_control_event(ControlEvent::ModelsListed {
+        provider_id: ProviderId::new("lemonade-local"),
+        models: vec![model_info("gemma-4", ModelCapabilities::default())],
+    });
+    state.apply_control_event(ControlEvent::ConversationLoaded {
+        conversation: sample_conversation("c-minor", "gemma-4"),
+        messages: vec![make_msg(
+            "a1",
+            "c-minor",
+            None,
+            MessageRole::Assistant,
+            "Stopped text",
+            None,
+            MessageStatus::Stopped,
+        )],
+    });
+
+    // 1. Regenerate & Continue must both re-attach sticky scroll and hide Jump-to-latest.
+    state.active_chat.sticky_scroll = false;
+    state.active_chat.jump_to_bottom_visible = true;
+    let mut cmds = Vec::new();
+    state.request_regenerate(MessageId::new("a1"), &mut cmds);
+    assert!(state.active_chat.sticky_scroll);
+    assert!(!state.active_chat.jump_to_bottom_visible);
+
+    state.active_chat.sticky_scroll = false;
+    state.active_chat.jump_to_bottom_visible = true;
+    state.request_continue(MessageId::new("a1"), &mut cmds);
+    assert!(state.active_chat.sticky_scroll);
+    assert!(!state.active_chat.jump_to_bottom_visible);
+
+    // 2. While an M3 conversation is actively streaming, ModelsListed must not clear selected_model.
+    state.apply_control_event(ControlEvent::GenerationStarted {
+        conversation_id: ConversationId::new("c-minor"),
+        message_id: MessageId::new("a1"),
+        provider_id: ProviderId::new("lemonade-local"),
+        model_id: ModelId::new("gemma-4"),
+    });
+    state.apply_control_event(ControlEvent::ModelsListed {
+        provider_id: ProviderId::new("lemonade-local"),
+        models: Vec::new(),
+    });
+    assert_eq!(
+        state.selected_model,
+        Some((ProviderId::new("lemonade-local"), ModelId::new("gemma-4")))
+    );
+}

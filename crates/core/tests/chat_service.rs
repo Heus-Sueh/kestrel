@@ -1719,3 +1719,70 @@ async fn continue_rejects_non_leaf_stopped_message() {
     handle.send_command(AppCommand::Shutdown).unwrap();
     join.await.unwrap();
 }
+
+#[tokio::test]
+async fn refresh_models_hydrates_per_model_capability_and_context_overrides() {
+    let repo = Arc::new(InMemoryChatRepo::default());
+    let provider = Arc::new(ScriptedProvider::new(
+        "lemonade-local",
+        vec![sample_model("gemma-4", ModelCapabilities::default())],
+    ));
+    let model_settings = Arc::new(InMemoryModelSettings::default());
+    model_settings
+        .upsert_model_settings(ModelUserSettings {
+            provider_id: ProviderId::new("lemonade-local"),
+            model_id: ModelId::new("gemma-4"),
+            context_length_override: Some(32_768),
+            sampling_params: SamplingParams::default(),
+            capability_overrides: ModelCapabilityOverrides {
+                supports_assistant_prefill: Some(CapabilitySupport::Supported),
+                ..Default::default()
+            },
+            updated_at: 200,
+        })
+        .await
+        .unwrap();
+
+    let providers_repo = Arc::new(InMemoryProviders(Mutex::new(vec![lemonade_config()])));
+    let deps = CoreDependencies::new(
+        Arc::new(InMemorySettings::new(AppSettings::default())),
+        repo,
+        providers_repo,
+        Arc::new(NoopSecrets),
+    )
+    .with_model_settings(model_settings)
+    .with_provider_factory(Arc::new(SingleProviderFactory(provider)));
+
+    let (mut handle, join) = AppCore::spawn(deps, Arc::new(CountingRepaint::default()));
+    handle.send_command(AppCommand::LoadInitialState).unwrap();
+    recv_until(&mut handle, |e| {
+        matches!(e, ControlEvent::InitialStateLoaded { .. })
+    })
+    .await;
+
+    handle
+        .send_command(AppCommand::RefreshModels {
+            provider_id: ProviderId::new("lemonade-local"),
+            filter: ModelListFilter::InstalledOnly,
+        })
+        .unwrap();
+    let evts = recv_until(&mut handle, |e| {
+        matches!(e, ControlEvent::ModelsListed { .. })
+    })
+    .await;
+    let listed = evts
+        .iter()
+        .find_map(|e| match e {
+            ControlEvent::ModelsListed { models, .. } => models.first().cloned(),
+            _ => None,
+        })
+        .expect("hydrated model entry");
+    assert_eq!(listed.capabilities.context_length, Some(32_768));
+    assert_eq!(
+        listed.capabilities.supports_assistant_prefill,
+        CapabilitySupport::Supported
+    );
+
+    handle.send_command(AppCommand::Shutdown).unwrap();
+    join.await.unwrap();
+}

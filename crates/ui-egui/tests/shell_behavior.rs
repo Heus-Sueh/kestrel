@@ -2062,17 +2062,28 @@ fn sidebar_renders_newest_first_conversations_rename_delete_modal_and_new_chat_b
     ctx.enable_accesskit();
     let (info, _opened) = test_launch_info();
     let mut state = UiViewState::default();
-    let conv_id = ConversationId::new("conv-side-1");
+    let conv_newest = ConversationId::new("conv-side-newest");
+    let conv_older = ConversationId::new("conv-side-older");
     state.apply_control_event(ControlEvent::ConversationsUpdated(vec![
         ConversationSummary {
-            id: conv_id.clone(),
-            title: "Sidebar Thread One".into(),
+            id: conv_newest.clone(),
+            title: "Newest Sidebar Thread".into(),
+            provider_id: Some(ProviderId::new("lemonade-local")),
+            model_id: Some(ModelId::new("gemma-4")),
+            active_leaf_message_id: None,
+            archived: false,
+            created_at: 20,
+            updated_at: 30,
+        },
+        ConversationSummary {
+            id: conv_older.clone(),
+            title: "Older Sidebar Thread".into(),
             provider_id: Some(ProviderId::new("lemonade-local")),
             model_id: Some(ModelId::new("gemma-4")),
             active_leaf_message_id: None,
             archived: false,
             created_at: 10,
-            updated_at: 20,
+            updated_at: 15,
         },
     ]));
 
@@ -2085,18 +2096,74 @@ fn sidebar_renders_newest_first_conversations_rename_delete_modal_and_new_chat_b
     }
     let labels = collect_accesskit_labels(&out);
     assert!(labels.iter().any(|l| l.contains("New Chat")));
-    assert!(labels.iter().any(|l| l.contains("Sidebar Thread One")));
+    assert!(labels.iter().any(|l| l.contains("Newest Sidebar Thread")));
+    assert!(labels.iter().any(|l| l.contains("Older Sidebar Thread")));
+
+    // Verify newest-first visual ordering in the AccessKit tree (smaller y is higher on screen).
+    let newest_bounds = out
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .and_then(|u| {
+            u.nodes.iter().find_map(|(_, n)| {
+                (n.label() == Some("Conversation Newest Sidebar Thread"))
+                    .then(|| n.bounds())
+                    .flatten()
+            })
+        })
+        .expect("newest conversation row bounds");
+    let older_bounds = out
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .and_then(|u| {
+            u.nodes.iter().find_map(|(_, n)| {
+                (n.label() == Some("Conversation Older Sidebar Thread"))
+                    .then(|| n.bounds())
+                    .flatten()
+            })
+        })
+        .expect("older conversation row bounds");
+    assert!(
+        newest_bounds.y0 < older_bounds.y0,
+        "newest conversation must render above older conversation"
+    );
     out.drop_without_applying_deltas();
     assert!(!ctx.has_requested_repaint());
 
-    let mut commands = Vec::new();
-    state.select_conversation(conv_id.clone(), &mut commands);
+    // Headless click on the older conversation row must emit LoadConversation.
+    let click_cmds = click_accesskit_button(
+        &ctx,
+        &mut state,
+        &info,
+        &mut time_secs,
+        "Conversation Older Sidebar Thread",
+    );
     assert!(matches!(
-        commands.as_slice(),
-        [AppCommand::LoadConversation { conversation_id }] if conversation_id == &conv_id
+        click_cmds.as_slice(),
+        [AppCommand::LoadConversation { conversation_id }] if conversation_id == &conv_older
     ));
 
-    state.request_delete_conversation(conv_id.clone(), "Sidebar Thread One".into());
+    // Headless inline rename flow: click Rename button -> update draft -> click OK -> RenameConversation.
+    let _ = click_accesskit_button(
+        &ctx,
+        &mut state,
+        &info,
+        &mut time_secs,
+        "Rename Newest Sidebar Thread",
+    );
+    assert!(state.sidebar_renaming.is_some());
+    if let Some((_, ref mut draft)) = state.sidebar_renaming {
+        *draft = "Renamed Via Sidebar".into();
+    }
+    let rename_cmds = click_accesskit_button(&ctx, &mut state, &info, &mut time_secs, "OK");
+    assert!(matches!(
+        rename_cmds.as_slice(),
+        [AppCommand::RenameConversation { conversation_id, title }]
+            if conversation_id == &conv_newest && title == "Renamed Via Sidebar"
+    ));
+
+    state.request_delete_conversation(conv_newest.clone(), "Renamed Via Sidebar".into());
     assert!(matches!(
         state.pending_confirmation,
         Some(kestrel_ui::PendingConfirmation::DeleteConversation { .. })
@@ -2105,7 +2172,7 @@ fn sidebar_renders_newest_first_conversations_rename_delete_modal_and_new_chat_b
     state.confirm_pending_action(&mut confirm_cmds);
     assert!(matches!(
         confirm_cmds.as_slice(),
-        [AppCommand::DeleteConversation { conversation_id }] if conversation_id == &conv_id
+        [AppCommand::DeleteConversation { conversation_id }] if conversation_id == &conv_newest
     ));
     assert!(state.pending_confirmation.is_none());
 }
