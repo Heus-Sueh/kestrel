@@ -12,10 +12,13 @@ Build a native, high-performance desktop AI client in Rust + `egui`/`eframe` ins
 
 ## 2. Current Milestone
 
-- **Completed milestones:** `M0 — Research and Specification`, `M1 — Foundations` (merged to `main` at `ef520bf`; live Hyprland/Wayland first-frame paint verified at `501.14 ms` with clean shutdown).
-- **Active milestone:** `M2 — Lemonade Provider` (real local inference: HTTP/SSE client, `LemonadeProvider` implementing core ports, configurable server-aware `ModelService` with failed-switch recovery, vertical-slice streaming/cancel UI, `wiremock` contract tests + gated live Lemonade server verification).
-- **Next milestone:** `M3 — Functional Chat & Conversation Persistence`.
-- **Rule:** Do not start implementing a milestone before the preceding milestone's acceptance criteria are verified. Never claim M2 complete using only mocked HTTP servers; a live Lemonade server test is mandatory for M2 sign-off.
+- **Completed milestones:**
+  - `M0 — Research and Specification`
+  - `M1 — Foundations` (merged to `main` at `ef520bf`; live Hyprland/Wayland first-frame paint verified at `501.14 ms` with clean shutdown).
+  - `M2 — Lemonade Provider` (merged to `main` at `176b6b5`; 98 workspace tests + `fmt` + `clippy -D warnings` passing; live `lemond` `2026.42.1` integration test `lemonade_live_server_smoke_lifecycle_stream_cancel_and_stats` passed in `26.64s` and live Hyprland/Wayland GUI streaming verified with `Gemma-4-E4B-it-GGUF` at `48.9 tok/s`, `TTFT 483 ms`).
+- **Active milestone:** `M3 — Functional Chat & Conversation Persistence` (full conversation CRUD, deterministic auto-titling, SQLite persistence with verifiable 2 s / 2 KiB streaming checkpoints, non-destructive `parent_id` tree Edit/Regenerate/Delete + FTS5 sync, incremental block-cached Markdown + `syntect`, collapsible reasoning, capability-gated Continue, sampling precedence, and M3 performance baselines).
+- **Next milestone:** `M4 — Model Management & Hardware Telemetry`.
+- **Rule:** Do not start implementing a milestone before the preceding milestone's acceptance criteria are verified. Never claim M2+ Lemonade milestones complete using only mocked HTTP servers; live Lemonade server verification is mandatory for sign-off.
 
 ## 3. Workspace & Crate Responsibilities *(Target M1+ Layout)*
 
@@ -109,8 +112,8 @@ cargo test --workspace
 
 Document any skipped or environment-gated test (e.g., live Lemonade server tests when `LEMONADE_TEST_URL` is unset) explicitly in test output and handoff notes.
 
-## 9. Known Limitations & Open Risks *(M0)*
+## 9. Known Limitations & Open Risks
 
-- `lemonade-server` is not yet installed on the current development machine (`PATH` check on 2026-11-29); it must be installed and running before M2 acceptance testing.
-- Live Lemonade route prefix (`/v1` current docs vs `/api/v1` compatibility), `/v1/downloads` & `/v1/downloads/control` support, exact `POST /v1/pull` SSE payload schema, `GET /v1/system-info` recipe/backend tier structure on Linux + AMD RDNA3, `POST /v1/delete` confirmation semantics, and HTTP-drop cancellation behavior must be verified against the actual installed Lemonade instance at the start of M2.
-- Project name `kestrel` is provisional and may be renamed before M1 scaffolding.
+- Local `lemond` `2026.42.1` is installed on the development host (`localhost:13305`, `/v1` prefix verified live in M2). Endpoints deferred to M4 (`/v1/downloads`, `/v1/downloads/control`, `POST /v1/pull` SSE schema, `GET /v1/system-info` recipe/backend tier structure on Linux + AMD RDNA3, `POST /v1/delete` confirmation semantics) must still be verified against the live `lemond` instance at the start of M4.
+- Default `egui` bundled fonts do not cover all modern color/Unicode emoji glyphs (observed as `▯` at the end of a live Gemma 4 response in M2); address font/emoji fallback in typography polish (M3/M6).
+- Project name `kestrel` remains provisional.
