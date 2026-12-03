@@ -61,13 +61,13 @@ fn lemonade_constructor_validates_endpoint_and_reports_capabilities() {
     let caps = provider.provider_capabilities();
     assert!(caps.supports_lifecycle);
     assert!(caps.supports_hardware_telemetry);
-    assert!(!caps.supports_catalog);
-    assert!(!caps.supports_per_model_options);
+    assert!(caps.supports_catalog);
+    assert!(caps.supports_per_model_options);
 
     assert!(provider.as_model_lifecycle().is_some());
     assert!(provider.as_hardware_telemetry().is_some());
-    assert!(provider.as_model_catalog().is_none());
-    assert!(provider.as_model_options().is_none());
+    assert!(provider.as_model_catalog().is_some());
+    assert!(provider.as_model_options().is_some());
 }
 
 #[tokio::test]

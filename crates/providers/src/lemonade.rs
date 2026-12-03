@@ -5,21 +5,26 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::time::Duration;
 
+use futures_util::StreamExt;
 use kestrel_core::domain::{
-    BackendDescriptor, BackendId, CapabilitySupport, ChatRequest, InferenceStats, LoadOptions,
-    LoadedModelInfo, MessageRole, ModelCapabilities, ModelId, ModelInfo, ModelListFilter,
-    ProviderCapabilities, ProviderConfig, ProviderId, ProviderKind, ProviderStatus, RecipeBackends,
-    RecipeId, SystemInfo, SystemStats,
+    BackendDescriptor, BackendId, CapabilitySupport, ChatRequest, DownloadAction, DownloadInfo,
+    GpuDeviceInfo, InferenceStats, LoadOptions, LoadedModelInfo, MessageRole, ModelCapabilities,
+    ModelId, ModelInfo, ModelListFilter, ModelLoadOptions, ModelServerOptions,
+    ProviderCapabilities, ProviderConfig, ProviderId, ProviderKind, ProviderStatus,
+    PullProgressEvent, PullRequest, RecipeBackends, RecipeId, StorageInfo, SystemInfo, SystemStats,
 };
 use kestrel_core::error::ProviderError;
 use kestrel_core::ports::BoxFuture;
 use kestrel_core::ports::provider::{
-    AiProvider, ChatEventStream, HardwareTelemetry, ModelLifecycle,
+    AiProvider, ChatEventStream, HardwareTelemetry, ModelCatalog, ModelLifecycle, ModelOptions,
+    PullProgressStream,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use tokio_util::sync::CancellationToken;
 
-use crate::http::{HttpTimeouts, ProviderHttpClient, classify_error_message};
+use crate::http::{
+    HttpTimeouts, ProviderHttpClient, classify_error_message, percent_encode_path_segment,
+};
 use crate::security::validate_endpoint;
 
 const DEFAULT_LOOPBACK_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -28,6 +33,9 @@ const HEALTH_TELEMETRY_TIMEOUT: Duration = Duration::from_secs(5);
 const LIST_MODELS_TIMEOUT: Duration = Duration::from_secs(10);
 const LOAD_MODEL_TIMEOUT: Duration = Duration::from_secs(300);
 const UNLOAD_MODEL_TIMEOUT: Duration = Duration::from_secs(30);
+const DELETE_MODEL_TIMEOUT: Duration = Duration::from_secs(60);
+const MODEL_OPTIONS_TIMEOUT: Duration = Duration::from_secs(15);
+const PULL_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const BYTES_PER_KIB: f64 = 1024.0;
 const BYTES_PER_MIB: f64 = 1024.0 * 1024.0;
 const BYTES_PER_GIB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -106,8 +114,8 @@ impl AiProvider for LemonadeProvider {
     fn provider_capabilities(&self) -> ProviderCapabilities {
         ProviderCapabilities {
             supports_lifecycle: true,
-            supports_catalog: false,
-            supports_per_model_options: false,
+            supports_catalog: true,
+            supports_per_model_options: true,
             supports_hardware_telemetry: true,
         }
     }
@@ -193,6 +201,14 @@ impl AiProvider for LemonadeProvider {
         Some(self)
     }
 
+    fn as_model_catalog(&self) -> Option<&dyn ModelCatalog> {
+        Some(self)
+    }
+
+    fn as_model_options(&self) -> Option<&dyn ModelOptions> {
+        Some(self)
+    }
+
     fn as_hardware_telemetry(&self) -> Option<&dyn HardwareTelemetry> {
         Some(self)
     }
@@ -253,6 +269,191 @@ impl ModelLifecycle for LemonadeProvider {
                 .post_json(url, &body, UNLOAD_MODEL_TIMEOUT, cancel)
                 .await?;
             check_status_message(resp, "model unload failed", model_id)
+        })
+    }
+}
+
+impl ModelCatalog for LemonadeProvider {
+    fn pull_model(
+        &self,
+        request: PullRequest,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<PullProgressStream, ProviderError>> {
+        Box::pin(async move {
+            let url = self.http.build_url("pull");
+            let body = PullRequestDto {
+                model_name: request.model_id.as_str(),
+                stream: true,
+                checkpoint: request
+                    .checkpoint
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                recipe: request
+                    .recipe
+                    .as_ref()
+                    .map(RecipeId::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+            };
+            let raw_stream = self
+                .http
+                .post_raw_sse_stream(url, &body, PULL_STREAM_IDLE_TIMEOUT, cancel)
+                .await?;
+            let mapped = futures_util::stream::unfold(
+                (raw_stream, false),
+                |(mut raw_stream, finished)| async move {
+                    if finished {
+                        return None;
+                    }
+                    loop {
+                        let next = raw_stream.next().await?;
+                        match next {
+                            Err(err) => return Some((Err(err), (raw_stream, true))),
+                            Ok((event_name, data)) => {
+                                let trimmed = data.trim();
+                                if trimmed.is_empty() || trimmed == "[DONE]" {
+                                    continue;
+                                }
+                                match map_pull_sse_frame(event_name.as_deref(), trimmed) {
+                                    Ok(progress) => {
+                                        let done = progress.done;
+                                        return Some((Ok(progress), (raw_stream, done)));
+                                    }
+                                    Err(err) => return Some((Err(err), (raw_stream, true))),
+                                }
+                            }
+                        }
+                    }
+                },
+            );
+            Ok(Box::pin(mapped) as PullProgressStream)
+        })
+    }
+
+    fn delete_model<'a>(
+        &'a self,
+        model_id: &'a ModelId,
+        confirm: bool,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<(), ProviderError>> {
+        Box::pin(async move {
+            if !confirm {
+                return Err(ProviderError::ProtocolError {
+                    status: None,
+                    message: "explicit confirmation is required before deleting a model".to_owned(),
+                });
+            }
+            let url = self.http.build_url("delete");
+            let body = DeleteRequestDto {
+                model_name: model_id.as_str(),
+            };
+            let resp: StatusMessageDto = self
+                .http
+                .post_json(url, &body, DELETE_MODEL_TIMEOUT, cancel)
+                .await?;
+            check_status_message(resp, "model deletion failed", Some(model_id))
+        })
+    }
+
+    fn list_downloads(
+        &self,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<Vec<DownloadInfo>, ProviderError>> {
+        Box::pin(async move {
+            let url = self.http.build_url("downloads");
+            let dtos: Vec<DownloadItemDto> = match self
+                .http
+                .get_json(url, HEALTH_TELEMETRY_TIMEOUT, cancel)
+                .await
+            {
+                Ok(items) => items,
+                Err(ProviderError::ModelNotFound { .. })
+                | Err(ProviderError::ProtocolError {
+                    status: Some(404), ..
+                }) => {
+                    return Err(ProviderError::Unsupported {
+                        capability: "downloads listing",
+                    });
+                }
+                Err(err) => return Err(err),
+            };
+            Ok(dtos.into_iter().map(map_download_item).collect())
+        })
+    }
+
+    fn control_download<'a>(
+        &'a self,
+        download_id: &'a str,
+        action: DownloadAction,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<(), ProviderError>> {
+        Box::pin(async move {
+            let url = self.http.build_url("downloads/control");
+            let body = DownloadControlRequestDto {
+                id: download_id,
+                action: action.as_str(),
+            };
+            let resp: StatusMessageDto = self
+                .http
+                .post_json(url, &body, HEALTH_TELEMETRY_TIMEOUT, cancel)
+                .await?;
+            check_status_message(resp, "download control failed", None)
+        })
+    }
+}
+
+impl ModelOptions for LemonadeProvider {
+    fn get_model_options<'a>(
+        &'a self,
+        model_id: &'a ModelId,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<ModelServerOptions, ProviderError>> {
+        Box::pin(async move {
+            let encoded = percent_encode_path_segment(model_id.as_str());
+            let url = self.http.build_url(&format!("models/{encoded}/options"));
+            let dto: ModelOptionsResponseDto = self
+                .http
+                .get_json(url, MODEL_OPTIONS_TIMEOUT, cancel)
+                .await?;
+            Ok(map_model_server_options(model_id, dto))
+        })
+    }
+
+    fn save_model_options<'a>(
+        &'a self,
+        model_id: &'a ModelId,
+        options: ModelLoadOptions,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<(), ProviderError>> {
+        Box::pin(async move {
+            let encoded = percent_encode_path_segment(model_id.as_str());
+            let url = self.http.build_url(&format!("models/{encoded}/options"));
+            let body = SaveModelOptionsDto {
+                ctx_size: options.ctx_size,
+                llamacpp_backend: options
+                    .backend
+                    .as_ref()
+                    .map(BackendId::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                llamacpp_device: options
+                    .device
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                llamacpp_args: options
+                    .extra_args
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                merge_args: options.merge_args,
+            };
+            let resp: StatusMessageDto = self
+                .http
+                .post_json(url, &body, MODEL_OPTIONS_TIMEOUT, cancel)
+                .await?;
+            check_status_message(resp, "saving model options failed", Some(model_id))
         })
     }
 }
@@ -421,8 +622,135 @@ struct SystemInfoDto {
     system_ram_gb: Option<f64>,
     #[serde(rename = "Physical Memory")]
     physical_memory: Option<String>,
+    #[serde(default)]
+    devices: SystemDevicesDto,
+    #[serde(default)]
+    model_storage: Option<ModelStorageDto>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     recipes: BTreeMap<String, RecipeDto>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct SystemDevicesDto {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    amd_gpu: Vec<DeviceGpuDto>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    nvidia_gpu: Vec<DeviceGpuDto>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    intel_gpu: Vec<DeviceGpuDto>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct DeviceGpuDto {
+    available: bool,
+    name: Option<String>,
+    family: Option<String>,
+    integrated: Option<bool>,
+    vram_gb: Option<f64>,
+    virtual_mem_gb: Option<f64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct ModelStorageDto {
+    path: Option<String>,
+    free_bytes: Option<u64>,
+    used_bytes: Option<u64>,
+    total_bytes: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+struct PullRequestDto<'a> {
+    model_name: &'a str,
+    stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checkpoint: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recipe: Option<&'a str>,
+}
+
+#[derive(Debug, Serialize)]
+struct DeleteRequestDto<'a> {
+    model_name: &'a str,
+}
+
+#[derive(Debug, Serialize)]
+struct DownloadControlRequestDto<'a> {
+    id: &'a str,
+    action: &'a str,
+}
+
+#[derive(Debug, Serialize)]
+struct SaveModelOptionsDto<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ctx_size: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    llamacpp_backend: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    llamacpp_device: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    llamacpp_args: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    merge_args: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct PullSseFrameDto {
+    id: Option<String>,
+    download_id: Option<String>,
+    status: Option<String>,
+    file: Option<String>,
+    bytes_downloaded: Option<u64>,
+    downloaded_bytes: Option<u64>,
+    bytes_total: Option<u64>,
+    total_bytes: Option<u64>,
+    percent: Option<f32>,
+    done: Option<bool>,
+    error: Option<String>,
+    message: Option<String>,
+    code: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct DownloadItemDto {
+    id: Option<String>,
+    model_name: Option<String>,
+    model_id: Option<String>,
+    status: Option<String>,
+    file: Option<String>,
+    bytes_downloaded: Option<u64>,
+    downloaded_bytes: Option<u64>,
+    bytes_total: Option<u64>,
+    total_bytes: Option<u64>,
+    percent: Option<f32>,
+    paused: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct ModelOptionsResponseDto {
+    recipe: Option<String>,
+    resolved_ctx_size: Option<u32>,
+    #[serde(default)]
+    effective: ModelOptionValuesDto,
+    #[serde(default)]
+    saved: serde_json::Value,
+    #[serde(default)]
+    defaults: serde_json::Value,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct ModelOptionValuesDto {
+    ctx_size: Option<i32>,
+    llamacpp_backend: Option<String>,
+    llamacpp_device: Option<String>,
+    llamacpp_args: Option<String>,
+    merge_args: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -792,14 +1120,142 @@ fn map_system_info(dto: SystemInfoDto, raw: serde_json::Value) -> SystemInfo {
         })
         .collect();
 
+    let mut gpus = Vec::new();
+    for (vendor, list) in [
+        ("amd_gpu", dto.devices.amd_gpu),
+        ("nvidia_gpu", dto.devices.nvidia_gpu),
+        ("intel_gpu", dto.devices.intel_gpu),
+    ] {
+        for gpu in list {
+            if !gpu.available {
+                continue;
+            }
+            let Some(name) = non_empty_trimmed(gpu.name) else {
+                continue;
+            };
+            gpus.push(GpuDeviceInfo {
+                name,
+                vendor: vendor.to_owned(),
+                family: non_empty_trimmed(gpu.family),
+                vram_bytes: gpu.vram_gb.and_then(gib_to_bytes),
+                virtual_mem_bytes: gpu.virtual_mem_gb.and_then(gib_to_bytes),
+                integrated: gpu.integrated,
+                available: true,
+            });
+        }
+    }
+
+    let model_storage = dto.model_storage.and_then(|s| {
+        let path = non_empty_trimmed(s.path)?;
+        Some(StorageInfo {
+            path,
+            free_bytes: s.free_bytes.unwrap_or(0),
+            used_bytes: s.used_bytes.unwrap_or(0),
+            total_bytes: s.total_bytes.unwrap_or(0),
+        })
+    });
+
     SystemInfo {
         os,
         cpu,
         total_ram_bytes,
-        gpus: Vec::new(),
-        model_storage: None,
+        gpus,
+        model_storage,
         recipes,
         raw,
+    }
+}
+
+fn map_pull_sse_frame(
+    event_name: Option<&str>,
+    raw_data: &str,
+) -> Result<PullProgressEvent, ProviderError> {
+    let is_error_event = event_name.is_some_and(|name| name.eq_ignore_ascii_case("error"));
+    let dto: PullSseFrameDto =
+        serde_json::from_str(raw_data).map_err(|err| ProviderError::ProtocolError {
+            status: None,
+            message: format!("invalid /pull SSE frame JSON: {err}"),
+        })?;
+
+    if is_error_event || dto.error.is_some() {
+        let detail = non_empty_trimmed(dto.error)
+            .or_else(|| non_empty_trimmed(dto.message))
+            .unwrap_or_else(|| "model pull failed".to_owned());
+        let is_not_found = dto
+            .code
+            .as_deref()
+            .is_some_and(|c| c == "unknown_model" || c == "model_not_found");
+        if is_not_found {
+            return Err(ProviderError::ModelNotFound { model: detail });
+        }
+        return Err(classify_error_message(None, &detail));
+    }
+
+    let status_from_event = event_name.map(str::to_owned);
+    let status = non_empty_trimmed(dto.status)
+        .or(status_from_event)
+        .unwrap_or_else(|| "downloading".to_owned());
+    let done = dto.done.unwrap_or(false)
+        || event_name.is_some_and(|n| n.eq_ignore_ascii_case("complete"))
+        || status.eq_ignore_ascii_case("complete")
+        || status.eq_ignore_ascii_case("completed")
+        || status.eq_ignore_ascii_case("success");
+    let downloaded_bytes = dto.bytes_downloaded.or(dto.downloaded_bytes);
+    let total_bytes = dto.bytes_total.or(dto.total_bytes);
+    let percent = dto
+        .percent
+        .filter(|p| p.is_finite())
+        .or_else(|| match (downloaded_bytes, total_bytes) {
+            (Some(d), Some(t)) if t > 0 => Some(((d as f64 / t as f64) * 100.0) as f32),
+            _ => None,
+        })
+        .or_else(|| done.then_some(100.0));
+
+    Ok(PullProgressEvent {
+        status,
+        download_id: non_empty_trimmed(dto.id).or_else(|| non_empty_trimmed(dto.download_id)),
+        file: non_empty_trimmed(dto.file),
+        downloaded_bytes,
+        total_bytes,
+        percent,
+        done,
+    })
+}
+
+fn map_download_item(dto: DownloadItemDto) -> DownloadInfo {
+    let status = non_empty_trimmed(dto.status).unwrap_or_else(|| "unknown".to_owned());
+    let paused = dto
+        .paused
+        .unwrap_or_else(|| status.eq_ignore_ascii_case("paused"));
+    DownloadInfo {
+        id: non_empty_trimmed(dto.id).unwrap_or_default(),
+        model_id: non_empty_trimmed(dto.model_name)
+            .or_else(|| non_empty_trimmed(dto.model_id))
+            .map(ModelId::new),
+        status,
+        file: non_empty_trimmed(dto.file),
+        downloaded_bytes: dto.bytes_downloaded.or(dto.downloaded_bytes),
+        total_bytes: dto.bytes_total.or(dto.total_bytes),
+        percent: dto.percent.filter(|p| p.is_finite()),
+        paused,
+    }
+}
+
+fn map_model_server_options(
+    model_id: &ModelId,
+    dto: ModelOptionsResponseDto,
+) -> ModelServerOptions {
+    ModelServerOptions {
+        model_id: model_id.clone(),
+        recipe: non_empty_trimmed(dto.recipe).map(RecipeId::new),
+        ctx_size: dto.effective.ctx_size,
+        resolved_ctx_size: dto.resolved_ctx_size,
+        backend: non_empty_trimmed(dto.effective.llamacpp_backend).map(BackendId::new),
+        device: dto.effective.llamacpp_device,
+        extra_args: dto.effective.llamacpp_args,
+        merge_args: dto.effective.merge_args,
+        saved: dto.saved,
+        defaults: dto.defaults,
     }
 }
 

@@ -5,7 +5,10 @@ use std::fmt;
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
+use eventsource_stream::{EventStreamError, Eventsource};
+use futures_util::StreamExt;
 use kestrel_core::error::ProviderError;
+use kestrel_core::ports::BoxStream;
 use kestrel_core::ports::provider::ChatEventStream;
 use reqwest::Method;
 use reqwest::header::{ACCEPT, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
@@ -18,6 +21,26 @@ use crate::security::{ValidatedEndpoint, ensure_credential_transport_safe};
 use crate::sse::parse_openai_sse_stream;
 
 const MAX_ERROR_BODY_CHARS: usize = 512;
+
+/// Raw SSE `(event_name, data)` frame stream yielded by [`ProviderHttpClient::post_raw_sse_stream`].
+pub type RawSseStream = BoxStream<'static, Result<(Option<String>, String), ProviderError>>;
+
+/// Percent-encodes a single URL path segment per RFC 3986 unreserved characters.
+#[must_use]
+pub(crate) fn percent_encode_path_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        let is_unreserved =
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~');
+        if is_unreserved {
+            out.push(char::from(byte));
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
 
 /// Operation timeouts applied to provider HTTP requests and SSE streams.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,6 +242,81 @@ impl ProviderHttpClient {
             .send_checked(builder, started, idle_timeout, &cancel)
             .await?;
         Ok(parse_openai_sse_stream(response, idle_timeout, cancel))
+    }
+
+    /// Executes an HTTP `POST` request and yields raw named `(event_name, data)` SSE frames.
+    pub async fn post_raw_sse_stream<B: Serialize + ?Sized>(
+        &self,
+        url: Url,
+        body: &B,
+        idle_timeout: Duration,
+        cancel: CancellationToken,
+    ) -> Result<RawSseStream, ProviderError> {
+        let builder = self
+            .prepare_request(Method::POST, &url)?
+            .header(ACCEPT, "text/event-stream")
+            .json(body);
+        let started = Instant::now();
+        let response = self
+            .send_checked(builder, started, idle_timeout, &cancel)
+            .await?;
+        let endpoint = redact_url_origin(&url);
+        let events = response.bytes_stream().eventsource();
+        let stream = futures_util::stream::unfold(
+            (events, cancel, idle_timeout, endpoint, false),
+            |(mut events, cancel, idle_timeout, endpoint, terminated)| async move {
+                if terminated {
+                    return None;
+                }
+                let next_item = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => {
+                        return Some((Err(ProviderError::Cancelled), (events, cancel, idle_timeout, endpoint, true)));
+                    }
+                    timed = tokio::time::timeout(idle_timeout, events.next()) => timed,
+                };
+                match next_item {
+                    Err(_) => Some((
+                        Err(ProviderError::Timeout {
+                            elapsed_ms: duration_to_ms(idle_timeout),
+                        }),
+                        (events, cancel, idle_timeout, endpoint, true),
+                    )),
+                    Ok(None) => None,
+                    Ok(Some(Ok(ev))) => {
+                        let name =
+                            (!ev.event.is_empty() && ev.event != "message").then_some(ev.event);
+                        Some((
+                            Ok((name, ev.data)),
+                            (events, cancel, idle_timeout, endpoint, false),
+                        ))
+                    }
+                    Ok(Some(Err(EventStreamError::Utf8(err)))) => Some((
+                        Err(ProviderError::ProtocolError {
+                            status: None,
+                            message: format!("invalid UTF-8 in SSE stream: {err}"),
+                        }),
+                        (events, cancel, idle_timeout, endpoint, true),
+                    )),
+                    Ok(Some(Err(EventStreamError::Parser(err)))) => Some((
+                        Err(ProviderError::ProtocolError {
+                            status: None,
+                            message: format!("SSE parser error: {err}"),
+                        }),
+                        (events, cancel, idle_timeout, endpoint, true),
+                    )),
+                    Ok(Some(Err(EventStreamError::Transport(err)))) => {
+                        let mapped = if cancel.is_cancelled() {
+                            ProviderError::Cancelled
+                        } else {
+                            map_transport_error(&endpoint, err, idle_timeout)
+                        };
+                        Some((Err(mapped), (events, cancel, idle_timeout, endpoint, true)))
+                    }
+                }
+            },
+        );
+        Ok(Box::pin(stream))
     }
 
     fn prepare_request(
@@ -431,7 +529,11 @@ pub(crate) fn classify_error_message(status: Option<u16>, raw_body: &str) -> Pro
         };
     }
 
-    if status == Some(404) || error_code.as_deref() == Some("model_not_found") {
+    if status == Some(404)
+        || error_code.as_deref() == Some("model_not_found")
+        || error_code.as_deref() == Some("unknown_model")
+        || lower.contains("model not found")
+    {
         return ProviderError::ModelNotFound {
             model: extract_model_name(&concise),
         };
