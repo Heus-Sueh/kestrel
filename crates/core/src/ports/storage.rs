@@ -59,6 +59,13 @@ pub trait ConversationRepository: Send + Sync {
         conversation_id: &'a ConversationId,
     ) -> BoxFuture<'a, Result<Vec<Message>, StorageError>>;
 
+    /// Reconstructs the root-to-`message_id` branch within `conversation_id`.
+    fn list_branch_to_message<'a>(
+        &'a self,
+        conversation_id: &'a ConversationId,
+        message_id: &'a MessageId,
+    ) -> BoxFuture<'a, Result<Vec<Message>, StorageError>>;
+
     /// Deletes `message_id` and its downstream subtree, returning the updated
     /// `active_leaf_message_id` for the conversation.
     fn delete_message_subtree<'a>(

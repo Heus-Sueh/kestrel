@@ -164,6 +164,14 @@ impl ConversationRepository for StubStorage {
         Box::pin(async { Ok(Vec::new()) })
     }
 
+    fn list_branch_to_message<'a>(
+        &'a self,
+        _conversation_id: &'a ConversationId,
+        _message_id: &'a MessageId,
+    ) -> BoxFuture<'a, Result<Vec<Message>, StorageError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
     fn delete_message_subtree<'a>(
         &'a self,
         _conversation_id: &'a ConversationId,

@@ -1,5 +1,6 @@
 //! Pure-domain contracts, typed errors, and port boundaries for Kestrel.
 
+pub mod chat_service;
 pub mod domain;
 pub mod error;
 pub mod events;

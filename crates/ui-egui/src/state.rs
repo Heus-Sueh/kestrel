@@ -664,6 +664,13 @@ impl UiViewState {
                     self.quick_stream.stats = Some(stats);
                 }
             }
+            ControlEvent::ConversationsUpdated(conversations) => {
+                self.conversations = conversations;
+            }
+            ControlEvent::ConversationLoaded { .. }
+            | ControlEvent::ConversationDeleted { .. }
+            | ControlEvent::MessagePersisted { .. }
+            | ControlEvent::MessageUpdated { .. } => {}
             ControlEvent::ErrorBanner(message) => {
                 if let Some(provider) = self.active_provider_mut() {
                     provider.probing = false;

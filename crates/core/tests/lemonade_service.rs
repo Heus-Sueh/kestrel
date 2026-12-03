@@ -442,6 +442,14 @@ impl ConversationRepository for FakeConversationRepo {
         Box::pin(async { Ok(Vec::new()) })
     }
 
+    fn list_branch_to_message<'a>(
+        &'a self,
+        _conversation_id: &'a ConversationId,
+        _message_id: &'a MessageId,
+    ) -> BoxFuture<'a, Result<Vec<Message>, StorageError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
     fn delete_message_subtree<'a>(
         &'a self,
         _conversation_id: &'a ConversationId,
@@ -623,13 +631,13 @@ fn make_core_deps(
     factory: Arc<dyn ProviderFactory>,
 ) -> (CoreDependencies, Arc<FakeProviderRepo>) {
     let provider_repo = Arc::new(FakeProviderRepo::with_configs(providers));
-    let deps = CoreDependencies {
-        settings: Arc::new(FakeSettingsStore::new(settings)),
-        conversations: Arc::new(FakeConversationRepo),
-        providers: provider_repo.clone(),
+    let deps = CoreDependencies::new(
+        Arc::new(FakeSettingsStore::new(settings)),
+        Arc::new(FakeConversationRepo),
+        provider_repo.clone(),
         secrets,
-        provider_factory: factory,
-    };
+    )
+    .with_provider_factory(factory);
     (deps, provider_repo)
 }
 

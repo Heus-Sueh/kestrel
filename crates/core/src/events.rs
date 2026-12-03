@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use crate::domain::{
-    AppSettings, ConversationId, ConversationSummary, InferenceStats, LoadOptions, MessageId,
-    ModelId, ModelInfo, ModelListFilter, ModelLoadState, ProviderConfig, ProviderId,
-    ProviderStatus,
+    AppSettings, ConversationId, ConversationRecord, ConversationSummary, InferenceStats,
+    LoadOptions, Message, MessageId, ModelId, ModelInfo, ModelListFilter, ModelLoadState,
+    ProviderConfig, ProviderId, ProviderStatus, SamplingParams,
 };
 use crate::error::CoreError;
 
@@ -63,6 +63,59 @@ pub enum AppCommand {
         model_id: ModelId,
         prompt: String,
     },
+    /// Creates a new persisted empty conversation and loads it as active.
+    CreateConversation {
+        provider_id: Option<ProviderId>,
+        model_id: Option<ModelId>,
+    },
+    /// Hydrates a persisted conversation record and its active message branch.
+    LoadConversation { conversation_id: ConversationId },
+    /// Renames an existing conversation and updates `search_fts`.
+    RenameConversation {
+        conversation_id: ConversationId,
+        title: String,
+    },
+    /// Deletes a conversation, its message tree, and all corresponding `search_fts` rows.
+    DeleteConversation { conversation_id: ConversationId },
+    /// Updates per-conversation model binding, system prompt, and sampling overrides.
+    UpdateConversationConfig {
+        conversation_id: ConversationId,
+        provider_id: Option<ProviderId>,
+        model_id: Option<ModelId>,
+        system_prompt: String,
+        params: SamplingParams,
+    },
+    /// Persists a user message (lazily creating & auto-titling the conversation when `None`)
+    /// and streams the assistant reply with 2 s / 2 KiB SQLite checkpoints.
+    SendMessage {
+        conversation_id: Option<ConversationId>,
+        provider_id: ProviderId,
+        model_id: ModelId,
+        content: String,
+    },
+    /// Non-destructively edits a message (creates a sibling under the same `parent_id`).
+    /// Editing a user message re-runs generation; editing an assistant message saves without re-running.
+    EditMessage {
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        new_content: String,
+    },
+    /// Creates a non-destructive assistant sibling under the target assistant message's parent
+    /// and streams a fresh reply.
+    RegenerateMessage {
+        conversation_id: ConversationId,
+        message_id: MessageId,
+    },
+    /// Deletes a message and its downstream subtree transactionally and reloads the active branch.
+    DeleteMessage {
+        conversation_id: ConversationId,
+        message_id: MessageId,
+    },
+    /// Capability-gated continuation of a `stopped` assistant message via assistant-prefill.
+    ContinueMessage {
+        conversation_id: ConversationId,
+        message_id: MessageId,
+    },
     /// Cancels an active generation stream for `conversation_id`.
     CancelGeneration { conversation_id: ConversationId },
     /// Validates, persists, and rebuilds an updated provider configuration.
@@ -82,6 +135,25 @@ pub enum ControlEvent {
     },
     /// Updated or reset application settings persisted cleanly.
     SettingsUpdated(AppSettings),
+    /// Updated newest-first conversation summary list for sidebar hydration.
+    ConversationsUpdated(Vec<ConversationSummary>),
+    /// Full persisted conversation record and its active message branch.
+    ConversationLoaded {
+        conversation: ConversationRecord,
+        messages: Vec<Message>,
+    },
+    /// Confirmation that a conversation was deleted from SQLite.
+    ConversationDeleted { conversation_id: ConversationId },
+    /// Confirmation that a new message node was committed to SQLite.
+    MessagePersisted {
+        conversation_id: ConversationId,
+        message: Message,
+    },
+    /// Updated message state committed to SQLite (e.g., terminal completed/stopped/error state).
+    MessageUpdated {
+        conversation_id: ConversationId,
+        message: Message,
+    },
     /// Result of a live provider health probe.
     ProviderHealthUpdated {
         provider_id: ProviderId,

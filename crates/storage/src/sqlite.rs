@@ -76,6 +76,11 @@ enum DbRequest {
         conversation_id: ConversationId,
         reply: oneshot::Sender<Result<Vec<Message>, StorageError>>,
     },
+    ListBranchToMessage {
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        reply: oneshot::Sender<Result<Vec<Message>, StorageError>>,
+    },
     DeleteMessageSubtree {
         conversation_id: ConversationId,
         message_id: MessageId,
@@ -360,6 +365,23 @@ impl ConversationRepository for SqliteStore {
         })
     }
 
+    fn list_branch_to_message<'a>(
+        &'a self,
+        conversation_id: &'a ConversationId,
+        message_id: &'a MessageId,
+    ) -> BoxFuture<'a, Result<Vec<Message>, StorageError>> {
+        Box::pin(async move {
+            let conversation_id = conversation_id.clone();
+            let message_id = message_id.clone();
+            self.call(|reply| DbRequest::ListBranchToMessage {
+                conversation_id,
+                message_id,
+                reply,
+            })
+            .await
+        })
+    }
+
     fn delete_message_subtree<'a>(
         &'a self,
         conversation_id: &'a ConversationId,
@@ -526,6 +548,17 @@ fn worker_main(
                 reply,
             } => {
                 let _ = reply.send(handle_list_active_branch(&conn, &conversation_id));
+            }
+            DbRequest::ListBranchToMessage {
+                conversation_id,
+                message_id,
+                reply,
+            } => {
+                let _ = reply.send(handle_list_branch_to_message(
+                    &conn,
+                    &conversation_id,
+                    &message_id,
+                ));
             }
             DbRequest::DeleteMessageSubtree {
                 conversation_id,
@@ -1132,6 +1165,37 @@ fn handle_list_active_branch(
         Some(Some(id)) => id,
     };
 
+    query_branch_ending_at(conn, conversation_id, &leaf_id)
+}
+
+fn handle_list_branch_to_message(
+    conn: &Connection,
+    conversation_id: &ConversationId,
+    message_id: &MessageId,
+) -> Result<Vec<Message>, StorageError> {
+    let exists: Option<String> = conn
+        .query_row(
+            "SELECT id FROM messages WHERE id = ?1 AND conversation_id = ?2",
+            params![message_id.as_str(), conversation_id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(map_db_err)?;
+
+    if exists.is_none() {
+        return Err(StorageError::NotFound(format!(
+            "message '{message_id}' in conversation '{conversation_id}'"
+        )));
+    }
+
+    query_branch_ending_at(conn, conversation_id, message_id.as_str())
+}
+
+fn query_branch_ending_at(
+    conn: &Connection,
+    conversation_id: &ConversationId,
+    leaf_id: &str,
+) -> Result<Vec<Message>, StorageError> {
     let mut stmt = conn
         .prepare(
             "WITH RECURSIVE branch(id, parent_id, depth) AS (

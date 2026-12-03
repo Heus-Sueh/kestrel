@@ -3,32 +3,59 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use tokio::sync::{RwLock as AsyncRwLock, mpsc};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
-use crate::domain::{
-    AppSettings, ChatMessage, ChatRequest, ChatStreamEvent, ConversationId, ConversationSummary,
-    InferenceStats, LoadOptions, MessageId, MessageRole, ModelId, ModelListFilter, ModelLoadState,
-    ProviderConfig, ProviderId, ProviderKind, SamplingParams, TokenUsage,
+use crate::chat_service::{
+    CheckpointPolicy, DEFAULT_CONVERSATION_TITLE, StreamCheckpointTracker, auto_title_from_prompt,
+    build_chat_messages, error_code_for_provider_error, resolve_model_capabilities,
+    resolve_sampling_params, unix_timestamp_secs,
 };
-use crate::error::{CoreError, ProviderError};
+use crate::domain::{
+    AppSettings, CapabilitySupport, ChatMessage, ChatRequest, ChatStreamEvent, ConversationId,
+    ConversationRecord, ConversationSummary, InferenceStats, LoadOptions, Message, MessageFinalize,
+    MessageId, MessageRole, MessageStatus, ModelCapabilities, ModelId, ModelInfo, ModelListFilter,
+    ModelLoadState, ModelUserSettings, ProviderConfig, ProviderId, ProviderKind, SamplingParams,
+    TokenUsage,
+};
+use crate::error::{CoreError, ProviderError, StorageError};
 use crate::events::{
     AppCommand, COMMAND_CHANNEL_CAPACITY, CONTROL_CHANNEL_CAPACITY, ControlEvent, RepaintSignal,
     StreamDelta, StreamDeltaCoalescer, emit_control_event,
 };
 use crate::model_service::{ModelEnsureOutcome, ModelService, ModelSwitchError};
+use crate::ports::BoxFuture;
 use crate::ports::provider::{
     AiProvider, ProviderFactory, ProviderRegistry, UnsupportedProviderFactory,
 };
 use crate::ports::storage::{
-    ConversationRepository, ProviderRepository, SecretStore, SettingsStore,
+    ConversationRepository, ModelSettingsRepository, ProviderRepository, SecretStore, SettingsStore,
 };
 
 const STATS_FETCH_TIMEOUT: Duration = Duration::from_secs(2);
+
+struct NoopModelSettingsRepository;
+
+impl ModelSettingsRepository for NoopModelSettingsRepository {
+    fn get_model_settings<'a>(
+        &'a self,
+        _provider_id: &'a ProviderId,
+        _model_id: &'a ModelId,
+    ) -> BoxFuture<'a, Result<Option<ModelUserSettings>, StorageError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn upsert_model_settings(
+        &self,
+        _settings: ModelUserSettings,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
 
 /// Port dependencies injected into [`AppCore::spawn`] by the composition root.
 #[derive(Clone)]
@@ -36,8 +63,10 @@ pub struct CoreDependencies {
     pub settings: Arc<dyn SettingsStore>,
     pub conversations: Arc<dyn ConversationRepository>,
     pub providers: Arc<dyn ProviderRepository>,
+    pub model_settings: Arc<dyn ModelSettingsRepository>,
     pub secrets: Arc<dyn SecretStore>,
     pub provider_factory: Arc<dyn ProviderFactory>,
+    pub checkpoint_policy: CheckpointPolicy,
 }
 
 impl CoreDependencies {
@@ -53,8 +82,10 @@ impl CoreDependencies {
             settings,
             conversations,
             providers,
+            model_settings: Arc::new(NoopModelSettingsRepository),
             secrets,
             provider_factory: Arc::new(UnsupportedProviderFactory),
+            checkpoint_policy: CheckpointPolicy::default(),
         }
     }
 
@@ -62,6 +93,20 @@ impl CoreDependencies {
     #[must_use]
     pub fn with_provider_factory(mut self, provider_factory: Arc<dyn ProviderFactory>) -> Self {
         self.provider_factory = provider_factory;
+        self
+    }
+
+    /// Replaces the [`ModelSettingsRepository`] used to resolve per-model overrides.
+    #[must_use]
+    pub fn with_model_settings(mut self, model_settings: Arc<dyn ModelSettingsRepository>) -> Self {
+        self.model_settings = model_settings;
+        self
+    }
+
+    /// Overrides the streaming SQLite checkpoint policy (defaults to 2 s / 2 KiB).
+    #[must_use]
+    pub fn with_checkpoint_policy(mut self, policy: CheckpointPolicy) -> Self {
+        self.checkpoint_policy = policy;
         self
     }
 }
@@ -280,6 +325,7 @@ struct RuntimeCtx {
     settings_service: SettingsService,
     model_service: ModelService,
     registry: Arc<AsyncRwLock<ProviderRegistry>>,
+    model_cache: Arc<StdMutex<HashMap<(ProviderId, ModelId), ModelInfo>>>,
     active_streams: Arc<StdMutex<HashMap<ConversationId, ActiveStreamEntry>>>,
     coalescer: StreamDeltaCoalescer,
     control_tx: mpsc::Sender<ControlEvent>,
@@ -299,6 +345,7 @@ async fn run_event_loop(
         settings_service: SettingsService::new(Arc::clone(&deps.settings)),
         model_service: ModelService::new(),
         registry: Arc::new(AsyncRwLock::new(ProviderRegistry::new())),
+        model_cache: Arc::new(StdMutex::new(HashMap::new())),
         active_streams: Arc::new(StdMutex::new(HashMap::new())),
         deps,
         coalescer,
@@ -506,6 +553,79 @@ async fn dispatch_command(
                 )
                 .await;
             });
+        }
+        AppCommand::CreateConversation {
+            provider_id,
+            model_id,
+        } => {
+            handle_create_conversation_cmd(ctx, provider_id, model_id).await;
+        }
+        AppCommand::LoadConversation { conversation_id } => {
+            handle_load_conversation_cmd(ctx, conversation_id).await;
+        }
+        AppCommand::RenameConversation {
+            conversation_id,
+            title,
+        } => {
+            handle_rename_conversation_cmd(ctx, conversation_id, title).await;
+        }
+        AppCommand::DeleteConversation { conversation_id } => {
+            handle_delete_conversation_cmd(ctx, conversation_id).await;
+        }
+        AppCommand::UpdateConversationConfig {
+            conversation_id,
+            provider_id,
+            model_id,
+            system_prompt,
+            params,
+        } => {
+            handle_update_conversation_config_cmd(
+                ctx,
+                conversation_id,
+                provider_id,
+                model_id,
+                system_prompt,
+                params,
+            )
+            .await;
+        }
+        AppCommand::SendMessage {
+            conversation_id,
+            provider_id,
+            model_id,
+            content,
+        } => {
+            ensure_registry_hydrated(ctx, registry_hydrated).await;
+            handle_send_message_cmd(ctx, conversation_id, provider_id, model_id, content, tasks)
+                .await;
+        }
+        AppCommand::EditMessage {
+            conversation_id,
+            message_id,
+            new_content,
+        } => {
+            ensure_registry_hydrated(ctx, registry_hydrated).await;
+            handle_edit_message_cmd(ctx, conversation_id, message_id, new_content, tasks).await;
+        }
+        AppCommand::RegenerateMessage {
+            conversation_id,
+            message_id,
+        } => {
+            ensure_registry_hydrated(ctx, registry_hydrated).await;
+            handle_regenerate_message_cmd(ctx, conversation_id, message_id, tasks).await;
+        }
+        AppCommand::DeleteMessage {
+            conversation_id,
+            message_id,
+        } => {
+            handle_delete_message_cmd(ctx, conversation_id, message_id).await;
+        }
+        AppCommand::ContinueMessage {
+            conversation_id,
+            message_id,
+        } => {
+            ensure_registry_hydrated(ctx, registry_hydrated).await;
+            handle_continue_message_cmd(ctx, conversation_id, message_id, tasks).await;
         }
         AppCommand::CancelGeneration { conversation_id } => {
             let cancel = {
@@ -755,6 +875,15 @@ async fn run_refresh_models(
     let cancel = ctx.shutdown_token.child_token();
     match provider.list_models(filter, cancel).await {
         Ok(models) => {
+            {
+                let mut cache = ctx
+                    .model_cache
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                for model in &models {
+                    cache.insert((provider_id.clone(), model.id.clone()), model.clone());
+                }
+            }
             emit_ignoring_closed(
                 &ctx,
                 ControlEvent::ModelsListed {
@@ -902,6 +1031,1490 @@ enum StreamTermination {
     Completed,
     Stopped,
     Failed(String),
+}
+
+enum PersistedStreamOutcome {
+    Completed,
+    Stopped,
+    Failed { code: &'static str, message: String },
+}
+
+fn is_conversation_streaming(ctx: &RuntimeCtx, conversation_id: &ConversationId) -> bool {
+    ctx.active_streams
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains_key(conversation_id)
+}
+
+fn try_register_active_stream(
+    ctx: &RuntimeCtx,
+    conversation_id: &ConversationId,
+    provider_id: &ProviderId,
+    model_id: &ModelId,
+) -> Option<CancellationToken> {
+    let cancel = ctx.shutdown_token.child_token();
+    let mut guard = ctx
+        .active_streams
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if guard.contains_key(conversation_id) {
+        return None;
+    }
+    guard.insert(
+        conversation_id.clone(),
+        ActiveStreamEntry {
+            provider_id: provider_id.clone(),
+            model_id: model_id.clone(),
+            cancel: cancel.clone(),
+        },
+    );
+    Some(cancel)
+}
+
+async fn emit_conversations_list(ctx: &RuntimeCtx) {
+    match ctx.deps.conversations.list_conversations().await {
+        Ok(list) => emit_ignoring_closed(ctx, ControlEvent::ConversationsUpdated(list)).await,
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to refresh conversation summaries");
+        }
+    }
+}
+
+async fn resolve_effective_model_context(
+    ctx: &RuntimeCtx,
+    provider_id: &ProviderId,
+    model_id: &ModelId,
+) -> (ModelCapabilities, Option<SamplingParams>) {
+    let base_caps = ctx
+        .model_cache
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&(provider_id.clone(), model_id.clone()))
+        .map(|m| m.capabilities)
+        .unwrap_or_default();
+
+    let user_settings = match ctx
+        .deps
+        .model_settings
+        .get_model_settings(provider_id, model_id)
+        .await
+    {
+        Ok(settings) => settings,
+        Err(err) => {
+            tracing::warn!(
+                provider_id = %provider_id,
+                model_id = %model_id,
+                error = %err,
+                "failed to load model user settings; using defaults"
+            );
+            None
+        }
+    };
+
+    let caps = resolve_model_capabilities(
+        base_caps,
+        user_settings.as_ref().map(|s| &s.capability_overrides),
+        user_settings
+            .as_ref()
+            .and_then(|s| s.context_length_override),
+    );
+    let per_model_sampling = user_settings.map(|s| s.sampling_params);
+    (caps, per_model_sampling)
+}
+
+async fn handle_create_conversation_cmd(
+    ctx: &RuntimeCtx,
+    provider_id: Option<ProviderId>,
+    model_id: Option<ModelId>,
+) {
+    let settings = ctx.settings_service.load().await.unwrap_or_default();
+    let now = unix_timestamp_secs();
+    let conv = ConversationRecord {
+        id: ConversationId::new_ulid(),
+        title: DEFAULT_CONVERSATION_TITLE.to_owned(),
+        provider_id,
+        model_id,
+        assistant_id: None,
+        active_leaf_message_id: None,
+        system_prompt: settings.default_system_prompt,
+        params: SamplingParams::default(),
+        archived: false,
+        created_at: now,
+        updated_at: now,
+    };
+
+    if let Err(err) = ctx
+        .deps
+        .conversations
+        .create_conversation(conv.clone())
+        .await
+    {
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        return;
+    }
+
+    emit_ignoring_closed(
+        ctx,
+        ControlEvent::ConversationLoaded {
+            conversation: conv,
+            messages: Vec::new(),
+        },
+    )
+    .await;
+    emit_conversations_list(ctx).await;
+}
+
+async fn handle_load_conversation_cmd(ctx: &RuntimeCtx, conversation_id: ConversationId) {
+    let conv = match ctx
+        .deps
+        .conversations
+        .get_conversation(&conversation_id)
+        .await
+    {
+        Ok(Some(conv)) => conv,
+        Ok(None) => {
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::ErrorBanner(format!("conversation '{conversation_id}' not found")),
+            )
+            .await;
+            return;
+        }
+        Err(err) => {
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+            return;
+        }
+    };
+
+    match ctx
+        .deps
+        .conversations
+        .list_active_branch(&conversation_id)
+        .await
+    {
+        Ok(messages) => {
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::ConversationLoaded {
+                    conversation: conv,
+                    messages,
+                },
+            )
+            .await;
+        }
+        Err(err) => {
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        }
+    }
+}
+
+async fn handle_rename_conversation_cmd(
+    ctx: &RuntimeCtx,
+    conversation_id: ConversationId,
+    title: String,
+) {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner("conversation title must not be empty".to_owned()),
+        )
+        .await;
+        return;
+    }
+
+    let mut conv = match ctx
+        .deps
+        .conversations
+        .get_conversation(&conversation_id)
+        .await
+    {
+        Ok(Some(conv)) => conv,
+        Ok(None) => {
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::ErrorBanner(format!("conversation '{conversation_id}' not found")),
+            )
+            .await;
+            return;
+        }
+        Err(err) => {
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+            return;
+        }
+    };
+
+    conv.title = trimmed.to_owned();
+    conv.updated_at = unix_timestamp_secs().max(conv.updated_at);
+
+    if let Err(err) = ctx
+        .deps
+        .conversations
+        .update_conversation(conv.clone())
+        .await
+    {
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        return;
+    }
+
+    emit_conversations_list(ctx).await;
+    if let Ok(messages) = ctx
+        .deps
+        .conversations
+        .list_active_branch(&conversation_id)
+        .await
+    {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ConversationLoaded {
+                conversation: conv,
+                messages,
+            },
+        )
+        .await;
+    }
+}
+
+async fn handle_delete_conversation_cmd(ctx: &RuntimeCtx, conversation_id: ConversationId) {
+    if is_conversation_streaming(ctx, &conversation_id) {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner(
+                "stop active generation before deleting this conversation".to_owned(),
+            ),
+        )
+        .await;
+        return;
+    }
+
+    if let Err(err) = ctx
+        .deps
+        .conversations
+        .delete_conversation(&conversation_id)
+        .await
+    {
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        return;
+    }
+
+    emit_ignoring_closed(ctx, ControlEvent::ConversationDeleted { conversation_id }).await;
+    emit_conversations_list(ctx).await;
+}
+
+async fn handle_update_conversation_config_cmd(
+    ctx: &RuntimeCtx,
+    conversation_id: ConversationId,
+    provider_id: Option<ProviderId>,
+    model_id: Option<ModelId>,
+    system_prompt: String,
+    params: SamplingParams,
+) {
+    if let Err(err) = params.validate() {
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        return;
+    }
+
+    let mut conv = match ctx
+        .deps
+        .conversations
+        .get_conversation(&conversation_id)
+        .await
+    {
+        Ok(Some(conv)) => conv,
+        Ok(None) => {
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::ErrorBanner(format!("conversation '{conversation_id}' not found")),
+            )
+            .await;
+            return;
+        }
+        Err(err) => {
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+            return;
+        }
+    };
+
+    conv.provider_id = provider_id;
+    conv.model_id = model_id;
+    conv.system_prompt = system_prompt;
+    conv.params = params;
+    conv.updated_at = unix_timestamp_secs().max(conv.updated_at);
+
+    if let Err(err) = ctx
+        .deps
+        .conversations
+        .update_conversation(conv.clone())
+        .await
+    {
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        return;
+    }
+
+    emit_conversations_list(ctx).await;
+    if let Ok(messages) = ctx
+        .deps
+        .conversations
+        .list_active_branch(&conversation_id)
+        .await
+    {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ConversationLoaded {
+                conversation: conv,
+                messages,
+            },
+        )
+        .await;
+    }
+}
+
+async fn handle_delete_message_cmd(
+    ctx: &RuntimeCtx,
+    conversation_id: ConversationId,
+    message_id: MessageId,
+) {
+    if is_conversation_streaming(ctx, &conversation_id) {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner(
+                "stop active generation before deleting messages in this conversation".to_owned(),
+            ),
+        )
+        .await;
+        return;
+    }
+
+    if let Err(err) = ctx
+        .deps
+        .conversations
+        .delete_message_subtree(&conversation_id, &message_id)
+        .await
+    {
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        return;
+    }
+
+    handle_load_conversation_cmd(ctx, conversation_id).await;
+    emit_conversations_list(ctx).await;
+}
+
+async fn handle_send_message_cmd(
+    ctx: &RuntimeCtx,
+    conversation_id: Option<ConversationId>,
+    provider_id: ProviderId,
+    model_id: ModelId,
+    content: String,
+    tasks: &mut JoinSet<()>,
+) {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner("message content must not be empty".to_owned()),
+        )
+        .await;
+        return;
+    }
+
+    if let Some(ref cid) = conversation_id
+        && is_conversation_streaming(ctx, cid)
+    {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner(format!(
+                "generation already in progress for conversation '{cid}'"
+            )),
+        )
+        .await;
+        return;
+    }
+
+    let settings = ctx.settings_service.load().await.unwrap_or_default();
+    let now = unix_timestamp_secs();
+
+    let (mut conv, created_new) = match conversation_id {
+        None => {
+            let new_conv = ConversationRecord {
+                id: ConversationId::new_ulid(),
+                title: auto_title_from_prompt(trimmed),
+                provider_id: Some(provider_id.clone()),
+                model_id: Some(model_id.clone()),
+                assistant_id: None,
+                active_leaf_message_id: None,
+                system_prompt: settings.default_system_prompt.clone(),
+                params: SamplingParams::default(),
+                archived: false,
+                created_at: now,
+                updated_at: now,
+            };
+            if let Err(err) = ctx
+                .deps
+                .conversations
+                .create_conversation(new_conv.clone())
+                .await
+            {
+                emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+                return;
+            }
+            (new_conv, true)
+        }
+        Some(cid) => match ctx.deps.conversations.get_conversation(&cid).await {
+            Ok(Some(mut existing)) => {
+                let mut changed = false;
+                if existing.title == DEFAULT_CONVERSATION_TITLE
+                    && existing.active_leaf_message_id.is_none()
+                {
+                    existing.title = auto_title_from_prompt(trimmed);
+                    changed = true;
+                }
+                if existing.provider_id.as_ref() != Some(&provider_id)
+                    || existing.model_id.as_ref() != Some(&model_id)
+                {
+                    existing.provider_id = Some(provider_id.clone());
+                    existing.model_id = Some(model_id.clone());
+                    changed = true;
+                }
+                if changed {
+                    existing.updated_at = now.max(existing.updated_at);
+                    if let Err(err) = ctx
+                        .deps
+                        .conversations
+                        .update_conversation(existing.clone())
+                        .await
+                    {
+                        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+                        return;
+                    }
+                }
+                (existing, false)
+            }
+            Ok(None) => {
+                emit_ignoring_closed(
+                    ctx,
+                    ControlEvent::ErrorBanner(format!("conversation '{cid}' not found")),
+                )
+                .await;
+                return;
+            }
+            Err(err) => {
+                emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+                return;
+            }
+        },
+    };
+
+    let Some(cancel) = try_register_active_stream(ctx, &conv.id, &provider_id, &model_id) else {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner(format!(
+                "generation already in progress for conversation '{}'",
+                conv.id
+            )),
+        )
+        .await;
+        return;
+    };
+
+    let user_msg = Message {
+        id: MessageId::new_ulid(),
+        conversation_id: conv.id.clone(),
+        parent_id: conv.active_leaf_message_id.clone(),
+        role: MessageRole::User,
+        content: trimmed.to_owned(),
+        reasoning: None,
+        status: MessageStatus::Completed,
+        provider_id: None,
+        model_id: None,
+        error_code: None,
+        error_message: None,
+        usage: None,
+        metadata: serde_json::json!({}),
+        created_at: now,
+        completed_at: Some(now),
+    };
+
+    if let Err(err) = ctx
+        .deps
+        .conversations
+        .append_message(user_msg.clone())
+        .await
+    {
+        ctx.active_streams
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&conv.id);
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        return;
+    }
+    conv.active_leaf_message_id = Some(user_msg.id.clone());
+
+    if created_new {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ConversationLoaded {
+                conversation: conv.clone(),
+                messages: vec![user_msg.clone()],
+            },
+        )
+        .await;
+    } else {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::MessagePersisted {
+                conversation_id: conv.id.clone(),
+                message: user_msg.clone(),
+            },
+        )
+        .await;
+    }
+    emit_conversations_list(ctx).await;
+
+    let branch = match ctx.deps.conversations.list_active_branch(&conv.id).await {
+        Ok(branch) => branch,
+        Err(err) => {
+            ctx.active_streams
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&conv.id);
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+            return;
+        }
+    };
+
+    spawn_persisted_assistant_turn(
+        ctx,
+        PersistedTurnPlan {
+            conversation: conv,
+            provider_id,
+            model_id,
+            parent_id: Some(user_msg.id),
+            prompt_branch: branch,
+            reopen_existing: None,
+            cancel,
+        },
+        tasks,
+    )
+    .await;
+}
+
+async fn handle_edit_message_cmd(
+    ctx: &RuntimeCtx,
+    conversation_id: ConversationId,
+    message_id: MessageId,
+    new_content: String,
+    tasks: &mut JoinSet<()>,
+) {
+    let trimmed = new_content.trim();
+    if trimmed.is_empty() {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner("edited message content must not be empty".to_owned()),
+        )
+        .await;
+        return;
+    }
+
+    if is_conversation_streaming(ctx, &conversation_id) {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner(
+                "stop active generation before editing messages in this conversation".to_owned(),
+            ),
+        )
+        .await;
+        return;
+    }
+
+    let conv = match ctx
+        .deps
+        .conversations
+        .get_conversation(&conversation_id)
+        .await
+    {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::ErrorBanner(format!("conversation '{conversation_id}' not found")),
+            )
+            .await;
+            return;
+        }
+        Err(err) => {
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+            return;
+        }
+    };
+
+    let branch_to_target = match ctx
+        .deps
+        .conversations
+        .list_branch_to_message(&conversation_id, &message_id)
+        .await
+    {
+        Ok(b) if !b.is_empty() => b,
+        Ok(_) => {
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::ErrorBanner(format!("message '{message_id}' not found")),
+            )
+            .await;
+            return;
+        }
+        Err(err) => {
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+            return;
+        }
+    };
+
+    let target = branch_to_target.last().expect("non-empty branch").clone();
+    let prefix_before_target = branch_to_target[..branch_to_target.len() - 1].to_vec();
+    let now = unix_timestamp_secs();
+
+    match target.role {
+        MessageRole::Assistant => {
+            let sibling = Message {
+                id: MessageId::new_ulid(),
+                conversation_id: conversation_id.clone(),
+                parent_id: target.parent_id,
+                role: MessageRole::Assistant,
+                content: trimmed.to_owned(),
+                reasoning: target.reasoning,
+                status: MessageStatus::Completed,
+                provider_id: target.provider_id,
+                model_id: target.model_id,
+                error_code: None,
+                error_message: None,
+                usage: target.usage,
+                metadata: serde_json::json!({"edited_from": target.id.as_str()}),
+                created_at: now,
+                completed_at: Some(now),
+            };
+
+            if let Err(err) = ctx.deps.conversations.append_message(sibling.clone()).await {
+                emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+                return;
+            }
+
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::MessagePersisted {
+                    conversation_id: conversation_id.clone(),
+                    message: sibling,
+                },
+            )
+            .await;
+            handle_load_conversation_cmd(ctx, conversation_id).await;
+            emit_conversations_list(ctx).await;
+        }
+        MessageRole::User => {
+            let (Some(provider_id), Some(model_id)) =
+                (conv.provider_id.clone(), conv.model_id.clone())
+            else {
+                emit_ignoring_closed(
+                    ctx,
+                    ControlEvent::ErrorBanner(
+                        "select a provider and model before re-running an edited user message"
+                            .to_owned(),
+                    ),
+                )
+                .await;
+                return;
+            };
+
+            let Some(cancel) =
+                try_register_active_stream(ctx, &conversation_id, &provider_id, &model_id)
+            else {
+                emit_ignoring_closed(
+                    ctx,
+                    ControlEvent::ErrorBanner(format!(
+                        "generation already in progress for conversation '{conversation_id}'"
+                    )),
+                )
+                .await;
+                return;
+            };
+
+            let sibling_user = Message {
+                id: MessageId::new_ulid(),
+                conversation_id: conversation_id.clone(),
+                parent_id: target.parent_id,
+                role: MessageRole::User,
+                content: trimmed.to_owned(),
+                reasoning: None,
+                status: MessageStatus::Completed,
+                provider_id: None,
+                model_id: None,
+                error_code: None,
+                error_message: None,
+                usage: None,
+                metadata: serde_json::json!({"edited_from": target.id.as_str()}),
+                created_at: now,
+                completed_at: Some(now),
+            };
+
+            if let Err(err) = ctx
+                .deps
+                .conversations
+                .append_message(sibling_user.clone())
+                .await
+            {
+                ctx.active_streams
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&conversation_id);
+                emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+                return;
+            }
+
+            let mut prompt_branch = prefix_before_target;
+            prompt_branch.push(sibling_user.clone());
+
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::ConversationLoaded {
+                    conversation: ConversationRecord {
+                        active_leaf_message_id: Some(sibling_user.id.clone()),
+                        ..conv.clone()
+                    },
+                    messages: prompt_branch.clone(),
+                },
+            )
+            .await;
+            emit_conversations_list(ctx).await;
+
+            spawn_persisted_assistant_turn(
+                ctx,
+                PersistedTurnPlan {
+                    conversation: conv,
+                    provider_id,
+                    model_id,
+                    parent_id: Some(sibling_user.id),
+                    prompt_branch,
+                    reopen_existing: None,
+                    cancel,
+                },
+                tasks,
+            )
+            .await;
+        }
+        other => {
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::ErrorBanner(format!("editing '{other}' messages is not supported")),
+            )
+            .await;
+        }
+    }
+}
+
+async fn handle_regenerate_message_cmd(
+    ctx: &RuntimeCtx,
+    conversation_id: ConversationId,
+    message_id: MessageId,
+    tasks: &mut JoinSet<()>,
+) {
+    if is_conversation_streaming(ctx, &conversation_id) {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner(
+                "stop active generation before regenerating in this conversation".to_owned(),
+            ),
+        )
+        .await;
+        return;
+    }
+
+    let conv = match ctx
+        .deps
+        .conversations
+        .get_conversation(&conversation_id)
+        .await
+    {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::ErrorBanner(format!("conversation '{conversation_id}' not found")),
+            )
+            .await;
+            return;
+        }
+        Err(err) => {
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+            return;
+        }
+    };
+
+    let branch_to_target = match ctx
+        .deps
+        .conversations
+        .list_branch_to_message(&conversation_id, &message_id)
+        .await
+    {
+        Ok(b) if !b.is_empty() => b,
+        Ok(_) => {
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::ErrorBanner(format!("message '{message_id}' not found")),
+            )
+            .await;
+            return;
+        }
+        Err(err) => {
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+            return;
+        }
+    };
+
+    let target = branch_to_target.last().expect("non-empty branch").clone();
+    if target.role != MessageRole::Assistant {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner("only assistant messages can be regenerated".to_owned()),
+        )
+        .await;
+        return;
+    }
+
+    let provider_id = conv.provider_id.clone().or(target.provider_id.clone());
+    let model_id = conv.model_id.clone().or(target.model_id.clone());
+    let (Some(provider_id), Some(model_id)) = (provider_id, model_id) else {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner("select a provider and model before regenerating".to_owned()),
+        )
+        .await;
+        return;
+    };
+
+    let Some(cancel) = try_register_active_stream(ctx, &conversation_id, &provider_id, &model_id)
+    else {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner(format!(
+                "generation already in progress for conversation '{conversation_id}'"
+            )),
+        )
+        .await;
+        return;
+    };
+
+    let prompt_branch = branch_to_target[..branch_to_target.len() - 1].to_vec();
+    emit_ignoring_closed(
+        ctx,
+        ControlEvent::ConversationLoaded {
+            conversation: ConversationRecord {
+                active_leaf_message_id: target.parent_id.clone(),
+                ..conv.clone()
+            },
+            messages: prompt_branch.clone(),
+        },
+    )
+    .await;
+
+    spawn_persisted_assistant_turn(
+        ctx,
+        PersistedTurnPlan {
+            conversation: conv,
+            provider_id,
+            model_id,
+            parent_id: target.parent_id,
+            prompt_branch,
+            reopen_existing: None,
+            cancel,
+        },
+        tasks,
+    )
+    .await;
+}
+
+async fn handle_continue_message_cmd(
+    ctx: &RuntimeCtx,
+    conversation_id: ConversationId,
+    message_id: MessageId,
+    tasks: &mut JoinSet<()>,
+) {
+    if is_conversation_streaming(ctx, &conversation_id) {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner(
+                "stop active generation before continuing a message in this conversation"
+                    .to_owned(),
+            ),
+        )
+        .await;
+        return;
+    }
+
+    let conv = match ctx
+        .deps
+        .conversations
+        .get_conversation(&conversation_id)
+        .await
+    {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::ErrorBanner(format!("conversation '{conversation_id}' not found")),
+            )
+            .await;
+            return;
+        }
+        Err(err) => {
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+            return;
+        }
+    };
+
+    let branch_to_target = match ctx
+        .deps
+        .conversations
+        .list_branch_to_message(&conversation_id, &message_id)
+        .await
+    {
+        Ok(b) if !b.is_empty() => b,
+        Ok(_) => {
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::ErrorBanner(format!("message '{message_id}' not found")),
+            )
+            .await;
+            return;
+        }
+        Err(err) => {
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+            return;
+        }
+    };
+
+    let target = branch_to_target.last().expect("non-empty branch").clone();
+    if target.role != MessageRole::Assistant || target.status != MessageStatus::Stopped {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner(
+                "Continue is only available for stopped assistant messages".to_owned(),
+            ),
+        )
+        .await;
+        return;
+    }
+
+    let provider_id = conv.provider_id.clone().or(target.provider_id.clone());
+    let model_id = conv.model_id.clone().or(target.model_id.clone());
+    let (Some(provider_id), Some(model_id)) = (provider_id, model_id) else {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner("select a provider and model before continuing".to_owned()),
+        )
+        .await;
+        return;
+    };
+
+    let (caps, _) = resolve_effective_model_context(ctx, &provider_id, &model_id).await;
+    if caps.supports_assistant_prefill != CapabilitySupport::Supported {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner(
+                "Continue is unavailable: this model does not advertise assistant prefill support"
+                    .to_owned(),
+            ),
+        )
+        .await;
+        return;
+    }
+
+    let Some(cancel) = try_register_active_stream(ctx, &conversation_id, &provider_id, &model_id)
+    else {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner(format!(
+                "generation already in progress for conversation '{conversation_id}'"
+            )),
+        )
+        .await;
+        return;
+    };
+
+    let reopened = match ctx
+        .deps
+        .conversations
+        .reopen_stopped_message(&conversation_id, &message_id)
+        .await
+    {
+        Ok(msg) => msg,
+        Err(err) => {
+            ctx.active_streams
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&conversation_id);
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+            return;
+        }
+    };
+
+    let prompt_branch = branch_to_target[..branch_to_target.len() - 1].to_vec();
+    emit_ignoring_closed(
+        ctx,
+        ControlEvent::MessageUpdated {
+            conversation_id: conversation_id.clone(),
+            message: reopened.clone(),
+        },
+    )
+    .await;
+
+    spawn_persisted_assistant_turn(
+        ctx,
+        PersistedTurnPlan {
+            conversation: conv,
+            provider_id,
+            model_id,
+            parent_id: reopened.parent_id.clone(),
+            prompt_branch,
+            reopen_existing: Some(reopened),
+            cancel,
+        },
+        tasks,
+    )
+    .await;
+}
+
+struct PersistedTurnPlan {
+    conversation: ConversationRecord,
+    provider_id: ProviderId,
+    model_id: ModelId,
+    parent_id: Option<MessageId>,
+    prompt_branch: Vec<Message>,
+    reopen_existing: Option<Message>,
+    cancel: CancellationToken,
+}
+
+async fn spawn_persisted_assistant_turn(
+    ctx: &RuntimeCtx,
+    plan: PersistedTurnPlan,
+    tasks: &mut JoinSet<()>,
+) {
+    let provider = ctx.registry.read().await.get(&plan.provider_id).cloned();
+    let task_ctx = ctx.clone();
+    tasks.spawn(async move {
+        run_persisted_chat_turn(task_ctx, plan, provider).await;
+    });
+}
+
+async fn run_persisted_chat_turn(
+    ctx: RuntimeCtx,
+    plan: PersistedTurnPlan,
+    provider: Option<Arc<dyn AiProvider>>,
+) {
+    let conversation_id = plan.conversation.id.clone();
+    let provider_id = plan.provider_id.clone();
+    let model_id = plan.model_id.clone();
+
+    let mut guard = ActiveStreamGuard {
+        conversation_id: conversation_id.clone(),
+        active_streams: Arc::clone(&ctx.active_streams),
+        released: false,
+    };
+
+    let now = unix_timestamp_secs();
+    let (mut assistant_msg, assistant_prefill) = match plan.reopen_existing {
+        Some(existing) => {
+            let prefill = existing.content.clone();
+            (existing, Some(prefill))
+        }
+        None => {
+            let fresh = Message {
+                id: MessageId::new_ulid(),
+                conversation_id: conversation_id.clone(),
+                parent_id: plan.parent_id.clone(),
+                role: MessageRole::Assistant,
+                content: String::new(),
+                reasoning: None,
+                status: MessageStatus::Streaming,
+                provider_id: Some(provider_id.clone()),
+                model_id: Some(model_id.clone()),
+                error_code: None,
+                error_message: None,
+                usage: None,
+                metadata: serde_json::json!({}),
+                created_at: now,
+                completed_at: None,
+            };
+            if let Err(err) = ctx.deps.conversations.append_message(fresh.clone()).await {
+                guard.release();
+                emit_ignoring_closed(&ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+                return;
+            }
+            emit_ignoring_closed(
+                &ctx,
+                ControlEvent::MessagePersisted {
+                    conversation_id: conversation_id.clone(),
+                    message: fresh.clone(),
+                },
+            )
+            .await;
+            (fresh, None)
+        }
+    };
+
+    let message_id = assistant_msg.id.clone();
+    if emit_control_event(
+        &ctx.control_tx,
+        ctx.repaint.as_ref(),
+        ControlEvent::GenerationStarted {
+            conversation_id: conversation_id.clone(),
+            message_id: message_id.clone(),
+            provider_id: provider_id.clone(),
+            model_id: model_id.clone(),
+        },
+    )
+    .await
+    .is_err()
+    {
+        return;
+    }
+
+    let mut accumulated_content = assistant_msg.content.clone();
+    let mut accumulated_reasoning = assistant_msg.reasoning.clone().unwrap_or_default();
+    let mut sse_usage: Option<TokenUsage> = None;
+
+    let outcome = match provider.as_ref() {
+        None => PersistedStreamOutcome::Failed {
+            code: "provider_unavailable",
+            message: format!("provider '{provider_id}' is not configured or is disabled"),
+        },
+        Some(provider) => {
+            run_persisted_chat_turn_inner(
+                &ctx,
+                &plan.conversation,
+                &message_id,
+                &provider_id,
+                provider,
+                &model_id,
+                &plan.prompt_branch,
+                assistant_prefill,
+                &plan.cancel,
+                &mut accumulated_content,
+                &mut accumulated_reasoning,
+                &mut sse_usage,
+            )
+            .await
+        }
+    };
+
+    // Strict ordering barrier: flush buffered deltas before committing & emitting terminal control event.
+    ctx.coalescer.flush_stream(&conversation_id, &message_id);
+
+    let is_completed = matches!(outcome, PersistedStreamOutcome::Completed);
+    let completion_stats = if is_completed {
+        match provider.as_ref() {
+            Some(provider) => {
+                collect_completion_stats(provider, sse_usage, &ctx.shutdown_token).await
+            }
+            None => None,
+        }
+    } else {
+        merge_inference_stats(None, sse_usage)
+    };
+
+    let final_usage = completion_stats.as_ref().map(|s| TokenUsage {
+        prompt_tokens: s.prompt_tokens,
+        completion_tokens: s.completion_tokens,
+        total_tokens: match (s.prompt_tokens, s.completion_tokens) {
+            (Some(p), Some(c)) => p.checked_add(c),
+            _ => sse_usage.and_then(|u| u.total_tokens),
+        },
+        tokens_per_second: s.tokens_per_second,
+    });
+
+    let completed_at = unix_timestamp_secs();
+    let reasoning_opt = (!accumulated_reasoning.is_empty()).then_some(accumulated_reasoning);
+    let (status, error_code, error_message, terminal_event) = match outcome {
+        PersistedStreamOutcome::Completed => (
+            MessageStatus::Completed,
+            None,
+            None,
+            ControlEvent::GenerationCompleted {
+                conversation_id: conversation_id.clone(),
+                message_id: message_id.clone(),
+            },
+        ),
+        PersistedStreamOutcome::Stopped => (
+            MessageStatus::Stopped,
+            None,
+            None,
+            ControlEvent::GenerationStopped {
+                conversation_id: conversation_id.clone(),
+                message_id: message_id.clone(),
+            },
+        ),
+        PersistedStreamOutcome::Failed { code, message } => (
+            MessageStatus::Error,
+            Some(code.to_owned()),
+            Some(message.clone()),
+            ControlEvent::GenerationFailed {
+                conversation_id: conversation_id.clone(),
+                message_id: message_id.clone(),
+                error: message,
+            },
+        ),
+    };
+
+    let finalize = MessageFinalize {
+        conversation_id: conversation_id.clone(),
+        message_id: message_id.clone(),
+        content: accumulated_content.clone(),
+        reasoning: reasoning_opt.clone(),
+        status,
+        error_code: error_code.clone(),
+        error_message: error_message.clone(),
+        usage: final_usage,
+        metadata: assistant_msg.metadata.clone(),
+        completed_at,
+    };
+
+    if let Err(err) = ctx.deps.conversations.finalize_message(finalize).await {
+        tracing::error!(
+            conversation_id = %conversation_id,
+            message_id = %message_id,
+            error = %err,
+            "failed to finalize assistant message in SQLite"
+        );
+    }
+
+    assistant_msg.content = accumulated_content;
+    assistant_msg.reasoning = reasoning_opt;
+    assistant_msg.status = status;
+    assistant_msg.error_code = error_code;
+    assistant_msg.error_message = error_message;
+    assistant_msg.usage = final_usage;
+    assistant_msg.completed_at = Some(completed_at);
+
+    emit_ignoring_closed(
+        &ctx,
+        ControlEvent::MessageUpdated {
+            conversation_id: conversation_id.clone(),
+            message: assistant_msg,
+        },
+    )
+    .await;
+
+    let emitted_ok = match ctx.control_tx.reserve().await {
+        Ok(permit) => {
+            guard.release();
+            permit.send(terminal_event);
+            ctx.repaint.request_repaint();
+            true
+        }
+        Err(_) => {
+            guard.release();
+            false
+        }
+    };
+
+    if emitted_ok {
+        if let Some(stats) = completion_stats {
+            emit_ignoring_closed(
+                &ctx,
+                ControlEvent::GenerationStatsUpdated {
+                    conversation_id: conversation_id.clone(),
+                    message_id,
+                    stats,
+                },
+            )
+            .await;
+        }
+        emit_conversations_list(&ctx).await;
+    }
+}
+
+#[expect(clippy::too_many_arguments)]
+async fn run_persisted_chat_turn_inner(
+    ctx: &RuntimeCtx,
+    conversation: &ConversationRecord,
+    message_id: &MessageId,
+    provider_id: &ProviderId,
+    provider: &Arc<dyn AiProvider>,
+    model_id: &ModelId,
+    prompt_branch: &[Message],
+    assistant_prefill: Option<String>,
+    cancel: &CancellationToken,
+    accumulated_content: &mut String,
+    accumulated_reasoning: &mut String,
+    sse_usage: &mut Option<TokenUsage>,
+) -> PersistedStreamOutcome {
+    if cancel.is_cancelled() {
+        return PersistedStreamOutcome::Stopped;
+    }
+
+    let settings = ctx.settings_service.load().await.unwrap_or_default();
+    let active_other_models =
+        active_models_for_provider(&ctx.active_streams, provider_id, Some(&conversation.id));
+
+    let ensure_res = ctx
+        .model_service
+        .ensure_model_loaded(
+            provider,
+            model_id,
+            LoadOptions::default(),
+            settings.model_load_policy,
+            settings.auto_unload_on_switch,
+            &active_other_models,
+            cancel.clone(),
+        )
+        .await;
+
+    match ensure_res {
+        Ok(ModelEnsureOutcome::AlreadyReady) => {}
+        Ok(ModelEnsureOutcome::Loaded { unloaded_models }) => {
+            emit_model_switch_events(
+                ctx,
+                provider_id,
+                model_id,
+                Ok(ModelEnsureOutcome::Loaded { unloaded_models }),
+            )
+            .await;
+        }
+        Err(err) => {
+            if cancel.is_cancelled()
+                || matches!(err, ModelSwitchError::Provider(ProviderError::Cancelled))
+            {
+                return PersistedStreamOutcome::Stopped;
+            }
+            let code = match &err {
+                ModelSwitchError::Provider(p) => error_code_for_provider_error(p),
+                ModelSwitchError::LoadFailed { cause, .. } => error_code_for_provider_error(cause),
+                ModelSwitchError::UnloadFailed(p) => error_code_for_provider_error(p),
+                ModelSwitchError::ActiveStreamConflict { .. }
+                | ModelSwitchError::UnloadConflict { .. } => "active_stream_conflict",
+                ModelSwitchError::ManualLoadRequired { .. } => "manual_load_required",
+            };
+            let message = err.to_string();
+            emit_model_switch_events(ctx, provider_id, model_id, Err(err)).await;
+            return PersistedStreamOutcome::Failed { code, message };
+        }
+    }
+
+    if cancel.is_cancelled() {
+        return PersistedStreamOutcome::Stopped;
+    }
+
+    let (caps, per_model_sampling) =
+        resolve_effective_model_context(ctx, provider_id, model_id).await;
+    let params = resolve_sampling_params(
+        &conversation.params,
+        None,
+        per_model_sampling.as_ref(),
+        &settings.default_sampling,
+        caps,
+    );
+
+    let effective_system = if conversation.system_prompt.trim().is_empty() {
+        settings.default_system_prompt.as_str()
+    } else {
+        conversation.system_prompt.as_str()
+    };
+    let messages = build_chat_messages(effective_system, prompt_branch);
+
+    let request = ChatRequest {
+        model: model_id.clone(),
+        messages,
+        params,
+        assistant_prefill,
+    };
+
+    let mut stream = match provider.chat_stream(request, cancel.clone()).await {
+        Ok(stream) => stream,
+        Err(ProviderError::Cancelled) => return PersistedStreamOutcome::Stopped,
+        Err(_) if cancel.is_cancelled() => return PersistedStreamOutcome::Stopped,
+        Err(err) => {
+            return PersistedStreamOutcome::Failed {
+                code: error_code_for_provider_error(&err),
+                message: err.to_string(),
+            };
+        }
+    };
+
+    let mut checkpoint_tracker =
+        StreamCheckpointTracker::new(ctx.deps.checkpoint_policy, Instant::now());
+
+    loop {
+        let next_item = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return PersistedStreamOutcome::Stopped,
+            item = stream.next() => item,
+        };
+
+        if cancel.is_cancelled() {
+            return PersistedStreamOutcome::Stopped;
+        }
+
+        match next_item {
+            Some(Ok(ChatStreamEvent::ContentDelta(chunk))) => {
+                accumulated_content.push_str(&chunk);
+                ctx.coalescer
+                    .push_content(&conversation.id, message_id, &chunk);
+                let now = Instant::now();
+                if checkpoint_tracker.record_bytes(chunk.len(), now) {
+                    let reasoning_ref = (!accumulated_reasoning.is_empty())
+                        .then_some(accumulated_reasoning.as_str());
+                    if let Err(err) = ctx
+                        .deps
+                        .conversations
+                        .checkpoint_message(message_id, accumulated_content, reasoning_ref)
+                        .await
+                    {
+                        tracing::warn!(
+                            message_id = %message_id,
+                            error = %err,
+                            "streaming checkpoint failed"
+                        );
+                    } else {
+                        checkpoint_tracker.mark_checkpointed(now);
+                    }
+                }
+            }
+            Some(Ok(ChatStreamEvent::ReasoningDelta(chunk))) => {
+                accumulated_reasoning.push_str(&chunk);
+                ctx.coalescer
+                    .push_reasoning(&conversation.id, message_id, &chunk);
+                let now = Instant::now();
+                if checkpoint_tracker.record_bytes(chunk.len(), now) {
+                    let reasoning_ref = (!accumulated_reasoning.is_empty())
+                        .then_some(accumulated_reasoning.as_str());
+                    if let Err(err) = ctx
+                        .deps
+                        .conversations
+                        .checkpoint_message(message_id, accumulated_content, reasoning_ref)
+                        .await
+                    {
+                        tracing::warn!(
+                            message_id = %message_id,
+                            error = %err,
+                            "streaming reasoning checkpoint failed"
+                        );
+                    } else {
+                        checkpoint_tracker.mark_checkpointed(now);
+                    }
+                }
+            }
+            Some(Ok(ChatStreamEvent::Usage(usage))) => {
+                *sse_usage = Some(usage);
+            }
+            Some(Ok(ChatStreamEvent::Finished { .. })) | None => {
+                return PersistedStreamOutcome::Completed;
+            }
+            Some(Err(ProviderError::Cancelled)) => return PersistedStreamOutcome::Stopped,
+            Some(Err(err)) => {
+                return PersistedStreamOutcome::Failed {
+                    code: error_code_for_provider_error(&err),
+                    message: err.to_string(),
+                };
+            }
+        }
+    }
 }
 
 async fn run_quick_prompt(
