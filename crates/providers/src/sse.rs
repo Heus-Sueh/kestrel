@@ -309,8 +309,8 @@ fn process_sse_payload<S>(state: &mut SseParserState<S>, data: &str) -> Result<(
         if let Some(reasoning) = choice
             .delta
             .reasoning_content
-            .or(choice.delta.reasoning)
             .filter(|text| !text.is_empty())
+            .or_else(|| choice.delta.reasoning.filter(|text| !text.is_empty()))
         {
             state
                 .pending_events

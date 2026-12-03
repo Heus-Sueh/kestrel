@@ -103,6 +103,7 @@ impl ProviderHttpClient {
 
         let mut client_builder = reqwest::Client::builder()
             .connect_timeout(connect_timeout)
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("kestrel/", env!("CARGO_PKG_VERSION")));
         if endpoint.is_loopback {
             // Never route loopback providers (e.g., local Lemonade) through HTTP_PROXY.

@@ -65,8 +65,8 @@ impl LemonadeProvider {
         } else {
             DEFAULT_REMOTE_CONNECT_TIMEOUT
         };
-        let connect_timeout = config
-            .request_timeout_secs
+        let effective_request_secs = config.request_timeout_secs.filter(|secs| *secs > 0);
+        let connect_timeout = effective_request_secs
             .map(Duration::from_secs)
             .map_or(default_connect, |req| default_connect.min(req));
 
@@ -84,6 +84,7 @@ impl LemonadeProvider {
     fn stream_idle_timeout(&self) -> Duration {
         self.config
             .request_timeout_secs
+            .filter(|secs| *secs > 0)
             .map(Duration::from_secs)
             .unwrap_or_else(|| HttpTimeouts::default().stream_idle)
     }
@@ -325,7 +326,7 @@ struct HealthResponseDto {
     all_models_loaded: Vec<LoadedModelDto>,
     max_loaded_models: Option<u32>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
-    max_models: BTreeMap<String, u32>,
+    max_models: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -360,6 +361,7 @@ struct ModelsResponseDto {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct ModelEntryDto {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     id: String,
     display_name: Option<String>,
     name: Option<String>,
@@ -593,9 +595,12 @@ fn map_health_status(dto: HealthResponseDto) -> ProviderStatus {
         });
     }
 
-    let max_loaded_models = dto
-        .max_loaded_models
-        .or_else(|| dto.max_models.get("llm").copied());
+    let max_loaded_models = dto.max_loaded_models.or_else(|| {
+        dto.max_models
+            .get("llm")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+    });
 
     ProviderStatus {
         healthy,
@@ -854,12 +859,14 @@ fn select_primary_gpu(dto: &SystemStatsDto) -> Option<&GpuStatsDto> {
 fn map_inference_stats(dto: StatsDto) -> Option<InferenceStats> {
     let prompt_tokens = dto.prompt_tokens.or(dto.input_tokens);
     let completion_tokens = dto.completion_tokens.or(dto.output_tokens);
-    let tokens_per_second = dto.tokens_per_second.filter(|tps| tps.is_finite());
+    let tokens_per_second = dto
+        .tokens_per_second
+        .filter(|tps| tps.is_finite() && *tps >= 0.0);
     let time_to_first_token_ms = dto
         .time_to_first_token_ms
         .or(dto.prompt_eval_duration_ms)
         .or_else(|| dto.time_to_first_token.map(|secs| secs * 1000.0))
-        .filter(|ms| ms.is_finite());
+        .filter(|ms| ms.is_finite() && *ms >= 0.0);
 
     if prompt_tokens.is_none()
         && completion_tokens.is_none()

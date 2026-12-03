@@ -827,6 +827,9 @@ impl UiViewState {
                     let mut next = provider.config.clone();
                     next.base_url = base_url;
                     next.api_prefix = api_prefix;
+                    if next.enabled {
+                        provider.probing = true;
+                    }
                     Some(AppCommand::UpdateProviderConfig(next))
                 }
                 Err(reason) => {

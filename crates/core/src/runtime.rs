@@ -666,7 +666,7 @@ async fn handle_update_provider_config(
         let mut registry = ctx.registry.write().await;
         if let Some(provider) = built_provider.as_ref() {
             registry.register(Arc::clone(provider));
-        } else if !config.enabled {
+        } else {
             registry.remove(&config.id);
         }
     }

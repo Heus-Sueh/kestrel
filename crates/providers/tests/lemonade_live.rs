@@ -87,6 +87,10 @@ async fn lemonade_live_server_smoke_lifecycle_stream_cancel_and_stats() {
                             | "transcription"
                             | "image"
                             | "tts"
+                            | "audio-generation"
+                            | "classification"
+                            | "classifier"
+                            | "3d"
                     )
                 })
             })
