@@ -644,6 +644,15 @@ impl UiViewState {
             return;
         }
 
+        // Do not accumulate background deltas for streams that have already started;
+        // switching back to that conversation loads the authoritative live buffer from AppCore.
+        if self
+            .streaming_conversations
+            .contains_key(&delta.conversation_id)
+        {
+            return;
+        }
+
         // Buffer deltas for a stream whose MessagePersisted/GenerationStarted arrives later in the same frame.
         let entry = self
             .pending_stream_deltas
@@ -651,6 +660,12 @@ impl UiViewState {
             .or_default();
         entry.0.push_str(&delta.content_append);
         entry.1.push_str(&delta.reasoning_append);
+    }
+
+    /// Number of buffered pre-registration stream delta entries (diagnostic/test helper).
+    #[must_use]
+    pub fn pending_stream_deltas_len(&self) -> usize {
+        self.pending_stream_deltas.len()
     }
 
     /// Folds a mandatory [`ControlEvent`] emitted by `AppCore` into UI state.
@@ -779,6 +794,13 @@ impl UiViewState {
                     }
                 }
 
+                let is_persisted_conversation = self
+                    .active_chat
+                    .conversation
+                    .as_ref()
+                    .is_some_and(|c| c.id == conversation_id)
+                    || self.conversations.iter().any(|c| c.id == conversation_id);
+
                 if self
                     .quick_stream
                     .matches_stream(&conversation_id, &message_id)
@@ -787,7 +809,7 @@ impl UiViewState {
                     self.quick_stream.provider_id = Some(provider_id);
                     self.quick_stream.model_id = Some(model_id);
                     self.quick_stream.status = QuickStreamStatus::Streaming;
-                } else if self.active_chat.conversation.is_none() {
+                } else if self.active_chat.conversation.is_none() && !is_persisted_conversation {
                     self.quick_stream = QuickStreamState {
                         conversation_id: Some(conversation_id),
                         message_id: Some(message_id),
@@ -814,6 +836,8 @@ impl UiViewState {
                 message_id,
             } => {
                 self.streaming_conversations.remove(&conversation_id);
+                self.pending_stream_deltas
+                    .retain(|(cid, _), _| cid != &conversation_id);
                 if self
                     .active_chat
                     .conversation
@@ -840,6 +864,8 @@ impl UiViewState {
                 message_id,
             } => {
                 self.streaming_conversations.remove(&conversation_id);
+                self.pending_stream_deltas
+                    .retain(|(cid, _), _| cid != &conversation_id);
                 if self
                     .active_chat
                     .conversation
@@ -867,6 +893,8 @@ impl UiViewState {
                 error,
             } => {
                 self.streaming_conversations.remove(&conversation_id);
+                self.pending_stream_deltas
+                    .retain(|(cid, _), _| cid != &conversation_id);
                 if self
                     .active_chat
                     .conversation
@@ -930,14 +958,32 @@ impl UiViewState {
                 }
             }
             ControlEvent::ConversationsUpdated(conversations) => {
+                if let Some(active) = self.active_chat.conversation.as_mut()
+                    && let Some(summary) = conversations.iter().find(|s| s.id == active.id)
+                {
+                    active.title.clone_from(&summary.title);
+                    active.provider_id.clone_from(&summary.provider_id);
+                    active.model_id.clone_from(&summary.model_id);
+                    active
+                        .active_leaf_message_id
+                        .clone_from(&summary.active_leaf_message_id);
+                    active.updated_at = summary.updated_at;
+                }
                 self.conversations = conversations;
             }
             ControlEvent::ConversationLoaded {
                 conversation,
                 messages,
             } => {
-                let prev_conv_id = self.active_chat.conversation.as_ref().map(|c| c.id.clone());
-                let same_conv = prev_conv_id.as_ref() == Some(&conversation.id);
+                self.pending_stream_deltas
+                    .retain(|(cid, _), _| cid != &conversation.id);
+                let prev_conv = self.active_chat.conversation.as_ref();
+                let same_conv = prev_conv.is_some_and(|c| c.id == conversation.id);
+                let params_unchanged = same_conv
+                    && prev_conv.is_some_and(|prev| {
+                        prev.system_prompt == conversation.system_prompt
+                            && prev.params == conversation.params
+                    });
                 let prev_expanded: HashMap<MessageId, bool> = if same_conv {
                     self.active_chat
                         .messages
@@ -947,6 +993,31 @@ impl UiViewState {
                 } else {
                     HashMap::new()
                 };
+                let prev_live_streaming: HashMap<MessageId, (String, Option<String>, u64)> =
+                    if same_conv {
+                        let active_stream_msg_id =
+                            self.streaming_conversations.get(&conversation.id);
+                        self.active_chat
+                            .messages
+                            .iter()
+                            .filter(|m| {
+                                m.message.status == MessageStatus::Streaming
+                                    || active_stream_msg_id == Some(&m.message.id)
+                            })
+                            .map(|m| {
+                                (
+                                    m.message.id.clone(),
+                                    (
+                                        m.message.content.clone(),
+                                        m.message.reasoning.clone(),
+                                        m.content_revision,
+                                    ),
+                                )
+                            })
+                            .collect()
+                    } else {
+                        HashMap::new()
+                    };
 
                 if let (Some(pid), Some(mid)) = (&conversation.provider_id, &conversation.model_id)
                 {
@@ -957,15 +1028,35 @@ impl UiViewState {
                     self.active_chat.known_context_length = None;
                 }
 
-                self.active_chat
-                    .sync_drafts_from_conversation(&conversation);
+                if !(same_conv && self.active_chat.params_drawer_open && params_unchanged) {
+                    self.active_chat
+                        .sync_drafts_from_conversation(&conversation);
+                }
                 self.active_chat.conversation = Some(conversation);
                 self.active_chat.messages = messages
                     .into_iter()
-                    .map(|msg| {
+                    .map(|mut msg| {
                         let expanded = prev_expanded.get(&msg.id).copied().unwrap_or(false);
+                        let mut preserved_rev = None;
+                        if let Some((live_content, live_reasoning, live_rev)) =
+                            prev_live_streaming.get(&msg.id)
+                            && msg.status == MessageStatus::Streaming
+                        {
+                            if live_content.len() > msg.content.len() {
+                                msg.content.clone_from(live_content);
+                                preserved_rev = Some(*live_rev);
+                            }
+                            if let Some(lr) = live_reasoning
+                                && msg.reasoning.as_ref().is_none_or(|r| lr.len() > r.len())
+                            {
+                                msg.reasoning = Some(lr.clone());
+                            }
+                        }
                         let mut entry = MessageUiEntry::from_message(msg);
                         entry.reasoning_expanded = expanded;
+                        if let Some(rev) = preserved_rev {
+                            entry.content_revision = rev;
+                        }
                         entry
                     })
                     .collect();
@@ -979,6 +1070,8 @@ impl UiViewState {
             }
             ControlEvent::ConversationDeleted { conversation_id } => {
                 self.streaming_conversations.remove(&conversation_id);
+                self.pending_stream_deltas
+                    .retain(|(cid, _), _| cid != &conversation_id);
                 self.conversations.retain(|c| c.id != conversation_id);
                 if self
                     .active_chat

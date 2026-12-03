@@ -211,12 +211,48 @@ fn run_migrations(conn: &mut Connection) -> Result<(), StorageError> {
 
 fn recover_orphaned_streams(conn: &mut Connection) -> Result<(), StorageError> {
     let tx = conn.transaction().map_err(map_db_err)?;
-    let recovered = tx
-        .execute(
-            "UPDATE messages SET status = 'stopped' WHERE status IN ('streaming', 'pending')",
-            [],
-        )
-        .map_err(map_db_err)?;
+    let orphaned: Vec<(String, String, String)> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT id, conversation_id, content
+                 FROM messages
+                 WHERE status IN ('streaming', 'pending')",
+            )
+            .map_err(map_db_err)?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .map_err(map_db_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(map_db_err)?
+    };
+
+    let recovered = if orphaned.is_empty() {
+        0
+    } else {
+        let updated = tx
+            .execute(
+                "UPDATE messages SET status = 'stopped' WHERE status IN ('streaming', 'pending')",
+                [],
+            )
+            .map_err(map_db_err)?;
+        for (message_id, conversation_id, content) in &orphaned {
+            tx.execute(
+                "DELETE FROM search_fts WHERE conversation_id = ?1 AND message_id = ?2",
+                [conversation_id.as_str(), message_id.as_str()],
+            )
+            .map_err(map_db_err)?;
+            tx.execute(
+                "INSERT INTO search_fts (conversation_id, message_id, title, content)
+                 VALUES (?1, ?2, '', ?3)",
+                [
+                    conversation_id.as_str(),
+                    message_id.as_str(),
+                    content.as_str(),
+                ],
+            )
+            .map_err(map_db_err)?;
+        }
+        updated
+    };
     tx.commit().map_err(map_db_err)?;
 
     if recovered > 0 {

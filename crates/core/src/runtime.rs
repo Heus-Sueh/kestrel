@@ -287,11 +287,19 @@ impl AppCore {
     }
 }
 
+#[derive(Clone, Debug)]
+struct LiveStreamSnapshot {
+    message_id: MessageId,
+    content: String,
+    reasoning: String,
+}
+
 #[derive(Clone)]
 struct ActiveStreamEntry {
     provider_id: ProviderId,
     model_id: ModelId,
     cancel: CancellationToken,
+    live_snapshot: Arc<StdMutex<Option<LiveStreamSnapshot>>>,
 }
 
 struct ActiveStreamGuard {
@@ -522,6 +530,7 @@ async fn dispatch_command(
                             provider_id: provider_id.clone(),
                             model_id: model_id.clone(),
                             cancel: stream_cancel.clone(),
+                            live_snapshot: Arc::new(StdMutex::new(None)),
                         },
                     );
                     false
@@ -1066,9 +1075,57 @@ fn try_register_active_stream(
             provider_id: provider_id.clone(),
             model_id: model_id.clone(),
             cancel: cancel.clone(),
+            live_snapshot: Arc::new(StdMutex::new(None)),
         },
     );
     Some(cancel)
+}
+
+fn live_snapshot_handle(
+    ctx: &RuntimeCtx,
+    conversation_id: &ConversationId,
+) -> Option<Arc<StdMutex<Option<LiveStreamSnapshot>>>> {
+    ctx.active_streams
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(conversation_id)
+        .map(|entry| Arc::clone(&entry.live_snapshot))
+}
+
+fn overlay_live_stream_snapshot(
+    ctx: &RuntimeCtx,
+    conversation_id: &ConversationId,
+    messages: &mut [Message],
+) {
+    let snapshot = {
+        let streams = ctx
+            .active_streams
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        streams.get(conversation_id).and_then(|entry| {
+            entry
+                .live_snapshot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        })
+    };
+
+    if let Some(snap) = snapshot
+        && let Some(msg) = messages.iter_mut().find(|m| m.id == snap.message_id)
+    {
+        if snap.content.len() >= msg.content.len() {
+            msg.content = snap.content;
+        }
+        if !snap.reasoning.is_empty()
+            && msg
+                .reasoning
+                .as_ref()
+                .is_none_or(|existing| snap.reasoning.len() >= existing.len())
+        {
+            msg.reasoning = Some(snap.reasoning);
+        }
+    }
 }
 
 async fn emit_conversations_list(ctx: &RuntimeCtx) {
@@ -1192,7 +1249,8 @@ async fn handle_load_conversation_cmd(ctx: &RuntimeCtx, conversation_id: Convers
         .list_active_branch(&conversation_id)
         .await
     {
-        Ok(messages) => {
+        Ok(mut messages) => {
+            overlay_live_stream_snapshot(ctx, &conversation_id, &mut messages);
             emit_ignoring_closed(
                 ctx,
                 ControlEvent::ConversationLoaded {
@@ -1258,12 +1316,13 @@ async fn handle_rename_conversation_cmd(
     }
 
     emit_conversations_list(ctx).await;
-    if let Ok(messages) = ctx
+    if let Ok(mut messages) = ctx
         .deps
         .conversations
         .list_active_branch(&conversation_id)
         .await
     {
+        overlay_live_stream_snapshot(ctx, &conversation_id, &mut messages);
         emit_ignoring_closed(
             ctx,
             ControlEvent::ConversationLoaded {
@@ -1352,12 +1411,13 @@ async fn handle_update_conversation_config_cmd(
     }
 
     emit_conversations_list(ctx).await;
-    if let Ok(messages) = ctx
+    if let Ok(mut messages) = ctx
         .deps
         .conversations
         .list_active_branch(&conversation_id)
         .await
     {
+        overlay_live_stream_snapshot(ctx, &conversation_id, &mut messages);
         emit_ignoring_closed(
             ctx,
             ControlEvent::ConversationLoaded {
@@ -2002,6 +2062,18 @@ async fn handle_continue_message_cmd(
         return;
     }
 
+    if conv.active_leaf_message_id.as_ref() != Some(&message_id) {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner(
+                "Continue is only available for the latest leaf message in the conversation"
+                    .to_owned(),
+            ),
+        )
+        .await;
+        return;
+    }
+
     let provider_id = conv.provider_id.clone().or(target.provider_id.clone());
     let model_id = conv.model_id.clone().or(target.model_id.clone());
     let (Some(provider_id), Some(model_id)) = (provider_id, model_id) else {
@@ -2180,6 +2252,15 @@ async fn run_persisted_chat_turn(
     let mut accumulated_reasoning = assistant_msg.reasoning.clone().unwrap_or_default();
     let mut sse_usage: Option<TokenUsage> = None;
 
+    let live_snapshot = live_snapshot_handle(&ctx, &conversation_id);
+    if let Some(ref handle) = live_snapshot {
+        *handle.lock().unwrap_or_else(PoisonError::into_inner) = Some(LiveStreamSnapshot {
+            message_id: message_id.clone(),
+            content: accumulated_content.clone(),
+            reasoning: accumulated_reasoning.clone(),
+        });
+    }
+
     let outcome = match provider.as_ref() {
         None => PersistedStreamOutcome::Failed {
             code: "provider_unavailable",
@@ -2196,6 +2277,7 @@ async fn run_persisted_chat_turn(
                 &plan.prompt_branch,
                 assistant_prefill,
                 &plan.cancel,
+                live_snapshot.as_ref(),
                 &mut accumulated_content,
                 &mut accumulated_reasoning,
                 &mut sse_usage,
@@ -2341,6 +2423,7 @@ async fn run_persisted_chat_turn_inner(
     prompt_branch: &[Message],
     assistant_prefill: Option<String>,
     cancel: &CancellationToken,
+    live_snapshot: Option<&Arc<StdMutex<Option<LiveStreamSnapshot>>>>,
     accumulated_content: &mut String,
     accumulated_reasoning: &mut String,
     sse_usage: &mut Option<TokenUsage>,
@@ -2454,6 +2537,14 @@ async fn run_persisted_chat_turn_inner(
         match next_item {
             Some(Ok(ChatStreamEvent::ContentDelta(chunk))) => {
                 accumulated_content.push_str(&chunk);
+                if let Some(handle) = live_snapshot
+                    && let Some(snap) = handle
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .as_mut()
+                {
+                    snap.content.push_str(&chunk);
+                }
                 ctx.coalescer
                     .push_content(&conversation.id, message_id, &chunk);
                 let now = Instant::now();
@@ -2478,6 +2569,14 @@ async fn run_persisted_chat_turn_inner(
             }
             Some(Ok(ChatStreamEvent::ReasoningDelta(chunk))) => {
                 accumulated_reasoning.push_str(&chunk);
+                if let Some(handle) = live_snapshot
+                    && let Some(snap) = handle
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .as_mut()
+                {
+                    snap.reasoning.push_str(&chunk);
+                }
                 ctx.coalescer
                     .push_reasoning(&conversation.id, message_id, &chunk);
                 let now = Instant::now();

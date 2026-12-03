@@ -1450,3 +1450,272 @@ async fn mutating_conversation_while_streaming_is_rejected_cleanly() {
     handle.send_command(AppCommand::Shutdown).unwrap();
     join.await.unwrap();
 }
+
+#[tokio::test]
+async fn mid_stream_rename_and_reload_preserve_uncheckpointed_tokens() {
+    let repo = Arc::new(InMemoryChatRepo::default());
+    let provider = Arc::new(ScriptedProvider::new(
+        "lemonade-local",
+        vec![sample_model("gemma-4", ModelCapabilities::default())],
+    ));
+    let (tx, rx) = mpsc::channel(8);
+    provider.push_channel(rx);
+
+    let providers_repo = Arc::new(InMemoryProviders(Mutex::new(vec![lemonade_config()])));
+    // High checkpoint thresholds so small tokens are NOT yet checkpointed to storage.
+    let deps = CoreDependencies::new(
+        Arc::new(InMemorySettings::new(AppSettings::default())),
+        repo.clone(),
+        providers_repo,
+        Arc::new(NoopSecrets),
+    )
+    .with_provider_factory(Arc::new(SingleProviderFactory(provider)))
+    .with_checkpoint_policy(CheckpointPolicy {
+        interval: Duration::from_secs(60),
+        min_bytes: 64 * 1024,
+    });
+
+    let (mut handle, join) = AppCore::spawn(deps, Arc::new(CountingRepaint::default()));
+    handle.send_command(AppCommand::LoadInitialState).unwrap();
+    recv_until(&mut handle, |e| {
+        matches!(e, ControlEvent::InitialStateLoaded { .. })
+    })
+    .await;
+
+    handle
+        .send_command(AppCommand::SendMessage {
+            conversation_id: None,
+            provider_id: ProviderId::new("lemonade-local"),
+            model_id: ModelId::new("gemma-4"),
+            content: "Stream live tokens".into(),
+        })
+        .unwrap();
+    let started = recv_until(&mut handle, |e| {
+        matches!(e, ControlEvent::GenerationStarted { .. })
+    })
+    .await;
+    let (conv_id, msg_id) = started
+        .iter()
+        .find_map(|e| match e {
+            ControlEvent::GenerationStarted {
+                conversation_id,
+                message_id,
+                ..
+            } => Some((conversation_id.clone(), message_id.clone())),
+            _ => None,
+        })
+        .unwrap();
+
+    // Emit small tokens that are below the checkpoint threshold.
+    tx.send(Ok(ChatStreamEvent::ReasoningDelta("thinking...".into())))
+        .await
+        .unwrap();
+    tx.send(Ok(ChatStreamEvent::ContentDelta(
+        "Live uncheckpointed ".into(),
+    )))
+    .await
+    .unwrap();
+    tx.send(Ok(ChatStreamEvent::ContentDelta("tokens!".into())))
+        .await
+        .unwrap();
+
+    // Wait until deltas have been processed by the streaming loop.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut seen = String::new();
+    while seen != "Live uncheckpointed tokens!" && tokio::time::Instant::now() < deadline {
+        for d in handle.drain_stream_deltas() {
+            if d.message_id == msg_id {
+                seen.push_str(&d.content_append);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(seen, "Live uncheckpointed tokens!");
+
+    // Rename mid-stream -> ConversationLoaded must include live tokens, not empty checkpoint.
+    handle
+        .send_command(AppCommand::RenameConversation {
+            conversation_id: conv_id.clone(),
+            title: "Renamed Mid-Stream".into(),
+        })
+        .unwrap();
+    let rename_evts = recv_until(&mut handle, |e| {
+        matches!(e, ControlEvent::ConversationLoaded { conversation, .. } if conversation.title == "Renamed Mid-Stream")
+    })
+    .await;
+    let renamed_assistant = rename_evts
+        .iter()
+        .find_map(|e| match e {
+            ControlEvent::ConversationLoaded { messages, .. } => {
+                messages.iter().find(|m| m.id == msg_id).cloned()
+            }
+            _ => None,
+        })
+        .expect("assistant message in ConversationLoaded");
+    assert_eq!(renamed_assistant.content, "Live uncheckpointed tokens!");
+    assert_eq!(renamed_assistant.reasoning.as_deref(), Some("thinking..."));
+
+    // LoadConversation mid-stream (e.g. switching away and back) must also include live tokens.
+    handle
+        .send_command(AppCommand::LoadConversation {
+            conversation_id: conv_id.clone(),
+        })
+        .unwrap();
+    let reload_evts = recv_until(&mut handle, |e| {
+        matches!(e, ControlEvent::ConversationLoaded { .. })
+    })
+    .await;
+    let reloaded_assistant = reload_evts
+        .iter()
+        .find_map(|e| match e {
+            ControlEvent::ConversationLoaded { messages, .. } => {
+                messages.iter().find(|m| m.id == msg_id).cloned()
+            }
+            _ => None,
+        })
+        .expect("assistant message in reloaded ConversationLoaded");
+    assert_eq!(reloaded_assistant.content, "Live uncheckpointed tokens!");
+
+    tx.send(Ok(ChatStreamEvent::Finished {
+        finish_reason: FinishReason::Stop,
+    }))
+    .await
+    .unwrap();
+    drop(tx);
+    recv_until(&mut handle, |e| {
+        matches!(e, ControlEvent::GenerationCompleted { .. })
+    })
+    .await;
+
+    handle.send_command(AppCommand::Shutdown).unwrap();
+    join.await.unwrap();
+}
+
+#[tokio::test]
+async fn continue_rejects_non_leaf_stopped_message() {
+    let repo = Arc::new(InMemoryChatRepo::default());
+    let caps = ModelCapabilities {
+        supports_assistant_prefill: CapabilitySupport::Supported,
+        ..Default::default()
+    };
+    let provider = Arc::new(ScriptedProvider::new(
+        "lemonade-local",
+        vec![sample_model("gemma-4", caps)],
+    ));
+
+    let conv_id = ConversationId::new("conv-non-leaf-cont");
+    repo.create_conversation(ConversationRecord {
+        id: conv_id.clone(),
+        title: "Non-leaf Continue".into(),
+        provider_id: Some(ProviderId::new("lemonade-local")),
+        model_id: Some(ModelId::new("gemma-4")),
+        assistant_id: None,
+        system_prompt: String::new(),
+        params: SamplingParams::default(),
+        active_leaf_message_id: None,
+        archived: false,
+        created_at: 100,
+        updated_at: 100,
+    })
+    .await
+    .unwrap();
+
+    let u1 = Message {
+        id: MessageId::new("u1"),
+        conversation_id: conv_id.clone(),
+        parent_id: None,
+        role: MessageRole::User,
+        content: "Turn 1".into(),
+        reasoning: None,
+        status: MessageStatus::Completed,
+        provider_id: None,
+        model_id: None,
+        error_code: None,
+        error_message: None,
+        usage: None,
+        metadata: serde_json::json!({}),
+        created_at: 101,
+        completed_at: Some(101),
+    };
+    let a1 = Message {
+        id: MessageId::new("a1"),
+        conversation_id: conv_id.clone(),
+        parent_id: Some(u1.id.clone()),
+        role: MessageRole::Assistant,
+        content: "Stopped interior reply".into(),
+        reasoning: None,
+        status: MessageStatus::Stopped,
+        provider_id: Some(ProviderId::new("lemonade-local")),
+        model_id: Some(ModelId::new("gemma-4")),
+        error_code: None,
+        error_message: None,
+        usage: None,
+        metadata: serde_json::json!({}),
+        created_at: 102,
+        completed_at: Some(102),
+    };
+    let u2 = Message {
+        id: MessageId::new("u2"),
+        conversation_id: conv_id.clone(),
+        parent_id: Some(a1.id.clone()),
+        role: MessageRole::User,
+        content: "Follow-up".into(),
+        reasoning: None,
+        status: MessageStatus::Completed,
+        provider_id: None,
+        model_id: None,
+        error_code: None,
+        error_message: None,
+        usage: None,
+        metadata: serde_json::json!({}),
+        created_at: 103,
+        completed_at: Some(103),
+    };
+    repo.append_message(u1).await.unwrap();
+    repo.append_message(a1.clone()).await.unwrap();
+    repo.append_message(u2.clone()).await.unwrap();
+
+    let providers_repo = Arc::new(InMemoryProviders(Mutex::new(vec![lemonade_config()])));
+    let deps = CoreDependencies::new(
+        Arc::new(InMemorySettings::new(AppSettings::default())),
+        repo.clone(),
+        providers_repo,
+        Arc::new(NoopSecrets),
+    )
+    .with_provider_factory(Arc::new(SingleProviderFactory(provider)));
+
+    let (mut handle, join) = AppCore::spawn(deps, Arc::new(CountingRepaint::default()));
+    handle.send_command(AppCommand::LoadInitialState).unwrap();
+    recv_until(&mut handle, |e| {
+        matches!(e, ControlEvent::InitialStateLoaded { .. })
+    })
+    .await;
+    handle
+        .send_command(AppCommand::RefreshModels {
+            provider_id: ProviderId::new("lemonade-local"),
+            filter: ModelListFilter::InstalledOnly,
+        })
+        .unwrap();
+    recv_until(&mut handle, |e| {
+        matches!(e, ControlEvent::ModelsListed { .. })
+    })
+    .await;
+
+    handle
+        .send_command(AppCommand::ContinueMessage {
+            conversation_id: conv_id.clone(),
+            message_id: a1.id.clone(),
+        })
+        .unwrap();
+    let evts = recv_until(&mut handle, |e| matches!(e, ControlEvent::ErrorBanner(_))).await;
+    assert!(
+        evts.iter()
+            .any(|e| matches!(e, ControlEvent::ErrorBanner(msg) if msg.to_lowercase().contains("latest") || msg.to_lowercase().contains("leaf"))),
+        "expected leaf-only rejection banner, got {evts:?}"
+    );
+    let conv_after = repo.get_conversation(&conv_id).await.unwrap().unwrap();
+    assert_eq!(conv_after.active_leaf_message_id, Some(u2.id));
+
+    handle.send_command(AppCommand::Shutdown).unwrap();
+    join.await.unwrap();
+}

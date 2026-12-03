@@ -264,13 +264,24 @@ pub fn render_shell_with_cache(
     if let Some(rect) = ctx.input(|i| i.viewport().inner_rect) {
         state.observe_viewport_size([rect.width(), rect.height()]);
     }
+    let mut ime_active_this_frame = *ime_composing;
     ctx.input(|i| {
         for ev in &i.events {
             match ev {
                 egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) => {
-                    *ime_composing = !text.is_empty();
+                    let composing = !text.is_empty();
+                    *ime_composing = composing;
+                    if composing {
+                        ime_active_this_frame = true;
+                    }
                 }
                 egui::Event::Ime(egui::ImeEvent::Commit(_)) => {
+                    *ime_composing = false;
+                    // Suppress Enter-to-send in the same frame as Commit so IME candidate confirmation never submits.
+                    ime_active_this_frame = true;
+                }
+                #[expect(deprecated)]
+                egui::Event::Ime(egui::ImeEvent::Disabled) => {
                     *ime_composing = false;
                 }
                 _ => {}
@@ -296,7 +307,7 @@ pub fn render_shell_with_cache(
         info,
         &tokens,
         md_cache,
-        *ime_composing,
+        ime_active_this_frame,
         on_command,
     );
 

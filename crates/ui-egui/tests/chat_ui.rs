@@ -6,7 +6,7 @@ use kestrel_core::domain::{
     MessageStatus, ModelCapabilities, ModelId, ModelInfo, ProviderConfig, ProviderId, ProviderKind,
     SamplingParams, TokenUsage,
 };
-use kestrel_core::events::{AppCommand, ControlEvent};
+use kestrel_core::events::{AppCommand, ControlEvent, StreamDelta};
 use kestrel_ui::app::{FrameTimeStats, render_shell_with_cache};
 use kestrel_ui::{MarkdownBlockCache, UiLaunchInfo, UiViewState};
 
@@ -726,5 +726,459 @@ fn compact_viewport_chat_and_params_drawer_scroll_without_idle_repaints() {
         !ctx.has_requested_repaint(),
         "compact chat + params drawer requested continuous repaint: {:?}",
         ctx.repaint_causes()
+    );
+}
+
+#[test]
+fn composer_ime_disabled_recovers_and_same_frame_commit_enter_does_not_send() {
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let info = launch_info();
+    let mut cache = MarkdownBlockCache::new();
+    let mut ime = false;
+    let mut state = UiViewState::default();
+    state.apply_control_event(ControlEvent::InitialStateLoaded {
+        settings: Default::default(),
+        conversations: Vec::new(),
+        providers: vec![provider_config()],
+    });
+    state.apply_control_event(ControlEvent::ModelsListed {
+        provider_id: ProviderId::new("lemonade-local"),
+        models: vec![model_info("gemma-4", ModelCapabilities::default())],
+    });
+    state.select_model(ProviderId::new("lemonade-local"), ModelId::new("gemma-4"));
+    state.active_chat.composer_text = "Olá".into();
+    state.active_chat.focus_composer_requested = true;
+
+    // Frame 1: focus composer.
+    let _ = run_frame(
+        &ctx,
+        &mut state,
+        &info,
+        &mut cache,
+        &mut ime,
+        Vec2::new(900.0, 640.0),
+        Vec::new(),
+    );
+
+    // Frame 2: IME preedit starts -> ime becomes true.
+    let (_, cmds_preedit) = run_frame(
+        &ctx,
+        &mut state,
+        &info,
+        &mut cache,
+        &mut ime,
+        Vec2::new(900.0, 640.0),
+        vec![Event::Ime(ImeEvent::Preedit {
+            text: "ni".into(),
+            active_range_chars: None,
+        })],
+    );
+    assert!(cmds_preedit.is_empty());
+    assert!(ime);
+
+    // Frame 3: IME cancelled via Disabled without Commit -> ime must reset to false!
+    #[expect(deprecated)]
+    let disabled_event = Event::Ime(ImeEvent::Disabled);
+    let _ = run_frame(
+        &ctx,
+        &mut state,
+        &info,
+        &mut cache,
+        &mut ime,
+        Vec2::new(900.0, 640.0),
+        vec![disabled_event],
+    );
+    assert!(!ime, "ImeEvent::Disabled must clear ime_composing");
+
+    // Frame 4: Preedit followed by same-frame Commit + plain Enter must NOT send!
+    let _ = run_frame(
+        &ctx,
+        &mut state,
+        &info,
+        &mut cache,
+        &mut ime,
+        Vec2::new(900.0, 640.0),
+        vec![Event::Ime(ImeEvent::Preedit {
+            text: "hao".into(),
+            active_range_chars: None,
+        })],
+    );
+    assert!(ime);
+    let (_, cmds_commit_enter) = run_frame(
+        &ctx,
+        &mut state,
+        &info,
+        &mut cache,
+        &mut ime,
+        Vec2::new(900.0, 640.0),
+        vec![
+            Event::Ime(ImeEvent::Commit("好".into())),
+            Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    assert!(
+        cmds_commit_enter.is_empty(),
+        "same-frame Commit + Enter must not prematurely submit message"
+    );
+    assert!(!ime);
+
+    // Frame 5: Plain Enter on the next frame (after IME ended) sends normally.
+    let (_, cmds_send) = run_frame(
+        &ctx,
+        &mut state,
+        &info,
+        &mut cache,
+        &mut ime,
+        Vec2::new(900.0, 640.0),
+        vec![Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    assert!(matches!(
+        cmds_send.as_slice(),
+        [AppCommand::SendMessage { .. }]
+    ));
+}
+
+#[test]
+fn auto_title_and_mid_stream_reload_and_background_deltas_stay_consistent() {
+    let mut state = UiViewState::default();
+    let mut conv_a = sample_conversation("c-a", "gemma-4");
+    conv_a.title = "New Chat".into();
+    let mut conv_b = sample_conversation("c-b", "gemma-4");
+    conv_b.title = "Second Thread".into();
+
+    state.apply_control_event(ControlEvent::ConversationLoaded {
+        conversation: conv_a.clone(),
+        messages: vec![
+            make_msg(
+                "u1",
+                "c-a",
+                None,
+                MessageRole::User,
+                "Explain ownership",
+                None,
+                MessageStatus::Completed,
+            ),
+            make_msg(
+                "a1",
+                "c-a",
+                Some("u1"),
+                MessageRole::Assistant,
+                "",
+                None,
+                MessageStatus::Streaming,
+            ),
+        ],
+    });
+    state.apply_control_event(ControlEvent::GenerationStarted {
+        conversation_id: ConversationId::new("c-a"),
+        message_id: MessageId::new("a1"),
+        provider_id: ProviderId::new("lemonade-local"),
+        model_id: ModelId::new("gemma-4"),
+    });
+
+    // 1. Auto-title via ConversationsUpdated must sync active_chat.conversation.title.
+    state.apply_control_event(ControlEvent::ConversationsUpdated(vec![
+        kestrel_core::domain::ConversationSummary {
+            id: ConversationId::new("c-a"),
+            title: "Explain ownership".into(),
+            provider_id: Some(ProviderId::new("lemonade-local")),
+            model_id: Some(ModelId::new("gemma-4")),
+            active_leaf_message_id: Some(MessageId::new("a1")),
+            archived: false,
+            created_at: 100,
+            updated_at: 102,
+        },
+        kestrel_core::domain::ConversationSummary {
+            id: ConversationId::new("c-b"),
+            title: "Second Thread".into(),
+            provider_id: Some(ProviderId::new("lemonade-local")),
+            model_id: Some(ModelId::new("gemma-4")),
+            active_leaf_message_id: None,
+            archived: false,
+            created_at: 99,
+            updated_at: 99,
+        },
+    ]));
+    assert_eq!(
+        state
+            .active_chat
+            .conversation
+            .as_ref()
+            .unwrap()
+            .title
+            .as_str(),
+        "Explain ownership"
+    );
+
+    // 2. Same-conversation ConversationLoaded mid-stream with stale checkpoint must preserve live tokens.
+    state.apply_stream_delta(&StreamDelta {
+        conversation_id: ConversationId::new("c-a"),
+        message_id: MessageId::new("a1"),
+        content_append: "Live tokens already in UI".into(),
+        reasoning_append: "Live reasoning".into(),
+    });
+    state.apply_control_event(ControlEvent::ConversationLoaded {
+        conversation: conv_a.clone(),
+        messages: vec![
+            make_msg(
+                "u1",
+                "c-a",
+                None,
+                MessageRole::User,
+                "Explain ownership",
+                None,
+                MessageStatus::Completed,
+            ),
+            make_msg(
+                "a1",
+                "c-a",
+                Some("u1"),
+                MessageRole::Assistant,
+                "Live",
+                None,
+                MessageStatus::Streaming,
+            ),
+        ],
+    });
+    assert_eq!(
+        state.active_chat.messages[1].message.content,
+        "Live tokens already in UI"
+    );
+    assert_eq!(
+        state.active_chat.messages[1].message.reasoning.as_deref(),
+        Some("Live reasoning")
+    );
+
+    // 3. Switch to conv_b while conv_a streams in background -> zero pending_stream_deltas leak!
+    state.apply_control_event(ControlEvent::ConversationLoaded {
+        conversation: conv_b,
+        messages: Vec::new(),
+    });
+    for i in 0..25 {
+        state.apply_stream_delta(&StreamDelta {
+            conversation_id: ConversationId::new("c-a"),
+            message_id: MessageId::new("a1"),
+            content_append: format!("bg-{i} "),
+            reasoning_append: String::new(),
+        });
+    }
+    assert_eq!(
+        state.pending_stream_deltas_len(),
+        0,
+        "background deltas for already-started streaming conversations must not leak in pending_stream_deltas"
+    );
+
+    // 4. Persisted background GenerationStarted while active_chat is None must NOT latch quick_stream.
+    state.active_chat = Default::default();
+    state.apply_control_event(ControlEvent::GenerationStarted {
+        conversation_id: ConversationId::new("c-b"),
+        message_id: MessageId::new("a-b1"),
+        provider_id: ProviderId::new("lemonade-local"),
+        model_id: ModelId::new("gemma-4"),
+    });
+    assert!(
+        !state.is_streaming(),
+        "persisted background conversation stream must not latch legacy quick_stream"
+    );
+}
+
+#[test]
+fn header_model_picker_persists_model_lazily_and_continue_is_leaf_only() {
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let info = launch_info();
+    let mut cache = MarkdownBlockCache::new();
+    let mut ime = false;
+    let mut state = UiViewState::default();
+
+    let caps_a = ModelCapabilities {
+        supports_assistant_prefill: CapabilitySupport::Unsupported,
+        ..Default::default()
+    };
+    let caps_b = ModelCapabilities {
+        supports_assistant_prefill: CapabilitySupport::Supported,
+        ..Default::default()
+    };
+
+    state.apply_control_event(ControlEvent::InitialStateLoaded {
+        settings: Default::default(),
+        conversations: Vec::new(),
+        providers: vec![provider_config()],
+    });
+    state.apply_control_event(ControlEvent::ModelsListed {
+        provider_id: ProviderId::new("lemonade-local"),
+        models: vec![model_info("model-a", caps_a), model_info("model-b", caps_b)],
+    });
+
+    // Load conversation with interior stopped assistant message (a1) followed by u2 -> a2(Stopped leaf).
+    state.apply_control_event(ControlEvent::ConversationLoaded {
+        conversation: sample_conversation("c-model-leaf", "model-b"),
+        messages: vec![
+            make_msg(
+                "u1",
+                "c-model-leaf",
+                None,
+                MessageRole::User,
+                "First",
+                None,
+                MessageStatus::Completed,
+            ),
+            make_msg(
+                "a1",
+                "c-model-leaf",
+                Some("u1"),
+                MessageRole::Assistant,
+                "Stopped non-leaf",
+                None,
+                MessageStatus::Stopped,
+            ),
+            make_msg(
+                "u2",
+                "c-model-leaf",
+                Some("a1"),
+                MessageRole::User,
+                "Second",
+                None,
+                MessageStatus::Completed,
+            ),
+            make_msg(
+                "a2",
+                "c-model-leaf",
+                Some("u2"),
+                MessageRole::Assistant,
+                "Stopped leaf",
+                None,
+                MessageStatus::Stopped,
+            ),
+        ],
+    });
+
+    // Only ONE "Continue message ..." button may be rendered (specifically for leaf a2, NOT non-leaf a1).
+    let (out, _) = run_frame(
+        &ctx,
+        &mut state,
+        &info,
+        &mut cache,
+        &mut ime,
+        Vec2::new(1000.0, 720.0),
+        Vec::new(),
+    );
+    let all_labels = collect_labels(&out);
+    assert!(
+        all_labels.iter().any(|l| l == "Continue message a2"),
+        "leaf stopped assistant message a2 must offer Continue; labels: {all_labels:?}"
+    );
+    assert!(
+        !all_labels.iter().any(|l| l == "Continue message a1"),
+        "non-leaf stopped assistant message a1 must NOT offer Continue"
+    );
+
+    // Open Params drawer with unsaved draft, then switch model via header ComboBox -> must dispatch UpdateConversationConfig (NOT LoadModel) and preserve unsaved draft!
+    state.active_chat.params_drawer_open = true;
+    state.active_chat.system_prompt_draft = "Unsaved draft prompt".into();
+
+    let combo_pos = find_label_center(&out, "Model selector").expect("model selector combo");
+    let (_, open_cmds) = run_frame(
+        &ctx,
+        &mut state,
+        &info,
+        &mut cache,
+        &mut ime,
+        Vec2::new(1000.0, 720.0),
+        vec![
+            Event::PointerMoved(combo_pos),
+            Event::PointerButton {
+                pos: combo_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+            Event::PointerButton {
+                pos: combo_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    assert!(open_cmds.is_empty());
+    let (popup_out, _) = run_frame(
+        &ctx,
+        &mut state,
+        &info,
+        &mut cache,
+        &mut ime,
+        Vec2::new(1000.0, 720.0),
+        Vec::new(),
+    );
+    let model_a_pos = find_label_center(&popup_out, "model-a [Loaded]").expect("model-a option");
+    let (_, cmds) = run_frame(
+        &ctx,
+        &mut state,
+        &info,
+        &mut cache,
+        &mut ime,
+        Vec2::new(1000.0, 720.0),
+        vec![
+            Event::PointerMoved(model_a_pos),
+            Event::PointerButton {
+                pos: model_a_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+            Event::PointerButton {
+                pos: model_a_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            AppCommand::UpdateConversationConfig {
+                conversation_id,
+                model_id: Some(mid),
+                ..
+            } if conversation_id.as_str() == "c-model-leaf" && mid.as_str() == "model-a"
+        )),
+        "selecting a model in an active conversation header must persist model binding via UpdateConversationConfig; got {cmds:?}"
+    );
+    assert!(
+        !cmds
+            .iter()
+            .any(|c| matches!(c, AppCommand::LoadModel { .. })),
+        "header model selection must stay lazy and never auto-load"
+    );
+
+    // When ConversationLoaded returns with only model_id changed, unsaved Params drawer draft must survive.
+    let updated_conv = sample_conversation("c-model-leaf", "model-a");
+    state.apply_control_event(ControlEvent::ConversationLoaded {
+        conversation: updated_conv,
+        messages: state
+            .active_chat
+            .messages
+            .iter()
+            .map(|m| m.message.clone())
+            .collect(),
+    });
+    assert_eq!(
+        state.active_chat.system_prompt_draft,
+        "Unsaved draft prompt"
     );
 }

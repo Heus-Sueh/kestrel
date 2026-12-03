@@ -1122,3 +1122,116 @@ async fn sqlite_fts5_stays_consistent_across_rename_finalize_reopen_and_delete()
 
     store.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn reopen_stopped_message_rejects_non_leaf_message() {
+    let dir = tempdir().unwrap();
+    let store = SqliteStore::open(dir.path().join("reopen-non-leaf.db")).unwrap();
+
+    let conv = make_conversation("conv-leaf", "Leaf Guard", 1_700_000_000);
+    let conv_id = conv.id.clone();
+    store.create_conversation(conv).await.unwrap();
+
+    let u1 = make_message(
+        "u1",
+        &conv_id,
+        None,
+        MessageRole::User,
+        "Turn 1",
+        MessageStatus::Completed,
+        1_700_000_001,
+    );
+    let a1 = make_message(
+        "a1",
+        &conv_id,
+        Some(&u1.id),
+        MessageRole::Assistant,
+        "Stopped partial",
+        MessageStatus::Stopped,
+        1_700_000_002,
+    );
+    let u2 = make_message(
+        "u2",
+        &conv_id,
+        Some(&a1.id),
+        MessageRole::User,
+        "Turn 2",
+        MessageStatus::Completed,
+        1_700_000_003,
+    );
+    store.append_message(u1).await.unwrap();
+    store.append_message(a1.clone()).await.unwrap();
+    store.append_message(u2.clone()).await.unwrap();
+
+    // `a1` has downstream child `u2`, so reopening `a1` must be rejected and must not mutate active_leaf.
+    let err = store.reopen_stopped_message(&conv_id, &a1.id).await;
+    assert!(
+        err.is_err(),
+        "reopen_stopped_message must reject non-leaf stopped assistant messages"
+    );
+    let reloaded = store.get_conversation(&conv_id).await.unwrap().unwrap();
+    assert_eq!(reloaded.active_leaf_message_id, Some(u2.id));
+
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn startup_recovery_indexes_checkpointed_streaming_content_in_fts5() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("orphan-fts.db");
+    let conv_id = ConversationId::new("conv-orphan-fts");
+    let assistant_id = MessageId::new("a-orphan");
+
+    {
+        let store = SqliteStore::open(db_path.clone()).unwrap();
+        let conv = make_conversation(conv_id.as_str(), "Crash Recovery", 1_700_000_000);
+        store.create_conversation(conv).await.unwrap();
+
+        let u1 = make_message(
+            "u1",
+            &conv_id,
+            None,
+            MessageRole::User,
+            "Start streaming",
+            MessageStatus::Completed,
+            1_700_000_001,
+        );
+        let a1 = make_message(
+            assistant_id.as_str(),
+            &conv_id,
+            Some(&u1.id),
+            MessageRole::Assistant,
+            "",
+            MessageStatus::Streaming,
+            1_700_000_002,
+        );
+        store.append_message(u1).await.unwrap();
+        store.append_message(a1).await.unwrap();
+
+        // Simulate a 2 KiB / 2 s checkpoint written before an abrupt process crash.
+        store
+            .checkpoint_message(&assistant_id, "CheckpointedCrashNeedleToken", None)
+            .await
+            .unwrap();
+        store.shutdown().await.unwrap();
+    }
+
+    // Reopen database: startup orphan recovery must mark `a-orphan` as Stopped AND index its checkpointed text in FTS5.
+    let reopened = SqliteStore::open(db_path).unwrap();
+    let branch = reopened.list_active_branch(&conv_id).await.unwrap();
+    assert_eq!(branch[1].status, MessageStatus::Stopped);
+    assert_eq!(branch[1].content, "CheckpointedCrashNeedleToken");
+
+    let hits = reopened
+        .search_fts("CheckpointedCrashNeedleToken", 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        hits.len(),
+        1,
+        "recovered orphaned checkpointed message must be searchable in search_fts"
+    );
+    assert_eq!(hits[0].message_id, Some(assistant_id));
+
+    reopened.shutdown().await.unwrap();
+}

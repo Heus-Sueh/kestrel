@@ -986,6 +986,19 @@ fn handle_reopen_stopped_message(
         )));
     }
 
+    let has_children: i64 = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE conversation_id = ?1 AND parent_id = ?2)",
+            params![conversation_id.as_str(), message_id.as_str()],
+            |row| row.get(0),
+        )
+        .map_err(map_db_err)?;
+    if has_children != 0 {
+        return Err(StorageError::Database(format!(
+            "cannot reopen non-leaf message '{message_id}': downstream replies exist"
+        )));
+    }
+
     tx.execute(
         "UPDATE messages
          SET status = 'streaming',

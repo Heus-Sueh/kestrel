@@ -132,7 +132,7 @@ fn render_active_conversation_header(
         }
 
         ui.add_space(8.0);
-        render_model_picker_combo(ui, state, tokens, "kestrel_chat_model_picker");
+        render_model_picker_combo(ui, state, tokens, "kestrel_chat_model_picker", on_command);
 
         let params_label = if state.active_chat.params_drawer_open {
             "Params ▾"
@@ -307,17 +307,25 @@ fn render_message_stream(
                     .error_message
                     .clone();
                 let rev = state.active_chat.messages[idx].content_revision;
-                let provider_for_caps = state.active_chat.messages[idx]
-                    .message
-                    .provider_id
-                    .clone()
-                    .or_else(|| selected_model.as_ref().map(|(p, _)| p.clone()));
-                let model_for_caps = state.active_chat.messages[idx]
-                    .message
-                    .model_id
-                    .clone()
-                    .or_else(|| selected_model.as_ref().map(|(_, m)| m.clone()));
-                let can_continue = role == MessageRole::Assistant
+                let conv_provider = state
+                    .active_chat
+                    .conversation
+                    .as_ref()
+                    .and_then(|c| c.provider_id.clone());
+                let conv_model = state
+                    .active_chat
+                    .conversation
+                    .as_ref()
+                    .and_then(|c| c.model_id.clone());
+                let provider_for_caps = conv_provider
+                    .or_else(|| selected_model.as_ref().map(|(p, _)| p.clone()))
+                    .or_else(|| state.active_chat.messages[idx].message.provider_id.clone());
+                let model_for_caps = conv_model
+                    .or_else(|| selected_model.as_ref().map(|(_, m)| m.clone()))
+                    .or_else(|| state.active_chat.messages[idx].message.model_id.clone());
+                let is_leaf = idx + 1 == msg_count;
+                let can_continue = is_leaf
+                    && role == MessageRole::Assistant
                     && status == MessageStatus::Stopped
                     && !is_streaming
                     && match (provider_for_caps, model_for_caps) {
@@ -806,7 +814,7 @@ fn render_empty_chat_view(
     card_frame(tokens).show(ui, |ui| {
         ui.label(RichText::new("Model").strong().color(tokens.text_primary));
         ui.add_space(4.0);
-        render_model_picker_combo(ui, state, tokens, "kestrel_empty_model_picker");
+        render_model_picker_combo(ui, state, tokens, "kestrel_empty_model_picker", on_command);
 
         if installed.is_empty() {
             ui.add_space(6.0);
@@ -922,6 +930,7 @@ fn render_model_picker_combo(
     state: &mut UiViewState,
     tokens: &ThemeTokens,
     salt: &str,
+    on_command: &mut dyn FnMut(AppCommand),
 ) {
     let installed = collect_picker_entries(state);
     let show_provider_prefix = state.providers.len() > 1;
@@ -931,6 +940,7 @@ fn render_model_picker_combo(
         show_provider_prefix,
     );
 
+    let mut newly_selected: Option<(ProviderId, ModelId)> = None;
     let combo_resp = ComboBox::from_id_salt(salt)
         .width(ui.available_width().min(360.0))
         .selected_text(selected_text)
@@ -949,15 +959,35 @@ fn render_model_picker_combo(
                     .as_ref()
                     .is_some_and(|(p, m)| p == &item.provider_id && m == &item.model_id);
                 if ui.selectable_label(is_selected, &item_label).clicked() {
-                    state.select_model(item.provider_id.clone(), item.model_id.clone());
-                    let caps = state.resolved_model_capabilities(&item.provider_id, &item.model_id);
-                    state.active_chat.known_context_length = caps.context_length;
+                    newly_selected = Some((item.provider_id.clone(), item.model_id.clone()));
                 }
             }
         });
     combo_resp
         .response
         .widget_info(|| WidgetInfo::labeled(Role::ComboBox, true, "Model selector"));
+
+    if let Some((pid, mid)) = newly_selected {
+        state.select_model(pid.clone(), mid.clone());
+        let caps = state.resolved_model_capabilities(&pid, &mid);
+        state.active_chat.known_context_length = caps.context_length;
+
+        // Lazily persist model binding on an active non-streaming conversation without loading the model.
+        if !state.active_conversation_streaming()
+            && let Some(conv) = state.active_chat.conversation.as_mut()
+            && (conv.provider_id.as_ref() != Some(&pid) || conv.model_id.as_ref() != Some(&mid))
+        {
+            conv.provider_id = Some(pid.clone());
+            conv.model_id = Some(mid.clone());
+            on_command(AppCommand::UpdateConversationConfig {
+                conversation_id: conv.id.clone(),
+                provider_id: Some(pid),
+                model_id: Some(mid),
+                system_prompt: conv.system_prompt.clone(),
+                params: conv.params.clone(),
+            });
+        }
+    }
 }
 
 fn collect_picker_entries(state: &UiViewState) -> Vec<PickerEntry> {

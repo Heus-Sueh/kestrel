@@ -519,23 +519,26 @@ fn parse_markdown_blocks(
         job.wrap.max_width = max_width;
         job
     };
+    let flush_active_job = |active_job: &mut Option<LayoutJob>, containers: &mut [Container]| {
+        if let Some(job) = active_job.take()
+            && !job.is_empty()
+            && let Some(container) = containers.last_mut()
+        {
+            container.push_block(CachedBlock::Paragraph(job));
+        }
+    };
 
     for event in parser {
         match event {
             Event::Start(Tag::Paragraph) => {
+                flush_active_job(&mut active_job, &mut containers);
                 active_job = Some(make_job(wrap_width));
             }
             Event::End(TagEnd::Paragraph) => {
-                if let Some(job) = active_job.take()
-                    && !job.is_empty()
-                {
-                    containers
-                        .last_mut()
-                        .expect("root container")
-                        .push_block(CachedBlock::Paragraph(job));
-                }
+                flush_active_job(&mut active_job, &mut containers);
             }
             Event::Start(Tag::Heading { level, .. }) => {
+                flush_active_job(&mut active_job, &mut containers);
                 let lvl = heading_level_num(level);
                 active_heading = Some(lvl);
                 inline_state.heading_level = Some(lvl);
@@ -554,6 +557,7 @@ fn parse_markdown_blocks(
                 }
             }
             Event::Start(Tag::CodeBlock(kind)) => {
+                flush_active_job(&mut active_job, &mut containers);
                 let lang = match kind {
                     CodeBlockKind::Fenced(info) => info
                         .split_whitespace()
@@ -583,6 +587,7 @@ fn parse_markdown_blocks(
                 }
             }
             Event::Start(Tag::BlockQuote(_)) => {
+                flush_active_job(&mut active_job, &mut containers);
                 containers.push(Container::BlockQuote(Vec::new()));
             }
             Event::End(TagEnd::BlockQuote(_)) => {
@@ -594,6 +599,7 @@ fn parse_markdown_blocks(
                 }
             }
             Event::Start(Tag::List(start)) => {
+                flush_active_job(&mut active_job, &mut containers);
                 containers.push(Container::List {
                     ordered_start: start,
                     items: Vec::new(),
@@ -615,19 +621,12 @@ fn parse_markdown_blocks(
                 }
             }
             Event::Start(Tag::Item) => {
-                // Flush any loose inline job before entering an item.
+                flush_active_job(&mut active_job, &mut containers);
                 containers.push(Container::ListItem(Vec::new()));
                 active_job = Some(make_job((wrap_width - 24.0).max(120.0)));
             }
             Event::End(TagEnd::Item) => {
-                if let Some(job) = active_job.take()
-                    && !job.is_empty()
-                {
-                    containers
-                        .last_mut()
-                        .expect("list item container")
-                        .push_block(CachedBlock::Paragraph(job));
-                }
+                flush_active_job(&mut active_job, &mut containers);
                 if let Some(Container::ListItem(item_blocks)) = containers.pop()
                     && let Some(Container::List { items, .. }) = containers.last_mut()
                 {
@@ -635,6 +634,7 @@ fn parse_markdown_blocks(
                 }
             }
             Event::Start(Tag::Table(_)) => {
+                flush_active_job(&mut active_job, &mut containers);
                 in_table = true;
                 table_headers.clear();
                 table_rows.clear();
@@ -718,6 +718,7 @@ fn parse_markdown_blocks(
                 }
             }
             Event::Rule => {
+                flush_active_job(&mut active_job, &mut containers);
                 containers
                     .last_mut()
                     .expect("root container")

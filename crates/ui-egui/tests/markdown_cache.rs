@@ -138,6 +138,7 @@ fn streaming_append_freezes_completed_blocks_and_reparses_only_trailing_block() 
 #[test]
 fn streaming_unclosed_fence_and_partial_table_stay_incremental() {
     let ctx = Context::default();
+    ctx.enable_accesskit();
     let mut cache = MarkdownBlockCache::new();
     let tokens = ThemeTokens::dark();
     let msg_id = MessageId::new("msg-edge");
@@ -161,10 +162,34 @@ fn streaming_unclosed_fence_and_partial_table_stay_incremental() {
     assert_eq!(m2.frozen_block_count, 2);
     assert!(m2.has_trailing_block);
 
-    // Row-by-row table append + nested list renders cleanly and settles to zero idle repaints.
+    // Row-by-row table append + nested tight list renders cleanly, preserves all parent/child
+    // item text in AccessKit, and settles to zero idle repaints.
     source.push_str("| 3 | 4 |\n\n- outer\n  - inner item\n    - deep\n");
+    let mut last_out = None;
     for _ in 0..4 {
-        let _ = run_markdown_frame(&ctx, &mut cache, &tokens, &msg_id, 3, &source, style);
+        let (out, _) = run_markdown_frame(&ctx, &mut cache, &tokens, &msg_id, 3, &source, style);
+        last_out = Some(out);
+    }
+    let tree = last_out
+        .expect("at least one frame")
+        .platform_output
+        .accesskit_update
+        .expect("accesskit tree");
+    let labels: Vec<String> = tree
+        .nodes
+        .iter()
+        .flat_map(|(_, node)| {
+            node.label()
+                .into_iter()
+                .chain(node.value())
+                .map(str::to_owned)
+        })
+        .collect();
+    for expected in ["outer", "inner item", "deep"] {
+        assert!(
+            labels.iter().any(|l| l.contains(expected)),
+            "nested tight list dropped '{expected}'; rendered labels: {labels:?}"
+        );
     }
     assert!(
         !ctx.has_requested_repaint(),
