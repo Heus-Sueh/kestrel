@@ -1,0 +1,242 @@
+use egui::{Context, RawInput, Rect, Vec2, pos2};
+use kestrel_core::domain::MessageId;
+use kestrel_ui::ThemeTokens;
+use kestrel_ui::markdown::{MarkdownBlockCache, MarkdownRenderStyle};
+
+fn run_markdown_frame(
+    ctx: &Context,
+    cache: &mut MarkdownBlockCache,
+    tokens: &ThemeTokens,
+    msg_id: &MessageId,
+    rev: u64,
+    source: &str,
+    style: MarkdownRenderStyle,
+) -> (egui::FullOutput, Option<String>) {
+    let mut copied = None;
+    let mut output = ctx.run_ui(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(800.0, 600.0))),
+            ..Default::default()
+        },
+        |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let resp = cache.render_message(ui, tokens, msg_id, rev, source, style);
+                copied = resp.copied_code;
+            });
+        },
+    );
+    output.textures_delta.clear();
+    (output, copied)
+}
+
+#[test]
+fn historical_message_reuses_cache_with_zero_reparses_and_invalidates_on_theme_or_width() {
+    let ctx = Context::default();
+    let mut cache = MarkdownBlockCache::new();
+    let msg_id = MessageId::new("msg-hist");
+    let source =
+        "# Heading\n\nA paragraph with **bold** and `inline`.\n\n```rust\nfn main() {}\n```\n";
+
+    let dark_style = MarkdownRenderStyle {
+        dark_mode: true,
+        font_scale: 1.0,
+        wrap_width: 680.0,
+    };
+
+    for _ in 0..3 {
+        let _ = run_markdown_frame(
+            &ctx,
+            &mut cache,
+            &ThemeTokens::dark(),
+            &msg_id,
+            1,
+            source,
+            dark_style,
+        );
+    }
+
+    let metrics = cache
+        .metrics_for(&msg_id)
+        .expect("cache entry should exist");
+    assert_eq!(
+        metrics.total_parses, 1,
+        "historical message must not re-parse across frames"
+    );
+    assert!(metrics.frozen_block_count >= 3);
+
+    // Theme change invalidates cache and triggers exactly one re-parse.
+    let light_style = MarkdownRenderStyle {
+        dark_mode: false,
+        ..dark_style
+    };
+    let _ = run_markdown_frame(
+        &ctx,
+        &mut cache,
+        &ThemeTokens::light(),
+        &msg_id,
+        1,
+        source,
+        light_style,
+    );
+    assert_eq!(cache.metrics_for(&msg_id).unwrap().total_parses, 2);
+
+    // Wrap width change beyond bucket invalidates and re-parses once.
+    let narrow_style = MarkdownRenderStyle {
+        wrap_width: 360.0,
+        ..light_style
+    };
+    let _ = run_markdown_frame(
+        &ctx,
+        &mut cache,
+        &ThemeTokens::light(),
+        &msg_id,
+        1,
+        source,
+        narrow_style,
+    );
+    assert_eq!(cache.metrics_for(&msg_id).unwrap().total_parses, 3);
+}
+
+#[test]
+fn streaming_append_freezes_completed_blocks_and_reparses_only_trailing_block() {
+    let ctx = Context::default();
+    let mut cache = MarkdownBlockCache::new();
+    let tokens = ThemeTokens::dark();
+    let msg_id = MessageId::new("msg-stream");
+    let style = MarkdownRenderStyle {
+        dark_mode: true,
+        font_scale: 1.0,
+        wrap_width: 680.0,
+    };
+
+    let prefix = "# Title\n\nFirst completed paragraph with enough text to be clearly larger than the trailing token.\n\n```rust\nfn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n```\n\n";
+    let mut source = format!("{prefix}Trailing");
+
+    let _ = run_markdown_frame(&ctx, &mut cache, &tokens, &msg_id, 1, &source, style);
+    let m1 = cache.metrics_for(&msg_id).unwrap();
+    assert_eq!(m1.frozen_block_count, 3);
+    assert!(m1.has_trailing_block);
+
+    source.push_str(" delta one");
+    let _ = run_markdown_frame(&ctx, &mut cache, &tokens, &msg_id, 2, &source, style);
+    let m2 = cache.metrics_for(&msg_id).unwrap();
+    assert_eq!(m2.frozen_block_count, 3);
+    assert!(
+        m2.last_reparsed_bytes < source.len() / 2,
+        "expected incremental trailing re-parse only, got {} of {} bytes",
+        m2.last_reparsed_bytes,
+        source.len()
+    );
+
+    source.push_str(" delta two");
+    let _ = run_markdown_frame(&ctx, &mut cache, &tokens, &msg_id, 3, &source, style);
+    let m3 = cache.metrics_for(&msg_id).unwrap();
+    assert_eq!(m3.frozen_block_count, 3);
+    assert_eq!(m3.last_reparsed_bytes, "Trailing delta one delta two".len());
+}
+
+#[test]
+fn streaming_unclosed_fence_and_partial_table_stay_incremental() {
+    let ctx = Context::default();
+    let mut cache = MarkdownBlockCache::new();
+    let tokens = ThemeTokens::dark();
+    let msg_id = MessageId::new("msg-edge");
+    let style = MarkdownRenderStyle {
+        dark_mode: true,
+        font_scale: 1.0,
+        wrap_width: 680.0,
+    };
+
+    // Unclosed fenced code block must remain mutable in trailing_block.
+    let mut source = String::from("Intro paragraph.\n\n```rust\nfn hello() {\n    let x = 42;\n");
+    let _ = run_markdown_frame(&ctx, &mut cache, &tokens, &msg_id, 1, &source, style);
+    let m1 = cache.metrics_for(&msg_id).unwrap();
+    assert_eq!(m1.frozen_block_count, 1);
+    assert!(m1.has_trailing_block);
+
+    // Closing fence + blank line freezes the code block cleanly.
+    source.push_str("}\n```\n\n| Col A | Col B |\n| --- | --- |\n| 1 | 2 |\n");
+    let _ = run_markdown_frame(&ctx, &mut cache, &tokens, &msg_id, 2, &source, style);
+    let m2 = cache.metrics_for(&msg_id).unwrap();
+    assert_eq!(m2.frozen_block_count, 2);
+    assert!(m2.has_trailing_block);
+
+    // Row-by-row table append + nested list renders cleanly and settles to zero idle repaints.
+    source.push_str("| 3 | 4 |\n\n- outer\n  - inner item\n    - deep\n");
+    for _ in 0..4 {
+        let _ = run_markdown_frame(&ctx, &mut cache, &tokens, &msg_id, 3, &source, style);
+    }
+    assert!(
+        !ctx.has_requested_repaint(),
+        "settled Markdown frame requested repaint: {:?}",
+        ctx.repaint_causes()
+    );
+}
+
+#[test]
+fn code_block_copy_button_triggers_clipboard_copy() {
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let mut cache = MarkdownBlockCache::new();
+    let tokens = ThemeTokens::dark();
+    let msg_id = MessageId::new("msg-copy");
+    let style = MarkdownRenderStyle {
+        dark_mode: true,
+        font_scale: 1.0,
+        wrap_width: 680.0,
+    };
+    let source = "```rust\nprintln!(\"hello\");\n```\n";
+
+    // Frame 1: locate the Copy button in the AccessKit tree.
+    let (out1, _) = run_markdown_frame(&ctx, &mut cache, &tokens, &msg_id, 1, source, style);
+    let tree = out1
+        .platform_output
+        .accesskit_update
+        .expect("accesskit tree");
+    let copy_node = tree
+        .nodes
+        .iter()
+        .find(|(_, node)| node.label().is_some_and(|l| l.contains("Copy")))
+        .expect("code block must expose an AccessKit-labeled Copy button");
+    let bounds = copy_node.1.bounds().expect("copy button bounds");
+    let center = pos2(
+        ((bounds.x0 + bounds.x1) * 0.5) as f32,
+        ((bounds.y0 + bounds.y1) * 0.5) as f32,
+    );
+
+    // Frame 2: click the Copy button.
+    let mut copied = None;
+    let mut out2 = ctx.run_ui(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(800.0, 600.0))),
+            events: vec![
+                egui::Event::PointerMoved(center),
+                egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        },
+        |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let resp = cache.render_message(ui, &tokens, &msg_id, 1, source, style);
+                copied = resp.copied_code;
+            });
+        },
+    );
+    out2.textures_delta.clear();
+
+    assert_eq!(copied.as_deref(), Some("println!(\"hello\");"));
+    assert!(out2.platform_output.commands.iter().any(|cmd| {
+        matches!(cmd, egui::OutputCommand::CopyText(text) if text == "println!(\"hello\");")
+    }));
+}

@@ -1,11 +1,15 @@
 //! Minimal event-driven `egui`/`eframe` shell and design system for Kestrel.
 
 pub mod app;
+pub mod markdown;
 pub mod repaint;
 pub mod state;
 pub mod theme;
 
 pub use app::{KestrelApp, UiLaunchInfo};
+pub use markdown::{
+    MarkdownBlockCache, MarkdownCacheMetrics, MarkdownRenderResponse, MarkdownRenderStyle,
+};
 pub use repaint::EguiRepaintSignal;
 pub use state::{
     ActiveView, ProviderHealthState, ProviderUiState, QuickStreamState, QuickStreamStatus,

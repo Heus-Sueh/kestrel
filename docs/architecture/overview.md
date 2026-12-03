@@ -106,7 +106,7 @@ workspace = true
 | **Secrets** | `keyring` | `3.x` | Cross-platform OS credential store (Secret Service/KWallet on Linux, Credential Manager on Windows, Keychain on macOS). |
 | **Errors** | `thiserror` | `2.x` | Structured, zero-overhead typed errors across library boundaries. |
 | **Logging** | `tracing`, `tracing-subscriber` (`env-filter`) | `0.1.x` / `0.3.x` | Structured spans and low-overhead diagnostics with runtime log-level filtering. |
-| **Markdown & Highlighting** | `pulldown-cmark` + `syntect` *(evaluated vs `egui_commonmark`/`egui_markdown` in M3)* | Evaluate in M3 | See [ADR-0004](../decisions/ADR-0004-egui-markdown-and-virtualization.md): incremental block-level caching (completed blocks frozen; only trailing active block re-parsed during streaming). |
+| **Markdown & Highlighting** | `pulldown-cmark` (`0.13`, `default-features = false`) + `syntect` (`5`, `default-features = false`, `features = ["default-fancy"]`) | M3 pinned | Pure-Rust CommonMark/GFM parsing + `fancy-regex` syntax highlighting (zero C `oniguruma` build dependency), driving [ADR-0004](../decisions/ADR-0004-egui-markdown-and-virtualization.md) incremental per-block caching (`frozen_blocks` + active trailing block) and cached `LayoutJob` code blocks strictly inside `kestrel-ui`. |
 | **IDs & Time** | `ulid`, `time` (or `jiff`) | Lean | Monotonically sortable IDs for SQLite B-tree locality. |
 | **Testing & Benchmarks** | `wiremock` (dev), `tempfile` (dev), `criterion` (dev) | Dev-only | Deterministic HTTP contract tests, isolated SQLite temp tests, and micro-benchmarks. |
 
