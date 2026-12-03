@@ -1,17 +1,18 @@
 mod paths;
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use kestrel_core::domain::AppSettings;
-use kestrel_core::error::{CoreError, StorageError};
+use kestrel_core::domain::{AppSettings, ModelListFilter, ProviderConfig, ProviderKind};
+use kestrel_core::error::{CoreError, ProviderError, StorageError};
 use kestrel_core::events::AppCommand;
+use kestrel_core::ports::provider::{AiProvider, ProviderFactory};
 use kestrel_core::ports::storage::ProviderRepository;
 use kestrel_core::runtime::{AppCore, CoreDependencies, SettingsService};
-use kestrel_providers::default_lemonade_config;
+use kestrel_providers::{LemonadeProvider, default_lemonade_config};
 use kestrel_storage::{SqliteStore, StrictSecretStore, TomlSettingsStore};
 use kestrel_ui::{EguiRepaintSignal, KestrelApp, UiLaunchInfo};
 use paths::AppPaths;
@@ -116,10 +117,28 @@ impl From<StartupError> for AppExit {
     }
 }
 
+struct DesktopProviderFactory;
+
+impl ProviderFactory for DesktopProviderFactory {
+    fn build(
+        &self,
+        config: &ProviderConfig,
+        secret: Option<String>,
+    ) -> Result<Arc<dyn AiProvider>, ProviderError> {
+        match config.kind {
+            ProviderKind::Lemonade => Ok(Arc::new(LemonadeProvider::new(config.clone(), secret)?)),
+            ProviderKind::OpenAiCompatible => Err(ProviderError::Unsupported {
+                capability: "openai_compatible (scheduled for M5)",
+            }),
+        }
+    }
+}
+
 struct BootstrapContext {
     sqlite: Arc<SqliteStore>,
     deps: CoreDependencies,
     initial_settings: AppSettings,
+    initial_providers: Vec<ProviderConfig>,
 }
 
 fn parse_args<I>(args: I) -> Result<CliOptions, CliError>
@@ -209,10 +228,13 @@ async fn bootstrap(paths: &AppPaths) -> Result<BootstrapContext, BootstrapError>
         }
     })?);
 
-    if let Err(err) = seed_default_providers_if_empty(sqlite.as_ref()).await {
-        let _ = sqlite.shutdown().await;
-        return Err(BootstrapError::ProviderSeed(err));
-    }
+    let initial_providers = match seed_default_providers_if_empty(sqlite.as_ref()).await {
+        Ok(providers) => providers,
+        Err(err) => {
+            let _ = sqlite.shutdown().await;
+            return Err(BootstrapError::ProviderSeed(err));
+        }
+    };
 
     let settings_store = Arc::new(TomlSettingsStore::new(paths.settings_path.clone()));
     let settings_service = SettingsService::new(settings_store.clone());
@@ -228,23 +250,84 @@ async fn bootstrap(paths: &AppPaths) -> Result<BootstrapContext, BootstrapError>
     };
 
     let secret_store = Arc::new(StrictSecretStore::new(KEYRING_SERVICE_NAME));
-    let deps = CoreDependencies::new(settings_store, sqlite.clone(), sqlite.clone(), secret_store);
+    let deps = CoreDependencies::new(settings_store, sqlite.clone(), sqlite.clone(), secret_store)
+        .with_provider_factory(Arc::new(DesktopProviderFactory));
 
     Ok(BootstrapContext {
         sqlite,
         deps,
         initial_settings,
+        initial_providers,
     })
 }
 
 async fn seed_default_providers_if_empty(
     providers: &dyn ProviderRepository,
-) -> Result<(), StorageError> {
-    if providers.list_providers().await?.is_empty() {
-        providers.upsert_provider(default_lemonade_config()).await?;
+) -> Result<Vec<ProviderConfig>, StorageError> {
+    let existing = providers.list_providers().await?;
+    if existing.is_empty() {
+        let default_lemonade = default_lemonade_config();
+        providers.upsert_provider(default_lemonade.clone()).await?;
         tracing::info!("seeded default local Lemonade provider configuration");
+        return Ok(vec![default_lemonade]);
     }
-    Ok(())
+    Ok(existing)
+}
+
+fn enqueue_startup_provider_probes(
+    command_tx: &mpsc::Sender<AppCommand>,
+    providers: &[ProviderConfig],
+) {
+    for provider in providers {
+        if !provider.enabled || provider.kind != ProviderKind::Lemonade {
+            continue;
+        }
+        let _ = command_tx.try_send(AppCommand::ProbeProvider {
+            provider_id: provider.id.clone(),
+        });
+        let _ = command_tx.try_send(AppCommand::RefreshModels {
+            provider_id: provider.id.clone(),
+            filter: ModelListFilter::InstalledOnly,
+        });
+    }
+}
+
+fn detect_lemonade_binary_in_path(path_var: Option<&OsStr>) -> bool {
+    let Some(raw) = path_var else {
+        return false;
+    };
+
+    #[cfg(windows)]
+    const CANDIDATES: &[&str] = &["lemond.exe", "lemonade-server.exe"];
+    #[cfg(not(windows))]
+    const CANDIDATES: &[&str] = &["lemond", "lemonade-server"];
+
+    std::env::split_paths(raw).any(|dir| {
+        if dir.as_os_str().is_empty() {
+            return false;
+        }
+        CANDIDATES
+            .iter()
+            .any(|name| is_executable_file(&dir.join(name)))
+    })
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 async fn shutdown_composition(
@@ -376,11 +459,14 @@ fn run(startup_origin: Instant) -> Result<(), AppExit> {
     let join_slot_ref = &mut core_join_slot;
     let rt_handle = runtime.handle().clone();
     let deps_for_ui = ctx.deps.clone();
+    let initial_providers_for_ui = ctx.initial_providers.clone();
+    let lemonade_binary_detected =
+        detect_lemonade_binary_in_path(std::env::var_os("PATH").as_deref());
     let launch_info = UiLaunchInfo {
         data_dir: paths.data_dir.clone(),
         config_path: paths.settings_path.clone(),
         measure_startup_origin: cli.measure_startup.then_some(startup_origin),
-        lemonade_binary_detected: false,
+        lemonade_binary_detected,
         on_open_folder: Box::new(open_folder_in_os),
     };
 
@@ -391,9 +477,12 @@ fn run(startup_origin: Instant) -> Result<(), AppExit> {
             let _tokio_guard = rt_handle.enter();
             let repaint = Arc::new(EguiRepaintSignal::new(cc.egui_ctx.clone()));
             let (core_handle, join_handle) = AppCore::spawn(deps_for_ui, repaint);
-            *sender_slot_ref = Some(core_handle.command_sender());
+            let cmd_tx = core_handle.command_sender();
+            *sender_slot_ref = Some(cmd_tx.clone());
             *join_slot_ref = Some(join_handle);
-            Ok(Box::new(KestrelApp::new(cc, core_handle, launch_info)))
+            let app = KestrelApp::new(cc, core_handle, launch_info);
+            enqueue_startup_provider_probes(&cmd_tx, &initial_providers_for_ui);
+            Ok(Box::new(app))
         }),
     );
 
@@ -452,7 +541,8 @@ mod tests {
     use kestrel_core::runtime::AppCore;
 
     use super::{
-        BootstrapError, CliError, CliOptions, StartupError, bootstrap, build_env_filter,
+        BootstrapError, CliError, CliOptions, DesktopProviderFactory, StartupError, bootstrap,
+        build_env_filter, detect_lemonade_binary_in_path, enqueue_startup_provider_probes,
         parse_args, shutdown_composition,
     };
     use crate::paths::AppPaths;
@@ -828,6 +918,183 @@ mod tests {
             std::fs::read_to_string(&paths.settings_path).unwrap(),
             future_toml
         );
+
+        runtime.shutdown_timeout(Duration::from_secs(3));
+    }
+
+    #[test]
+    fn desktop_provider_factory_builds_lemonade_provider_and_registers_on_bootstrap() {
+        use kestrel_core::error::ProviderError;
+        use kestrel_core::ports::provider::ProviderFactory;
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::resolve(Some(dir.path().to_path_buf())).unwrap();
+        let runtime = build_test_runtime();
+
+        runtime.block_on(async {
+            let ctx = bootstrap(&paths).await.unwrap();
+            assert_eq!(ctx.initial_providers.len(), 1);
+            let lemonade_cfg = &ctx.initial_providers[0];
+            assert_eq!(lemonade_cfg.id.as_str(), "lemonade-local");
+            assert_eq!(lemonade_cfg.base_url, "http://127.0.0.1:13305");
+            assert_eq!(lemonade_cfg.api_prefix, "/v1");
+
+            let built = DesktopProviderFactory.build(lemonade_cfg, None).unwrap();
+            assert_eq!(built.id().as_str(), "lemonade-local");
+            assert_eq!(built.kind(), ProviderKind::Lemonade);
+            assert!(built.as_model_lifecycle().is_some());
+            assert!(built.as_hardware_telemetry().is_some());
+
+            let openai_cfg = ProviderConfig {
+                id: ProviderId::new("openai-remote"),
+                kind: ProviderKind::OpenAiCompatible,
+                display_name: "OpenAI".to_owned(),
+                base_url: "https://api.openai.com".to_owned(),
+                api_prefix: "/v1".to_owned(),
+                enabled: true,
+                api_key_ref: None,
+                allow_insecure_http: false,
+                custom_headers: BTreeMap::new(),
+                custom_models: Vec::new(),
+                request_timeout_secs: None,
+                created_at: 1,
+                updated_at: 1,
+            };
+            assert!(matches!(
+                DesktopProviderFactory.build(&openai_cfg, None),
+                Err(ProviderError::Unsupported { .. })
+            ));
+
+            let built_from_deps = ctx.deps.provider_factory.build(lemonade_cfg, None).unwrap();
+            assert_eq!(built_from_deps.id().as_str(), "lemonade-local");
+
+            shutdown_composition(None, None, &ctx.sqlite, Duration::from_secs(3))
+                .await
+                .unwrap();
+        });
+
+        runtime.shutdown_timeout(Duration::from_secs(3));
+    }
+
+    #[test]
+    fn detect_lemonade_binary_in_path_finds_executable_and_ignores_missing_or_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty_dir = dir.path().join("empty");
+        let dir_with_subdir = dir.path().join("subdir_case");
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        std::fs::create_dir_all(dir_with_subdir.join("lemond")).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        assert!(!detect_lemonade_binary_in_path(None));
+        assert!(!detect_lemonade_binary_in_path(Some(empty_dir.as_os_str())));
+        assert!(!detect_lemonade_binary_in_path(Some(
+            dir_with_subdir.as_os_str()
+        )));
+
+        #[cfg(windows)]
+        let binary_path = bin_dir.join("lemond.exe");
+        #[cfg(not(windows))]
+        let binary_path = bin_dir.join("lemond");
+
+        std::fs::write(&binary_path, b"#!/bin/sh\nexit 0\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&binary_path).unwrap().permissions();
+            perms.set_mode(0o644);
+            std::fs::set_permissions(&binary_path, perms).unwrap();
+            assert!(
+                !detect_lemonade_binary_in_path(Some(bin_dir.as_os_str())),
+                "non-executable file named lemond must not count as an executable binary"
+            );
+
+            let mut exec_perms = std::fs::metadata(&binary_path).unwrap().permissions();
+            exec_perms.set_mode(0o755);
+            std::fs::set_permissions(&binary_path, exec_perms).unwrap();
+        }
+
+        let joined = std::env::join_paths([&empty_dir, &dir_with_subdir, &bin_dir]).unwrap();
+        assert!(detect_lemonade_binary_in_path(Some(joined.as_os_str())));
+    }
+
+    #[test]
+    fn startup_non_blocking_probe_dispatches_and_shuts_down_cleanly_when_offline() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::resolve(Some(dir.path().to_path_buf())).unwrap();
+        let runtime = build_test_runtime();
+
+        runtime.block_on(async {
+            let ctx = bootstrap(&paths).await.unwrap();
+            let mut offline_cfg = ctx.initial_providers[0].clone();
+            offline_cfg.base_url = format!("http://127.0.0.1:{closed_port}");
+            ctx.deps
+                .providers
+                .upsert_provider(offline_cfg.clone())
+                .await
+                .unwrap();
+
+            let repaint = Arc::new(NoopRepaint);
+            let (mut core_handle, join_handle) = AppCore::spawn(ctx.deps.clone(), repaint);
+            let cmd_tx = core_handle.command_sender();
+
+            core_handle
+                .send_command(AppCommand::LoadInitialState)
+                .unwrap();
+            enqueue_startup_provider_probes(&cmd_tx, &[offline_cfg.clone()]);
+
+            let mut saw_initial = false;
+            let mut saw_offline_health = false;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while tokio::time::Instant::now() < deadline && !(saw_initial && saw_offline_health) {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let event = tokio::time::timeout(remaining, core_handle.recv_control())
+                    .await
+                    .expect("timed out waiting for startup probe events")
+                    .expect("control channel closed unexpectedly");
+                match event {
+                    ControlEvent::InitialStateLoaded { providers, .. } => {
+                        assert_eq!(providers.len(), 1);
+                        saw_initial = true;
+                    }
+                    ControlEvent::ProviderHealthUpdated {
+                        provider_id,
+                        status,
+                        unreachable_hint,
+                    } => {
+                        assert_eq!(provider_id, offline_cfg.id);
+                        assert!(status.is_err());
+                        assert!(
+                            unreachable_hint.is_some(),
+                            "unreachable Lemonade probe must supply unreachable_hint"
+                        );
+                        saw_offline_health = true;
+                    }
+                    _ => {}
+                }
+            }
+
+            assert!(saw_initial, "expected InitialStateLoaded event");
+            assert!(
+                saw_offline_health,
+                "expected ProviderHealthUpdated(Err) with unreachable_hint"
+            );
+
+            drop(core_handle);
+            shutdown_composition(
+                Some(cmd_tx),
+                Some(join_handle),
+                &ctx.sqlite,
+                Duration::from_secs(3),
+            )
+            .await
+            .unwrap();
+        });
 
         runtime.shutdown_timeout(Duration::from_secs(3));
     }
