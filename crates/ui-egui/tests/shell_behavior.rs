@@ -1919,3 +1919,224 @@ fn compact_viewport_providers_and_streaming_home_scroll_without_idle_repaints() 
         ctx.repaint_causes()
     );
 }
+
+#[test]
+fn conversation_list_and_active_thread_fold_persisted_events_and_streaming_indicator() {
+    let mut state = UiViewState::default();
+    let conv_a = ConversationId::new("conv-a");
+    let conv_b = ConversationId::new("conv-b");
+    let msg_u1 = MessageId::new("u1");
+    let msg_a1 = MessageId::new("a1");
+
+    state.apply_control_event(ControlEvent::ConversationsUpdated(vec![
+        ConversationSummary {
+            id: conv_a.clone(),
+            title: "Thread Alpha".into(),
+            provider_id: Some(ProviderId::new("lemonade-local")),
+            model_id: Some(ModelId::new("gemma-4")),
+            active_leaf_message_id: Some(msg_u1.clone()),
+            archived: false,
+            created_at: 100,
+            updated_at: 200,
+        },
+        ConversationSummary {
+            id: conv_b.clone(),
+            title: "Thread Beta".into(),
+            provider_id: None,
+            model_id: None,
+            active_leaf_message_id: None,
+            archived: false,
+            created_at: 50,
+            updated_at: 100,
+        },
+    ]));
+    assert_eq!(state.conversations.len(), 2);
+
+    state.apply_control_event(ControlEvent::ConversationLoaded {
+        conversation: kestrel_core::domain::ConversationRecord {
+            id: conv_a.clone(),
+            title: "Thread Alpha".into(),
+            provider_id: Some(ProviderId::new("lemonade-local")),
+            model_id: Some(ModelId::new("gemma-4")),
+            assistant_id: None,
+            active_leaf_message_id: Some(msg_u1.clone()),
+            system_prompt: "Be helpful.".into(),
+            params: kestrel_core::domain::SamplingParams::default(),
+            archived: false,
+            created_at: 100,
+            updated_at: 200,
+        },
+        messages: vec![kestrel_core::domain::Message {
+            id: msg_u1.clone(),
+            conversation_id: conv_a.clone(),
+            parent_id: None,
+            role: kestrel_core::domain::MessageRole::User,
+            content: "Hi".into(),
+            reasoning: None,
+            status: kestrel_core::domain::MessageStatus::Completed,
+            provider_id: None,
+            model_id: None,
+            error_code: None,
+            error_message: None,
+            usage: None,
+            metadata: Default::default(),
+            created_at: 101,
+            completed_at: Some(101),
+        }],
+    });
+
+    assert_eq!(state.active_chat.messages.len(), 1);
+    assert_eq!(state.active_chat.system_prompt_draft, "Be helpful.");
+
+    let streaming_assistant = kestrel_core::domain::Message {
+        id: msg_a1.clone(),
+        conversation_id: conv_a.clone(),
+        parent_id: Some(msg_u1.clone()),
+        role: kestrel_core::domain::MessageRole::Assistant,
+        content: String::new(),
+        reasoning: None,
+        status: kestrel_core::domain::MessageStatus::Streaming,
+        provider_id: Some(ProviderId::new("lemonade-local")),
+        model_id: Some(ModelId::new("gemma-4")),
+        error_code: None,
+        error_message: None,
+        usage: None,
+        metadata: Default::default(),
+        created_at: 102,
+        completed_at: None,
+    };
+    state.apply_control_event(ControlEvent::MessagePersisted {
+        conversation_id: conv_a.clone(),
+        message: streaming_assistant.clone(),
+    });
+    state.apply_control_event(ControlEvent::GenerationStarted {
+        conversation_id: conv_a.clone(),
+        message_id: msg_a1.clone(),
+        provider_id: ProviderId::new("lemonade-local"),
+        model_id: ModelId::new("gemma-4"),
+    });
+    assert!(state.is_conversation_streaming(&conv_a));
+    assert!(state.active_conversation_streaming());
+
+    let rev_before = state.active_chat.messages[1].content_revision;
+    state.apply_stream_delta(&StreamDelta {
+        conversation_id: conv_a.clone(),
+        message_id: msg_a1.clone(),
+        content_append: "Hello ".into(),
+        reasoning_append: "Thinking...".into(),
+    });
+    assert_eq!(state.active_chat.messages[1].message.content, "Hello ");
+    assert_eq!(
+        state.active_chat.messages[1].message.reasoning.as_deref(),
+        Some("Thinking...")
+    );
+    assert!(state.active_chat.messages[1].content_revision > rev_before);
+
+    // Switching to conv_b keeps conv_a marked streaming for the sidebar indicator.
+    state.apply_control_event(ControlEvent::ConversationLoaded {
+        conversation: kestrel_core::domain::ConversationRecord {
+            id: conv_b.clone(),
+            title: "Thread Beta".into(),
+            provider_id: None,
+            model_id: None,
+            assistant_id: None,
+            active_leaf_message_id: None,
+            system_prompt: String::new(),
+            params: kestrel_core::domain::SamplingParams::default(),
+            archived: false,
+            created_at: 50,
+            updated_at: 100,
+        },
+        messages: Vec::new(),
+    });
+    assert!(state.is_conversation_streaming(&conv_a));
+    assert!(!state.active_conversation_streaming());
+
+    state.apply_control_event(ControlEvent::GenerationCompleted {
+        conversation_id: conv_a.clone(),
+        message_id: msg_a1,
+    });
+    assert!(!state.is_conversation_streaming(&conv_a));
+}
+
+#[test]
+fn sidebar_renders_newest_first_conversations_rename_delete_modal_and_new_chat_button() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let (info, _opened) = test_launch_info();
+    let mut state = UiViewState::default();
+    let conv_id = ConversationId::new("conv-side-1");
+    state.apply_control_event(ControlEvent::ConversationsUpdated(vec![
+        ConversationSummary {
+            id: conv_id.clone(),
+            title: "Sidebar Thread One".into(),
+            provider_id: Some(ProviderId::new("lemonade-local")),
+            model_id: Some(ModelId::new("gemma-4")),
+            active_leaf_message_id: None,
+            archived: false,
+            created_at: 10,
+            updated_at: 20,
+        },
+    ]));
+
+    let mut time_secs = 0.0;
+    let mut out =
+        render_desktop_frame(&ctx, &mut state, &info, &mut time_secs, false, Vec::new()).0;
+    for _ in 0..3 {
+        out.drop_without_applying_deltas();
+        out = render_desktop_frame(&ctx, &mut state, &info, &mut time_secs, false, Vec::new()).0;
+    }
+    let labels = collect_accesskit_labels(&out);
+    assert!(labels.iter().any(|l| l.contains("New Chat")));
+    assert!(labels.iter().any(|l| l.contains("Sidebar Thread One")));
+    out.drop_without_applying_deltas();
+    assert!(!ctx.has_requested_repaint());
+
+    let mut commands = Vec::new();
+    state.select_conversation(conv_id.clone(), &mut commands);
+    assert!(matches!(
+        commands.as_slice(),
+        [AppCommand::LoadConversation { conversation_id }] if conversation_id == &conv_id
+    ));
+
+    state.request_delete_conversation(conv_id.clone(), "Sidebar Thread One".into());
+    assert!(matches!(
+        state.pending_confirmation,
+        Some(kestrel_ui::PendingConfirmation::DeleteConversation { .. })
+    ));
+    let mut confirm_cmds = Vec::new();
+    state.confirm_pending_action(&mut confirm_cmds);
+    assert!(matches!(
+        confirm_cmds.as_slice(),
+        [AppCommand::DeleteConversation { conversation_id }] if conversation_id == &conv_id
+    ));
+    assert!(state.pending_confirmation.is_none());
+}
+
+#[test]
+fn inference_settings_tab_persists_default_sampling_and_system_prompt() {
+    let mut state = UiViewState::default();
+    state.open_settings(SettingsTab::Inference);
+    assert_eq!(
+        state.active_view,
+        ActiveView::Settings(SettingsTab::Inference)
+    );
+
+    state.inference_system_prompt_draft = "Answer concisely in Rust.".into();
+    state.inference_temperature_draft = "0.4".into();
+    state.inference_top_p_draft = "0.9".into();
+    state.inference_max_tokens_draft = "1024".into();
+
+    let mut cmds = Vec::new();
+    state.save_inference_defaults(&mut cmds);
+    assert_eq!(cmds.len(), 1);
+    match &cmds[0] {
+        AppCommand::UpdateSettings(settings) => {
+            assert_eq!(settings.default_system_prompt, "Answer concisely in Rust.");
+            assert!((settings.default_sampling.temperature.unwrap() - 0.4).abs() < 1e-4);
+            assert!((settings.default_sampling.top_p.unwrap() - 0.9).abs() < 1e-4);
+            assert_eq!(settings.default_sampling.max_tokens, Some(1024));
+        }
+        other => panic!("expected UpdateSettings, got {other:?}"),
+    }
+}

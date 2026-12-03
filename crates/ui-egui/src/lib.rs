@@ -3,6 +3,7 @@
 pub mod app;
 pub mod markdown;
 pub mod repaint;
+pub mod sidebar;
 pub mod state;
 pub mod theme;
 
@@ -12,7 +13,7 @@ pub use markdown::{
 };
 pub use repaint::EguiRepaintSignal;
 pub use state::{
-    ActiveView, ProviderHealthState, ProviderUiState, QuickStreamState, QuickStreamStatus,
-    SettingsTab, UiViewState,
+    ActiveConversationState, ActiveView, MessageUiEntry, PendingConfirmation, ProviderHealthState,
+    ProviderUiState, QuickStreamState, QuickStreamStatus, SettingsTab, UiViewState,
 };
 pub use theme::{ThemeTokens, apply_theme, dark_visuals, light_visuals};

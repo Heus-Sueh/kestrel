@@ -13,16 +13,18 @@ use kestrel_core::domain::{InferenceStats, ModelId, ModelLoadState, ProviderId, 
 use kestrel_core::events::AppCommand;
 use kestrel_core::runtime::CoreHandle;
 
+use crate::sidebar::render_sidebar;
 use crate::state::{
-    ActiveView, ProviderHealthState, ProviderUiState, QuickStreamStatus, SettingsTab, UiViewState,
+    ActiveView, PendingConfirmation, ProviderHealthState, ProviderUiState, QuickStreamStatus,
+    SettingsTab, UiViewState,
 };
 use crate::theme::{
     MAX_FONT_SCALE, MIN_FONT_SCALE, ThemeTokens, apply_theme, clamp_font_scale, theme_label,
 };
 
-const SIDEBAR_WIDTH: f32 = 240.0;
-const READABLE_MAX_WIDTH: f32 = 720.0;
+const READABLE_MAX_WIDTH: f32 = 760.0;
 
+const SHORTCUT_NEW_CHAT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::N);
 const SHORTCUT_TOGGLE_SIDEBAR: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::B);
 const SHORTCUT_OPEN_SETTINGS: KeyboardShortcut =
     KeyboardShortcut::new(Modifiers::COMMAND, Key::Comma);
@@ -154,11 +156,16 @@ pub fn render_shell(
 
     render_central_workspace(ui, state, info, &tokens, on_command);
 
-    let reset_focus_key = Id::unique("kestrel_reset_modal_focused");
-    if state.confirm_reset_open {
-        render_reset_confirm_modal(&ctx, state, &tokens, reset_focus_key, on_command);
-    } else if ctx.data(|d| d.get_temp::<bool>(reset_focus_key).unwrap_or(false)) {
-        ctx.data_mut(|d| d.remove::<bool>(reset_focus_key));
+    let modal_focus_key = Id::unique("kestrel_confirm_modal_focused");
+    let active_modal = state.pending_confirmation.clone().or_else(|| {
+        state
+            .confirm_reset_open
+            .then_some(PendingConfirmation::ResetSettings)
+    });
+    if let Some(modal) = active_modal {
+        render_confirmation_modal(&ctx, state, &tokens, modal_focus_key, &modal, on_command);
+    } else if ctx.data(|d| d.get_temp::<bool>(modal_focus_key).unwrap_or(false)) {
+        ctx.data_mut(|d| d.remove::<bool>(modal_focus_key));
     }
 }
 
@@ -167,21 +174,28 @@ fn handle_global_shortcuts(
     state: &mut UiViewState,
     on_command: &mut dyn FnMut(AppCommand),
 ) {
-    if state.confirm_reset_open {
+    if state.confirm_reset_open || state.pending_confirmation.is_some() {
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-            state.cancel_reset_settings();
+            state.cancel_pending_confirmation();
         }
         return;
     }
 
-    if state.is_streaming()
+    if (state.active_conversation_streaming() || state.is_streaming())
         && !Popup::is_any_open(ctx)
         && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
-        && let Some(cmd) = state.cancel_quick_generation()
+        && let Some(cmd) = state.cancel_active_generation()
     {
         on_command(cmd);
     }
 
+    if ctx.input_mut(|i| i.consume_shortcut(&SHORTCUT_NEW_CHAT)) {
+        let mut cmds = Vec::new();
+        state.begin_new_chat(&mut cmds);
+        for cmd in cmds {
+            on_command(cmd);
+        }
+    }
     if ctx.input_mut(|i| i.consume_shortcut(&SHORTCUT_TOGGLE_SIDEBAR)) {
         on_command(state.toggle_sidebar());
     }
@@ -215,120 +229,6 @@ fn render_error_banner(ui: &mut Ui, state: &mut UiViewState, tokens: &ThemeToken
                         state.dismiss_error_banner();
                     }
                 });
-            });
-        });
-}
-
-fn render_sidebar(
-    ui: &mut Ui,
-    state: &mut UiViewState,
-    tokens: &ThemeTokens,
-    on_command: &mut dyn FnMut(AppCommand),
-) {
-    let sidebar_frame = Frame::NONE
-        .fill(tokens.bg_sidebar)
-        .stroke(Stroke::new(1.0, tokens.border_subtle))
-        .inner_margin(Margin::same(12));
-
-    Panel::left("kestrel_sidebar")
-        .resizable(true)
-        .default_size(SIDEBAR_WIDTH)
-        .size_range(190.0..=340.0)
-        .frame(sidebar_frame)
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Kestrel")
-                        .heading()
-                        .color(tokens.text_primary),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let toggle_resp = ui.button("Hide").on_hover_text("Collapse sidebar (Ctrl+B)");
-                    toggle_resp.widget_info(|| {
-                        WidgetInfo::labeled(Role::Button, true, "Collapse sidebar")
-                    });
-                    if toggle_resp.clicked() {
-                        on_command(state.toggle_sidebar());
-                    }
-                });
-            });
-
-            ui.add_space(8.0);
-            ui.separator();
-            ui.add_space(8.0);
-
-            let home_selected = matches!(state.active_view, ActiveView::Home);
-            let home_resp = ui.add_sized(
-                [ui.available_width(), 32.0],
-                Button::selectable(home_selected, "Home"),
-            );
-            home_resp
-                .widget_info(|| WidgetInfo::selected(Role::Button, true, home_selected, "Home"));
-            if home_resp.clicked() {
-                state.open_home();
-            }
-
-            ui.add_space(4.0);
-
-            let providers_selected = matches!(state.active_view, ActiveView::Providers);
-            let providers_resp = ui.add_sized(
-                [ui.available_width(), 32.0],
-                Button::selectable(providers_selected, "Providers"),
-            );
-            providers_resp.widget_info(|| {
-                WidgetInfo::selected(Role::Button, true, providers_selected, "Providers")
-            });
-            if providers_resp.clicked() {
-                state.open_providers();
-            }
-
-            ui.add_space(4.0);
-
-            let settings_selected = matches!(state.active_view, ActiveView::Settings(_));
-            let settings_resp = ui
-                .add_sized(
-                    [ui.available_width(), 32.0],
-                    Button::selectable(settings_selected, "Settings"),
-                )
-                .on_hover_text("Open Settings (Ctrl+,)");
-            settings_resp.widget_info(|| {
-                WidgetInfo::selected(Role::Button, true, settings_selected, "Settings")
-            });
-            if settings_resp.clicked() {
-                state.open_last_settings();
-            }
-
-            let (footer_status_color, footer_status_text) = match state.active_provider() {
-                Some(provider) => (
-                    provider_status_color(provider, tokens),
-                    provider.sidebar_status_text(),
-                ),
-                None => (tokens.text_muted, "Lemonade: Not probed".to_owned()),
-            };
-
-            ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                ui.add_space(4.0);
-                let footer_btn = ui
-                    .add_sized(
-                        [ui.available_width(), 28.0],
-                        Button::new(
-                            RichText::new(footer_status_text.clone())
-                                .small()
-                                .color(footer_status_color),
-                        ),
-                    )
-                    .on_hover_text("Open Providers");
-                footer_btn.widget_info(|| {
-                    WidgetInfo::labeled(
-                        Role::Button,
-                        true,
-                        format!("Provider status: {footer_status_text}"),
-                    )
-                });
-                if footer_btn.clicked() {
-                    state.open_providers();
-                }
-                ui.separator();
             });
         });
 }
@@ -995,7 +895,7 @@ fn render_settings_pane(
     ui.heading(RichText::new("Settings").color(tokens.text_primary));
     ui.add_space(10.0);
 
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let general_selected = active_tab == SettingsTab::General;
         let general_tab = ui.add(Button::selectable(general_selected, "General"));
         general_tab.widget_info(|| {
@@ -1018,6 +918,20 @@ fn render_settings_pane(
         if appearance_tab.clicked() {
             state.open_settings(SettingsTab::Appearance);
         }
+
+        let inference_selected = active_tab == SettingsTab::Inference;
+        let inference_tab = ui.add(Button::selectable(inference_selected, "Inference"));
+        inference_tab.widget_info(|| {
+            WidgetInfo::selected(
+                Role::Tab,
+                true,
+                inference_selected,
+                "Inference settings tab",
+            )
+        });
+        if inference_tab.clicked() {
+            state.open_settings(SettingsTab::Inference);
+        }
     });
 
     ui.add_space(8.0);
@@ -1027,7 +941,95 @@ fn render_settings_pane(
     match active_tab {
         SettingsTab::General => render_settings_general(ui, state, info, tokens),
         SettingsTab::Appearance => render_settings_appearance(ui, state, tokens, on_command),
+        SettingsTab::Inference => render_settings_inference(ui, state, tokens, on_command),
     }
+}
+
+fn render_settings_inference(
+    ui: &mut Ui,
+    state: &mut UiViewState,
+    tokens: &ThemeTokens,
+    on_command: &mut dyn FnMut(AppCommand),
+) {
+    standard_card_frame(tokens).show(ui, |ui| {
+        ui.label(
+            RichText::new("App Inference Defaults")
+                .strong()
+                .color(tokens.text_primary),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(
+                "Applied when a conversation or per-model profile does not specify an override.",
+            )
+            .small()
+            .color(tokens.text_secondary),
+        );
+        ui.add_space(10.0);
+
+        ui.label(
+            RichText::new("Default System Prompt")
+                .small()
+                .color(tokens.text_secondary),
+        );
+        let sys_edit = ui.add(
+            TextEdit::multiline(&mut state.inference_system_prompt_draft)
+                .desired_rows(3)
+                .desired_width(f32::INFINITY)
+                .hint_text("Optional default system prompt for new conversations"),
+        );
+        sys_edit
+            .widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Default system prompt"));
+
+        ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Temperature").color(tokens.text_secondary));
+            let t_edit = ui.add(
+                TextEdit::singleline(&mut state.inference_temperature_draft)
+                    .desired_width(68.0)
+                    .hint_text("0.7"),
+            );
+            t_edit
+                .widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Default temperature"));
+
+            ui.add_space(8.0);
+            ui.label(RichText::new("Top-P").color(tokens.text_secondary));
+            let p_edit = ui.add(
+                TextEdit::singleline(&mut state.inference_top_p_draft)
+                    .desired_width(68.0)
+                    .hint_text("0.9"),
+            );
+            p_edit.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Default top_p"));
+
+            ui.add_space(8.0);
+            ui.label(RichText::new("Max Tokens").color(tokens.text_secondary));
+            let m_edit = ui.add(
+                TextEdit::singleline(&mut state.inference_max_tokens_draft)
+                    .desired_width(80.0)
+                    .hint_text("auto"),
+            );
+            m_edit.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Default max tokens"));
+        });
+
+        if let Some(err) = &state.inference_validation_error {
+            ui.add_space(6.0);
+            ui.label(RichText::new(err).small().color(tokens.status_error));
+        }
+
+        ui.add_space(12.0);
+        let save_btn = ui.add(
+            Button::new(RichText::new("Save Inference Defaults").color(tokens.accent_text))
+                .fill(tokens.accent_primary),
+        );
+        save_btn.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Save Inference Defaults"));
+        if save_btn.clicked() {
+            let mut cmds = Vec::new();
+            state.save_inference_defaults(&mut cmds);
+            for cmd in cmds {
+                on_command(cmd);
+            }
+        }
+    });
 }
 
 fn render_settings_general(
@@ -1175,11 +1177,12 @@ fn render_settings_appearance(
     });
 }
 
-fn render_reset_confirm_modal(
+fn render_confirmation_modal(
     ctx: &egui::Context,
     state: &mut UiViewState,
     tokens: &ThemeTokens,
-    reset_focus_key: Id,
+    focus_key: Id,
+    modal: &PendingConfirmation,
     on_command: &mut dyn FnMut(AppCommand),
 ) {
     let modal_frame = Frame::NONE
@@ -1188,55 +1191,71 @@ fn render_reset_confirm_modal(
         .corner_radius(CornerRadius::same(12))
         .inner_margin(Margin::same(20));
 
-    let modal_id = Id::unique("kestrel_confirm_reset_modal");
-    let needs_initial_focus = !ctx.data(|d| d.get_temp::<bool>(reset_focus_key).unwrap_or(false));
+    let (heading, body, cancel_label, confirm_text, confirm_label) = match modal {
+        PendingConfirmation::ResetSettings => (
+            "Reset settings to defaults?".to_owned(),
+            "This resets theme, font scale, sidebar state, and model load policy in settings.toml. Your conversations remain untouched.".to_owned(),
+            "Cancel Reset Settings",
+            "Reset Settings",
+            "Confirm Reset Settings",
+        ),
+        PendingConfirmation::DeleteConversation { title, .. } => (
+            format!("Delete conversation \"{title}\"?"),
+            "This permanently removes the conversation, all of its messages, and its search index entries.".to_owned(),
+            "Cancel Delete Conversation",
+            "Delete Conversation",
+            "Confirm Delete Conversation",
+        ),
+        PendingConfirmation::DeleteMessage { .. } => (
+            "Delete message and replies?".to_owned(),
+            "This permanently deletes the selected message and its downstream replies from the active thread.".to_owned(),
+            "Cancel Delete Message",
+            "Delete Message",
+            "Confirm Delete Message",
+        ),
+    };
+
+    let modal_id = Id::unique("kestrel_confirm_modal");
+    let needs_initial_focus = !ctx.data(|d| d.get_temp::<bool>(focus_key).unwrap_or(false));
     let modal_resp = Modal::new(modal_id)
         .area(Modal::default_area(modal_id).fade_in(false))
         .backdrop_color(Color32::from_black_alpha(140))
         .frame(modal_frame)
         .show(ctx, |ui| {
             ui.set_max_width(420.0);
-            ui.heading(
-                RichText::new("Reset settings to defaults?")
-                    .color(tokens.text_primary),
-            );
+            ui.heading(RichText::new(heading).color(tokens.text_primary));
             ui.add_space(8.0);
-            ui.label(
-                RichText::new(
-                    "This resets theme, font scale, sidebar state, and model load policy in settings.toml. Your conversations remain untouched.",
-                )
-                .color(tokens.text_secondary),
-            );
+            ui.label(RichText::new(body).color(tokens.text_secondary));
             ui.add_space(16.0);
 
             ui.horizontal(|ui| {
                 let cancel_btn = ui.button("Cancel");
-                cancel_btn.widget_info(|| {
-                    WidgetInfo::labeled(Role::Button, true, "Cancel Reset Settings")
-                });
+                cancel_btn.widget_info(|| WidgetInfo::labeled(Role::Button, true, cancel_label));
                 if needs_initial_focus {
                     cancel_btn.request_focus();
-                    ctx.data_mut(|d| d.insert_temp(reset_focus_key, true));
+                    ctx.data_mut(|d| d.insert_temp(focus_key, true));
                 }
                 if cancel_btn.clicked() {
-                    state.cancel_reset_settings();
+                    state.cancel_pending_confirmation();
                 }
 
                 let confirm_btn = ui.add(
-                    Button::new(RichText::new("Reset Settings").color(tokens.accent_text))
+                    Button::new(RichText::new(confirm_text).color(tokens.accent_text))
                         .fill(tokens.accent_primary),
                 );
-                confirm_btn.widget_info(|| {
-                    WidgetInfo::labeled(Role::Button, true, "Confirm Reset Settings")
-                });
+                confirm_btn.widget_info(|| WidgetInfo::labeled(Role::Button, true, confirm_label));
                 if confirm_btn.clicked() {
-                    on_command(state.confirm_reset_settings());
+                    let mut cmds = Vec::new();
+                    state.confirm_pending_action(&mut cmds);
+                    for cmd in cmds {
+                        on_command(cmd);
+                    }
                 }
             });
         });
 
     if modal_resp.backdrop_response.clicked() {
-        state.cancel_reset_settings();
+        state.cancel_pending_confirmation();
     }
 }
 

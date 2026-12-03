@@ -3,9 +3,10 @@
 use std::collections::{BTreeMap, HashMap};
 
 use kestrel_core::domain::{
-    AppSettings, ConversationId, ConversationSummary, InferenceStats, LoadOptions, LoadedModelInfo,
-    MessageId, ModelId, ModelInfo, ModelListFilter, ModelLoadState, ProviderConfig, ProviderId,
-    ProviderKind, ProviderStatus, ThemePreference,
+    AppSettings, ConversationId, ConversationRecord, ConversationSummary, InferenceStats,
+    LoadOptions, LoadedModelInfo, Message, MessageId, MessageStatus, ModelCapabilities, ModelId,
+    ModelInfo, ModelListFilter, ModelLoadState, ProviderConfig, ProviderId, ProviderKind,
+    ProviderStatus, SamplingParams, ThemePreference, TokenUsage,
 };
 use kestrel_core::events::{AppCommand, ControlEvent, StreamDelta};
 
@@ -26,6 +27,7 @@ pub enum SettingsTab {
     #[default]
     General,
     Appearance,
+    Inference,
 }
 
 /// Top-level workspace destinations available in the shell sidebar.
@@ -401,14 +403,127 @@ impl QuickStreamState {
     }
 }
 
+/// Pending destructive confirmation dialog tracked by the shell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingConfirmation {
+    ResetSettings,
+    DeleteConversation {
+        id: ConversationId,
+        title: String,
+    },
+    DeleteMessage {
+        conversation_id: ConversationId,
+        message_id: MessageId,
+    },
+}
+
+/// UI-cached wrapper for a persisted or actively streaming message node.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MessageUiEntry {
+    pub message: Message,
+    pub content_revision: u64,
+    pub reasoning_expanded: bool,
+}
+
+impl MessageUiEntry {
+    /// Wraps a persisted [`Message`] with initial revision `1`.
+    #[must_use]
+    pub fn from_message(message: Message) -> Self {
+        Self {
+            message,
+            content_revision: 1,
+            reasoning_expanded: false,
+        }
+    }
+}
+
+/// UI cache for the currently open conversation thread and composer controls.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActiveConversationState {
+    pub conversation: Option<ConversationRecord>,
+    pub messages: Vec<MessageUiEntry>,
+    pub composer_text: String,
+    pub editing_message: Option<(MessageId, String)>,
+    pub renaming_title: Option<String>,
+    pub system_prompt_draft: String,
+    pub params_draft: SamplingParams,
+    pub temperature_draft: String,
+    pub top_p_draft: String,
+    pub max_tokens_draft: String,
+    pub params_validation_error: Option<String>,
+    pub params_drawer_open: bool,
+    pub model_picker_open: bool,
+    pub sticky_scroll: bool,
+    pub jump_to_bottom_visible: bool,
+    pub last_turn_tokens: Option<u32>,
+    pub known_context_length: Option<u32>,
+    pub focus_composer_requested: bool,
+}
+
+impl Default for ActiveConversationState {
+    fn default() -> Self {
+        Self {
+            conversation: None,
+            messages: Vec::new(),
+            composer_text: String::new(),
+            editing_message: None,
+            renaming_title: None,
+            system_prompt_draft: String::new(),
+            params_draft: SamplingParams::default(),
+            temperature_draft: String::new(),
+            top_p_draft: String::new(),
+            max_tokens_draft: String::new(),
+            params_validation_error: None,
+            params_drawer_open: false,
+            model_picker_open: false,
+            sticky_scroll: true,
+            jump_to_bottom_visible: false,
+            last_turn_tokens: None,
+            known_context_length: None,
+            focus_composer_requested: false,
+        }
+    }
+}
+
+impl ActiveConversationState {
+    fn sync_drafts_from_conversation(&mut self, conv: &ConversationRecord) {
+        self.system_prompt_draft = conv.system_prompt.clone();
+        self.params_draft = conv.params.clone();
+        self.temperature_draft = format_opt_f32(conv.params.temperature);
+        self.top_p_draft = format_opt_f32(conv.params.top_p);
+        self.max_tokens_draft = format_opt_u32(conv.params.max_tokens);
+        self.params_validation_error = None;
+    }
+
+    fn refresh_last_turn_tokens(&mut self) {
+        self.last_turn_tokens = self
+            .messages
+            .iter()
+            .rev()
+            .find_map(|entry| entry.message.usage)
+            .and_then(|usage| {
+                usage.total_tokens.or_else(|| {
+                    match (usage.prompt_tokens, usage.completion_tokens) {
+                        (Some(p), Some(c)) => p.checked_add(c),
+                        (Some(p), None) => Some(p),
+                        (None, Some(c)) => Some(c),
+                        (None, None) => None,
+                    }
+                })
+            });
+    }
+}
+
 /// Cached passive UI view state hydrated exclusively from `kestrel-core` events.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UiViewState {
     pub settings: AppSettings,
     pub conversations: Vec<ConversationSummary>,
     pub active_view: ActiveView,
+    pub active_chat: ActiveConversationState,
     pub error_banner: Option<String>,
     pub confirm_reset_open: bool,
+    pub pending_confirmation: Option<PendingConfirmation>,
     pub initial_state_loaded: bool,
     pub shutdown_complete: bool,
     pub last_settings_tab: SettingsTab,
@@ -420,6 +535,13 @@ pub struct UiViewState {
     pub selected_model: Option<(ProviderId, ModelId)>,
     pub prompt_draft: String,
     pub quick_stream: QuickStreamState,
+    pub streaming_conversations: HashMap<ConversationId, MessageId>,
+    pub sidebar_renaming: Option<(ConversationId, String)>,
+    pub inference_system_prompt_draft: String,
+    pub inference_temperature_draft: String,
+    pub inference_top_p_draft: String,
+    pub inference_max_tokens_draft: String,
+    pub inference_validation_error: Option<String>,
     pending_stream_deltas: HashMap<(ConversationId, MessageId), (String, String)>,
     last_viewport_size: Option<[f32; 2]>,
     pending_window_size: Option<[f32; 2]>,
@@ -431,8 +553,10 @@ impl Default for UiViewState {
             settings: AppSettings::default(),
             conversations: Vec::new(),
             active_view: ActiveView::default(),
+            active_chat: ActiveConversationState::default(),
             error_banner: None,
             confirm_reset_open: false,
+            pending_confirmation: None,
             initial_state_loaded: false,
             shutdown_complete: false,
             last_settings_tab: SettingsTab::default(),
@@ -444,6 +568,13 @@ impl Default for UiViewState {
             selected_model: None,
             prompt_draft: String::new(),
             quick_stream: QuickStreamState::default(),
+            streaming_conversations: HashMap::new(),
+            sidebar_renaming: None,
+            inference_system_prompt_draft: String::new(),
+            inference_temperature_draft: String::new(),
+            inference_top_p_draft: String::new(),
+            inference_max_tokens_draft: String::new(),
+            inference_validation_error: None,
             pending_stream_deltas: HashMap::new(),
             last_viewport_size: None,
             pending_window_size: None,
@@ -462,10 +593,37 @@ impl UiViewState {
         }
     }
 
-    /// Applies an ordered coalesced stream delta into the active quick-inference buffer.
+    /// Applies an ordered coalesced stream delta into the active conversation and quick-stream caches.
     pub fn apply_stream_delta(&mut self, delta: &StreamDelta) {
         if delta.is_empty() {
             return;
+        }
+
+        let mut applied = false;
+
+        if self
+            .active_chat
+            .conversation
+            .as_ref()
+            .is_some_and(|c| c.id == delta.conversation_id)
+            && let Some(entry) = self
+                .active_chat
+                .messages
+                .iter_mut()
+                .find(|m| m.message.id == delta.message_id)
+        {
+            if !delta.content_append.is_empty() {
+                entry.message.content.push_str(&delta.content_append);
+                entry.content_revision = entry.content_revision.saturating_add(1);
+            }
+            if !delta.reasoning_append.is_empty() {
+                entry
+                    .message
+                    .reasoning
+                    .get_or_insert_with(String::new)
+                    .push_str(&delta.reasoning_append);
+            }
+            applied = true;
         }
 
         if self
@@ -479,10 +637,14 @@ impl UiViewState {
             self.quick_stream
                 .reasoning
                 .push_str(&delta.reasoning_append);
+            applied = true;
+        }
+
+        if applied {
             return;
         }
 
-        // Buffer deltas for a stream whose GenerationStarted control event is folded later in the same frame.
+        // Buffer deltas for a stream whose MessagePersisted/GenerationStarted arrives later in the same frame.
         let entry = self
             .pending_stream_deltas
             .entry((delta.conversation_id.clone(), delta.message_id.clone()))
@@ -499,12 +661,14 @@ impl UiViewState {
                 conversations,
                 providers,
             } => {
+                self.sync_inference_drafts_from_settings(&settings);
                 self.settings = settings;
                 self.conversations = conversations;
                 self.apply_initial_providers(providers);
                 self.initial_state_loaded = true;
             }
             ControlEvent::SettingsUpdated(settings) => {
+                self.sync_inference_drafts_from_settings(&settings);
                 self.settings = settings;
             }
             ControlEvent::ProviderHealthUpdated {
@@ -581,10 +745,39 @@ impl UiViewState {
                 provider_id,
                 model_id,
             } => {
+                self.streaming_conversations
+                    .insert(conversation_id.clone(), message_id.clone());
+
                 let buffered = self
                     .pending_stream_deltas
                     .remove(&(conversation_id.clone(), message_id.clone()));
-                self.pending_stream_deltas.clear();
+
+                if self
+                    .active_chat
+                    .conversation
+                    .as_ref()
+                    .is_some_and(|c| c.id == conversation_id)
+                    && let Some(entry) = self
+                        .active_chat
+                        .messages
+                        .iter_mut()
+                        .find(|m| m.message.id == message_id)
+                {
+                    entry.message.status = MessageStatus::Streaming;
+                    if let Some((ref c, ref r)) = buffered {
+                        if !c.is_empty() {
+                            entry.message.content.push_str(c);
+                            entry.content_revision = entry.content_revision.saturating_add(1);
+                        }
+                        if !r.is_empty() {
+                            entry
+                                .message
+                                .reasoning
+                                .get_or_insert_with(String::new)
+                                .push_str(r);
+                        }
+                    }
+                }
 
                 if self
                     .quick_stream
@@ -594,7 +787,7 @@ impl UiViewState {
                     self.quick_stream.provider_id = Some(provider_id);
                     self.quick_stream.model_id = Some(model_id);
                     self.quick_stream.status = QuickStreamStatus::Streaming;
-                } else {
+                } else if self.active_chat.conversation.is_none() {
                     self.quick_stream = QuickStreamState {
                         conversation_id: Some(conversation_id),
                         message_id: Some(message_id),
@@ -609,7 +802,9 @@ impl UiViewState {
                     };
                 }
 
-                if let Some((content_chunk, reasoning_chunk)) = buffered {
+                if let Some((content_chunk, reasoning_chunk)) = buffered
+                    && self.quick_stream.status == QuickStreamStatus::Streaming
+                {
                     self.quick_stream.content.push_str(&content_chunk);
                     self.quick_stream.reasoning.push_str(&reasoning_chunk);
                 }
@@ -618,6 +813,20 @@ impl UiViewState {
                 conversation_id,
                 message_id,
             } => {
+                self.streaming_conversations.remove(&conversation_id);
+                if self
+                    .active_chat
+                    .conversation
+                    .as_ref()
+                    .is_some_and(|c| c.id == conversation_id)
+                    && let Some(entry) = self
+                        .active_chat
+                        .messages
+                        .iter_mut()
+                        .find(|m| m.message.id == message_id)
+                {
+                    entry.message.status = MessageStatus::Completed;
+                }
                 if self
                     .quick_stream
                     .matches_stream(&conversation_id, &message_id)
@@ -630,6 +839,20 @@ impl UiViewState {
                 conversation_id,
                 message_id,
             } => {
+                self.streaming_conversations.remove(&conversation_id);
+                if self
+                    .active_chat
+                    .conversation
+                    .as_ref()
+                    .is_some_and(|c| c.id == conversation_id)
+                    && let Some(entry) = self
+                        .active_chat
+                        .messages
+                        .iter_mut()
+                        .find(|m| m.message.id == message_id)
+                {
+                    entry.message.status = MessageStatus::Stopped;
+                }
                 if self
                     .quick_stream
                     .matches_stream(&conversation_id, &message_id)
@@ -643,6 +866,23 @@ impl UiViewState {
                 message_id,
                 error,
             } => {
+                self.streaming_conversations.remove(&conversation_id);
+                if self
+                    .active_chat
+                    .conversation
+                    .as_ref()
+                    .is_some_and(|c| c.id == conversation_id)
+                    && let Some(entry) = self
+                        .active_chat
+                        .messages
+                        .iter_mut()
+                        .find(|m| m.message.id == message_id)
+                {
+                    entry.message.status = MessageStatus::Error;
+                    if entry.message.error_message.is_none() {
+                        entry.message.error_message = Some(error.clone());
+                    }
+                }
                 if self
                     .quick_stream
                     .matches_stream(&conversation_id, &message_id)
@@ -658,6 +898,31 @@ impl UiViewState {
                 stats,
             } => {
                 if self
+                    .active_chat
+                    .conversation
+                    .as_ref()
+                    .is_some_and(|c| c.id == conversation_id)
+                    && let Some(entry) = self
+                        .active_chat
+                        .messages
+                        .iter_mut()
+                        .find(|m| m.message.id == message_id)
+                {
+                    let total = match (stats.prompt_tokens, stats.completion_tokens) {
+                        (Some(p), Some(c)) => p.checked_add(c),
+                        (Some(p), None) => Some(p),
+                        (None, Some(c)) => Some(c),
+                        (None, None) => None,
+                    };
+                    entry.message.usage = Some(TokenUsage {
+                        prompt_tokens: stats.prompt_tokens,
+                        completion_tokens: stats.completion_tokens,
+                        total_tokens: total,
+                        tokens_per_second: stats.tokens_per_second,
+                    });
+                    self.active_chat.refresh_last_turn_tokens();
+                }
+                if self
                     .quick_stream
                     .matches_stream(&conversation_id, &message_id)
                 {
@@ -667,10 +932,137 @@ impl UiViewState {
             ControlEvent::ConversationsUpdated(conversations) => {
                 self.conversations = conversations;
             }
-            ControlEvent::ConversationLoaded { .. }
-            | ControlEvent::ConversationDeleted { .. }
-            | ControlEvent::MessagePersisted { .. }
-            | ControlEvent::MessageUpdated { .. } => {}
+            ControlEvent::ConversationLoaded {
+                conversation,
+                messages,
+            } => {
+                let prev_conv_id = self.active_chat.conversation.as_ref().map(|c| c.id.clone());
+                let same_conv = prev_conv_id.as_ref() == Some(&conversation.id);
+                let prev_expanded: HashMap<MessageId, bool> = if same_conv {
+                    self.active_chat
+                        .messages
+                        .iter()
+                        .map(|m| (m.message.id.clone(), m.reasoning_expanded))
+                        .collect()
+                } else {
+                    HashMap::new()
+                };
+
+                if let (Some(pid), Some(mid)) = (&conversation.provider_id, &conversation.model_id)
+                {
+                    self.selected_model = Some((pid.clone(), mid.clone()));
+                    let caps = self.resolved_model_capabilities(pid, mid);
+                    self.active_chat.known_context_length = caps.context_length;
+                } else {
+                    self.active_chat.known_context_length = None;
+                }
+
+                self.active_chat
+                    .sync_drafts_from_conversation(&conversation);
+                self.active_chat.conversation = Some(conversation);
+                self.active_chat.messages = messages
+                    .into_iter()
+                    .map(|msg| {
+                        let expanded = prev_expanded.get(&msg.id).copied().unwrap_or(false);
+                        let mut entry = MessageUiEntry::from_message(msg);
+                        entry.reasoning_expanded = expanded;
+                        entry
+                    })
+                    .collect();
+                if !same_conv {
+                    self.active_chat.editing_message = None;
+                    self.active_chat.renaming_title = None;
+                    self.active_chat.sticky_scroll = true;
+                    self.active_chat.jump_to_bottom_visible = false;
+                }
+                self.active_chat.refresh_last_turn_tokens();
+            }
+            ControlEvent::ConversationDeleted { conversation_id } => {
+                self.streaming_conversations.remove(&conversation_id);
+                self.conversations.retain(|c| c.id != conversation_id);
+                if self
+                    .active_chat
+                    .conversation
+                    .as_ref()
+                    .is_some_and(|c| c.id == conversation_id)
+                {
+                    self.active_chat = ActiveConversationState::default();
+                }
+                if self
+                    .sidebar_renaming
+                    .as_ref()
+                    .is_some_and(|(id, _)| id == &conversation_id)
+                {
+                    self.sidebar_renaming = None;
+                }
+            }
+            ControlEvent::MessagePersisted {
+                conversation_id,
+                message,
+            } => {
+                if self
+                    .active_chat
+                    .conversation
+                    .as_ref()
+                    .is_some_and(|c| c.id == conversation_id)
+                {
+                    if let Some(existing) = self
+                        .active_chat
+                        .messages
+                        .iter_mut()
+                        .find(|m| m.message.id == message.id)
+                    {
+                        existing.message = message;
+                        existing.content_revision = existing.content_revision.saturating_add(1);
+                    } else {
+                        let mut entry = MessageUiEntry::from_message(message);
+                        if let Some((c, r)) = self
+                            .pending_stream_deltas
+                            .remove(&(conversation_id, entry.message.id.clone()))
+                        {
+                            if !c.is_empty() {
+                                entry.message.content.push_str(&c);
+                                entry.content_revision = entry.content_revision.saturating_add(1);
+                            }
+                            if !r.is_empty() {
+                                entry
+                                    .message
+                                    .reasoning
+                                    .get_or_insert_with(String::new)
+                                    .push_str(&r);
+                            }
+                        }
+                        self.active_chat.messages.push(entry);
+                    }
+                    self.active_chat.refresh_last_turn_tokens();
+                }
+            }
+            ControlEvent::MessageUpdated {
+                conversation_id,
+                message,
+            } => {
+                if self
+                    .active_chat
+                    .conversation
+                    .as_ref()
+                    .is_some_and(|c| c.id == conversation_id)
+                {
+                    if let Some(existing) = self
+                        .active_chat
+                        .messages
+                        .iter_mut()
+                        .find(|m| m.message.id == message.id)
+                    {
+                        existing.message = message;
+                        existing.content_revision = existing.content_revision.saturating_add(1);
+                    } else {
+                        self.active_chat
+                            .messages
+                            .push(MessageUiEntry::from_message(message));
+                    }
+                    self.active_chat.refresh_last_turn_tokens();
+                }
+            }
             ControlEvent::ErrorBanner(message) => {
                 if let Some(provider) = self.active_provider_mut() {
                     provider.probing = false;
@@ -1002,19 +1394,320 @@ impl UiViewState {
     /// Opens the keyboard-accessible confirmation modal for resetting `settings.toml`.
     pub fn request_reset_settings(&mut self) {
         self.confirm_reset_open = true;
+        self.pending_confirmation = Some(PendingConfirmation::ResetSettings);
     }
 
     /// Dismisses the reset-settings confirmation modal without mutating preferences.
     pub fn cancel_reset_settings(&mut self) {
         self.confirm_reset_open = false;
+        if matches!(
+            self.pending_confirmation,
+            Some(PendingConfirmation::ResetSettings)
+        ) {
+            self.pending_confirmation = None;
+        }
     }
 
     /// Confirms resetting `settings.toml` and emits [`AppCommand::ResetSettings`].
     #[must_use]
     pub fn confirm_reset_settings(&mut self) -> AppCommand {
         self.confirm_reset_open = false;
+        self.pending_confirmation = None;
         self.pending_window_size = None;
         AppCommand::ResetSettings
+    }
+
+    /// Returns `true` when `conversation_id` currently has an active generation stream.
+    #[must_use]
+    pub fn is_conversation_streaming(&self, conversation_id: &ConversationId) -> bool {
+        self.streaming_conversations.contains_key(conversation_id)
+    }
+
+    /// Returns `true` when the currently active conversation thread is streaming.
+    #[must_use]
+    pub fn active_conversation_streaming(&self) -> bool {
+        self.active_chat
+            .conversation
+            .as_ref()
+            .is_some_and(|c| self.is_conversation_streaming(&c.id))
+    }
+
+    /// Resolves known capabilities for `(provider_id, model_id)` from cached provider model entries.
+    #[must_use]
+    pub fn resolved_model_capabilities(
+        &self,
+        provider_id: &ProviderId,
+        model_id: &ModelId,
+    ) -> ModelCapabilities {
+        self.providers
+            .get(provider_id)
+            .and_then(|p| p.models.iter().find(|m| &m.id == model_id))
+            .map(|m| m.capabilities)
+            .unwrap_or_default()
+    }
+
+    /// Starts a fresh chat view, clears active thread selection, and requests composer focus.
+    pub fn begin_new_chat(&mut self, commands: &mut Vec<AppCommand>) {
+        self.active_view = ActiveView::Home;
+        self.active_chat = ActiveConversationState {
+            system_prompt_draft: self.settings.default_system_prompt.clone(),
+            focus_composer_requested: true,
+            ..Default::default()
+        };
+        if let Some((pid, mid)) = &self.selected_model {
+            let caps = self.resolved_model_capabilities(pid, mid);
+            self.active_chat.known_context_length = caps.context_length;
+        }
+        let (provider_id, model_id) = match &self.selected_model {
+            Some((pid, mid)) => (Some(pid.clone()), Some(mid.clone())),
+            None => (None, None),
+        };
+        commands.push(AppCommand::CreateConversation {
+            provider_id,
+            model_id,
+        });
+    }
+
+    /// Opens an existing conversation thread from the sidebar.
+    pub fn select_conversation(
+        &mut self,
+        conversation_id: ConversationId,
+        commands: &mut Vec<AppCommand>,
+    ) {
+        self.active_view = ActiveView::Home;
+        commands.push(AppCommand::LoadConversation { conversation_id });
+    }
+
+    /// Submits the active chat composer using the selected model (lazy load on send).
+    pub fn submit_composer(&mut self, commands: &mut Vec<AppCommand>) {
+        if self.active_conversation_streaming() {
+            return;
+        }
+        let Some((provider_id, model_id)) = self.selected_model.clone() else {
+            return;
+        };
+        let content = self.active_chat.composer_text.trim().to_owned();
+        if content.is_empty() {
+            return;
+        }
+        let conversation_id = self.active_chat.conversation.as_ref().map(|c| c.id.clone());
+        self.active_chat.composer_text.clear();
+        self.active_chat.sticky_scroll = true;
+        self.active_chat.jump_to_bottom_visible = false;
+        commands.push(AppCommand::SendMessage {
+            conversation_id,
+            provider_id,
+            model_id,
+            content,
+        });
+    }
+
+    /// Commits an active inline message edit (`EditMessage`).
+    pub fn submit_message_edit(&mut self, commands: &mut Vec<AppCommand>) {
+        if self.active_conversation_streaming() {
+            return;
+        }
+        let Some(conversation_id) = self.active_chat.conversation.as_ref().map(|c| c.id.clone())
+        else {
+            return;
+        };
+        let Some((message_id, draft)) = self.active_chat.editing_message.clone() else {
+            return;
+        };
+        let trimmed = draft.trim().to_owned();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.active_chat.editing_message = None;
+        commands.push(AppCommand::EditMessage {
+            conversation_id,
+            message_id,
+            new_content: trimmed,
+        });
+    }
+
+    /// Dispatches [`AppCommand::RegenerateMessage`] for an assistant message in the active thread.
+    pub fn request_regenerate(&mut self, message_id: MessageId, commands: &mut Vec<AppCommand>) {
+        if self.active_conversation_streaming() {
+            return;
+        }
+        let Some(conversation_id) = self.active_chat.conversation.as_ref().map(|c| c.id.clone())
+        else {
+            return;
+        };
+        self.active_chat.sticky_scroll = true;
+        commands.push(AppCommand::RegenerateMessage {
+            conversation_id,
+            message_id,
+        });
+    }
+
+    /// Dispatches capability-gated [`AppCommand::ContinueMessage`] for a stopped assistant message.
+    pub fn request_continue(&mut self, message_id: MessageId, commands: &mut Vec<AppCommand>) {
+        if self.active_conversation_streaming() {
+            return;
+        }
+        let Some(conversation_id) = self.active_chat.conversation.as_ref().map(|c| c.id.clone())
+        else {
+            return;
+        };
+        self.active_chat.sticky_scroll = true;
+        commands.push(AppCommand::ContinueMessage {
+            conversation_id,
+            message_id,
+        });
+    }
+
+    /// Cancels generation on the active conversation (or falls back to quick-stream cancel).
+    #[must_use]
+    pub fn cancel_active_generation(&self) -> Option<AppCommand> {
+        if let Some(conv) = &self.active_chat.conversation
+            && self.is_conversation_streaming(&conv.id)
+        {
+            return Some(AppCommand::CancelGeneration {
+                conversation_id: conv.id.clone(),
+            });
+        }
+        self.cancel_quick_generation()
+    }
+
+    /// Opens the confirmation modal for deleting a conversation.
+    pub fn request_delete_conversation(&mut self, id: ConversationId, title: String) {
+        self.confirm_reset_open = false;
+        self.pending_confirmation = Some(PendingConfirmation::DeleteConversation { id, title });
+    }
+
+    /// Opens the confirmation modal for deleting a message subtree.
+    pub fn request_delete_message(
+        &mut self,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+    ) {
+        self.confirm_reset_open = false;
+        self.pending_confirmation = Some(PendingConfirmation::DeleteMessage {
+            conversation_id,
+            message_id,
+        });
+    }
+
+    /// Cancels any open confirmation modal without side effects.
+    pub fn cancel_pending_confirmation(&mut self) {
+        self.confirm_reset_open = false;
+        self.pending_confirmation = None;
+    }
+
+    /// Confirms the currently open modal and pushes the corresponding [`AppCommand`].
+    pub fn confirm_pending_action(&mut self, commands: &mut Vec<AppCommand>) {
+        let Some(pending) = self.pending_confirmation.take() else {
+            if self.confirm_reset_open {
+                commands.push(self.confirm_reset_settings());
+            }
+            return;
+        };
+        self.confirm_reset_open = false;
+        match pending {
+            PendingConfirmation::ResetSettings => {
+                self.pending_window_size = None;
+                commands.push(AppCommand::ResetSettings);
+            }
+            PendingConfirmation::DeleteConversation { id, .. } => {
+                commands.push(AppCommand::DeleteConversation {
+                    conversation_id: id,
+                });
+            }
+            PendingConfirmation::DeleteMessage {
+                conversation_id,
+                message_id,
+            } => {
+                commands.push(AppCommand::DeleteMessage {
+                    conversation_id,
+                    message_id,
+                });
+            }
+        }
+    }
+
+    /// Validates and persists the active conversation's system prompt, model binding, and sampling overrides.
+    pub fn save_conversation_config(&mut self, commands: &mut Vec<AppCommand>) {
+        let Some(conv_id) = self.active_chat.conversation.as_ref().map(|c| c.id.clone()) else {
+            return;
+        };
+        let mut next_params = self.active_chat.params_draft.clone();
+        match parse_sampling_fields(
+            &self.active_chat.temperature_draft,
+            &self.active_chat.top_p_draft,
+            &self.active_chat.max_tokens_draft,
+        ) {
+            Ok(parsed) => {
+                next_params.temperature = parsed.temperature;
+                next_params.top_p = parsed.top_p;
+                next_params.max_tokens = parsed.max_tokens;
+                if let Err(err) = next_params.validate() {
+                    self.active_chat.params_validation_error = Some(err.to_string());
+                    return;
+                }
+                self.active_chat.params_validation_error = None;
+                self.active_chat.params_draft = next_params.clone();
+                let (provider_id, model_id) = match &self.selected_model {
+                    Some((p, m)) => (Some(p.clone()), Some(m.clone())),
+                    None => (
+                        self.active_chat
+                            .conversation
+                            .as_ref()
+                            .and_then(|c| c.provider_id.clone()),
+                        self.active_chat
+                            .conversation
+                            .as_ref()
+                            .and_then(|c| c.model_id.clone()),
+                    ),
+                };
+                commands.push(AppCommand::UpdateConversationConfig {
+                    conversation_id: conv_id,
+                    provider_id,
+                    model_id,
+                    system_prompt: self.active_chat.system_prompt_draft.clone(),
+                    params: next_params,
+                });
+            }
+            Err(reason) => {
+                self.active_chat.params_validation_error = Some(reason);
+            }
+        }
+    }
+
+    /// Validates and persists App Inference Defaults (`default_system_prompt` and `default_sampling`).
+    pub fn save_inference_defaults(&mut self, commands: &mut Vec<AppCommand>) {
+        match parse_sampling_fields(
+            &self.inference_temperature_draft,
+            &self.inference_top_p_draft,
+            &self.inference_max_tokens_draft,
+        ) {
+            Ok(parsed) => {
+                let mut next = self.settings.clone();
+                next.default_system_prompt = self.inference_system_prompt_draft.clone();
+                next.default_sampling.temperature = parsed.temperature;
+                next.default_sampling.top_p = parsed.top_p;
+                next.default_sampling.max_tokens = parsed.max_tokens;
+                if let Err(err) = next.validate() {
+                    self.inference_validation_error = Some(err.to_string());
+                    return;
+                }
+                self.inference_validation_error = None;
+                self.settings = next.clone();
+                commands.push(AppCommand::UpdateSettings(next));
+            }
+            Err(reason) => {
+                self.inference_validation_error = Some(reason);
+            }
+        }
+    }
+
+    fn sync_inference_drafts_from_settings(&mut self, settings: &AppSettings) {
+        self.inference_system_prompt_draft = settings.default_system_prompt.clone();
+        self.inference_temperature_draft = format_opt_f32(settings.default_sampling.temperature);
+        self.inference_top_p_draft = format_opt_f32(settings.default_sampling.top_p);
+        self.inference_max_tokens_draft = format_opt_u32(settings.default_sampling.max_tokens);
+        self.inference_validation_error = None;
     }
 
     /// Clears the currently displayed error banner.
@@ -1131,4 +1824,66 @@ fn validate_and_normalize_provider_fields(
     };
 
     Ok((normalized_url, normalized_prefix))
+}
+
+fn format_opt_f32(value: Option<f32>) -> String {
+    match value {
+        Some(v) => format!("{v:.2}")
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_owned(),
+        None => String::new(),
+    }
+}
+
+fn format_opt_u32(value: Option<u32>) -> String {
+    value.map(|v| v.to_string()).unwrap_or_default()
+}
+
+struct ParsedSamplingFields {
+    temperature: Option<f32>,
+    top_p: Option<f32>,
+    max_tokens: Option<u32>,
+}
+
+fn parse_sampling_fields(
+    temperature_raw: &str,
+    top_p_raw: &str,
+    max_tokens_raw: &str,
+) -> Result<ParsedSamplingFields, String> {
+    let temperature = if temperature_raw.trim().is_empty() {
+        None
+    } else {
+        Some(
+            temperature_raw
+                .trim()
+                .parse::<f32>()
+                .map_err(|_| "Temperature must be a valid number (0.0 – 2.0).".to_owned())?,
+        )
+    };
+    let top_p = if top_p_raw.trim().is_empty() {
+        None
+    } else {
+        Some(
+            top_p_raw
+                .trim()
+                .parse::<f32>()
+                .map_err(|_| "Top-P must be a valid number (0.0 – 1.0].".to_owned())?,
+        )
+    };
+    let max_tokens = if max_tokens_raw.trim().is_empty() {
+        None
+    } else {
+        Some(
+            max_tokens_raw
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| "Max Tokens must be a positive integer.".to_owned())?,
+        )
+    };
+    Ok(ParsedSamplingFields {
+        temperature,
+        top_p,
+        max_tokens,
+    })
 }
