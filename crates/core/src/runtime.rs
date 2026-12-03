@@ -17,10 +17,10 @@ use crate::chat_service::{
 };
 use crate::domain::{
     AppSettings, CapabilitySupport, ChatMessage, ChatRequest, ChatStreamEvent, ConversationId,
-    ConversationRecord, ConversationSummary, InferenceStats, LoadOptions, Message, MessageFinalize,
-    MessageId, MessageRole, MessageStatus, ModelCapabilities, ModelId, ModelInfo, ModelListFilter,
-    ModelLoadState, ModelUserSettings, ProviderConfig, ProviderId, ProviderKind, SamplingParams,
-    TokenUsage,
+    ConversationRecord, ConversationSummary, DownloadAction, InferenceStats, LoadOptions, Message,
+    MessageFinalize, MessageId, MessageRole, MessageStatus, ModelCapabilities, ModelId, ModelInfo,
+    ModelListFilter, ModelLoadOptions, ModelLoadState, ModelUserSettings, ProviderConfig,
+    ProviderId, ProviderKind, PullRequest, SamplingParams, TokenUsage,
 };
 use crate::error::{CoreError, ProviderError, StorageError};
 use crate::events::{
@@ -37,6 +37,7 @@ use crate::ports::storage::{
 };
 
 const STATS_FETCH_TIMEOUT: Duration = Duration::from_secs(2);
+const DEFAULT_TELEMETRY_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 struct NoopModelSettingsRepository;
 
@@ -67,6 +68,7 @@ pub struct CoreDependencies {
     pub secrets: Arc<dyn SecretStore>,
     pub provider_factory: Arc<dyn ProviderFactory>,
     pub checkpoint_policy: CheckpointPolicy,
+    pub telemetry_poll_interval: Duration,
 }
 
 impl CoreDependencies {
@@ -86,6 +88,7 @@ impl CoreDependencies {
             secrets,
             provider_factory: Arc::new(UnsupportedProviderFactory),
             checkpoint_policy: CheckpointPolicy::default(),
+            telemetry_poll_interval: DEFAULT_TELEMETRY_POLL_INTERVAL,
         }
     }
 
@@ -107,6 +110,13 @@ impl CoreDependencies {
     #[must_use]
     pub fn with_checkpoint_policy(mut self, policy: CheckpointPolicy) -> Self {
         self.checkpoint_policy = policy;
+        self
+    }
+
+    /// Overrides the visible-only hardware telemetry polling interval (defaults to 5 s).
+    #[must_use]
+    pub fn with_telemetry_poll_interval(mut self, interval: Duration) -> Self {
+        self.telemetry_poll_interval = interval.max(Duration::from_millis(10));
         self
     }
 }
@@ -328,6 +338,37 @@ impl Drop for ActiveStreamGuard {
 }
 
 #[derive(Clone)]
+struct ActivePullEntry {
+    cancel: CancellationToken,
+    download_id: Arc<StdMutex<Option<String>>>,
+}
+
+struct ActivePullGuard {
+    key: (ProviderId, ModelId),
+    active_pulls: Arc<StdMutex<HashMap<(ProviderId, ModelId), ActivePullEntry>>>,
+    released: bool,
+}
+
+impl ActivePullGuard {
+    fn release(&mut self) {
+        if !self.released {
+            self.released = true;
+            let mut guard = self
+                .active_pulls
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.remove(&self.key);
+        }
+    }
+}
+
+impl Drop for ActivePullGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+#[derive(Clone)]
 struct RuntimeCtx {
     deps: CoreDependencies,
     settings_service: SettingsService,
@@ -335,6 +376,8 @@ struct RuntimeCtx {
     registry: Arc<AsyncRwLock<ProviderRegistry>>,
     model_cache: Arc<StdMutex<HashMap<(ProviderId, ModelId), ModelInfo>>>,
     active_streams: Arc<StdMutex<HashMap<ConversationId, ActiveStreamEntry>>>,
+    active_pulls: Arc<StdMutex<HashMap<(ProviderId, ModelId), ActivePullEntry>>>,
+    telemetry_poller: Arc<StdMutex<Option<CancellationToken>>>,
     coalescer: StreamDeltaCoalescer,
     control_tx: mpsc::Sender<ControlEvent>,
     repaint: Arc<dyn RepaintSignal>,
@@ -355,6 +398,8 @@ async fn run_event_loop(
         registry: Arc::new(AsyncRwLock::new(ProviderRegistry::new())),
         model_cache: Arc::new(StdMutex::new(HashMap::new())),
         active_streams: Arc::new(StdMutex::new(HashMap::new())),
+        active_pulls: Arc::new(StdMutex::new(HashMap::new())),
+        telemetry_poller: Arc::new(StdMutex::new(None)),
         deps,
         coalescer,
         control_tx,
@@ -370,7 +415,7 @@ async fn run_event_loop(
             biased;
             () = ctx.shutdown_token.cancelled() => {
                 tracing::debug!("AppCore shutting down via cancellation token");
-                drain_active_streams_and_tasks(&ctx.active_streams, &mut tasks).await;
+                drain_active_streams_and_tasks(&ctx, &mut tasks).await;
                 let _ = emit_control_event(&ctx.control_tx, ctx.repaint.as_ref(), ControlEvent::ShutdownComplete).await;
                 break;
             }
@@ -384,7 +429,7 @@ async fn run_event_loop(
                     Some(AppCommand::Shutdown) => {
                         tracing::debug!("AppCore received Shutdown command");
                         ctx.shutdown_token.cancel();
-                        drain_active_streams_and_tasks(&ctx.active_streams, &mut tasks).await;
+                        drain_active_streams_and_tasks(&ctx, &mut tasks).await;
                         let _ = emit_control_event(&ctx.control_tx, ctx.repaint.as_ref(), ControlEvent::ShutdownComplete).await;
                         break;
                     }
@@ -394,7 +439,7 @@ async fn run_event_loop(
                     None => {
                         tracing::debug!("AppCommand senders dropped; shutting down AppCore");
                         ctx.shutdown_token.cancel();
-                        drain_active_streams_and_tasks(&ctx.active_streams, &mut tasks).await;
+                        drain_active_streams_and_tasks(&ctx, &mut tasks).await;
                         let _ = emit_control_event(&ctx.control_tx, ctx.repaint.as_ref(), ControlEvent::ShutdownComplete).await;
                         break;
                     }
@@ -404,17 +449,35 @@ async fn run_event_loop(
     }
 }
 
-async fn drain_active_streams_and_tasks(
-    active_streams: &StdMutex<HashMap<ConversationId, ActiveStreamEntry>>,
-    tasks: &mut JoinSet<()>,
-) {
-    let tokens: Vec<CancellationToken> = {
-        let guard = active_streams
+async fn drain_active_streams_and_tasks(ctx: &RuntimeCtx, tasks: &mut JoinSet<()>) {
+    let stream_tokens: Vec<CancellationToken> = {
+        let guard = ctx
+            .active_streams
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         guard.values().map(|entry| entry.cancel.clone()).collect()
     };
-    for token in tokens {
+    for token in stream_tokens {
+        token.cancel();
+    }
+
+    let pull_tokens: Vec<CancellationToken> = {
+        let guard = ctx
+            .active_pulls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.values().map(|entry| entry.cancel.clone()).collect()
+    };
+    for token in pull_tokens {
+        token.cancel();
+    }
+
+    if let Some(token) = ctx
+        .telemetry_poller
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take()
+    {
         token.cancel();
     }
 
@@ -654,19 +717,70 @@ async fn dispatch_command(
             ensure_registry_hydrated(ctx, registry_hydrated).await;
             handle_update_provider_config(ctx, config, tasks).await;
         }
-        AppCommand::PullModel { .. }
-        | AppCommand::CancelPull { .. }
-        | AppCommand::ControlDownload { .. }
-        | AppCommand::DeleteModel { .. }
-        | AppCommand::LoadModelOptions { .. }
-        | AppCommand::SaveModelOptions { .. }
-        | AppCommand::FetchSystemInfo { .. }
-        | AppCommand::SetHardwareTelemetryVisible { .. } => {
-            emit_ignoring_closed(
+        AppCommand::PullModel {
+            provider_id,
+            request,
+        } => {
+            ensure_registry_hydrated(ctx, registry_hydrated).await;
+            handle_pull_model_cmd(ctx, provider_id, request, tasks).await;
+        }
+        AppCommand::CancelPull {
+            provider_id,
+            model_id,
+        } => {
+            ensure_registry_hydrated(ctx, registry_hydrated).await;
+            handle_cancel_pull_cmd(ctx, provider_id, model_id, tasks).await;
+        }
+        AppCommand::ControlDownload {
+            provider_id,
+            download_id,
+            action,
+        } => {
+            ensure_registry_hydrated(ctx, registry_hydrated).await;
+            handle_control_download_cmd(ctx, provider_id, download_id, action, tasks).await;
+        }
+        AppCommand::DeleteModel {
+            provider_id,
+            model_id,
+            confirm,
+        } => {
+            ensure_registry_hydrated(ctx, registry_hydrated).await;
+            handle_delete_model_cmd(ctx, provider_id, model_id, confirm, tasks).await;
+        }
+        AppCommand::LoadModelOptions {
+            provider_id,
+            model_id,
+        } => {
+            ensure_registry_hydrated(ctx, registry_hydrated).await;
+            handle_load_model_options_cmd(ctx, provider_id, model_id, tasks).await;
+        }
+        AppCommand::SaveModelOptions {
+            provider_id,
+            model_id,
+            server_options,
+            user_settings,
+        } => {
+            ensure_registry_hydrated(ctx, registry_hydrated).await;
+            handle_save_model_options_cmd(
                 ctx,
-                ControlEvent::ErrorBanner("M4 command handler not yet wired".to_owned()),
+                provider_id,
+                model_id,
+                server_options,
+                user_settings,
+                tasks,
             )
             .await;
+        }
+        AppCommand::FetchSystemInfo { provider_id } => {
+            ensure_registry_hydrated(ctx, registry_hydrated).await;
+            handle_fetch_system_info_cmd(ctx, provider_id, tasks).await;
+        }
+        AppCommand::SetHardwareTelemetryVisible {
+            provider_id,
+            visible,
+        } => {
+            ensure_registry_hydrated(ctx, registry_hydrated).await;
+            handle_set_hardware_telemetry_visible_cmd(ctx, provider_id, visible, tasks).await;
         }
         AppCommand::Shutdown => {}
     }
@@ -3007,6 +3121,790 @@ fn merge_inference_stats(
         || merged.time_to_first_token_ms.is_some();
 
     has_any.then_some(merged)
+}
+
+async fn handle_pull_model_cmd(
+    ctx: &RuntimeCtx,
+    provider_id: ProviderId,
+    request: PullRequest,
+    tasks: &mut JoinSet<()>,
+) {
+    let model_id = request.model_id.clone();
+    let key = (provider_id.clone(), model_id.clone());
+    let cancel = ctx.shutdown_token.child_token();
+    let download_id_slot = Arc::new(StdMutex::new(None));
+
+    let already_pulling = {
+        let mut guard = ctx
+            .active_pulls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard.contains_key(&key) {
+            true
+        } else {
+            guard.insert(
+                key.clone(),
+                ActivePullEntry {
+                    cancel: cancel.clone(),
+                    download_id: Arc::clone(&download_id_slot),
+                },
+            );
+            false
+        }
+    };
+
+    if already_pulling {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner(format!(
+                "model '{model_id}' is already downloading on '{provider_id}'"
+            )),
+        )
+        .await;
+        return;
+    }
+
+    let provider = ctx.registry.read().await.get(&provider_id).cloned();
+    let task_ctx = ctx.clone();
+    tasks.spawn(async move {
+        run_pull_model(
+            task_ctx,
+            provider_id,
+            provider,
+            request,
+            cancel,
+            download_id_slot,
+        )
+        .await;
+    });
+}
+
+async fn run_pull_model(
+    ctx: RuntimeCtx,
+    provider_id: ProviderId,
+    provider: Option<Arc<dyn AiProvider>>,
+    request: PullRequest,
+    cancel: CancellationToken,
+    download_id_slot: Arc<StdMutex<Option<String>>>,
+) {
+    let model_id = request.model_id.clone();
+    let mut guard = ActivePullGuard {
+        key: (provider_id.clone(), model_id.clone()),
+        active_pulls: Arc::clone(&ctx.active_pulls),
+        released: false,
+    };
+
+    let Some(provider) = provider else {
+        guard.release();
+        emit_ignoring_closed(
+            &ctx,
+            ControlEvent::ModelPullFailed {
+                provider_id: provider_id.clone(),
+                model_id,
+                error: format!("provider '{provider_id}' is not configured or is disabled"),
+            },
+        )
+        .await;
+        return;
+    };
+
+    let Some(catalog) = provider.as_model_catalog() else {
+        guard.release();
+        emit_ignoring_closed(
+            &ctx,
+            ControlEvent::ModelPullFailed {
+                provider_id: provider_id.clone(),
+                model_id,
+                error: format!("provider '{provider_id}' does not support model catalog downloads"),
+            },
+        )
+        .await;
+        return;
+    };
+
+    let mut stream = match catalog.pull_model(request, cancel.clone()).await {
+        Ok(stream) => stream,
+        Err(ProviderError::Cancelled) => {
+            guard.release();
+            emit_ignoring_closed(
+                &ctx,
+                ControlEvent::ModelPullCancelled {
+                    provider_id,
+                    model_id,
+                },
+            )
+            .await;
+            return;
+        }
+        Err(_) if cancel.is_cancelled() => {
+            guard.release();
+            emit_ignoring_closed(
+                &ctx,
+                ControlEvent::ModelPullCancelled {
+                    provider_id,
+                    model_id,
+                },
+            )
+            .await;
+            return;
+        }
+        Err(err) => {
+            guard.release();
+            emit_ignoring_closed(
+                &ctx,
+                ControlEvent::ModelPullFailed {
+                    provider_id,
+                    model_id,
+                    error: err.to_string(),
+                },
+            )
+            .await;
+            return;
+        }
+    };
+
+    let mut failed: Option<String> = None;
+    let mut cancelled = false;
+
+    loop {
+        let next = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                cancelled = true;
+                break;
+            }
+            item = stream.next() => item,
+        };
+
+        if cancel.is_cancelled() {
+            cancelled = true;
+            break;
+        }
+
+        match next {
+            Some(Ok(event)) => {
+                if let Some(ref dl_id) = event.download_id {
+                    *download_id_slot
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = Some(dl_id.clone());
+                }
+                let done = event.done;
+                emit_ignoring_closed(
+                    &ctx,
+                    ControlEvent::ModelPullProgress {
+                        provider_id: provider_id.clone(),
+                        model_id: model_id.clone(),
+                        event,
+                    },
+                )
+                .await;
+                if done {
+                    break;
+                }
+            }
+            Some(Err(ProviderError::Cancelled)) => {
+                cancelled = true;
+                break;
+            }
+            Some(Err(err)) => {
+                failed = Some(err.to_string());
+                break;
+            }
+            None => break,
+        }
+    }
+
+    guard.release();
+
+    if cancelled {
+        emit_ignoring_closed(
+            &ctx,
+            ControlEvent::ModelPullCancelled {
+                provider_id,
+                model_id,
+            },
+        )
+        .await;
+    } else if let Some(error) = failed {
+        emit_ignoring_closed(
+            &ctx,
+            ControlEvent::ModelPullFailed {
+                provider_id,
+                model_id,
+                error,
+            },
+        )
+        .await;
+    } else {
+        emit_ignoring_closed(
+            &ctx,
+            ControlEvent::ModelPullCompleted {
+                provider_id: provider_id.clone(),
+                model_id,
+            },
+        )
+        .await;
+        run_refresh_models(
+            ctx,
+            provider_id,
+            Some(provider),
+            ModelListFilter::AllCatalog,
+        )
+        .await;
+    }
+}
+
+async fn handle_cancel_pull_cmd(
+    ctx: &RuntimeCtx,
+    provider_id: ProviderId,
+    model_id: ModelId,
+    tasks: &mut JoinSet<()>,
+) {
+    let entry = {
+        let guard = ctx
+            .active_pulls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.get(&(provider_id.clone(), model_id)).cloned()
+    };
+
+    if let Some(entry) = entry {
+        let known_download_id = entry
+            .download_id
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        entry.cancel.cancel();
+
+        if let Some(download_id) = known_download_id {
+            let provider = ctx.registry.read().await.get(&provider_id).cloned();
+            let cancel = ctx.shutdown_token.child_token();
+            tasks.spawn(async move {
+                if let Some(provider) = provider
+                    && let Some(catalog) = provider.as_model_catalog()
+                {
+                    let _ = catalog
+                        .control_download(&download_id, DownloadAction::Cancel, cancel)
+                        .await;
+                }
+            });
+        }
+    }
+}
+
+async fn handle_control_download_cmd(
+    ctx: &RuntimeCtx,
+    provider_id: ProviderId,
+    download_id: String,
+    action: DownloadAction,
+    tasks: &mut JoinSet<()>,
+) {
+    let provider = ctx.registry.read().await.get(&provider_id).cloned();
+    let task_ctx = ctx.clone();
+    tasks.spawn(async move {
+        let Some(provider) = provider else {
+            emit_ignoring_closed(
+                &task_ctx,
+                ControlEvent::ErrorBanner(format!(
+                    "provider '{provider_id}' is not configured or is disabled"
+                )),
+            )
+            .await;
+            return;
+        };
+        let Some(catalog) = provider.as_model_catalog() else {
+            emit_ignoring_closed(
+                &task_ctx,
+                ControlEvent::ErrorBanner(format!(
+                    "provider '{provider_id}' does not support download control"
+                )),
+            )
+            .await;
+            return;
+        };
+        let cancel = task_ctx.shutdown_token.child_token();
+        if let Err(err) = catalog
+            .control_download(&download_id, action, cancel.clone())
+            .await
+        {
+            emit_ignoring_closed(&task_ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+            return;
+        }
+        if let Ok(downloads) = catalog.list_downloads(cancel).await {
+            emit_ignoring_closed(
+                &task_ctx,
+                ControlEvent::DownloadsListed {
+                    provider_id,
+                    downloads,
+                },
+            )
+            .await;
+        }
+    });
+}
+
+async fn handle_delete_model_cmd(
+    ctx: &RuntimeCtx,
+    provider_id: ProviderId,
+    model_id: ModelId,
+    confirm: bool,
+    tasks: &mut JoinSet<()>,
+) {
+    if !confirm {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner(format!(
+                "explicit confirmation is required before deleting model '{model_id}'"
+            )),
+        )
+        .await;
+        return;
+    }
+
+    let in_use_by_stream = {
+        let guard = ctx
+            .active_streams
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard
+            .values()
+            .any(|entry| entry.provider_id == provider_id && entry.model_id == model_id)
+    };
+    if in_use_by_stream {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner(format!(
+                "stop active generation using '{model_id}' before deleting it"
+            )),
+        )
+        .await;
+        return;
+    }
+
+    let is_pulling = {
+        ctx.active_pulls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(&(provider_id.clone(), model_id.clone()))
+    };
+    if is_pulling {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner(format!(
+                "cancel active download for '{model_id}' before deleting it"
+            )),
+        )
+        .await;
+        return;
+    }
+
+    let provider = ctx.registry.read().await.get(&provider_id).cloned();
+    let task_ctx = ctx.clone();
+    tasks.spawn(async move {
+        let Some(provider) = provider else {
+            emit_ignoring_closed(
+                &task_ctx,
+                ControlEvent::ErrorBanner(format!(
+                    "provider '{provider_id}' is not configured or is disabled"
+                )),
+            )
+            .await;
+            return;
+        };
+        let Some(catalog) = provider.as_model_catalog() else {
+            emit_ignoring_closed(
+                &task_ctx,
+                ControlEvent::ErrorBanner(format!(
+                    "provider '{provider_id}' does not support deleting models"
+                )),
+            )
+            .await;
+            return;
+        };
+
+        let cancel = task_ctx.shutdown_token.child_token();
+
+        // If the model is currently loaded and idle, unload it cleanly before deleting from disk.
+        if let Ok(status) = provider.health_check(cancel.clone()).await
+            && status.loaded_models.iter().any(|m| m.model_id == model_id)
+        {
+            let active_models =
+                active_models_for_provider(&task_ctx.active_streams, &provider_id, None);
+            if let Err(err) = task_ctx
+                .model_service
+                .unload_model(&provider, Some(&model_id), &active_models, cancel.clone())
+                .await
+            {
+                emit_ignoring_closed(&task_ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+                return;
+            }
+            emit_ignoring_closed(
+                &task_ctx,
+                ControlEvent::ModelLoadStateChanged {
+                    provider_id: provider_id.clone(),
+                    model_id: Some(model_id.clone()),
+                    state: ModelLoadState::Unloaded,
+                },
+            )
+            .await;
+        }
+
+        if let Err(err) = catalog.delete_model(&model_id, true, cancel).await {
+            emit_ignoring_closed(&task_ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+            return;
+        }
+
+        if let Err(err) = task_ctx
+            .deps
+            .model_settings
+            .delete_model_settings(&provider_id, &model_id)
+            .await
+        {
+            tracing::warn!(
+                provider_id = %provider_id,
+                model_id = %model_id,
+                error = %err,
+                "failed to remove model_user_settings after model deletion"
+            );
+        }
+
+        emit_ignoring_closed(
+            &task_ctx,
+            ControlEvent::ModelDeleted {
+                provider_id: provider_id.clone(),
+                model_id,
+            },
+        )
+        .await;
+        run_refresh_models(
+            task_ctx,
+            provider_id,
+            Some(provider),
+            ModelListFilter::AllCatalog,
+        )
+        .await;
+    });
+}
+
+async fn handle_load_model_options_cmd(
+    ctx: &RuntimeCtx,
+    provider_id: ProviderId,
+    model_id: ModelId,
+    tasks: &mut JoinSet<()>,
+) {
+    let provider = ctx.registry.read().await.get(&provider_id).cloned();
+    let task_ctx = ctx.clone();
+    tasks.spawn(async move {
+        let cancel = task_ctx.shutdown_token.child_token();
+        let server_options = if let Some(ref provider) = provider
+            && let Some(opts) = provider.as_model_options()
+        {
+            match opts.get_model_options(&model_id, cancel).await {
+                Ok(found) => Some(found),
+                Err(ProviderError::Unsupported { .. }) => None,
+                Err(err) => {
+                    tracing::warn!(
+                        provider_id = %provider_id,
+                        model_id = %model_id,
+                        error = %err,
+                        "failed to fetch server model options"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let user_settings = match task_ctx
+            .deps
+            .model_settings
+            .get_model_settings(&provider_id, &model_id)
+            .await
+        {
+            Ok(found) => found,
+            Err(err) => {
+                emit_ignoring_closed(&task_ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+                return;
+            }
+        };
+
+        emit_ignoring_closed(
+            &task_ctx,
+            ControlEvent::ModelOptionsLoaded {
+                provider_id,
+                model_id,
+                server_options,
+                user_settings,
+            },
+        )
+        .await;
+    });
+}
+
+async fn handle_save_model_options_cmd(
+    ctx: &RuntimeCtx,
+    provider_id: ProviderId,
+    model_id: ModelId,
+    server_options: Option<ModelLoadOptions>,
+    mut user_settings: ModelUserSettings,
+    tasks: &mut JoinSet<()>,
+) {
+    if let Err(err) = user_settings.sampling_params.validate() {
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        return;
+    }
+
+    user_settings.provider_id = provider_id.clone();
+    user_settings.model_id = model_id.clone();
+    if user_settings.updated_at <= 0 {
+        user_settings.updated_at = unix_timestamp_secs();
+    }
+
+    let provider = ctx.registry.read().await.get(&provider_id).cloned();
+    let task_ctx = ctx.clone();
+    tasks.spawn(async move {
+        let cancel = task_ctx.shutdown_token.child_token();
+        let mut server_saved = false;
+
+        if let Some(load_opts) = server_options {
+            let Some(ref provider) = provider else {
+                emit_ignoring_closed(
+                    &task_ctx,
+                    ControlEvent::ErrorBanner(format!(
+                        "provider '{provider_id}' is not configured or is disabled"
+                    )),
+                )
+                .await;
+                return;
+            };
+            let Some(opts_port) = provider.as_model_options() else {
+                emit_ignoring_closed(
+                    &task_ctx,
+                    ControlEvent::ErrorBanner(format!(
+                        "provider '{provider_id}' does not support saving server model options"
+                    )),
+                )
+                .await;
+                return;
+            };
+            if let Err(err) = opts_port
+                .save_model_options(&model_id, load_opts, cancel.clone())
+                .await
+            {
+                emit_ignoring_closed(&task_ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+                return;
+            }
+            server_saved = true;
+        }
+
+        if let Err(err) = task_ctx
+            .deps
+            .model_settings
+            .upsert_model_settings(user_settings.clone())
+            .await
+        {
+            emit_ignoring_closed(&task_ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+            return;
+        }
+
+        let reload_required = if server_saved
+            && let Some(ref provider) = provider
+            && let Ok(status) = provider.health_check(cancel).await
+        {
+            status.loaded_models.iter().any(|m| m.model_id == model_id)
+        } else {
+            false
+        };
+
+        emit_ignoring_closed(
+            &task_ctx,
+            ControlEvent::ModelOptionsSaved {
+                provider_id: provider_id.clone(),
+                model_id,
+                reload_required,
+                user_settings,
+            },
+        )
+        .await;
+
+        if let Some(provider) = provider {
+            run_refresh_models(
+                task_ctx,
+                provider_id,
+                Some(provider),
+                ModelListFilter::AllCatalog,
+            )
+            .await;
+        }
+    });
+}
+
+async fn handle_fetch_system_info_cmd(
+    ctx: &RuntimeCtx,
+    provider_id: ProviderId,
+    tasks: &mut JoinSet<()>,
+) {
+    let provider = ctx.registry.read().await.get(&provider_id).cloned();
+    let task_ctx = ctx.clone();
+    tasks.spawn(async move {
+        let Some(provider) = provider else {
+            emit_ignoring_closed(
+                &task_ctx,
+                ControlEvent::SystemInfoUpdated {
+                    provider_id: provider_id.clone(),
+                    info: Err(format!(
+                        "provider '{provider_id}' is not configured or is disabled"
+                    )),
+                },
+            )
+            .await;
+            return;
+        };
+        let Some(telemetry) = provider.as_hardware_telemetry() else {
+            emit_ignoring_closed(
+                &task_ctx,
+                ControlEvent::SystemInfoUpdated {
+                    provider_id: provider_id.clone(),
+                    info: Err(format!(
+                        "provider '{provider_id}' does not expose hardware telemetry"
+                    )),
+                },
+            )
+            .await;
+            return;
+        };
+        let cancel = task_ctx.shutdown_token.child_token();
+        let res = telemetry
+            .system_info(cancel)
+            .await
+            .map_err(|e| e.to_string());
+        emit_ignoring_closed(
+            &task_ctx,
+            ControlEvent::SystemInfoUpdated {
+                provider_id,
+                info: res,
+            },
+        )
+        .await;
+    });
+}
+
+async fn handle_set_hardware_telemetry_visible_cmd(
+    ctx: &RuntimeCtx,
+    provider_id: Option<ProviderId>,
+    visible: bool,
+    tasks: &mut JoinSet<()>,
+) {
+    if let Some(prev) = ctx
+        .telemetry_poller
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take()
+    {
+        prev.cancel();
+    }
+
+    if !visible {
+        return;
+    }
+
+    let resolved_provider: Option<(ProviderId, Arc<dyn AiProvider>)> = {
+        let reg = ctx.registry.read().await;
+        if let Some(pid) = provider_id {
+            reg.get(&pid).cloned().map(|p| (pid, p))
+        } else {
+            reg.iter()
+                .find(|p| p.as_hardware_telemetry().is_some())
+                .map(|p| (p.id().clone(), Arc::clone(p)))
+        }
+    };
+
+    let Some((pid, provider)) = resolved_provider else {
+        return;
+    };
+
+    let poller_cancel = ctx.shutdown_token.child_token();
+    *ctx.telemetry_poller
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(poller_cancel.clone());
+
+    let task_ctx = ctx.clone();
+    let poll_interval = ctx.deps.telemetry_poll_interval;
+    tasks.spawn(async move {
+        let Some(telemetry) = provider.as_hardware_telemetry() else {
+            emit_ignoring_closed(
+                &task_ctx,
+                ControlEvent::SystemInfoUpdated {
+                    provider_id: pid.clone(),
+                    info: Err("provider does not expose hardware telemetry".to_owned()),
+                },
+            )
+            .await;
+            return;
+        };
+
+        if poller_cancel.is_cancelled() {
+            return;
+        }
+        let info_res = telemetry
+            .system_info(poller_cancel.clone())
+            .await
+            .map_err(|e| e.to_string());
+        if poller_cancel.is_cancelled() {
+            return;
+        }
+        emit_ignoring_closed(
+            &task_ctx,
+            ControlEvent::SystemInfoUpdated {
+                provider_id: pid.clone(),
+                info: info_res,
+            },
+        )
+        .await;
+
+        let mut ticker = tokio::time::interval(poll_interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                biased;
+                () = poller_cancel.cancelled() => break,
+                _ = ticker.tick() => {}
+            }
+            if poller_cancel.is_cancelled() {
+                break;
+            }
+            match telemetry.system_stats(poller_cancel.clone()).await {
+                Ok(stats) => {
+                    if poller_cancel.is_cancelled() {
+                        break;
+                    }
+                    emit_ignoring_closed(
+                        &task_ctx,
+                        ControlEvent::SystemStatsUpdated {
+                            provider_id: pid.clone(),
+                            stats: Ok(stats),
+                        },
+                    )
+                    .await;
+                }
+                Err(ProviderError::Cancelled) => break,
+                Err(err) => {
+                    if poller_cancel.is_cancelled() {
+                        break;
+                    }
+                    emit_ignoring_closed(
+                        &task_ctx,
+                        ControlEvent::SystemStatsUpdated {
+                            provider_id: pid.clone(),
+                            stats: Err(err.to_string()),
+                        },
+                    )
+                    .await;
+                }
+            }
+        }
+    });
 }
 
 #[cfg(test)]

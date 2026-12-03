@@ -105,6 +105,14 @@ pub trait ModelSettingsRepository: Send + Sync {
         &self,
         settings: ModelUserSettings,
     ) -> BoxFuture<'_, Result<(), StorageError>>;
+
+    fn delete_model_settings<'a>(
+        &'a self,
+        _provider_id: &'a ProviderId,
+        _model_id: &'a ModelId,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// Port for atomic loading, saving, and resetting of `AppSettings`.

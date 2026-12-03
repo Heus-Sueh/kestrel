@@ -111,6 +111,11 @@ enum DbRequest {
         settings: ModelUserSettings,
         reply: oneshot::Sender<Result<(), StorageError>>,
     },
+    DeleteModelSettings {
+        provider_id: ProviderId,
+        model_id: ModelId,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
     Shutdown {
         reply: oneshot::Sender<Result<(), StorageError>>,
     },
@@ -467,6 +472,23 @@ impl ModelSettingsRepository for SqliteStore {
                 .await
         })
     }
+
+    fn delete_model_settings<'a>(
+        &'a self,
+        provider_id: &'a ProviderId,
+        model_id: &'a ModelId,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async move {
+            let provider_id = provider_id.clone();
+            let model_id = model_id.clone();
+            self.call(|reply| DbRequest::DeleteModelSettings {
+                provider_id,
+                model_id,
+                reply,
+            })
+            .await
+        })
+    }
 }
 
 fn worker_main(
@@ -596,6 +618,13 @@ fn worker_main(
             }
             DbRequest::UpsertModelSettings { settings, reply } => {
                 let _ = reply.send(handle_upsert_model_settings(&conn, settings));
+            }
+            DbRequest::DeleteModelSettings {
+                provider_id,
+                model_id,
+                reply,
+            } => {
+                let _ = reply.send(handle_delete_model_settings(&conn, &provider_id, &model_id));
             }
             DbRequest::Shutdown { reply } => {
                 let _ = reply.send(run_wal_checkpoint(&conn));
@@ -1718,5 +1747,18 @@ fn handle_upsert_model_settings(
     )
     .map_err(map_db_err)?;
 
+    Ok(())
+}
+
+fn handle_delete_model_settings(
+    conn: &Connection,
+    provider_id: &ProviderId,
+    model_id: &ModelId,
+) -> Result<(), StorageError> {
+    conn.execute(
+        "DELETE FROM model_user_settings WHERE provider_id = ?1 AND model_id = ?2",
+        params![provider_id.as_str(), model_id.as_str()],
+    )
+    .map_err(map_db_err)?;
     Ok(())
 }
