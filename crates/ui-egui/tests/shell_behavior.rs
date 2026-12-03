@@ -22,6 +22,7 @@ fn test_launch_info_with_lemonade(
         data_dir: PathBuf::from("/tmp/kestrel-test-data"),
         config_path: PathBuf::from("/tmp/kestrel-test-data/settings.toml"),
         measure_startup_origin: None,
+        measure_frames: false,
         lemonade_binary_detected,
         on_open_folder: Box::new(move |path| {
             opened_clone.lock().unwrap().push(path.to_path_buf());
@@ -1267,7 +1268,7 @@ fn model_picker_selection_is_lazy_and_never_auto_loads() {
             sample_model("llama-3.2-3b", "Llama 3.2 3B", true),
         ],
     });
-    state.prompt_draft = "Explain Rust ownership briefly.".to_owned();
+    state.active_chat.composer_text = "Explain Rust ownership briefly.".to_owned();
 
     let mut time_secs = 0.0_f64;
     let (before_select_out, emitted_before) =
@@ -1341,13 +1342,7 @@ fn quick_inference_folds_stream_deltas_reasoning_and_dispatches_stop() {
     let mut time_secs = 0.0_f64;
 
     // Click prompt box to focus it, type text, press Shift+Enter (newline), then Enter (send).
-    let _ = click_accesskit_button(
-        &ctx,
-        &mut state,
-        &info,
-        &mut time_secs,
-        "Quick inference prompt",
-    );
+    let _ = click_accesskit_button(&ctx, &mut state, &info, &mut time_secs, "Prompt input");
     let (typed_out, typed_cmds) = render_desktop_frame(
         &ctx,
         &mut state,
@@ -1368,7 +1363,7 @@ fn quick_inference_folds_stream_deltas_reasoning_and_dispatches_stop() {
     );
     typed_out.drop_without_applying_deltas();
     assert!(typed_cmds.is_empty(), "Shift+Enter must not send prompt");
-    assert_eq!(state.prompt_draft, "Line 1\nLine 2");
+    assert_eq!(state.active_chat.composer_text, "Line 1\nLine 2");
 
     let (enter_out, enter_cmds) = render_desktop_frame(
         &ctx,
@@ -1386,21 +1381,22 @@ fn quick_inference_folds_stream_deltas_reasoning_and_dispatches_stop() {
     );
     enter_out.drop_without_applying_deltas();
     assert_eq!(enter_cmds.len(), 1);
-    let sent_conv_id = match &enter_cmds[0] {
-        AppCommand::SendQuickPrompt {
+    match &enter_cmds[0] {
+        AppCommand::SendMessage {
             conversation_id,
             provider_id,
             model_id,
-            prompt,
+            content,
         } => {
+            assert_eq!(conversation_id, &None);
             assert_eq!(provider_id, &ProviderId::new("lemonade-local"));
             assert_eq!(model_id, &ModelId::new("qwen3-4b"));
-            assert_eq!(prompt, "Line 1\nLine 2");
-            conversation_id.clone()
+            assert_eq!(content, "Line 1\nLine 2");
         }
-        other => panic!("expected SendQuickPrompt, got {other:?}"),
+        other => panic!("expected SendMessage, got {other:?}"),
     };
-    assert!(state.prompt_draft.is_empty());
+    assert!(state.active_chat.composer_text.is_empty());
+    let sent_conv_id = ConversationId::new("conv-home-stream-1");
 
     // Fold GenerationStarted + StreamDelta (reasoning + content).
     let msg_id = MessageId::new("msg-stream-1");
@@ -1484,7 +1480,7 @@ fn quick_inference_folds_stream_deltas_reasoning_and_dispatches_stop() {
     );
 
     // Re-enter a prompt so we verify Send is re-enabled after GenerationStopped.
-    state.prompt_draft = "Follow-up".to_owned();
+    state.active_chat.composer_text = "Follow-up".to_owned();
     for _ in 0..3 {
         let (out, _) =
             render_desktop_frame(&ctx, &mut state, &info, &mut time_secs, false, Vec::new());
@@ -1518,12 +1514,13 @@ fn quick_inference_folds_stream_deltas_reasoning_and_dispatches_stop() {
     );
 
     // Verify Esc shortcut while streaming cancels generation ONLY when no modal is open.
-    let _ = click_accesskit_button(&ctx, &mut state, &info, &mut time_secs, "Send prompt");
-    let conv_2 = state
-        .quick_stream
-        .conversation_id
-        .clone()
-        .expect("conversation_id set on send");
+    let conv_2 = ConversationId::new("conv-esc-2");
+    state.apply_control_event(ControlEvent::GenerationStarted {
+        conversation_id: conv_2.clone(),
+        message_id: MessageId::new("msg-esc-2"),
+        provider_id: ProviderId::new("lemonade-local"),
+        model_id: ModelId::new("qwen3-4b"),
+    });
     state.request_reset_settings();
     let (modal_esc_out, modal_esc_cmds) = render_desktop_frame(
         &ctx,

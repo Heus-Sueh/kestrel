@@ -5,18 +5,19 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use egui::{
-    Align, Button, CentralPanel, Color32, ComboBox, CornerRadius, Frame, Id, Key, KeyboardShortcut,
-    Label, Layout, Margin, Modal, Modifiers, Panel, Popup, RichText, Role, Slider, Stroke,
-    TextEdit, Ui, WidgetInfo,
+    Align, Button, CentralPanel, Color32, CornerRadius, Frame, Id, Key, KeyboardShortcut, Layout,
+    Margin, Modal, Modifiers, Panel, Popup, RichText, Role, Slider, Stroke, TextEdit, Ui,
+    WidgetInfo,
 };
-use kestrel_core::domain::{InferenceStats, ModelId, ModelLoadState, ProviderId, ThemePreference};
+use kestrel_core::domain::{ModelId, ModelLoadState, ProviderId, ThemePreference};
 use kestrel_core::events::AppCommand;
 use kestrel_core::runtime::CoreHandle;
 
+use crate::chat_view::render_chat_view;
+use crate::markdown::MarkdownBlockCache;
 use crate::sidebar::render_sidebar;
 use crate::state::{
-    ActiveView, PendingConfirmation, ProviderHealthState, ProviderUiState, QuickStreamStatus,
-    SettingsTab, UiViewState,
+    ActiveView, PendingConfirmation, ProviderHealthState, ProviderUiState, SettingsTab, UiViewState,
 };
 use crate::theme::{
     MAX_FONT_SCALE, MIN_FONT_SCALE, ThemeTokens, apply_theme, clamp_font_scale, theme_label,
@@ -29,11 +30,83 @@ const SHORTCUT_TOGGLE_SIDEBAR: KeyboardShortcut = KeyboardShortcut::new(Modifier
 const SHORTCUT_OPEN_SETTINGS: KeyboardShortcut =
     KeyboardShortcut::new(Modifiers::COMMAND, Key::Comma);
 
+const FRAME_TIME_RING_CAPACITY: usize = 512;
+
+/// Summary percentiles computed from Kestrel's built-in per-frame ring buffer.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct FrameTimeStats {
+    pub samples: usize,
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+    pub p99_ms: f64,
+}
+
+impl FrameTimeStats {
+    /// Computes median, p95, and p99 latencies in milliseconds from raw frame durations.
+    #[must_use]
+    pub fn from_samples(samples: &[f64]) -> Self {
+        if samples.is_empty() {
+            return Self::default();
+        }
+        let mut sorted: Vec<f64> = samples
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .collect();
+        if sorted.is_empty() {
+            return Self::default();
+        }
+        sorted.sort_by(f64::total_cmp);
+        let pct = |p: f64| -> f64 {
+            let max_idx = sorted.len() - 1;
+            let idx = ((p / 100.0) * max_idx as f64).ceil() as usize;
+            sorted[idx.min(max_idx)]
+        };
+        Self {
+            samples: sorted.len(),
+            p50_ms: pct(50.0),
+            p95_ms: pct(95.0),
+            p99_ms: pct(99.0),
+        }
+    }
+}
+
+struct FrameTimeRing {
+    buf: [f64; FRAME_TIME_RING_CAPACITY],
+    len: usize,
+    cursor: usize,
+}
+
+impl Default for FrameTimeRing {
+    fn default() -> Self {
+        Self {
+            buf: [0.0; FRAME_TIME_RING_CAPACITY],
+            len: 0,
+            cursor: 0,
+        }
+    }
+}
+
+impl FrameTimeRing {
+    fn record(&mut self, ms: f64) {
+        self.buf[self.cursor] = ms;
+        self.cursor = (self.cursor + 1) % FRAME_TIME_RING_CAPACITY;
+        if self.len < FRAME_TIME_RING_CAPACITY {
+            self.len += 1;
+        }
+    }
+
+    fn stats(&self) -> FrameTimeStats {
+        FrameTimeStats::from_samples(&self.buf[..self.len])
+    }
+}
+
 /// Host-provided filesystem paths, startup timing origin, runtime probes, and OS folder opener.
 pub struct UiLaunchInfo {
     pub data_dir: PathBuf,
     pub config_path: PathBuf,
     pub measure_startup_origin: Option<Instant>,
+    pub measure_frames: bool,
     pub lemonade_binary_detected: bool,
     pub on_open_folder: Box<dyn Fn(&Path) + Send>,
 }
@@ -44,6 +117,7 @@ impl fmt::Debug for UiLaunchInfo {
             .field("data_dir", &self.data_dir)
             .field("config_path", &self.config_path)
             .field("measure_startup_origin", &self.measure_startup_origin)
+            .field("measure_frames", &self.measure_frames)
             .field("lemonade_binary_detected", &self.lemonade_binary_detected)
             .finish_non_exhaustive()
     }
@@ -54,6 +128,10 @@ pub struct KestrelApp {
     core: CoreHandle,
     info: UiLaunchInfo,
     state: UiViewState,
+    md_cache: MarkdownBlockCache,
+    ime_composing: bool,
+    frame_ring: FrameTimeRing,
+    logic_start: Option<Instant>,
     startup_logged: bool,
 }
 
@@ -80,8 +158,18 @@ impl KestrelApp {
             core,
             info,
             state,
+            md_cache: MarkdownBlockCache::new(),
+            ime_composing: false,
+            frame_ring: FrameTimeRing::default(),
+            logic_start: None,
             startup_logged: false,
         }
+    }
+
+    /// Returns percentile frame-time statistics collected across recent rendered frames.
+    #[must_use]
+    pub fn frame_time_stats(&self) -> FrameTimeStats {
+        self.frame_ring.stats()
     }
 
     fn dispatch_command(&self, cmd: AppCommand) {
@@ -93,19 +181,29 @@ impl KestrelApp {
 
 impl eframe::App for KestrelApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.logic_start = Some(Instant::now());
         let (deltas, controls) = self.core.poll_frame_updates();
         self.state.fold_frame_updates(deltas, controls);
         apply_theme(ctx, &self.state.settings);
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let ui_start = self.logic_start.take().unwrap_or_else(Instant::now);
         let mut pending_commands = Vec::new();
-        render_shell(ui, &mut self.state, &self.info, &mut |cmd| {
-            pending_commands.push(cmd);
-        });
+        render_shell_with_cache(
+            ui,
+            &mut self.state,
+            &self.info,
+            &mut self.md_cache,
+            &mut self.ime_composing,
+            &mut |cmd| pending_commands.push(cmd),
+        );
         for cmd in pending_commands {
             self.dispatch_command(cmd);
         }
+
+        let frame_ms = ui_start.elapsed().as_secs_f64() * 1000.0;
+        self.frame_ring.record(frame_ms);
 
         if !self.startup_logged {
             self.startup_logged = true;
@@ -120,6 +218,16 @@ impl eframe::App for KestrelApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.info.measure_frames {
+            let stats = self.frame_time_stats();
+            tracing::info!(
+                samples = stats.samples,
+                p50_ms = format_args!("{:.2}", stats.p50_ms),
+                p95_ms = format_args!("{:.2}", stats.p95_ms),
+                p99_ms = format_args!("{:.2}", stats.p99_ms),
+                "ui frame time summary"
+            );
+        }
         if let Some(cmd) = self.state.take_pending_window_size_command() {
             self.dispatch_command(cmd);
         }
@@ -137,11 +245,39 @@ pub fn render_shell(
     info: &UiLaunchInfo,
     on_command: &mut dyn FnMut(AppCommand),
 ) {
+    let mut cache = MarkdownBlockCache::new();
+    let mut ime_composing = false;
+    render_shell_with_cache(ui, state, info, &mut cache, &mut ime_composing, on_command);
+}
+
+/// Renders the full shell reusing a persistent [`MarkdownBlockCache`] and IME composition flag.
+pub fn render_shell_with_cache(
+    ui: &mut Ui,
+    state: &mut UiViewState,
+    info: &UiLaunchInfo,
+    md_cache: &mut MarkdownBlockCache,
+    ime_composing: &mut bool,
+    on_command: &mut dyn FnMut(AppCommand),
+) {
     let ctx = ui.ctx().clone();
     apply_theme(&ctx, &state.settings);
     if let Some(rect) = ctx.input(|i| i.viewport().inner_rect) {
         state.observe_viewport_size([rect.width(), rect.height()]);
     }
+    ctx.input(|i| {
+        for ev in &i.events {
+            match ev {
+                egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) => {
+                    *ime_composing = !text.is_empty();
+                }
+                egui::Event::Ime(egui::ImeEvent::Commit(_)) => {
+                    *ime_composing = false;
+                }
+                _ => {}
+            }
+        }
+    });
+
     let tokens = ThemeTokens::for_theme(ctx.theme());
 
     handle_global_shortcuts(&ctx, state, on_command);
@@ -154,7 +290,15 @@ pub fn render_shell(
         render_sidebar(ui, state, &tokens, on_command);
     }
 
-    render_central_workspace(ui, state, info, &tokens, on_command);
+    render_central_workspace(
+        ui,
+        state,
+        info,
+        &tokens,
+        md_cache,
+        *ime_composing,
+        on_command,
+    );
 
     let modal_focus_key = Id::unique("kestrel_confirm_modal_focused");
     let active_modal = state.pending_confirmation.clone().or_else(|| {
@@ -238,6 +382,8 @@ fn render_central_workspace(
     state: &mut UiViewState,
     info: &UiLaunchInfo,
     tokens: &ThemeTokens,
+    md_cache: &mut MarkdownBlockCache,
+    ime_composing: bool,
     on_command: &mut dyn FnMut(AppCommand),
 ) {
     let central_frame = Frame::NONE
@@ -266,7 +412,9 @@ fn render_central_workspace(
                 ui.set_max_width(ui.available_width().min(READABLE_MAX_WIDTH));
 
                 match state.active_view {
-                    ActiveView::Home => render_home_pane(ui, state, tokens, on_command),
+                    ActiveView::Home => {
+                        render_chat_view(ui, state, tokens, md_cache, ime_composing, on_command);
+                    }
                     ActiveView::Providers => {
                         render_providers_pane(ui, state, info, tokens, on_command);
                     }
@@ -284,277 +432,6 @@ fn standard_card_frame(tokens: &ThemeTokens) -> Frame {
         .stroke(Stroke::new(1.0, tokens.border_subtle))
         .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::same(16))
-}
-
-fn render_home_pane(
-    ui: &mut Ui,
-    state: &mut UiViewState,
-    tokens: &ThemeTokens,
-    on_command: &mut dyn FnMut(AppCommand),
-) {
-    ui.heading(RichText::new("Kestrel").color(tokens.text_primary));
-    ui.add_space(4.0);
-    ui.label(RichText::new("Quick Local Inference").color(tokens.text_secondary));
-    ui.add_space(14.0);
-
-    let installed = collect_picker_entries(state);
-    let show_provider_prefix = state.providers.len() > 1;
-    let selected_text = format_selected_model_label(
-        state.selected_model.as_ref(),
-        &installed,
-        show_provider_prefix,
-    );
-
-    standard_card_frame(tokens).show(ui, |ui| {
-        ui.label(RichText::new("Model").strong().color(tokens.text_primary));
-        ui.add_space(4.0);
-
-        let combo_resp = ComboBox::from_id_salt("kestrel_quick_model_picker")
-            .width(ui.available_width().min(420.0))
-            .selected_text(selected_text)
-            .show_ui(ui, |ui| {
-                if installed.is_empty() {
-                    ui.label(
-                        RichText::new("No installed models. Open Providers to refresh.")
-                            .color(tokens.text_muted),
-                    );
-                    return;
-                }
-
-                for item in &installed {
-                    let item_label = format_picker_entry_label(item, show_provider_prefix);
-                    let is_selected = state
-                        .selected_model
-                        .as_ref()
-                        .is_some_and(|(p, m)| p == &item.provider_id && m == &item.model_id);
-                    let choice = ui.selectable_label(is_selected, &item_label);
-                    if choice.clicked() {
-                        state.select_model(item.provider_id.clone(), item.model_id.clone());
-                    }
-                }
-            });
-        combo_resp
-            .response
-            .widget_info(|| WidgetInfo::labeled(Role::ComboBox, true, "Model selector"));
-
-        if installed.is_empty() {
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new("No installed models available yet.")
-                        .small()
-                        .color(tokens.text_secondary),
-                );
-                let providers_btn = ui.button("Open Providers");
-                providers_btn.widget_info(|| {
-                    WidgetInfo::labeled(Role::Button, true, "Open Providers from Home")
-                });
-                if providers_btn.clicked() {
-                    state.open_providers();
-                }
-            });
-        }
-
-        ui.add_space(12.0);
-        ui.label(RichText::new("Prompt").strong().color(tokens.text_primary));
-        ui.add_space(4.0);
-
-        let prompt_id = Id::unique("kestrel_quick_prompt_input");
-        let enter_pressed = ui.ctx().memory(|m| m.has_focus(prompt_id))
-            && ui.ctx().input_mut(|i| {
-                let plain_enter = i.events.iter().any(|ev| {
-                    matches!(
-                        ev,
-                        egui::Event::Key {
-                            key: Key::Enter,
-                            pressed: true,
-                            modifiers,
-                            ..
-                        } if !modifiers.any()
-                    )
-                });
-                if plain_enter {
-                    i.consume_key(Modifiers::NONE, Key::Enter)
-                } else {
-                    false
-                }
-            });
-        if enter_pressed && let Some(cmd) = state.send_quick_prompt() {
-            on_command(cmd);
-        }
-
-        let prompt_resp = ui.add(
-            TextEdit::multiline(&mut state.prompt_draft)
-                .id(prompt_id)
-                .desired_rows(3)
-                .desired_width(f32::INFINITY)
-                .hint_text("Ask a local model… (Enter sends, Shift+Enter inserts newline)"),
-        );
-        prompt_resp
-            .widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Quick inference prompt"));
-
-        ui.add_space(10.0);
-
-        let can_send = state.can_send_quick_prompt();
-        let streaming = state.is_streaming();
-        ui.horizontal_wrapped(|ui| {
-            let send_btn = if can_send {
-                Button::new(RichText::new("Send").color(tokens.accent_text))
-                    .fill(tokens.accent_primary)
-            } else {
-                Button::new("Send")
-            };
-            let send_resp = ui.add_enabled(can_send, send_btn);
-            send_resp.widget_info(|| WidgetInfo::labeled(Role::Button, can_send, "Send prompt"));
-            if send_resp.clicked()
-                && let Some(cmd) = state.send_quick_prompt()
-            {
-                on_command(cmd);
-            }
-
-            if streaming {
-                let stop_resp = ui.button("Stop");
-                stop_resp
-                    .widget_info(|| WidgetInfo::labeled(Role::Button, true, "Stop generation"));
-                if stop_resp.clicked()
-                    && let Some(cmd) = state.cancel_quick_generation()
-                {
-                    on_command(cmd);
-                }
-            }
-
-            render_quick_stream_status(ui, state, tokens);
-        });
-
-        render_quick_stream_output(ui, state, tokens);
-    });
-
-    ui.add_space(12.0);
-    ui.horizontal_wrapped(|ui| {
-        if !installed.is_empty() {
-            let open_providers = ui.button("Providers");
-            open_providers.widget_info(|| {
-                WidgetInfo::labeled(Role::Button, true, "Open Providers from Home")
-            });
-            if open_providers.clicked() {
-                state.open_providers();
-            }
-        }
-
-        let open_settings = ui.button("Open Settings");
-        open_settings
-            .widget_info(|| WidgetInfo::labeled(Role::Button, true, "Open Settings from Home"));
-        if open_settings.clicked() {
-            state.open_last_settings();
-        }
-    });
-}
-
-fn render_quick_stream_status(ui: &mut Ui, state: &UiViewState, tokens: &ThemeTokens) {
-    match &state.quick_stream.status {
-        QuickStreamStatus::Idle => {
-            if state.selected_model.is_none() {
-                ui.label(
-                    RichText::new("Select a model to send")
-                        .small()
-                        .color(tokens.text_muted),
-                );
-            }
-        }
-        QuickStreamStatus::Streaming => {
-            ui.label(
-                RichText::new("Streaming…")
-                    .strong()
-                    .color(tokens.status_warn),
-            );
-        }
-        QuickStreamStatus::Completed => {
-            ui.label(RichText::new("Completed").color(tokens.status_ok));
-        }
-        QuickStreamStatus::Stopped => {
-            ui.label(RichText::new("Stopped").color(tokens.status_warn));
-        }
-        QuickStreamStatus::Failed(err) => {
-            ui.label(RichText::new(format!("Failed: {err}")).color(tokens.status_error));
-        }
-    }
-}
-
-fn render_quick_stream_output(ui: &mut Ui, state: &mut UiViewState, tokens: &ThemeTokens) {
-    let has_output = !matches!(state.quick_stream.status, QuickStreamStatus::Idle)
-        || !state.quick_stream.content.is_empty()
-        || !state.quick_stream.reasoning.is_empty();
-    if !has_output {
-        return;
-    }
-
-    ui.add_space(10.0);
-    ui.separator();
-    ui.add_space(8.0);
-
-    if !state.quick_stream.submitted_prompt.is_empty() {
-        ui.label(
-            RichText::new(format!("Prompt: {}", state.quick_stream.submitted_prompt))
-                .small()
-                .color(tokens.text_secondary),
-        );
-        ui.add_space(6.0);
-    }
-
-    if !state.quick_stream.reasoning.is_empty() {
-        let arrow = if state.quick_stream.reasoning_expanded {
-            "▼"
-        } else {
-            "▶"
-        };
-        let toggle_resp = ui.button(format!("{arrow} Reasoning"));
-        toggle_resp.widget_info(|| {
-            WidgetInfo::selected(
-                Role::Button,
-                true,
-                state.quick_stream.reasoning_expanded,
-                "Toggle reasoning",
-            )
-        });
-        if toggle_resp.clicked() {
-            state.quick_stream.reasoning_expanded = !state.quick_stream.reasoning_expanded;
-        }
-
-        if state.quick_stream.reasoning_expanded {
-            ui.add_space(4.0);
-            Frame::NONE
-                .fill(tokens.bg_sidebar)
-                .stroke(Stroke::new(1.0, tokens.border_subtle))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::same(10))
-                .show(ui, |ui| {
-                    ui.add(
-                        Label::new(
-                            RichText::new(&state.quick_stream.reasoning)
-                                .color(tokens.text_secondary),
-                        )
-                        .selectable(true),
-                    );
-                });
-        }
-        ui.add_space(8.0);
-    }
-
-    if !state.quick_stream.content.is_empty() {
-        ui.add(
-            Label::new(RichText::new(&state.quick_stream.content).color(tokens.text_primary))
-                .selectable(true),
-        );
-    } else if state.is_streaming() {
-        ui.label(RichText::new("Waiting for response…").color(tokens.text_muted));
-    }
-
-    if let Some(stats) = &state.quick_stream.stats
-        && let Some(stats_line) = format_inference_stats(stats)
-    {
-        ui.add_space(8.0);
-        ui.label(RichText::new(stats_line).small().color(tokens.text_muted));
-    }
 }
 
 fn render_providers_pane(
@@ -1259,71 +1136,6 @@ fn render_confirmation_modal(
     }
 }
 
-struct PickerEntry {
-    provider_id: ProviderId,
-    provider_name: String,
-    model_id: ModelId,
-    display_name: String,
-    loaded: bool,
-}
-
-fn collect_picker_entries(state: &UiViewState) -> Vec<PickerEntry> {
-    state
-        .installed_models()
-        .into_iter()
-        .map(|(provider, model)| {
-            let display_name = if model.display_name.trim().is_empty() {
-                model.id.to_string()
-            } else {
-                model.display_name.clone()
-            };
-            PickerEntry {
-                provider_id: provider.config.id.clone(),
-                provider_name: provider.config.display_name.clone(),
-                model_id: model.id.clone(),
-                display_name,
-                loaded: provider.is_model_loaded(&model.id),
-            }
-        })
-        .collect()
-}
-
-fn format_picker_entry_label(entry: &PickerEntry, show_provider_prefix: bool) -> String {
-    let base = if show_provider_prefix {
-        format!("{} · {}", entry.provider_name, entry.display_name)
-    } else {
-        entry.display_name.clone()
-    };
-    if entry.loaded {
-        format!("{base} [Loaded]")
-    } else {
-        base
-    }
-}
-
-fn format_selected_model_label(
-    selected: Option<&(ProviderId, ModelId)>,
-    installed: &[PickerEntry],
-    show_provider_prefix: bool,
-) -> String {
-    let Some((pid, mid)) = selected else {
-        return if installed.is_empty() {
-            "No installed models".to_owned()
-        } else {
-            "Select a model…".to_owned()
-        };
-    };
-
-    if let Some(entry) = installed
-        .iter()
-        .find(|entry| &entry.provider_id == pid && &entry.model_id == mid)
-    {
-        format_picker_entry_label(entry, show_provider_prefix)
-    } else {
-        mid.to_string()
-    }
-}
-
 struct ProviderModelRow {
     model_id: ModelId,
     display_name: String,
@@ -1390,31 +1202,6 @@ fn format_bytes(bytes: u64) -> String {
     } else {
         format!("{bytes} B")
     }
-}
-
-fn format_inference_stats(stats: &InferenceStats) -> Option<String> {
-    let mut parts = Vec::new();
-    if let Some(tps) = stats.tokens_per_second
-        && tps.is_finite()
-        && tps >= 0.0
-    {
-        parts.push(format!("{tps:.1} tok/s"));
-    }
-    match (stats.prompt_tokens, stats.completion_tokens) {
-        (Some(prompt), Some(completion)) => {
-            parts.push(format!("{prompt} prompt / {completion} completion tokens"));
-        }
-        (Some(prompt), None) => parts.push(format!("{prompt} prompt tokens")),
-        (None, Some(completion)) => parts.push(format!("{completion} completion tokens")),
-        (None, None) => {}
-    }
-    if let Some(ttft) = stats.time_to_first_token_ms
-        && ttft.is_finite()
-        && ttft >= 0.0
-    {
-        parts.push(format!("TTFT {ttft:.0} ms"));
-    }
-    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 fn provider_status_color(provider: &ProviderUiState, tokens: &ThemeTokens) -> Color32 {

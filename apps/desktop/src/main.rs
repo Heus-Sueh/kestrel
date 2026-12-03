@@ -466,6 +466,7 @@ fn run(startup_origin: Instant) -> Result<(), AppExit> {
         data_dir: paths.data_dir.clone(),
         config_path: paths.settings_path.clone(),
         measure_startup_origin: cli.measure_startup.then_some(startup_origin),
+        measure_frames: false,
         lemonade_binary_detected,
         on_open_folder: Box::new(open_folder_in_os),
     };
