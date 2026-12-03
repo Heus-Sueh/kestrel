@@ -33,6 +33,7 @@ Options:
   --data-dir <PATH>      Override config, database, blob, and log directory
   --log-level <FILTER>   Override tracing EnvFilter (defaults to RUST_LOG or 'info')
   --measure-startup      Log startup-to-first-frame timing at INFO level
+  --measure-frames       Log UI frame-time percentiles (p50/p95/p99) on exit
   -h, --help             Print this help message and exit";
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -40,6 +41,7 @@ struct CliOptions {
     data_dir: Option<PathBuf>,
     log_level: Option<String>,
     measure_startup: bool,
+    measure_frames: bool,
     show_help: bool,
 }
 
@@ -162,6 +164,9 @@ where
             "--measure-startup" => {
                 opts.measure_startup = true;
             }
+            "--measure-frames" => {
+                opts.measure_frames = true;
+            }
             "--data-dir" => {
                 let value = iter.next().ok_or(CliError::MissingValue("--data-dir"))?;
                 if value.is_empty() {
@@ -251,6 +256,7 @@ async fn bootstrap(paths: &AppPaths) -> Result<BootstrapContext, BootstrapError>
 
     let secret_store = Arc::new(StrictSecretStore::new(KEYRING_SERVICE_NAME));
     let deps = CoreDependencies::new(settings_store, sqlite.clone(), sqlite.clone(), secret_store)
+        .with_model_settings(sqlite.clone())
         .with_provider_factory(Arc::new(DesktopProviderFactory));
 
     Ok(BootstrapContext {
@@ -466,7 +472,7 @@ fn run(startup_origin: Instant) -> Result<(), AppExit> {
         data_dir: paths.data_dir.clone(),
         config_path: paths.settings_path.clone(),
         measure_startup_origin: cli.measure_startup.then_some(startup_origin),
-        measure_frames: false,
+        measure_frames: cli.measure_frames,
         lemonade_binary_detected,
         on_open_folder: Box::new(open_folder_in_os),
     };
@@ -587,6 +593,7 @@ mod tests {
                 data_dir: Some(PathBuf::from("/tmp/kestrel-a")),
                 log_level: Some("debug".to_owned()),
                 measure_startup: true,
+                measure_frames: false,
                 show_help: false,
             }
         );
@@ -603,6 +610,7 @@ mod tests {
                 data_dir: Some(PathBuf::from("/tmp/kestrel-b")),
                 log_level: Some("kestrel_core=trace".to_owned()),
                 measure_startup: false,
+                measure_frames: false,
                 show_help: false,
             }
         );
@@ -612,6 +620,45 @@ mod tests {
     fn parse_args_recognizes_help_flags() {
         assert!(parse_args(os_args(&["--help"])).unwrap().show_help);
         assert!(parse_args(os_args(&["-h"])).unwrap().show_help);
+    }
+
+    #[test]
+    fn parse_args_recognizes_measure_frames_and_bootstrap_wires_model_settings() {
+        let parsed = parse_args(os_args(&["--measure-frames"])).unwrap();
+        assert!(parsed.measure_frames);
+
+        let rt = build_test_runtime();
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::resolve(Some(dir.path().to_path_buf())).unwrap();
+        rt.block_on(async {
+            let ctx = bootstrap(&paths).await.unwrap();
+            let pid = ProviderId::new("lemonade-local");
+            let mid = kestrel_core::domain::ModelId::new("gemma-4");
+            let saved = kestrel_core::domain::ModelUserSettings {
+                provider_id: pid.clone(),
+                model_id: mid.clone(),
+                sampling_params: SamplingParams {
+                    temperature: Some(0.45),
+                    ..Default::default()
+                },
+                capability_overrides: Default::default(),
+                context_length_override: Some(8192),
+                updated_at: 42,
+            };
+            ctx.deps
+                .model_settings
+                .upsert_model_settings(saved.clone())
+                .await
+                .unwrap();
+            let loaded = ctx
+                .deps
+                .model_settings
+                .get_model_settings(&pid, &mid)
+                .await
+                .unwrap();
+            assert_eq!(loaded, Some(saved));
+            ctx.sqlite.shutdown().await.unwrap();
+        });
     }
 
     #[test]
@@ -844,7 +891,8 @@ mod tests {
 
             // Stalled Core task must have been aborted (dropping its CoreDependencies Arc clones)
             // and SqliteStore must already be shut down and WAL-checkpointed without manual cleanup.
-            assert_eq!(Arc::strong_count(&ctx.sqlite), 3);
+            // Remaining 4 refs: ctx.sqlite + ctx.deps.{conversations, providers, model_settings}.
+            assert_eq!(Arc::strong_count(&ctx.sqlite), 4);
             assert!(matches!(
                 ctx.sqlite.list_conversations().await,
                 Err(StorageError::WorkerUnavailable)

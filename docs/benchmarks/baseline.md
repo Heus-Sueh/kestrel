@@ -68,7 +68,7 @@ Every baseline entry MUST record: commit SHA, build profile (`--release`), displ
 | Date | Milestone | Commit | Env (OS / Compositor / Backend / Scale) | Cold Start (ms) | Warm Start (ms) | Idle CPU (%) | Idle RSS (MiB) | Stream p99 @ 500m (ms) | Load 500m (ms) |
 |---|---|---|---|---|---|---|---|---|---|
 | 2026-11-29 | M1 | `ef520bf` | Linux 7.2.15-4-omarchy / Hyprland (Wayland) / `glow` / `x86_64` | `501.14` *(single cold run, first DB creation)* | *Pending 5-run median* | *Pending `pidstat`* | *Pending `VmRSS`* | N/A | N/A |
-| *TBD* | M3 | — | Linux / Hyprland / TBD / 1.0× | *Not measured* | *Not measured* | *Not measured* | *Not measured* | *Not measured* | *Not measured* |
+| 2026-12-03 | M3 | `feat/m3-functional-chat` *(headless `--release`)* | Linux 7.2.15-4-omarchy / headless `egui` + `SqliteStore` / `x86_64` (`rustc 1.98.1`) | *Pending live Wayland* | *Pending live Wayland* | *Pending `pidstat`* | *Pending `VmRSS`* | `9.17` *(headless synthetic; p50 `5.67`)* | `1.14` *(500 msgs SQLite)* |
 | *TBD* | M6 | — | Linux / Hyprland / TBD / 1.0× | *Not measured* | *Not measured* | *Not measured* | *Not measured* | *Not measured* | *Not measured* |
 
 ### M1 Build & Live Host Observation Notes (`ef520bf`)
@@ -104,3 +104,37 @@ sleep 30 && grep -E '^(VmRSS|RssAnon):' "/proc/$pid/status"
 ```
 
 *Also verify manually on Hyprland/Wayland: theme/window-size persistence across restart, fractional scaling (`1.25×` / `1.5×`), smooth resize, clipboard copy/paste, and `Ctrl+B` / `Ctrl+,` / `Esc` shortcuts + `xdg-open` via "Open Data Folder".*
+
+---
+
+### M3 Headless `--release` Synthetic Baseline (`2026-12-03`, Intel i7-8700K, `rustc 1.98.1`)
+
+Measured via:
+```bash
+cargo test --release -p kestrel-desktop --test m3_end_to_end e2e_synthetic_m3_load_and_streaming_frame_metrics -- --nocapture
+```
+
+Dataset: real on-disk WAL `SqliteStore` + `MarkdownBlockCache` (`pulldown-cmark` + `syntect` `default-fancy`) + `render_shell_with_cache` (`1200×800`), 50% Markdown + Rust fenced code blocks, 20 streamed token deltas after historical cache warmup:
+
+| Conversation Size | SQLite Active-Branch Load (ms) | Stream Frame p50 (ms) | Stream Frame p95 (ms) | Stream Frame p99 (ms) |
+|---|---:|---:|---:|---:|
+| **10 messages** | `0.16` | `0.25` | `2.57` | `2.57` |
+| **100 messages** | `0.37` | `1.22` | `2.95` | `2.95` |
+| **500 messages** | `1.14` | `5.67` | `9.17` | `9.17` |
+
+*Note:* Headless `egui` measurements exclude GPU swapchain/compositor present time (`glow`/Wayland) and predate M6 `VirtualMessageList`. Live Hyprland/Wayland frame-time and idle RSS capture must still be run on the host session before formal M3 sign-off.
+
+### Commands to Capture Live M3 Desktop Baseline (Run on Host Wayland Session)
+
+```bash
+# 1. Build release binary
+cargo build --release -p kestrel-desktop
+
+# 2. Launch with startup & frame-time diagnostics against live lemond
+./target/release/kestrel-desktop --measure-startup --measure-frames
+
+# 3. Verify live Lemonade integration test
+LEMONADE_TEST_URL=http://127.0.0.1:13305 cargo test -p kestrel-providers --test lemonade_live -- --ignored --nocapture
+```
+
+*Manual M3 Wayland sign-off checklist: multi-turn persistence across restart, code block Copy via Wayland clipboard, IME composition (`Enter` must not send mid-composition), fractional scaling, Edit/Regenerate/Delete, and `Ctrl+N` / `Ctrl+B` / `Ctrl+,` / `Esc` shortcuts.*
