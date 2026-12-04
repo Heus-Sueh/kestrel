@@ -1,0 +1,806 @@
+//! Passive Models catalog view: Installed / Loaded / Available browsing, search & filter,
+//! streaming pull progress + pause/resume/cancel, confirmed deletion, load/unload, and
+//! per-model Options Drawer using server-discovered open backends.
+
+use egui::{
+    Align, Button, Color32, ComboBox, CornerRadius, Frame, Layout, Margin, ProgressBar, RichText,
+    Role, Stroke, TextEdit, Ui, WidgetInfo,
+};
+use kestrel_core::domain::{
+    DownloadAction, LoadOptions, ModelInfo, ModelListFilter, ModelLoadState, ProviderId,
+    PullRequest,
+};
+use kestrel_core::events::AppCommand;
+
+use crate::state::{ModelPullUiState, ModelsFilterTab, UiViewState};
+use crate::theme::ThemeTokens;
+
+/// Renders the M4 Models catalog, pull progress controls, and per-model Options Drawer.
+pub fn render_models_view(
+    ui: &mut Ui,
+    state: &mut UiViewState,
+    tokens: &ThemeTokens,
+    on_command: &mut dyn FnMut(AppCommand),
+) {
+    let dark_mode = ui.visuals().dark_mode;
+    let provider_id = state.active_provider_id_or_default();
+
+    ui.horizontal_wrapped(|ui| {
+        ui.heading(RichText::new("Models").color(tokens.text_primary));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let refresh_btn = ui.add(
+                Button::new(RichText::new("Refresh Catalog").color(tokens.text_primary))
+                    .fill(tokens.bg_elevated)
+                    .stroke(Stroke::new(1.0, tokens.border_subtle))
+                    .corner_radius(CornerRadius::same(8)),
+            );
+            refresh_btn
+                .widget_info(|| WidgetInfo::labeled(Role::Button, true, "Refresh models catalog"));
+            if refresh_btn.clicked() {
+                on_command(AppCommand::RefreshModels {
+                    provider_id: provider_id.clone(),
+                    filter: ModelListFilter::AllCatalog,
+                });
+                on_command(AppCommand::FetchSystemInfo {
+                    provider_id: provider_id.clone(),
+                });
+            }
+        });
+    });
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new(
+            "Browse local and catalog models, download with live progress, and tune per-model runtime options.",
+        )
+        .color(tokens.text_secondary),
+    );
+    ui.add_space(14.0);
+
+    // Filter tabs + Search bar.
+    ui.horizontal_wrapped(|ui| {
+        for (tab, label) in [
+            (ModelsFilterTab::All, "All"),
+            (ModelsFilterTab::Installed, "Installed"),
+            (ModelsFilterTab::Loaded, "Loaded"),
+        ] {
+            let selected = state.models_filter == tab;
+            let btn = ui.add(
+                Button::new(RichText::new(label).color(if selected {
+                    tokens.text_primary
+                } else {
+                    tokens.text_secondary
+                }))
+                .fill(if selected {
+                    ThemeTokens::surface_selected(dark_mode)
+                } else {
+                    Color32::TRANSPARENT
+                })
+                .stroke(Stroke::new(1.0, tokens.border_subtle))
+                .corner_radius(CornerRadius::same(8)),
+            );
+            btn.widget_info(|| {
+                WidgetInfo::selected(Role::Tab, true, selected, format!("Filter models: {label}"))
+            });
+            if btn.clicked() {
+                state.models_filter = tab;
+            }
+        }
+
+        ui.add_space(8.0);
+        let search = ui.add(
+            TextEdit::singleline(&mut state.models_search_query)
+                .desired_width(ui.available_width().clamp(140.0, 280.0))
+                .hint_text("Search models, recipes, labels…"),
+        );
+        search.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Search models"));
+    });
+
+    ui.add_space(12.0);
+
+    // Optional per-model Options Drawer above the catalog list when opened.
+    if state.model_options_drawer.is_some() {
+        render_model_options_drawer(ui, state, tokens, on_command);
+        ui.add_space(12.0);
+    }
+
+    // Offline hint if active provider is unreachable.
+    if let Some(provider) = state.active_provider()
+        && let Some(hint) = provider.unreachable_hint()
+    {
+        Frame::NONE
+            .fill(tokens.bg_elevated)
+            .stroke(Stroke::new(1.0, tokens.status_warn))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin::same(14))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new("Lemonade Server is offline")
+                        .strong()
+                        .color(tokens.status_warn),
+                );
+                ui.add_space(4.0);
+                ui.label(RichText::new(hint).small().color(tokens.text_secondary));
+            });
+        ui.add_space(12.0);
+    }
+
+    // Collect filtered models snapshot (zero borrow conflicts while mutating state on clicks).
+    let query = state.models_search_query.trim().to_ascii_lowercase();
+    let rows: Vec<CatalogRow> = state
+        .providers
+        .get(&provider_id)
+        .map(|provider| {
+            provider
+                .models
+                .iter()
+                .filter_map(|model| {
+                    let is_loaded = provider.is_model_loaded(&model.id);
+                    let is_installed = model.downloaded || is_loaded;
+                    let matches_tab = match state.models_filter {
+                        ModelsFilterTab::All => true,
+                        ModelsFilterTab::Installed => is_installed,
+                        ModelsFilterTab::Loaded => is_loaded,
+                    };
+                    if !matches_tab {
+                        return None;
+                    }
+                    if !query.is_empty() && !model_matches_query(model, &query) {
+                        return None;
+                    }
+                    let key = (provider_id.clone(), model.id.clone());
+                    Some(CatalogRow {
+                        provider_id: provider_id.clone(),
+                        model: model.clone(),
+                        is_loaded,
+                        is_installed,
+                        is_busy: provider.is_model_busy(&model.id),
+                        load_state: provider.model_load_state(&model.id).cloned(),
+                        pull_state: state.active_pulls.get(&key).cloned(),
+                        reload_required: state.reload_required_models.contains(&key),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if rows.is_empty() {
+        Frame::NONE
+            .fill(tokens.bg_elevated)
+            .stroke(Stroke::new(1.0, tokens.border_subtle))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin::same(18))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(
+                        "No models match the current filter. Click Refresh Catalog to fetch available models.",
+                    )
+                    .color(tokens.text_secondary),
+                );
+            });
+        return;
+    }
+
+    for row in rows {
+        render_catalog_row(ui, state, tokens, &row, on_command);
+        ui.add_space(8.0);
+    }
+}
+
+struct CatalogRow {
+    provider_id: ProviderId,
+    model: ModelInfo,
+    is_loaded: bool,
+    is_installed: bool,
+    is_busy: bool,
+    load_state: Option<ModelLoadState>,
+    pull_state: Option<ModelPullUiState>,
+    reload_required: bool,
+}
+
+fn render_catalog_row(
+    ui: &mut Ui,
+    state: &mut UiViewState,
+    tokens: &ThemeTokens,
+    row: &CatalogRow,
+    on_command: &mut dyn FnMut(AppCommand),
+) {
+    let model_id = &row.model.id;
+    let display = if row.model.display_name.trim().is_empty() {
+        model_id.to_string()
+    } else {
+        row.model.display_name.clone()
+    };
+
+    Frame::NONE
+        .fill(tokens.bg_elevated)
+        .stroke(Stroke::new(1.0, tokens.border_subtle))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(14, 12))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(&display).strong().color(tokens.text_primary));
+
+                if row.is_loaded {
+                    badge_pill(ui, "Loaded", tokens.status_ok, tokens);
+                } else if row.is_installed {
+                    badge_pill(ui, "Installed", tokens.text_secondary, tokens);
+                } else {
+                    badge_pill(ui, "Available", tokens.text_muted, tokens);
+                }
+
+                if row.reload_required {
+                    badge_pill(ui, "Reload to apply", tokens.status_warn, tokens);
+                }
+            });
+
+            // Metadata line: recipe, size, labels.
+            let mut meta_parts = Vec::new();
+            if let Some(ref recipe) = row.model.recipe {
+                meta_parts.push(format!("Recipe: {recipe}"));
+            }
+            if let Some(size) = row.model.size_bytes {
+                meta_parts.push(format_bytes_human(size));
+            }
+            if !row.model.labels.is_empty() {
+                meta_parts.push(row.model.labels.join(", "));
+            }
+            if !meta_parts.is_empty() {
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(meta_parts.join(" · "))
+                        .small()
+                        .color(tokens.text_secondary),
+                );
+            }
+
+            // Live pull progress bar & pause/resume/cancel controls.
+            if let Some(ref pull) = row.pull_state {
+                ui.add_space(8.0);
+                let frac = pull
+                    .percent
+                    .map(|p| (p / 100.0).clamp(0.0, 1.0))
+                    .unwrap_or(0.0);
+                let progress_text = format_pull_progress_text(pull);
+                ui.add(
+                    ProgressBar::new(frac)
+                        .text(progress_text)
+                        .desired_width(ui.available_width().min(420.0)),
+                );
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(ref dl_id) = pull.download_id {
+                        let (action, action_text) = if pull.paused {
+                            (DownloadAction::Resume, "Resume")
+                        } else {
+                            (DownloadAction::Pause, "Pause")
+                        };
+                        let pause_btn = ui.small_button(action_text);
+                        pause_btn.widget_info(|| {
+                            WidgetInfo::labeled(
+                                Role::Button,
+                                true,
+                                format!("{action_text} download {model_id}"),
+                            )
+                        });
+                        if pause_btn.clicked() {
+                            on_command(AppCommand::ControlDownload {
+                                provider_id: row.provider_id.clone(),
+                                download_id: dl_id.clone(),
+                                action,
+                            });
+                        }
+                    }
+
+                    let cancel_btn = ui.add(
+                        Button::new(RichText::new("Cancel").small().color(tokens.status_error))
+                            .fill(tokens.bg_sidebar)
+                            .stroke(Stroke::new(1.0, tokens.status_error))
+                            .corner_radius(CornerRadius::same(8)),
+                    );
+                    cancel_btn.widget_info(|| {
+                        WidgetInfo::labeled(
+                            Role::Button,
+                            true,
+                            format!("Cancel download {model_id}"),
+                        )
+                    });
+                    if cancel_btn.clicked() {
+                        on_command(AppCommand::CancelPull {
+                            provider_id: row.provider_id.clone(),
+                            model_id: model_id.clone(),
+                        });
+                    }
+                });
+                return;
+            }
+
+            // Action row.
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                if !row.is_installed {
+                    let dl_btn = ui.add(
+                        Button::new(
+                            RichText::new("Download")
+                                .small()
+                                .strong()
+                                .color(tokens.accent_text),
+                        )
+                        .fill(tokens.accent_primary)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(8)),
+                    );
+                    dl_btn.widget_info(|| {
+                        WidgetInfo::labeled(Role::Button, true, format!("Download {model_id}"))
+                    });
+                    if dl_btn.clicked() {
+                        on_command(AppCommand::PullModel {
+                            provider_id: row.provider_id.clone(),
+                            request: PullRequest {
+                                model_id: model_id.clone(),
+                                checkpoint: None,
+                                recipe: row.model.recipe.clone(),
+                            },
+                        });
+                    }
+                } else {
+                    if row.is_loaded {
+                        if row.reload_required {
+                            let reload_btn = ui.add_enabled(
+                                !row.is_busy,
+                                Button::new(
+                                    RichText::new("Reload Now")
+                                        .small()
+                                        .strong()
+                                        .color(tokens.accent_text),
+                                )
+                                .fill(tokens.accent_primary)
+                                .stroke(Stroke::NONE)
+                                .corner_radius(CornerRadius::same(8)),
+                            );
+                            reload_btn.widget_info(|| {
+                                WidgetInfo::labeled(
+                                    Role::Button,
+                                    !row.is_busy,
+                                    format!("Reload {model_id} to apply options"),
+                                )
+                            });
+                            if reload_btn.clicked() {
+                                on_command(AppCommand::UnloadModel {
+                                    provider_id: row.provider_id.clone(),
+                                    model_id: Some(model_id.clone()),
+                                });
+                                on_command(AppCommand::LoadModel {
+                                    provider_id: row.provider_id.clone(),
+                                    model_id: model_id.clone(),
+                                    options: LoadOptions::default(),
+                                });
+                            }
+                        }
+
+                        let unload_btn =
+                            ui.add_enabled(!row.is_busy, Button::new("Unload").small());
+                        unload_btn.widget_info(|| {
+                            WidgetInfo::labeled(
+                                Role::Button,
+                                !row.is_busy,
+                                format!("Unload {model_id}"),
+                            )
+                        });
+                        if unload_btn.clicked() {
+                            on_command(AppCommand::UnloadModel {
+                                provider_id: row.provider_id.clone(),
+                                model_id: Some(model_id.clone()),
+                            });
+                        }
+                    } else {
+                        let load_text = match row.load_state {
+                            Some(ModelLoadState::Loading) => "Loading…",
+                            _ => "Load",
+                        };
+                        let load_btn = ui.add_enabled(
+                            !row.is_busy,
+                            Button::new(
+                                RichText::new(load_text)
+                                    .small()
+                                    .strong()
+                                    .color(tokens.accent_text),
+                            )
+                            .fill(tokens.accent_primary)
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::same(8)),
+                        );
+                        load_btn.widget_info(|| {
+                            WidgetInfo::labeled(
+                                Role::Button,
+                                !row.is_busy,
+                                format!("Load {model_id}"),
+                            )
+                        });
+                        if load_btn.clicked() {
+                            on_command(AppCommand::LoadModel {
+                                provider_id: row.provider_id.clone(),
+                                model_id: model_id.clone(),
+                                options: LoadOptions::default(),
+                            });
+                        }
+                    }
+
+                    let opts_btn = ui.small_button("Options");
+                    opts_btn.widget_info(|| {
+                        WidgetInfo::labeled(Role::Button, true, format!("Options for {model_id}"))
+                    });
+                    if opts_btn.clicked() {
+                        let mut cmds = Vec::new();
+                        state.open_model_options(
+                            row.provider_id.clone(),
+                            model_id.clone(),
+                            &mut cmds,
+                        );
+                        for cmd in cmds {
+                            on_command(cmd);
+                        }
+                    }
+
+                    let del_btn = ui.add_enabled(
+                        !row.is_busy,
+                        Button::new(RichText::new("Delete").small().color(tokens.status_error))
+                            .frame(false),
+                    );
+                    del_btn.widget_info(|| {
+                        WidgetInfo::labeled(
+                            Role::Button,
+                            !row.is_busy,
+                            format!("Delete {model_id}"),
+                        )
+                    });
+                    if del_btn.clicked() {
+                        state.request_delete_model(row.provider_id.clone(), model_id.clone());
+                    }
+                }
+            });
+        });
+}
+
+fn render_model_options_drawer(
+    ui: &mut Ui,
+    state: &mut UiViewState,
+    tokens: &ThemeTokens,
+    on_command: &mut dyn FnMut(AppCommand),
+) {
+    let Some(drawer_snapshot) = state.model_options_drawer.clone() else {
+        return;
+    };
+    let recipe_name = drawer_snapshot
+        .server_options
+        .as_ref()
+        .and_then(|o| o.recipe.as_ref())
+        .map(|r| r.as_str().to_owned())
+        .or_else(|| {
+            state
+                .providers
+                .get(&drawer_snapshot.provider_id)
+                .and_then(|p| p.models.iter().find(|m| m.id == drawer_snapshot.model_id))
+                .and_then(|m| m.recipe.as_ref())
+                .map(|r| r.as_str().to_owned())
+        })
+        .unwrap_or_else(|| "llamacpp".to_owned());
+
+    // Discover open backend descriptors strictly from live `/system-info` (never hardcoded!).
+    let discovered_backends: Vec<(String, String, Vec<String>)> = state
+        .hardware
+        .system_info
+        .as_ref()
+        .and_then(|info| {
+            info.recipes
+                .iter()
+                .find(|r| r.recipe.as_str() == recipe_name)
+        })
+        .map(|recipe| {
+            recipe
+                .backends
+                .iter()
+                .map(|b| {
+                    (
+                        b.backend.as_str().to_owned(),
+                        b.state.clone(),
+                        b.devices.clone(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut close_drawer = false;
+    let mut trigger_save = false;
+
+    Frame::NONE
+        .fill(tokens.bg_elevated)
+        .stroke(Stroke::new(1.0, tokens.border_focus))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::same(16))
+        .show(ui, |ui| {
+            let Some(drawer) = state.model_options_drawer.as_mut() else {
+                return;
+            };
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("Model Options · {}", drawer.model_id))
+                        .strong()
+                        .color(tokens.text_primary),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let close_btn = ui.small_button("Close");
+                    close_btn.widget_info(|| {
+                        WidgetInfo::labeled(Role::Button, true, "Close model options drawer")
+                    });
+                    if close_btn.clicked() {
+                        close_drawer = true;
+                    }
+                });
+            });
+
+            if drawer.loading {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("Loading server and saved options…")
+                        .small()
+                        .color(tokens.text_secondary),
+                );
+                return;
+            }
+
+            ui.add_space(10.0);
+
+            // Server-advertised open backend selector.
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("Backend")
+                        .small()
+                        .color(tokens.text_secondary),
+                );
+                let selected_label = if drawer.backend_draft.trim().is_empty() {
+                    "Server default".to_owned()
+                } else {
+                    drawer.backend_draft.clone()
+                };
+                let combo = ComboBox::from_id_salt("kestrel_model_opts_backend")
+                    .selected_text(selected_label)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(
+                                drawer.backend_draft.trim().is_empty(),
+                                "Server default",
+                            )
+                            .clicked()
+                        {
+                            drawer.backend_draft.clear();
+                        }
+                        for (backend_id, state_str, devices) in &discovered_backends {
+                            let label = if devices.is_empty() {
+                                format!("{backend_id} ({state_str})")
+                            } else {
+                                format!("{backend_id} ({state_str} · {})", devices.join(", "))
+                            };
+                            if ui
+                                .selectable_label(drawer.backend_draft == *backend_id, &label)
+                                .clicked()
+                            {
+                                drawer.backend_draft.clone_from(backend_id);
+                            }
+                        }
+                    });
+                combo
+                    .response
+                    .widget_info(|| WidgetInfo::labeled(Role::ComboBox, true, "Model backend"));
+
+                // Also show open backend status tags visibly for quick inspection & AccessKit discoverability.
+                for (backend_id, state_str, _) in &discovered_backends {
+                    let color = match state_str.as_str() {
+                        "installed" => tokens.status_ok,
+                        "installable" => tokens.text_secondary,
+                        _ => tokens.text_muted,
+                    };
+                    let tag_text = format!("{backend_id}: {state_str}");
+                    let lbl = ui.label(RichText::new(tag_text.clone()).small().color(color));
+                    lbl.widget_info(|| WidgetInfo::labeled(Role::Label, true, tag_text.clone()));
+                }
+            });
+
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                let ctx_hint = drawer
+                    .server_options
+                    .as_ref()
+                    .and_then(|o| o.resolved_ctx_size)
+                    .map(|c| format!("auto ({c})"))
+                    .unwrap_or_else(|| "auto".to_owned());
+                ui.label(
+                    RichText::new("Context Size")
+                        .small()
+                        .color(tokens.text_secondary),
+                );
+                let ctx_edit = ui.add(
+                    TextEdit::singleline(&mut drawer.ctx_size_draft)
+                        .desired_width(90.0)
+                        .hint_text(ctx_hint),
+                );
+                ctx_edit.widget_info(|| {
+                    WidgetInfo::labeled(Role::TextInput, true, "Model context size")
+                });
+
+                ui.add_space(8.0);
+                ui.label(RichText::new("Device").small().color(tokens.text_secondary));
+                let dev_edit = ui.add(
+                    TextEdit::singleline(&mut drawer.device_draft)
+                        .desired_width(120.0)
+                        .hint_text("e.g. Vulkan0"),
+                );
+                dev_edit.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Model device"));
+
+                ui.checkbox(&mut drawer.merge_args_draft, "Merge extra args");
+            });
+
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("Extra llama.cpp Args")
+                    .small()
+                    .color(tokens.text_secondary),
+            );
+            let args_edit = ui.add(
+                TextEdit::singleline(&mut drawer.extra_args_draft)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("--temp 1.0 --parallel 1"),
+            );
+            args_edit
+                .widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Extra llama.cpp args"));
+
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("Per-Model Sampling Defaults (saved in SQLite)")
+                    .small()
+                    .color(tokens.text_secondary),
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Temp").small().color(tokens.text_secondary));
+                let t = ui.add(
+                    TextEdit::singleline(&mut drawer.temperature_draft)
+                        .desired_width(60.0)
+                        .hint_text("default"),
+                );
+                t.widget_info(|| {
+                    WidgetInfo::labeled(Role::TextInput, true, "Per-model temperature")
+                });
+
+                ui.label(RichText::new("Top-P").small().color(tokens.text_secondary));
+                let p = ui.add(
+                    TextEdit::singleline(&mut drawer.top_p_draft)
+                        .desired_width(60.0)
+                        .hint_text("default"),
+                );
+                p.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Per-model top_p"));
+
+                ui.label(
+                    RichText::new("Max Tokens")
+                        .small()
+                        .color(tokens.text_secondary),
+                );
+                let m = ui.add(
+                    TextEdit::singleline(&mut drawer.max_tokens_draft)
+                        .desired_width(72.0)
+                        .hint_text("default"),
+                );
+                m.widget_info(|| {
+                    WidgetInfo::labeled(Role::TextInput, true, "Per-model max tokens")
+                });
+            });
+
+            if let Some(ref err) = drawer.validation_error {
+                ui.add_space(6.0);
+                ui.label(RichText::new(err).small().color(tokens.status_error));
+            }
+            if let Some(ref ok_msg) = drawer.saved_notice {
+                ui.add_space(6.0);
+                ui.label(RichText::new(ok_msg).small().color(tokens.status_ok));
+            }
+
+            ui.add_space(10.0);
+            let save_btn = ui.add_enabled(
+                !drawer.saving,
+                Button::new(
+                    RichText::new(if drawer.saving {
+                        "Saving…"
+                    } else {
+                        "Save Options"
+                    })
+                    .strong()
+                    .color(tokens.accent_text),
+                )
+                .fill(tokens.accent_primary)
+                .stroke(Stroke::NONE)
+                .corner_radius(CornerRadius::same(8)),
+            );
+            save_btn.widget_info(|| {
+                WidgetInfo::labeled(Role::Button, !drawer.saving, "Save model options")
+            });
+            if save_btn.clicked() {
+                trigger_save = true;
+            }
+        });
+
+    if trigger_save {
+        let mut cmds = Vec::new();
+        state.save_model_options_draft(&mut cmds);
+        for cmd in cmds {
+            on_command(cmd);
+        }
+    }
+    if close_drawer {
+        state.model_options_drawer = None;
+    }
+}
+
+fn badge_pill(ui: &mut Ui, text: &str, color: Color32, tokens: &ThemeTokens) {
+    Frame::NONE
+        .fill(tokens.bg_sidebar)
+        .stroke(Stroke::new(1.0, tokens.border_subtle))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            let lbl = ui.label(RichText::new(text).small().color(color));
+            lbl.widget_info(|| WidgetInfo::labeled(Role::Label, true, text.to_owned()));
+        });
+}
+
+fn model_matches_query(model: &ModelInfo, query: &str) -> bool {
+    model.id.as_str().to_ascii_lowercase().contains(query)
+        || model.display_name.to_ascii_lowercase().contains(query)
+        || model
+            .recipe
+            .as_ref()
+            .is_some_and(|r| r.as_str().to_ascii_lowercase().contains(query))
+        || model
+            .labels
+            .iter()
+            .any(|l| l.to_ascii_lowercase().contains(query))
+}
+
+fn format_pull_progress_text(pull: &ModelPullUiState) -> String {
+    let pct = pull
+        .percent
+        .map(|p| format!("{p:.0}%"))
+        .unwrap_or_else(|| pull.status.clone());
+    match (pull.downloaded_bytes, pull.total_bytes, &pull.file) {
+        (Some(d), Some(t), Some(file)) if t > 0 => {
+            format!(
+                "{pct} · {} / {} · {file}",
+                format_bytes_human(d),
+                format_bytes_human(t)
+            )
+        }
+        (Some(d), Some(t), None) if t > 0 => {
+            format!(
+                "{pct} · {} / {}",
+                format_bytes_human(d),
+                format_bytes_human(t)
+            )
+        }
+        (_, _, Some(file)) => format!("{pct} · {file}"),
+        _ => pct,
+    }
+}
+
+pub(crate) fn format_bytes_human(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    let value = bytes as f64;
+    if value >= GIB {
+        format!("{:.2} GiB", value / GIB)
+    } else if value >= MIB {
+        format!("{:.1} MiB", value / MIB)
+    } else if value >= KIB {
+        format!("{:.1} KiB", value / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}

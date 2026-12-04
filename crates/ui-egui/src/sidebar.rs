@@ -96,6 +96,22 @@ pub fn render_sidebar(
             ui.add_space(2.0);
             render_nav_item(
                 ui,
+                "Models",
+                matches!(state.active_view, ActiveView::Models),
+                selected_fill,
+                tokens,
+                None,
+                || {
+                    let mut cmds = Vec::new();
+                    state.open_models(&mut cmds);
+                    for cmd in cmds {
+                        on_command(cmd);
+                    }
+                },
+            );
+            ui.add_space(2.0);
+            render_nav_item(
+                ui,
                 "Providers",
                 matches!(state.active_view, ActiveView::Providers),
                 selected_fill,

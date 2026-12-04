@@ -14,7 +14,9 @@ use kestrel_core::events::AppCommand;
 use kestrel_core::runtime::CoreHandle;
 
 use crate::chat_view::render_chat_view;
+use crate::hardware_view::render_hardware_settings;
 use crate::markdown::MarkdownBlockCache;
+use crate::models_view::render_models_view;
 use crate::sidebar::render_sidebar;
 use crate::state::{
     ActiveView, PendingConfirmation, ProviderHealthState, ProviderUiState, SettingsTab, UiViewState,
@@ -24,6 +26,7 @@ use crate::theme::{
 };
 
 const READABLE_MAX_WIDTH: f32 = 760.0;
+const MODELS_MAX_WIDTH: f32 = 920.0;
 
 const SHORTCUT_NEW_CHAT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::N);
 const SHORTCUT_TOGGLE_SIDEBAR: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::B);
@@ -292,6 +295,13 @@ pub fn render_shell_with_cache(
     let tokens = ThemeTokens::for_theme(ctx.theme());
 
     handle_global_shortcuts(&ctx, state, on_command);
+    {
+        let mut vis_cmds = Vec::new();
+        state.sync_hardware_telemetry_visibility(&mut vis_cmds);
+        for cmd in vis_cmds {
+            on_command(cmd);
+        }
+    }
 
     if state.error_banner.is_some() {
         render_error_banner(ui, state, &tokens);
@@ -310,6 +320,14 @@ pub fn render_shell_with_cache(
         ime_active_this_frame,
         on_command,
     );
+
+    {
+        let mut vis_cmds = Vec::new();
+        state.sync_hardware_telemetry_visibility(&mut vis_cmds);
+        for cmd in vis_cmds {
+            on_command(cmd);
+        }
+    }
 
     let modal_focus_key = Id::unique("kestrel_confirm_modal_focused");
     let active_modal = state.pending_confirmation.clone().or_else(|| {
@@ -406,17 +424,22 @@ fn render_central_workspace(
                 render_chat_view(ui, state, tokens, md_cache, ime_composing, on_command);
             });
         }
-        ActiveView::Providers | ActiveView::Settings(_) => {
+        ActiveView::Models | ActiveView::Providers | ActiveView::Settings(_) => {
             let central_frame = Frame::NONE
                 .fill(tokens.bg_canvas)
                 .inner_margin(Margin::same(24));
+            let max_width = if matches!(state.active_view, ActiveView::Models) {
+                MODELS_MAX_WIDTH
+            } else {
+                READABLE_MAX_WIDTH
+            };
 
             CentralPanel::default().frame(central_frame).show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         let available_w = ui.available_width();
-                        let col_w = available_w.min(READABLE_MAX_WIDTH);
+                        let col_w = available_w.min(max_width);
                         let side_pad = ((available_w - col_w) * 0.5).max(0.0);
 
                         ui.horizontal(|ui| {
@@ -445,6 +468,9 @@ fn render_central_workspace(
                                 }
 
                                 match state.active_view {
+                                    ActiveView::Models => {
+                                        render_models_view(ui, state, tokens, on_command);
+                                    }
                                     ActiveView::Providers => {
                                         render_providers_pane(ui, state, info, tokens, on_command);
                                     }
@@ -846,6 +872,15 @@ fn render_settings_pane(
         if inference_tab.clicked() {
             state.open_settings(SettingsTab::Inference);
         }
+
+        let hardware_selected = active_tab == SettingsTab::Hardware;
+        let hardware_tab = ui.add(Button::selectable(hardware_selected, "Hardware"));
+        hardware_tab.widget_info(|| {
+            WidgetInfo::selected(Role::Tab, true, hardware_selected, "Hardware settings tab")
+        });
+        if hardware_tab.clicked() {
+            state.open_settings(SettingsTab::Hardware);
+        }
     });
 
     ui.add_space(8.0);
@@ -856,6 +891,7 @@ fn render_settings_pane(
         SettingsTab::General => render_settings_general(ui, state, info, tokens),
         SettingsTab::Appearance => render_settings_appearance(ui, state, tokens, on_command),
         SettingsTab::Inference => render_settings_inference(ui, state, tokens, on_command),
+        SettingsTab::Hardware => render_hardware_settings(ui, state, tokens, on_command),
     }
 }
 
@@ -1126,6 +1162,13 @@ fn render_confirmation_modal(
             "Cancel Delete Message",
             "Delete Message",
             "Confirm Delete Message",
+        ),
+        PendingConfirmation::DeleteModel { model_id, .. } => (
+            format!("Delete model \"{model_id}\"?"),
+            "This permanently deletes the local model files from disk via Lemonade Server and removes saved per-model settings. You can re-download it later.".to_owned(),
+            "Cancel Delete Model",
+            "Delete Model",
+            "Confirm Delete Model",
         ),
     };
 

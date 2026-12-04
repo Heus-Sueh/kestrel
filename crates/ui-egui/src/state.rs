@@ -1,12 +1,14 @@
 //! Pure UI view state and race-free core event folding.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use kestrel_core::domain::{
-    AppSettings, ConversationId, ConversationRecord, ConversationSummary, InferenceStats,
-    LoadOptions, LoadedModelInfo, Message, MessageId, MessageStatus, ModelCapabilities, ModelId,
-    ModelInfo, ModelListFilter, ModelLoadState, ProviderConfig, ProviderId, ProviderKind,
-    ProviderStatus, SamplingParams, ThemePreference, TokenUsage,
+    AppSettings, BackendId, ConversationId, ConversationRecord, ConversationSummary, DownloadInfo,
+    InferenceStats, LoadOptions, LoadedModelInfo, Message, MessageId, MessageStatus,
+    ModelCapabilities, ModelCapabilityOverrides, ModelId, ModelInfo, ModelListFilter,
+    ModelLoadOptions, ModelLoadState, ModelServerOptions, ModelUserSettings, ProviderConfig,
+    ProviderId, ProviderKind, ProviderStatus, PullProgressEvent, SamplingParams, SystemInfo,
+    SystemStats, ThemePreference, TokenUsage,
 };
 use kestrel_core::events::{AppCommand, ControlEvent, StreamDelta};
 
@@ -28,6 +30,7 @@ pub enum SettingsTab {
     General,
     Appearance,
     Inference,
+    Hardware,
 }
 
 /// Top-level workspace destinations available in the shell sidebar.
@@ -35,8 +38,138 @@ pub enum SettingsTab {
 pub enum ActiveView {
     #[default]
     Home,
+    Models,
     Providers,
     Settings(SettingsTab),
+}
+
+/// Filter tabs for the M4 Models catalog view.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum ModelsFilterTab {
+    #[default]
+    All,
+    Installed,
+    Loaded,
+}
+
+/// Live UI progress state for an active model download.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelPullUiState {
+    pub status: String,
+    pub download_id: Option<String>,
+    pub file: Option<String>,
+    pub downloaded_bytes: Option<u64>,
+    pub total_bytes: Option<u64>,
+    pub percent: Option<f32>,
+    pub paused: bool,
+}
+
+impl From<PullProgressEvent> for ModelPullUiState {
+    fn from(event: PullProgressEvent) -> Self {
+        let paused = event.status.eq_ignore_ascii_case("paused");
+        Self {
+            status: event.status,
+            download_id: event.download_id,
+            file: event.file,
+            downloaded_bytes: event.downloaded_bytes,
+            total_bytes: event.total_bytes,
+            percent: event.percent,
+            paused,
+        }
+    }
+}
+
+/// Passive UI draft state for the per-model Options Drawer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelOptionsDrawerState {
+    pub provider_id: ProviderId,
+    pub model_id: ModelId,
+    pub loading: bool,
+    pub saving: bool,
+    pub server_options: Option<ModelServerOptions>,
+    pub backend_draft: String,
+    pub ctx_size_draft: String,
+    pub device_draft: String,
+    pub extra_args_draft: String,
+    pub merge_args_draft: bool,
+    pub temperature_draft: String,
+    pub top_p_draft: String,
+    pub max_tokens_draft: String,
+    pub context_override_draft: String,
+    pub capability_overrides: ModelCapabilityOverrides,
+    pub validation_error: Option<String>,
+    pub saved_notice: Option<String>,
+}
+
+impl ModelOptionsDrawerState {
+    /// Creates a new loading options drawer bound to `(provider_id, model_id)`.
+    #[must_use]
+    pub fn loading(provider_id: ProviderId, model_id: ModelId) -> Self {
+        Self {
+            provider_id,
+            model_id,
+            loading: true,
+            saving: false,
+            server_options: None,
+            backend_draft: String::new(),
+            ctx_size_draft: String::new(),
+            device_draft: String::new(),
+            extra_args_draft: String::new(),
+            merge_args_draft: true,
+            temperature_draft: String::new(),
+            top_p_draft: String::new(),
+            max_tokens_draft: String::new(),
+            context_override_draft: String::new(),
+            capability_overrides: ModelCapabilityOverrides::default(),
+            validation_error: None,
+            saved_notice: None,
+        }
+    }
+
+    fn apply_loaded(
+        &mut self,
+        server_options: Option<ModelServerOptions>,
+        user_settings: Option<ModelUserSettings>,
+    ) {
+        self.loading = false;
+        self.validation_error = None;
+        self.saved_notice = None;
+        if let Some(ref opts) = server_options {
+            self.backend_draft = opts
+                .backend
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_default();
+            self.ctx_size_draft = opts
+                .ctx_size
+                .filter(|v| *v > 0)
+                .map(|v| v.to_string())
+                .unwrap_or_default();
+            self.device_draft = opts.device.clone().unwrap_or_default();
+            self.extra_args_draft = opts.extra_args.clone().unwrap_or_default();
+            self.merge_args_draft = opts.merge_args.unwrap_or(true);
+        }
+        self.server_options = server_options;
+
+        if let Some(user) = user_settings {
+            self.temperature_draft = format_opt_f32(user.sampling_params.temperature);
+            self.top_p_draft = format_opt_f32(user.sampling_params.top_p);
+            self.max_tokens_draft = format_opt_u32(user.sampling_params.max_tokens);
+            self.context_override_draft = format_opt_u32(user.context_length_override);
+            self.capability_overrides = user.capability_overrides;
+        }
+    }
+}
+
+/// Passive hardware discovery and live telemetry snapshot cached for `Settings → Hardware`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HardwareUiState {
+    pub provider_id: Option<ProviderId>,
+    pub system_info: Option<SystemInfo>,
+    pub system_info_error: Option<String>,
+    pub system_stats: Option<SystemStats>,
+    pub system_stats_error: Option<String>,
+    pub downloads: Vec<DownloadInfo>,
 }
 
 /// Live connection status tracked for a configured provider.
@@ -415,6 +548,10 @@ pub enum PendingConfirmation {
         conversation_id: ConversationId,
         message_id: MessageId,
     },
+    DeleteModel {
+        provider_id: ProviderId,
+        model_id: ModelId,
+    },
 }
 
 /// UI-cached wrapper for a persisted or actively streaming message node.
@@ -542,6 +679,13 @@ pub struct UiViewState {
     pub inference_top_p_draft: String,
     pub inference_max_tokens_draft: String,
     pub inference_validation_error: Option<String>,
+    pub models_filter: ModelsFilterTab,
+    pub models_search_query: String,
+    pub active_pulls: BTreeMap<(ProviderId, ModelId), ModelPullUiState>,
+    pub reload_required_models: HashSet<(ProviderId, ModelId)>,
+    pub model_options_drawer: Option<ModelOptionsDrawerState>,
+    pub hardware: HardwareUiState,
+    hardware_telemetry_active: bool,
     pending_stream_deltas: HashMap<(ConversationId, MessageId), (String, String)>,
     last_viewport_size: Option<[f32; 2]>,
     pending_window_size: Option<[f32; 2]>,
@@ -575,6 +719,13 @@ impl Default for UiViewState {
             inference_top_p_draft: String::new(),
             inference_max_tokens_draft: String::new(),
             inference_validation_error: None,
+            models_filter: ModelsFilterTab::default(),
+            models_search_query: String::new(),
+            active_pulls: BTreeMap::new(),
+            reload_required_models: HashSet::new(),
+            model_options_drawer: None,
+            hardware: HardwareUiState::default(),
+            hardware_telemetry_active: false,
             pending_stream_deltas: HashMap::new(),
             last_viewport_size: None,
             pending_window_size: None,
@@ -734,6 +885,18 @@ impl UiViewState {
                     ModelLoadState::Failed(msg) if is_unload_all_err => Some(msg.clone()),
                     _ => None,
                 };
+                if matches!(state, ModelLoadState::Loaded | ModelLoadState::Unloaded) {
+                    match &model_id {
+                        Some(mid) => {
+                            self.reload_required_models
+                                .remove(&(provider_id.clone(), mid.clone()));
+                        }
+                        None => {
+                            self.reload_required_models
+                                .retain(|(pid, _)| pid != &provider_id);
+                        }
+                    }
+                }
                 let entry = self.ensure_provider_entry(&provider_id);
                 entry.apply_model_load_state(model_id, state);
                 if let Some(msg) = err_msg {
@@ -1157,16 +1320,132 @@ impl UiViewState {
                     self.active_chat.refresh_last_turn_tokens();
                 }
             }
-            ControlEvent::ModelPullProgress { .. }
-            | ControlEvent::ModelPullCompleted { .. }
-            | ControlEvent::ModelPullCancelled { .. }
-            | ControlEvent::ModelPullFailed { .. }
-            | ControlEvent::DownloadsListed { .. }
-            | ControlEvent::ModelDeleted { .. }
-            | ControlEvent::ModelOptionsLoaded { .. }
-            | ControlEvent::ModelOptionsSaved { .. }
-            | ControlEvent::SystemInfoUpdated { .. }
-            | ControlEvent::SystemStatsUpdated { .. } => {}
+            ControlEvent::ModelPullProgress {
+                provider_id,
+                model_id,
+                event,
+            } => {
+                self.active_pulls
+                    .insert((provider_id, model_id), ModelPullUiState::from(event));
+            }
+            ControlEvent::ModelPullCompleted {
+                provider_id,
+                model_id,
+            }
+            | ControlEvent::ModelPullCancelled {
+                provider_id,
+                model_id,
+            } => {
+                self.active_pulls.remove(&(provider_id, model_id));
+            }
+            ControlEvent::ModelPullFailed {
+                provider_id,
+                model_id,
+                error,
+            } => {
+                self.active_pulls.remove(&(provider_id, model_id));
+                self.error_banner = Some(error);
+            }
+            ControlEvent::DownloadsListed {
+                provider_id,
+                downloads,
+            } => {
+                for dl in &downloads {
+                    if let Some(ref mid) = dl.model_id
+                        && let Some(entry) = self
+                            .active_pulls
+                            .get_mut(&(provider_id.clone(), mid.clone()))
+                    {
+                        entry.paused = dl.paused;
+                        entry.status = dl.status.clone();
+                    }
+                }
+                self.hardware.downloads = downloads;
+            }
+            ControlEvent::ModelDeleted {
+                provider_id,
+                model_id,
+            } => {
+                let key = (provider_id.clone(), model_id.clone());
+                self.active_pulls.remove(&key);
+                self.reload_required_models.remove(&key);
+                if self
+                    .model_options_drawer
+                    .as_ref()
+                    .is_some_and(|d| d.provider_id == provider_id && d.model_id == model_id)
+                {
+                    self.model_options_drawer = None;
+                }
+                if self
+                    .selected_model
+                    .as_ref()
+                    .is_some_and(|(p, m)| p == &provider_id && m == &model_id)
+                {
+                    self.selected_model = None;
+                }
+            }
+            ControlEvent::ModelOptionsLoaded {
+                provider_id,
+                model_id,
+                server_options,
+                user_settings,
+            } => {
+                let drawer = self.model_options_drawer.get_or_insert_with(|| {
+                    ModelOptionsDrawerState::loading(provider_id.clone(), model_id.clone())
+                });
+                if drawer.provider_id == provider_id && drawer.model_id == model_id {
+                    drawer.apply_loaded(server_options, user_settings);
+                }
+            }
+            ControlEvent::ModelOptionsSaved {
+                provider_id,
+                model_id,
+                reload_required,
+                ..
+            } => {
+                let key = (provider_id.clone(), model_id.clone());
+                if reload_required {
+                    self.reload_required_models.insert(key);
+                } else {
+                    self.reload_required_models.remove(&key);
+                }
+                if let Some(drawer) = self.model_options_drawer.as_mut()
+                    && drawer.provider_id == provider_id
+                    && drawer.model_id == model_id
+                {
+                    drawer.saving = false;
+                    drawer.validation_error = None;
+                    drawer.saved_notice = Some(if reload_required {
+                        "Saved. Reload model to apply runtime options.".to_owned()
+                    } else {
+                        "Options saved.".to_owned()
+                    });
+                }
+            }
+            ControlEvent::SystemInfoUpdated { provider_id, info } => {
+                self.hardware.provider_id = Some(provider_id);
+                match info {
+                    Ok(sys) => {
+                        self.hardware.system_info = Some(sys);
+                        self.hardware.system_info_error = None;
+                    }
+                    Err(err) => {
+                        self.hardware.system_info_error = Some(err);
+                    }
+                }
+            }
+            ControlEvent::SystemStatsUpdated { provider_id, stats } => {
+                self.hardware.provider_id = Some(provider_id);
+                match stats {
+                    Ok(s) => {
+                        self.hardware.system_stats = Some(s);
+                        self.hardware.system_stats_error = None;
+                    }
+                    Err(err) => {
+                        self.hardware.system_stats_error = Some(err);
+                    }
+                }
+            }
             ControlEvent::ErrorBanner(message) => {
                 if let Some(provider) = self.active_provider_mut() {
                     provider.probing = false;
@@ -1730,6 +2009,172 @@ impl UiViewState {
                     message_id,
                 });
             }
+            PendingConfirmation::DeleteModel {
+                provider_id,
+                model_id,
+            } => {
+                commands.push(AppCommand::DeleteModel {
+                    provider_id,
+                    model_id,
+                    confirm: true,
+                });
+            }
+        }
+    }
+
+    /// Switches to the Models catalog view and requests a full catalog + system-info refresh.
+    pub fn open_models(&mut self, commands: &mut Vec<AppCommand>) {
+        self.active_view = ActiveView::Models;
+        let provider_id = self.active_provider_id_or_default();
+        commands.push(AppCommand::RefreshModels {
+            provider_id: provider_id.clone(),
+            filter: ModelListFilter::AllCatalog,
+        });
+        if self.hardware.system_info.is_none() {
+            commands.push(AppCommand::FetchSystemInfo { provider_id });
+        }
+    }
+
+    /// Opens the per-model Options Drawer and requests server + SQLite options hydration.
+    pub fn open_model_options(
+        &mut self,
+        provider_id: ProviderId,
+        model_id: ModelId,
+        commands: &mut Vec<AppCommand>,
+    ) {
+        self.model_options_drawer = Some(ModelOptionsDrawerState::loading(
+            provider_id.clone(),
+            model_id.clone(),
+        ));
+        commands.push(AppCommand::LoadModelOptions {
+            provider_id: provider_id.clone(),
+            model_id,
+        });
+        if self.hardware.system_info.is_none() {
+            commands.push(AppCommand::FetchSystemInfo { provider_id });
+        }
+    }
+
+    /// Validates the active model options drawer and emits [`AppCommand::SaveModelOptions`].
+    pub fn save_model_options_draft(&mut self, commands: &mut Vec<AppCommand>) {
+        let Some(drawer) = self.model_options_drawer.as_mut() else {
+            return;
+        };
+
+        let ctx_size = match parse_optional_u32(&drawer.ctx_size_draft, "Context size") {
+            Ok(val) => val,
+            Err(msg) => {
+                drawer.validation_error = Some(msg);
+                return;
+            }
+        };
+        let temperature = match parse_optional_f32(&drawer.temperature_draft, "Temperature") {
+            Ok(val) => val,
+            Err(msg) => {
+                drawer.validation_error = Some(msg);
+                return;
+            }
+        };
+        let top_p = match parse_optional_f32(&drawer.top_p_draft, "Top-P") {
+            Ok(val) => val,
+            Err(msg) => {
+                drawer.validation_error = Some(msg);
+                return;
+            }
+        };
+        let max_tokens = match parse_optional_u32(&drawer.max_tokens_draft, "Max tokens") {
+            Ok(val) => val,
+            Err(msg) => {
+                drawer.validation_error = Some(msg);
+                return;
+            }
+        };
+        let context_override =
+            match parse_optional_u32(&drawer.context_override_draft, "Context override") {
+                Ok(val) => val,
+                Err(msg) => {
+                    drawer.validation_error = Some(msg);
+                    return;
+                }
+            };
+
+        let sampling_params = SamplingParams {
+            temperature,
+            top_p,
+            max_tokens,
+            ..Default::default()
+        };
+        if let Err(err) = sampling_params.validate() {
+            drawer.validation_error = Some(err.to_string());
+            return;
+        }
+
+        let backend = {
+            let trimmed = drawer.backend_draft.trim();
+            (!trimmed.is_empty()).then(|| BackendId::new(trimmed.to_owned()))
+        };
+        let device = {
+            let trimmed = drawer.device_draft.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        };
+        let extra_args = {
+            let trimmed = drawer.extra_args_draft.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        };
+
+        let server_options = Some(ModelLoadOptions {
+            ctx_size,
+            backend,
+            device,
+            extra_args,
+            merge_args: Some(drawer.merge_args_draft),
+        });
+        let user_settings = ModelUserSettings {
+            provider_id: drawer.provider_id.clone(),
+            model_id: drawer.model_id.clone(),
+            context_length_override: context_override.or(ctx_size),
+            sampling_params,
+            capability_overrides: drawer.capability_overrides,
+            updated_at: 0,
+        };
+
+        drawer.validation_error = None;
+        drawer.saved_notice = None;
+        drawer.saving = true;
+
+        commands.push(AppCommand::SaveModelOptions {
+            provider_id: drawer.provider_id.clone(),
+            model_id: drawer.model_id.clone(),
+            server_options,
+            user_settings,
+        });
+    }
+
+    /// Opens the confirmation modal before deleting a downloaded model.
+    pub fn request_delete_model(&mut self, provider_id: ProviderId, model_id: ModelId) {
+        self.confirm_reset_open = false;
+        self.pending_confirmation = Some(PendingConfirmation::DeleteModel {
+            provider_id,
+            model_id,
+        });
+    }
+
+    /// Synchronizes visible-only hardware telemetry polling with the current active view/tab.
+    ///
+    /// Emits `SetHardwareTelemetryVisible { visible: true }` once when entering `Settings(Hardware)`
+    /// and `SetHardwareTelemetryVisible { visible: false }` immediately when leaving it.
+    pub fn sync_hardware_telemetry_visibility(&mut self, commands: &mut Vec<AppCommand>) {
+        let should_poll = matches!(
+            self.active_view,
+            ActiveView::Settings(SettingsTab::Hardware)
+        );
+        if should_poll != self.hardware_telemetry_active {
+            self.hardware_telemetry_active = should_poll;
+            let provider_id = should_poll.then(|| self.active_provider_id_or_default());
+            commands.push(AppCommand::SetHardwareTelemetryVisible {
+                provider_id,
+                visible: should_poll,
+            });
         }
     }
 
@@ -1944,6 +2389,34 @@ fn format_opt_f32(value: Option<f32>) -> String {
 
 fn format_opt_u32(value: Option<u32>) -> String {
     value.map(|v| v.to_string()).unwrap_or_default()
+}
+
+fn parse_optional_u32(raw: &str, label: &str) -> Result<Option<u32>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let val = trimmed
+        .parse::<u32>()
+        .map_err(|_| format!("{label} must be a positive integer."))?;
+    if val == 0 {
+        return Err(format!("{label} must be greater than zero."));
+    }
+    Ok(Some(val))
+}
+
+fn parse_optional_f32(raw: &str, label: &str) -> Result<Option<f32>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let val = trimmed
+        .parse::<f32>()
+        .map_err(|_| format!("{label} must be a valid number."))?;
+    if !val.is_finite() {
+        return Err(format!("{label} must be a finite number."));
+    }
+    Ok(Some(val))
 }
 
 struct ParsedSamplingFields {
