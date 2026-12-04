@@ -216,3 +216,142 @@ async fn lemonade_live_server_smoke_lifecycle_stream_cancel_and_stats() {
         .await
         .expect("live unload_model should succeed");
 }
+
+#[tokio::test]
+#[ignore = "requires a live Lemonade server (set LEMONADE_TEST_URL=http://127.0.0.1:13305)"]
+async fn lemonade_live_m4_catalog_options_and_hardware_telemetry() {
+    let base_url =
+        std::env::var("LEMONADE_TEST_URL").unwrap_or_else(|_| "http://127.0.0.1:13305".to_owned());
+    let api_prefix = std::env::var("LEMONADE_TEST_PREFIX").unwrap_or_else(|_| "/v1".to_owned());
+    let api_key = std::env::var("LEMONADE_TEST_API_KEY").ok();
+
+    let config = ProviderConfig {
+        id: ProviderId::new("lemonade-live-m4"),
+        kind: ProviderKind::Lemonade,
+        display_name: "Lemonade Live M4".to_owned(),
+        base_url,
+        api_prefix,
+        enabled: true,
+        api_key_ref: None,
+        allow_insecure_http: false,
+        custom_headers: BTreeMap::new(),
+        custom_models: Vec::new(),
+        request_timeout_secs: Some(60),
+        created_at: 0,
+        updated_at: 0,
+    };
+
+    let provider =
+        LemonadeProvider::new(config, api_key).expect("live LemonadeProvider config must be valid");
+    let caps = provider.provider_capabilities();
+    assert!(caps.supports_catalog, "Lemonade must advertise M4 catalog");
+    assert!(
+        caps.supports_per_model_options,
+        "Lemonade must advertise M4 per-model options"
+    );
+
+    let catalog = provider
+        .as_model_catalog()
+        .expect("LemonadeProvider implements ModelCatalog");
+    let options = provider
+        .as_model_options()
+        .expect("LemonadeProvider implements ModelOptions");
+    let telemetry = provider
+        .as_hardware_telemetry()
+        .expect("LemonadeProvider implements HardwareTelemetry");
+
+    // 1. Full catalog listing (?show_all=true).
+    let all_models = provider
+        .list_models(ModelListFilter::AllCatalog, CancellationToken::new())
+        .await
+        .expect("live /v1/models?show_all=true should succeed");
+    assert!(
+        !all_models.is_empty(),
+        "live /v1/models?show_all=true returned empty catalog"
+    );
+    let installed_count = all_models.iter().filter(|m| m.downloaded).count();
+    eprintln!(
+        "Live M4 catalog: {} total models ({} installed)",
+        all_models.len(),
+        installed_count
+    );
+
+    // 2. Hardware /v1/system-info (GPUs, storage, open recipes/backends) + /v1/system-stats.
+    let sys_info = telemetry
+        .system_info(CancellationToken::new())
+        .await
+        .expect("live /v1/system-info should succeed");
+    assert!(sys_info.raw.is_object());
+    assert!(
+        !sys_info.recipes.is_empty(),
+        "expected server-advertised open recipes in /v1/system-info"
+    );
+    eprintln!(
+        "Live M4 system-info: os={:?}, gpus={}, storage={:?}, recipes={}",
+        sys_info.os,
+        sys_info.gpus.len(),
+        sys_info.model_storage.as_ref().map(|s| &s.path),
+        sys_info.recipes.len()
+    );
+
+    let sys_stats = telemetry
+        .system_stats(CancellationToken::new())
+        .await
+        .expect("live /v1/system-stats should succeed");
+    eprintln!(
+        "Live M4 system-stats: cpu={:?}%, gpu={:?}%, vram_used={:?}, ram_used={:?}",
+        sys_stats.cpu_percent,
+        sys_stats.gpu_percent,
+        sys_stats.vram_used_bytes,
+        sys_stats.ram_used_bytes
+    );
+
+    // 3. Active downloads endpoint (/v1/downloads) or clean Unsupported on older servers.
+    match catalog.list_downloads(CancellationToken::new()).await {
+        Ok(downloads) => eprintln!("Live M4 downloads: {} active", downloads.len()),
+        Err(ProviderError::Unsupported { .. }) => {
+            eprintln!("Live M4 server does not expose /v1/downloads (mapped cleanly)");
+        }
+        Err(other) => panic!("unexpected /v1/downloads error: {other:?}"),
+    }
+
+    // 4. Non-destructive GET /v1/models/{id}/options on first installed model.
+    if let Some(installed) = all_models.iter().find(|m| m.downloaded) {
+        let model_opts = options
+            .get_model_options(&installed.id, CancellationToken::new())
+            .await
+            .expect("live GET /v1/models/{id}/options should succeed");
+        assert_eq!(model_opts.model_id, installed.id);
+        eprintln!(
+            "Live M4 options for {}: recipe={:?}, resolved_ctx={:?}, backend={:?}",
+            model_opts.model_id,
+            model_opts.recipe,
+            model_opts.resolved_ctx_size,
+            model_opts.backend
+        );
+    } else {
+        eprintln!("No installed model found; skipping live GET /v1/models/{{id}}/options check.");
+    }
+
+    // 5. Optional opt-in pull + immediate cancel test when LEMONADE_TEST_PULL_MODEL is set.
+    if let Ok(pull_name) = std::env::var("LEMONADE_TEST_PULL_MODEL")
+        && !pull_name.trim().is_empty()
+    {
+        let cancel = CancellationToken::new();
+        let mut stream = catalog
+            .pull_model(
+                kestrel_core::domain::PullRequest {
+                    model_id: ModelId::new(pull_name.trim().to_owned()),
+                    checkpoint: None,
+                    recipe: None,
+                },
+                cancel.clone(),
+            )
+            .await
+            .expect("live pull_model stream should open");
+        if let Some(first) = stream.next().await {
+            eprintln!("Live M4 opt-in pull first event: {first:?}");
+            cancel.cancel();
+        }
+    }
+}

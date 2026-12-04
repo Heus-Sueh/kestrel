@@ -138,3 +138,22 @@ LEMONADE_TEST_URL=http://127.0.0.1:13305 cargo test -p kestrel-providers --test 
 ```
 
 *Manual M3 Wayland sign-off checklist: multi-turn persistence across restart, code block Copy via Wayland clipboard, IME composition (`Enter` must not send mid-composition), fractional scaling, Edit/Regenerate/Delete, and `Ctrl+N` / `Ctrl+B` / `Ctrl+,` / `Esc` shortcuts.*
+
+---
+
+### M4 Model Management & Hardware Telemetry Verification Commands
+
+```bash
+# 1. Automated workspace gate (fmt + clippy + unit/storage/provider/UI/E2E tests)
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+
+# 2. Live Lemonade M4 verification (non-destructive catalog, options, system-info, system-stats, downloads)
+LEMONADE_TEST_URL=http://127.0.0.1:13305 cargo test -p kestrel-providers --test lemonade_live -- --ignored --nocapture
+
+# 3. Live Hyprland/Wayland GUI sign-off with startup & frame-time diagnostics
+cargo run --release -p kestrel-desktop -- --measure-startup --measure-frames
+```
+
+*Manual M4 Wayland sign-off checklist: browse full catalog (`All` / `Installed` / `Loaded` + search), test pull progress & cancel (or small test model pull + confirmed delete), configure open backend & `ctx_size` in per-model Options Drawer and verify `"Reload to apply"` + `"Reload Now"`, and verify `Settings → Hardware` polls `/v1/system-stats` every 5 s while visible and stops immediately on leaving the tab (0 idle repaints when hidden).*
