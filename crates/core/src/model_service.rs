@@ -205,6 +205,57 @@ impl ModelService {
             .map_err(ModelSwitchError::UnloadFailed)
     }
 
+    /// Serialized unload followed by load of `model_id` under the provider's lifecycle lock.
+    ///
+    /// Aborts immediately if an active stream uses `model_id` or if `unload_model` fails,
+    /// guaranteeing the model is never silently left unloaded or falsely marked reloaded.
+    pub async fn reload_model(
+        &self,
+        provider: &Arc<dyn AiProvider>,
+        model_id: &ModelId,
+        options: LoadOptions,
+        active_models: &[ModelId],
+        cancel: CancellationToken,
+    ) -> Result<ModelEnsureOutcome, ModelSwitchError> {
+        let Some(lifecycle) = provider.as_model_lifecycle() else {
+            return Err(ModelSwitchError::Provider(ProviderError::Unsupported {
+                capability: "model lifecycle",
+            }));
+        };
+
+        let _guard = self.acquire_provider_lock(provider.id(), &cancel).await?;
+
+        if active_models.iter().any(|active| active == model_id) {
+            return Err(ModelSwitchError::ActiveStreamConflict {
+                active_models: vec![model_id.clone()],
+                requested: model_id.clone(),
+            });
+        }
+
+        let status = provider.health_check(cancel.clone()).await?;
+        let mut unloaded_models = Vec::new();
+        if is_model_loaded(&status, model_id) {
+            lifecycle
+                .unload_model(Some(model_id), cancel.clone())
+                .await
+                .map_err(ModelSwitchError::UnloadFailed)?;
+            unloaded_models.push(model_id.clone());
+        }
+
+        match lifecycle.load_model(model_id, options, cancel).await {
+            Ok(()) => Ok(ModelEnsureOutcome::Loaded { unloaded_models }),
+            Err(ProviderError::Cancelled) => {
+                Err(ModelSwitchError::Provider(ProviderError::Cancelled))
+            }
+            Err(cause) => Err(ModelSwitchError::LoadFailed {
+                target: model_id.clone(),
+                cause,
+                previous_model: None,
+                previous_restored: false,
+            }),
+        }
+    }
+
     #[expect(clippy::too_many_arguments)]
     async fn coordinate_load(
         &self,

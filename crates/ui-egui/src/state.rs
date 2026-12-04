@@ -95,7 +95,6 @@ pub struct ModelOptionsDrawerState {
     pub temperature_draft: String,
     pub top_p_draft: String,
     pub max_tokens_draft: String,
-    pub context_override_draft: String,
     pub capability_overrides: ModelCapabilityOverrides,
     pub validation_error: Option<String>,
     pub saved_notice: Option<String>,
@@ -119,7 +118,6 @@ impl ModelOptionsDrawerState {
             temperature_draft: String::new(),
             top_p_draft: String::new(),
             max_tokens_draft: String::new(),
-            context_override_draft: String::new(),
             capability_overrides: ModelCapabilityOverrides::default(),
             validation_error: None,
             saved_notice: None,
@@ -132,22 +130,55 @@ impl ModelOptionsDrawerState {
         user_settings: Option<ModelUserSettings>,
     ) {
         self.loading = false;
+        self.saving = false;
         self.validation_error = None;
         self.saved_notice = None;
         if let Some(ref opts) = server_options {
-            self.backend_draft = opts
-                .backend
-                .as_ref()
-                .map(ToString::to_string)
-                .unwrap_or_default();
-            self.ctx_size_draft = opts
-                .ctx_size
-                .filter(|v| *v > 0)
-                .map(|v| v.to_string())
-                .unwrap_or_default();
-            self.device_draft = opts.device.clone().unwrap_or_default();
-            self.extra_args_draft = opts.extra_args.clone().unwrap_or_default();
-            self.merge_args_draft = opts.merge_args.unwrap_or(true);
+            if let Some(saved_map) = opts.saved.as_object() {
+                self.backend_draft = saved_map
+                    .get("llamacpp_backend")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_owned();
+                self.ctx_size_draft = saved_map
+                    .get("ctx_size")
+                    .and_then(|v| v.as_i64())
+                    .filter(|v| *v > 0)
+                    .map(|v| v.to_string())
+                    .unwrap_or_default();
+                self.device_draft = saved_map
+                    .get("llamacpp_device")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_owned();
+                self.extra_args_draft = saved_map
+                    .get("llamacpp_args")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_owned();
+                self.merge_args_draft = saved_map
+                    .get("merge_args")
+                    .and_then(|v| v.as_bool())
+                    .or(opts.merge_args)
+                    .unwrap_or(true);
+            } else {
+                self.backend_draft = opts
+                    .backend
+                    .as_ref()
+                    .map(ToString::to_string)
+                    .unwrap_or_default();
+                self.ctx_size_draft = opts
+                    .ctx_size
+                    .filter(|v| *v > 0)
+                    .map(|v| v.to_string())
+                    .unwrap_or_default();
+                self.device_draft = opts.device.clone().unwrap_or_default();
+                self.extra_args_draft = opts.extra_args.clone().unwrap_or_default();
+                self.merge_args_draft = opts.merge_args.unwrap_or(true);
+            }
         }
         self.server_options = server_options;
 
@@ -155,7 +186,11 @@ impl ModelOptionsDrawerState {
             self.temperature_draft = format_opt_f32(user.sampling_params.temperature);
             self.top_p_draft = format_opt_f32(user.sampling_params.top_p);
             self.max_tokens_draft = format_opt_u32(user.sampling_params.max_tokens);
-            self.context_override_draft = format_opt_u32(user.context_length_override);
+            if self.ctx_size_draft.is_empty()
+                && let Some(ctx_override) = user.context_length_override
+            {
+                self.ctx_size_draft = ctx_override.to_string();
+            }
             self.capability_overrides = user.capability_overrides;
         }
     }
@@ -864,6 +899,21 @@ impl UiViewState {
                 let entry = self.ensure_provider_entry(&provider_id);
                 entry.apply_models_listed(models);
 
+                // Keep active chat's context gauge in sync when model options/capabilities update.
+                let active_model_pair = self.selected_model.clone().or_else(|| {
+                    self.active_chat
+                        .conversation
+                        .as_ref()
+                        .and_then(|c| Some((c.provider_id.clone()?, c.model_id.clone()?)))
+                });
+                if let Some((active_pid, active_mid)) = active_model_pair
+                    && active_pid == provider_id
+                    && let Some(provider) = self.providers.get(&active_pid)
+                    && let Some(model) = provider.models.iter().find(|m| m.id == active_mid)
+                {
+                    self.active_chat.known_context_length = model.capabilities.context_length;
+                }
+
                 if !self.is_streaming()
                     && !self.active_conversation_streaming()
                     && let Some((selected_pid, selected_mid)) = &self.selected_model
@@ -1358,6 +1408,16 @@ impl UiViewState {
                     {
                         entry.paused = dl.paused;
                         entry.status = dl.status.clone();
+                        if entry.download_id.is_none() {
+                            entry.download_id = Some(dl.id.clone());
+                        }
+                    } else if let Some((_, entry)) =
+                        self.active_pulls.iter_mut().find(|((pid, _), e)| {
+                            pid == &provider_id && e.download_id.as_deref() == Some(dl.id.as_str())
+                        })
+                    {
+                        entry.paused = dl.paused;
+                        entry.status = dl.status.clone();
                     }
                 }
                 self.hardware.downloads = downloads;
@@ -1397,6 +1457,21 @@ impl UiViewState {
                     drawer.apply_loaded(server_options, user_settings);
                 }
             }
+            ControlEvent::ModelOptionsLoadFailed {
+                provider_id,
+                model_id,
+                error,
+            } => {
+                if let Some(drawer) = self.model_options_drawer.as_mut()
+                    && drawer.provider_id == provider_id
+                    && drawer.model_id == model_id
+                {
+                    drawer.loading = false;
+                    drawer.saving = false;
+                    drawer.validation_error = Some(error.clone());
+                }
+                self.error_banner = Some(error);
+            }
             ControlEvent::ModelOptionsSaved {
                 provider_id,
                 model_id,
@@ -1421,6 +1496,21 @@ impl UiViewState {
                         "Options saved.".to_owned()
                     });
                 }
+            }
+            ControlEvent::ModelOptionsSaveFailed {
+                provider_id,
+                model_id,
+                error,
+            } => {
+                if let Some(drawer) = self.model_options_drawer.as_mut()
+                    && drawer.provider_id == provider_id
+                    && drawer.model_id == model_id
+                {
+                    drawer.saving = false;
+                    drawer.saved_notice = None;
+                    drawer.validation_error = Some(error.clone());
+                }
+                self.error_banner = Some(error);
             }
             ControlEvent::SystemInfoUpdated { provider_id, info } => {
                 self.hardware.provider_id = Some(provider_id);
@@ -2089,14 +2179,6 @@ impl UiViewState {
                 return;
             }
         };
-        let context_override =
-            match parse_optional_u32(&drawer.context_override_draft, "Context override") {
-                Ok(val) => val,
-                Err(msg) => {
-                    drawer.validation_error = Some(msg);
-                    return;
-                }
-            };
 
         let sampling_params = SamplingParams {
             temperature,
@@ -2132,7 +2214,7 @@ impl UiViewState {
         let user_settings = ModelUserSettings {
             provider_id: drawer.provider_id.clone(),
             model_id: drawer.model_id.clone(),
-            context_length_override: context_override.or(ctx_size),
+            context_length_override: ctx_size,
             sampling_params,
             capability_overrides: drawer.capability_overrides,
             updated_at: 0,

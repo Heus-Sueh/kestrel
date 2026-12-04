@@ -571,6 +571,18 @@ async fn dispatch_command(
                 run_unload_model(task_ctx, provider_id, provider, model_id).await;
             });
         }
+        AppCommand::ReloadModel {
+            provider_id,
+            model_id,
+            options,
+        } => {
+            ensure_registry_hydrated(ctx, registry_hydrated).await;
+            let provider = ctx.registry.read().await.get(&provider_id).cloned();
+            let task_ctx = ctx.clone();
+            tasks.spawn(async move {
+                run_reload_model(task_ctx, provider_id, provider, model_id, options).await;
+            });
+        }
         AppCommand::SendQuickPrompt {
             conversation_id,
             provider_id,
@@ -1178,6 +1190,58 @@ async fn run_unload_model(
             .await;
         }
     }
+}
+
+async fn run_reload_model(
+    ctx: RuntimeCtx,
+    provider_id: ProviderId,
+    provider: Option<Arc<dyn AiProvider>>,
+    model_id: ModelId,
+    options: LoadOptions,
+) {
+    emit_ignoring_closed(
+        &ctx,
+        ControlEvent::ModelLoadStateChanged {
+            provider_id: provider_id.clone(),
+            model_id: Some(model_id.clone()),
+            state: ModelLoadState::Loading,
+        },
+    )
+    .await;
+
+    let Some(provider) = provider else {
+        emit_ignoring_closed(
+            &ctx,
+            ControlEvent::ModelLoadStateChanged {
+                provider_id,
+                model_id: Some(model_id),
+                state: ModelLoadState::Failed(
+                    "provider is not configured or is disabled".to_owned(),
+                ),
+            },
+        )
+        .await;
+        return;
+    };
+
+    let active_models = active_models_for_provider(&ctx.active_streams, &provider_id, None);
+    let cancel = ctx.shutdown_token.child_token();
+
+    let result = ctx
+        .model_service
+        .reload_model(&provider, &model_id, options, &active_models, cancel)
+        .await;
+
+    if ctx.shutdown_token.is_cancelled()
+        && matches!(
+            result,
+            Err(ModelSwitchError::Provider(ProviderError::Cancelled))
+        )
+    {
+        return;
+    }
+
+    emit_model_switch_events(&ctx, &provider_id, &model_id, result).await;
 }
 
 enum StreamTermination {
@@ -3265,6 +3329,7 @@ async fn run_pull_model(
 
     let mut failed: Option<String> = None;
     let mut cancelled = false;
+    let mut saw_done = false;
 
     loop {
         let next = tokio::select! {
@@ -3299,6 +3364,7 @@ async fn run_pull_model(
                 )
                 .await;
                 if done {
+                    saw_done = true;
                     break;
                 }
             }
@@ -3315,6 +3381,10 @@ async fn run_pull_model(
     }
 
     guard.release();
+
+    if !cancelled && failed.is_none() && !saw_done {
+        failed = Some("model download stream ended before completion".to_owned());
+    }
 
     if cancelled {
         emit_ignoring_closed(
@@ -3427,6 +3497,9 @@ async fn handle_control_download_cmd(
             .control_download(&download_id, action, cancel.clone())
             .await
         {
+            if matches!(err, ProviderError::Cancelled) && task_ctx.shutdown_token.is_cancelled() {
+                return;
+            }
             emit_ignoring_closed(&task_ctx, ControlEvent::ErrorBanner(err.to_string())).await;
             return;
         }
@@ -3550,6 +3623,9 @@ async fn handle_delete_model_cmd(
         }
 
         if let Err(err) = catalog.delete_model(&model_id, true, cancel).await {
+            if matches!(err, ProviderError::Cancelled) && task_ctx.shutdown_token.is_cancelled() {
+                return;
+            }
             emit_ignoring_closed(&task_ctx, ControlEvent::ErrorBanner(err.to_string())).await;
             return;
         }
@@ -3624,7 +3700,15 @@ async fn handle_load_model_options_cmd(
         {
             Ok(found) => found,
             Err(err) => {
-                emit_ignoring_closed(&task_ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+                emit_ignoring_closed(
+                    &task_ctx,
+                    ControlEvent::ModelOptionsLoadFailed {
+                        provider_id,
+                        model_id,
+                        error: err.to_string(),
+                    },
+                )
+                .await;
                 return;
             }
         };
@@ -3651,7 +3735,15 @@ async fn handle_save_model_options_cmd(
     tasks: &mut JoinSet<()>,
 ) {
     if let Err(err) = user_settings.sampling_params.validate() {
-        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ModelOptionsSaveFailed {
+                provider_id,
+                model_id,
+                error: err.to_string(),
+            },
+        )
+        .await;
         return;
     }
 
@@ -3671,9 +3763,11 @@ async fn handle_save_model_options_cmd(
             let Some(ref provider) = provider else {
                 emit_ignoring_closed(
                     &task_ctx,
-                    ControlEvent::ErrorBanner(format!(
-                        "provider '{provider_id}' is not configured or is disabled"
-                    )),
+                    ControlEvent::ModelOptionsSaveFailed {
+                        provider_id: provider_id.clone(),
+                        model_id,
+                        error: format!("provider '{provider_id}' is not configured or is disabled"),
+                    },
                 )
                 .await;
                 return;
@@ -3681,9 +3775,13 @@ async fn handle_save_model_options_cmd(
             let Some(opts_port) = provider.as_model_options() else {
                 emit_ignoring_closed(
                     &task_ctx,
-                    ControlEvent::ErrorBanner(format!(
-                        "provider '{provider_id}' does not support saving server model options"
-                    )),
+                    ControlEvent::ModelOptionsSaveFailed {
+                        provider_id: provider_id.clone(),
+                        model_id,
+                        error: format!(
+                            "provider '{provider_id}' does not support saving server model options"
+                        ),
+                    },
                 )
                 .await;
                 return;
@@ -3692,7 +3790,19 @@ async fn handle_save_model_options_cmd(
                 .save_model_options(&model_id, load_opts, cancel.clone())
                 .await
             {
-                emit_ignoring_closed(&task_ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+                if matches!(err, ProviderError::Cancelled) && task_ctx.shutdown_token.is_cancelled()
+                {
+                    return;
+                }
+                emit_ignoring_closed(
+                    &task_ctx,
+                    ControlEvent::ModelOptionsSaveFailed {
+                        provider_id,
+                        model_id,
+                        error: err.to_string(),
+                    },
+                )
+                .await;
                 return;
             }
             server_saved = true;
@@ -3704,7 +3814,15 @@ async fn handle_save_model_options_cmd(
             .upsert_model_settings(user_settings.clone())
             .await
         {
-            emit_ignoring_closed(&task_ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+            emit_ignoring_closed(
+                &task_ctx,
+                ControlEvent::ModelOptionsSaveFailed {
+                    provider_id,
+                    model_id,
+                    error: err.to_string(),
+                },
+            )
+            .await;
             return;
         }
 
@@ -3809,6 +3927,7 @@ async fn handle_set_hardware_telemetry_visible_cmd(
         return;
     }
 
+    let requested_pid = provider_id.clone();
     let resolved_provider: Option<(ProviderId, Arc<dyn AiProvider>)> = {
         let reg = ctx.registry.read().await;
         if let Some(pid) = provider_id {
@@ -3821,6 +3940,17 @@ async fn handle_set_hardware_telemetry_visible_cmd(
     };
 
     let Some((pid, provider)) = resolved_provider else {
+        let fallback_pid = requested_pid.unwrap_or_else(|| ProviderId::new("lemonade-local"));
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::SystemInfoUpdated {
+                provider_id: fallback_pid.clone(),
+                info: Err(format!(
+                    "provider '{fallback_pid}' is not configured or is disabled"
+                )),
+            },
+        )
+        .await;
         return;
     };
 

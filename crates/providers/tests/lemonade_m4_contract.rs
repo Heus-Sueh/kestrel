@@ -468,3 +468,107 @@ async fn lemonade_system_info_extracts_rdna3_gpus_storage_and_open_backends() {
         "unknown server-advertised backend must be preserved verbatim"
     );
 }
+
+#[tokio::test]
+async fn lemonade_pull_truncated_eof_errors_options_clears_null_and_gpu_omitted_available_survives()
+{
+    let server = MockServer::start().await;
+
+    // 1. Truncated SSE /v1/pull (EOF after progress without event: complete / done: true) MUST return ProtocolError.
+    Mock::given(method("POST"))
+        .and(path("/v1/pull"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string("event: progress\ndata: {\"id\":\"dl-trunc\",\"percent\":20}\n\n"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // 2. Model ID with space is percent-encoded, and None fields serialize as explicit null to clear saved options.
+    Mock::given(method("POST"))
+        .and(path("/v1/models/my%20model%2FQ4/options"))
+        .and(body_json(json!({
+            "ctx_size": null,
+            "llamacpp_backend": null,
+            "llamacpp_device": null,
+            "llamacpp_args": null,
+            "merge_args": true
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"status": "ok"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // 3. /v1/system-info GPU with omitted `available` field survives; `available: false` or non-empty `error` is skipped.
+    Mock::given(method("GET"))
+        .and(path("/v1/system-info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "devices": {
+                "amd_gpu": [
+                    { "name": "AMD RX 7600 (omitted available)", "vram_gb": 8.0 },
+                    { "name": "Broken GPU", "error": "driver missing" }
+                ],
+                "nvidia_gpu": [
+                    { "available": false, "name": "Disabled NVIDIA" }
+                ]
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let provider = make_provider(&server);
+    let catalog = provider.as_model_catalog().unwrap();
+    let mut stream = catalog
+        .pull_model(
+            PullRequest {
+                model_id: ModelId::new("Truncated-Model"),
+                checkpoint: None,
+                recipe: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("pull stream opens");
+    let first = stream
+        .next()
+        .await
+        .expect("first frame")
+        .expect("progress ok");
+    assert_eq!(first.percent, Some(20.0));
+    let second = stream
+        .next()
+        .await
+        .expect("EOF without complete must yield an explicit error");
+    assert!(
+        matches!(second, Err(ProviderError::ProtocolError { .. })),
+        "expected ProtocolError on truncated pull SSE EOF, got {second:?}"
+    );
+    assert!(stream.next().await.is_none());
+
+    let opts = provider.as_model_options().unwrap();
+    opts.save_model_options(
+        &ModelId::new("my model/Q4"),
+        ModelLoadOptions {
+            ctx_size: None,
+            backend: None,
+            device: None,
+            extra_args: None,
+            merge_args: Some(true),
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .expect("clearing options via null fields succeeds");
+
+    let info = provider
+        .as_hardware_telemetry()
+        .unwrap()
+        .system_info(CancellationToken::new())
+        .await
+        .expect("system_info succeeds");
+    assert_eq!(info.gpus.len(), 1);
+    assert_eq!(info.gpus[0].name, "AMD RX 7600 (omitted available)");
+}

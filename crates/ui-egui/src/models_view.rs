@@ -253,6 +253,13 @@ fn render_catalog_row(
                 );
             }
 
+            if let Some(ModelLoadState::Failed(err)) = &row.load_state {
+                ui.add_space(4.0);
+                let err_text = format!("Lifecycle error: {err}");
+                let err_lbl = ui.label(RichText::new(&err_text).small().color(tokens.status_error));
+                err_lbl.widget_info(|| WidgetInfo::labeled(Role::Label, true, err_text.clone()));
+            }
+
             // Live pull progress bar & pause/resume/cancel controls.
             if let Some(ref pull) = row.pull_state {
                 ui.add_space(8.0);
@@ -333,6 +340,18 @@ fn render_catalog_row(
                         WidgetInfo::labeled(Role::Button, true, format!("Download {model_id}"))
                     });
                     if dl_btn.clicked() {
+                        state.active_pulls.insert(
+                            (row.provider_id.clone(), model_id.clone()),
+                            ModelPullUiState {
+                                status: "starting".to_owned(),
+                                download_id: None,
+                                file: None,
+                                downloaded_bytes: None,
+                                total_bytes: None,
+                                percent: None,
+                                paused: false,
+                            },
+                        );
                         on_command(AppCommand::PullModel {
                             provider_id: row.provider_id.clone(),
                             request: PullRequest {
@@ -365,11 +384,7 @@ fn render_catalog_row(
                                 )
                             });
                             if reload_btn.clicked() {
-                                on_command(AppCommand::UnloadModel {
-                                    provider_id: row.provider_id.clone(),
-                                    model_id: Some(model_id.clone()),
-                                });
-                                on_command(AppCommand::LoadModel {
+                                on_command(AppCommand::ReloadModel {
                                     provider_id: row.provider_id.clone(),
                                     model_id: model_id.clone(),
                                     options: LoadOptions::default(),
@@ -522,209 +537,216 @@ fn render_model_options_drawer(
             let Some(drawer) = state.model_options_drawer.as_mut() else {
                 return;
             };
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format!("Model Options · {}", drawer.model_id))
-                        .strong()
-                        .color(tokens.text_primary),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let close_btn = ui.small_button("Close");
-                    close_btn.widget_info(|| {
-                        WidgetInfo::labeled(Role::Button, true, "Close model options drawer")
-                    });
-                    if close_btn.clicked() {
-                        close_drawer = true;
-                    }
-                });
-            });
-
-            if drawer.loading {
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new("Loading server and saved options…")
-                        .small()
-                        .color(tokens.text_secondary),
-                );
-                return;
-            }
-
-            ui.add_space(10.0);
-
-            // Server-advertised open backend selector.
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new("Backend")
-                        .small()
-                        .color(tokens.text_secondary),
-                );
-                let selected_label = if drawer.backend_draft.trim().is_empty() {
-                    "Server default".to_owned()
-                } else {
-                    drawer.backend_draft.clone()
-                };
-                let combo = ComboBox::from_id_salt("kestrel_model_opts_backend")
-                    .selected_text(selected_label)
-                    .show_ui(ui, |ui| {
-                        if ui
-                            .selectable_label(
-                                drawer.backend_draft.trim().is_empty(),
-                                "Server default",
-                            )
-                            .clicked()
-                        {
-                            drawer.backend_draft.clear();
+            let drawer_scope_id = (drawer.provider_id.clone(), drawer.model_id.clone());
+            ui.push_id(drawer_scope_id, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("Model Options · {}", drawer.model_id))
+                            .strong()
+                            .color(tokens.text_primary),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let close_btn = ui.small_button("Close");
+                        close_btn.widget_info(|| {
+                            WidgetInfo::labeled(Role::Button, true, "Close model options drawer")
+                        });
+                        if close_btn.clicked() {
+                            close_drawer = true;
                         }
-                        for (backend_id, state_str, devices) in &discovered_backends {
-                            let label = if devices.is_empty() {
-                                format!("{backend_id} ({state_str})")
-                            } else {
-                                format!("{backend_id} ({state_str} · {})", devices.join(", "))
-                            };
+                    });
+                });
+
+                if drawer.loading {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("Loading server and saved options…")
+                            .small()
+                            .color(tokens.text_secondary),
+                    );
+                    return;
+                }
+
+                ui.add_space(10.0);
+
+                // Server-advertised open backend selector.
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Backend")
+                            .small()
+                            .color(tokens.text_secondary),
+                    );
+                    let selected_label = if drawer.backend_draft.trim().is_empty() {
+                        "Server default".to_owned()
+                    } else {
+                        drawer.backend_draft.clone()
+                    };
+                    let combo = ComboBox::from_id_salt("kestrel_model_opts_backend")
+                        .selected_text(selected_label)
+                        .show_ui(ui, |ui| {
                             if ui
-                                .selectable_label(drawer.backend_draft == *backend_id, &label)
+                                .selectable_label(
+                                    drawer.backend_draft.trim().is_empty(),
+                                    "Server default",
+                                )
                                 .clicked()
                             {
-                                drawer.backend_draft.clone_from(backend_id);
+                                drawer.backend_draft.clear();
                             }
-                        }
-                    });
-                combo
-                    .response
-                    .widget_info(|| WidgetInfo::labeled(Role::ComboBox, true, "Model backend"));
+                            for (backend_id, state_str, devices) in &discovered_backends {
+                                let label = if devices.is_empty() {
+                                    format!("{backend_id} ({state_str})")
+                                } else {
+                                    format!("{backend_id} ({state_str} · {})", devices.join(", "))
+                                };
+                                if ui
+                                    .selectable_label(drawer.backend_draft == *backend_id, &label)
+                                    .clicked()
+                                {
+                                    drawer.backend_draft.clone_from(backend_id);
+                                }
+                            }
+                        });
+                    combo
+                        .response
+                        .widget_info(|| WidgetInfo::labeled(Role::ComboBox, true, "Model backend"));
 
-                // Also show open backend status tags visibly for quick inspection & AccessKit discoverability.
-                for (backend_id, state_str, _) in &discovered_backends {
-                    let color = match state_str.as_str() {
-                        "installed" => tokens.status_ok,
-                        "installable" => tokens.text_secondary,
-                        _ => tokens.text_muted,
-                    };
-                    let tag_text = format!("{backend_id}: {state_str}");
-                    let lbl = ui.label(RichText::new(tag_text.clone()).small().color(color));
-                    lbl.widget_info(|| WidgetInfo::labeled(Role::Label, true, tag_text.clone()));
-                }
-            });
-
-            ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                let ctx_hint = drawer
-                    .server_options
-                    .as_ref()
-                    .and_then(|o| o.resolved_ctx_size)
-                    .map(|c| format!("auto ({c})"))
-                    .unwrap_or_else(|| "auto".to_owned());
-                ui.label(
-                    RichText::new("Context Size")
-                        .small()
-                        .color(tokens.text_secondary),
-                );
-                let ctx_edit = ui.add(
-                    TextEdit::singleline(&mut drawer.ctx_size_draft)
-                        .desired_width(90.0)
-                        .hint_text(ctx_hint),
-                );
-                ctx_edit.widget_info(|| {
-                    WidgetInfo::labeled(Role::TextInput, true, "Model context size")
+                    // Also show open backend status tags visibly for quick inspection & AccessKit discoverability.
+                    for (backend_id, state_str, _) in &discovered_backends {
+                        let color = match state_str.as_str() {
+                            "installed" => tokens.status_ok,
+                            "installable" => tokens.text_secondary,
+                            _ => tokens.text_muted,
+                        };
+                        let tag_text = format!("{backend_id}: {state_str}");
+                        let lbl = ui.label(RichText::new(tag_text.clone()).small().color(color));
+                        lbl.widget_info(|| {
+                            WidgetInfo::labeled(Role::Label, true, tag_text.clone())
+                        });
+                    }
                 });
 
                 ui.add_space(8.0);
-                ui.label(RichText::new("Device").small().color(tokens.text_secondary));
-                let dev_edit = ui.add(
-                    TextEdit::singleline(&mut drawer.device_draft)
-                        .desired_width(120.0)
-                        .hint_text("e.g. Vulkan0"),
-                );
-                dev_edit.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Model device"));
+                ui.horizontal_wrapped(|ui| {
+                    let ctx_hint = drawer
+                        .server_options
+                        .as_ref()
+                        .and_then(|o| o.resolved_ctx_size)
+                        .map(|c| format!("auto ({c})"))
+                        .unwrap_or_else(|| "auto".to_owned());
+                    ui.label(
+                        RichText::new("Context Size")
+                            .small()
+                            .color(tokens.text_secondary),
+                    );
+                    let ctx_edit = ui.add(
+                        TextEdit::singleline(&mut drawer.ctx_size_draft)
+                            .desired_width(90.0)
+                            .hint_text(ctx_hint),
+                    );
+                    ctx_edit.widget_info(|| {
+                        WidgetInfo::labeled(Role::TextInput, true, "Model context size")
+                    });
 
-                ui.checkbox(&mut drawer.merge_args_draft, "Merge extra args");
-            });
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("Device").small().color(tokens.text_secondary));
+                    let dev_edit = ui.add(
+                        TextEdit::singleline(&mut drawer.device_draft)
+                            .desired_width(120.0)
+                            .hint_text("e.g. Vulkan0"),
+                    );
+                    dev_edit
+                        .widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Model device"));
 
-            ui.add_space(8.0);
-            ui.label(
-                RichText::new("Extra llama.cpp Args")
-                    .small()
-                    .color(tokens.text_secondary),
-            );
-            let args_edit = ui.add(
-                TextEdit::singleline(&mut drawer.extra_args_draft)
-                    .desired_width(f32::INFINITY)
-                    .hint_text("--temp 1.0 --parallel 1"),
-            );
-            args_edit
-                .widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Extra llama.cpp args"));
-
-            ui.add_space(8.0);
-            ui.label(
-                RichText::new("Per-Model Sampling Defaults (saved in SQLite)")
-                    .small()
-                    .color(tokens.text_secondary),
-            );
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Temp").small().color(tokens.text_secondary));
-                let t = ui.add(
-                    TextEdit::singleline(&mut drawer.temperature_draft)
-                        .desired_width(60.0)
-                        .hint_text("default"),
-                );
-                t.widget_info(|| {
-                    WidgetInfo::labeled(Role::TextInput, true, "Per-model temperature")
+                    ui.checkbox(&mut drawer.merge_args_draft, "Merge extra args");
                 });
 
-                ui.label(RichText::new("Top-P").small().color(tokens.text_secondary));
-                let p = ui.add(
-                    TextEdit::singleline(&mut drawer.top_p_draft)
-                        .desired_width(60.0)
-                        .hint_text("default"),
-                );
-                p.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Per-model top_p"));
-
+                ui.add_space(8.0);
                 ui.label(
-                    RichText::new("Max Tokens")
+                    RichText::new("Extra llama.cpp Args")
                         .small()
                         .color(tokens.text_secondary),
                 );
-                let m = ui.add(
-                    TextEdit::singleline(&mut drawer.max_tokens_draft)
-                        .desired_width(72.0)
-                        .hint_text("default"),
+                let args_edit = ui.add(
+                    TextEdit::singleline(&mut drawer.extra_args_draft)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("--temp 1.0 --parallel 1"),
                 );
-                m.widget_info(|| {
-                    WidgetInfo::labeled(Role::TextInput, true, "Per-model max tokens")
+                args_edit.widget_info(|| {
+                    WidgetInfo::labeled(Role::TextInput, true, "Extra llama.cpp args")
                 });
-            });
 
-            if let Some(ref err) = drawer.validation_error {
-                ui.add_space(6.0);
-                ui.label(RichText::new(err).small().color(tokens.status_error));
-            }
-            if let Some(ref ok_msg) = drawer.saved_notice {
-                ui.add_space(6.0);
-                ui.label(RichText::new(ok_msg).small().color(tokens.status_ok));
-            }
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("Per-Model Sampling Defaults (saved in SQLite)")
+                        .small()
+                        .color(tokens.text_secondary),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Temp").small().color(tokens.text_secondary));
+                    let t = ui.add(
+                        TextEdit::singleline(&mut drawer.temperature_draft)
+                            .desired_width(60.0)
+                            .hint_text("default"),
+                    );
+                    t.widget_info(|| {
+                        WidgetInfo::labeled(Role::TextInput, true, "Per-model temperature")
+                    });
 
-            ui.add_space(10.0);
-            let save_btn = ui.add_enabled(
-                !drawer.saving,
-                Button::new(
-                    RichText::new(if drawer.saving {
-                        "Saving…"
-                    } else {
-                        "Save Options"
-                    })
-                    .strong()
-                    .color(tokens.accent_text),
-                )
-                .fill(tokens.accent_primary)
-                .stroke(Stroke::NONE)
-                .corner_radius(CornerRadius::same(8)),
-            );
-            save_btn.widget_info(|| {
-                WidgetInfo::labeled(Role::Button, !drawer.saving, "Save model options")
+                    ui.label(RichText::new("Top-P").small().color(tokens.text_secondary));
+                    let p = ui.add(
+                        TextEdit::singleline(&mut drawer.top_p_draft)
+                            .desired_width(60.0)
+                            .hint_text("default"),
+                    );
+                    p.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Per-model top_p"));
+
+                    ui.label(
+                        RichText::new("Max Tokens")
+                            .small()
+                            .color(tokens.text_secondary),
+                    );
+                    let m = ui.add(
+                        TextEdit::singleline(&mut drawer.max_tokens_draft)
+                            .desired_width(72.0)
+                            .hint_text("default"),
+                    );
+                    m.widget_info(|| {
+                        WidgetInfo::labeled(Role::TextInput, true, "Per-model max tokens")
+                    });
+                });
+
+                if let Some(ref err) = drawer.validation_error {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(err).small().color(tokens.status_error));
+                }
+                if let Some(ref ok_msg) = drawer.saved_notice {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(ok_msg).small().color(tokens.status_ok));
+                }
+
+                ui.add_space(10.0);
+                let save_btn = ui.add_enabled(
+                    !drawer.saving,
+                    Button::new(
+                        RichText::new(if drawer.saving {
+                            "Saving…"
+                        } else {
+                            "Save Options"
+                        })
+                        .strong()
+                        .color(tokens.accent_text),
+                    )
+                    .fill(tokens.accent_primary)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(8)),
+                );
+                save_btn.widget_info(|| {
+                    WidgetInfo::labeled(Role::Button, !drawer.saving, "Save model options")
+                });
+                if save_btn.clicked() {
+                    trigger_save = true;
+                }
             });
-            if save_btn.clicked() {
-                trigger_save = true;
-            }
         });
 
     if trigger_save {

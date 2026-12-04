@@ -317,7 +317,7 @@ fn models_view_filters_catalog_shows_pull_progress_options_and_reload_badge() {
         AppCommand::CancelPull { model_id, .. } if model_id.as_str() == "Qwen3-8B-Catalog"
     )));
 
-    // 3. Delete opens confirmation modal (never deletes immediately); confirm emits DeleteModel { confirm: true }.
+    // 3. Delete opens confirmation modal (never deletes immediately); clicking "Confirm Delete Model" emits DeleteModel { confirm: true }.
     let del_click_cmds = click_button(
         &ctx,
         &mut state,
@@ -332,8 +332,15 @@ fn models_view_filters_catalog_shows_pull_progress_options_and_reload_badge() {
         "Delete click must open confirmation modal first"
     );
     assert!(state.pending_confirmation.is_some());
-    let mut confirm_cmds = Vec::new();
-    state.confirm_pending_action(&mut confirm_cmds);
+    let confirm_cmds = click_button(
+        &ctx,
+        &mut state,
+        &info,
+        &mut cache,
+        &mut ime,
+        screen,
+        "Confirm Delete Model",
+    );
     assert!(matches!(
         confirm_cmds.as_slice(),
         [AppCommand::DeleteModel { model_id, confirm: true, .. }] if model_id.as_str() == "Llama-3.2-3B"
@@ -427,6 +434,66 @@ fn models_view_filters_catalog_shows_pull_progress_options_and_reload_badge() {
         reload_labels.iter().any(|l| l.contains("Reload to apply")),
         "saving options on loaded model must display 'Reload to apply' badge; labels: {reload_labels:?}"
     );
+
+    // 5. Clicking "Reload Now" emits a SINGLE serialized AppCommand::ReloadModel (never racing UnloadModel+LoadModel).
+    let reload_cmds = click_button(
+        &ctx,
+        &mut state,
+        &info,
+        &mut cache,
+        &mut ime,
+        screen,
+        "Reload Gemma-4-E4B-it-GGUF to apply options",
+    );
+    assert!(matches!(
+        reload_cmds.as_slice(),
+        [AppCommand::ReloadModel { model_id, .. }] if model_id.as_str() == "Gemma-4-E4B-it-GGUF"
+    ));
+
+    // 6. Per-model ModelLoadState::Failed renders inline error in Models view.
+    state.apply_control_event(ControlEvent::ModelLoadStateChanged {
+        provider_id: ProviderId::new("lemonade-local"),
+        model_id: Some(ModelId::new("Gemma-4-E4B-it-GGUF")),
+        state: kestrel_core::domain::ModelLoadState::Failed("GPU OOM".into()),
+    });
+    let (out_fail, _) = run_frame(
+        &ctx,
+        &mut state,
+        &info,
+        &mut cache,
+        &mut ime,
+        screen,
+        Vec::new(),
+    );
+    assert!(
+        collect_labels(&out_fail)
+            .iter()
+            .any(|l| l.contains("Lifecycle error: GPU OOM")),
+        "Models view must display inline per-model lifecycle failure"
+    );
+
+    // 7. Clearing Context Size clears context_length_override to None, and ModelOptionsSaveFailed unwedges drawer.
+    if let Some(drawer) = state.model_options_drawer.as_mut() {
+        drawer.ctx_size_draft.clear();
+    }
+    let mut clear_cmds = Vec::new();
+    state.save_model_options_draft(&mut clear_cmds);
+    assert!(matches!(
+        clear_cmds.as_slice(),
+        [AppCommand::SaveModelOptions { user_settings, .. }] if user_settings.context_length_override.is_none()
+    ));
+    assert!(state.model_options_drawer.as_ref().unwrap().saving);
+    state.apply_control_event(ControlEvent::ModelOptionsSaveFailed {
+        provider_id: ProviderId::new("lemonade-local"),
+        model_id: ModelId::new("Gemma-4-E4B-it-GGUF"),
+        error: "rejected by server".into(),
+    });
+    let drawer = state.model_options_drawer.as_ref().unwrap();
+    assert!(!drawer.saving, "save failure must unwedge drawer");
+    assert_eq!(
+        drawer.validation_error.as_deref(),
+        Some("rejected by server")
+    );
 }
 
 #[test]
@@ -500,23 +567,22 @@ fn hardware_tab_toggles_visible_telemetry_and_renders_open_backends() {
     assert!(hw_labels.iter().any(|l| l.contains("AMD Radeon RX 7600")));
     assert!(hw_labels.iter().any(|l| l.contains("rocm-preview")));
 
-    // Leaving Hardware tab (e.g., back to Home) must immediately emit SetHardwareTelemetryVisible { visible: false }.
-    state.open_home();
-    let (_, leave_cmds) = run_frame(
+    // Leaving Hardware tab by clicking "General settings tab" must immediately emit SetHardwareTelemetryVisible { visible: false }.
+    let leave_cmds = click_button(
         &ctx,
         &mut state,
         &info,
         &mut cache,
         &mut ime,
         screen,
-        Vec::new(),
+        "General settings tab",
     );
     assert!(
         leave_cmds.iter().any(|c| matches!(
             c,
             AppCommand::SetHardwareTelemetryVisible { visible: false, .. }
         )),
-        "leaving Hardware tab must immediately stop telemetry polling; got {leave_cmds:?}"
+        "leaving Hardware tab via General tab must immediately stop telemetry polling; got {leave_cmds:?}"
     );
 }
 

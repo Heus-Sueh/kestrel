@@ -301,16 +301,30 @@ impl ModelCatalog for LemonadeProvider {
                 .post_raw_sse_stream(url, &body, PULL_STREAM_IDLE_TIMEOUT, cancel)
                 .await?;
             let mapped = futures_util::stream::unfold(
-                (raw_stream, false),
-                |(mut raw_stream, finished)| async move {
+                (raw_stream, false, false),
+                |(mut raw_stream, finished, saw_done)| async move {
                     if finished {
                         return None;
                     }
                     loop {
-                        let next = raw_stream.next().await?;
-                        match next {
-                            Err(err) => return Some((Err(err), (raw_stream, true))),
-                            Ok((event_name, data)) => {
+                        match raw_stream.next().await {
+                            None => {
+                                if saw_done {
+                                    return None;
+                                }
+                                return Some((
+                                    Err(ProviderError::ProtocolError {
+                                        status: None,
+                                        message: "pull SSE stream closed before completion"
+                                            .to_owned(),
+                                    }),
+                                    (raw_stream, true, saw_done),
+                                ));
+                            }
+                            Some(Err(err)) => {
+                                return Some((Err(err), (raw_stream, true, saw_done)));
+                            }
+                            Some(Ok((event_name, data))) => {
                                 let trimmed = data.trim();
                                 if trimmed.is_empty() || trimmed == "[DONE]" {
                                     continue;
@@ -318,9 +332,14 @@ impl ModelCatalog for LemonadeProvider {
                                 match map_pull_sse_frame(event_name.as_deref(), trimmed) {
                                     Ok(progress) => {
                                         let done = progress.done;
-                                        return Some((Ok(progress), (raw_stream, done)));
+                                        return Some((
+                                            Ok(progress),
+                                            (raw_stream, done, saw_done || done),
+                                        ));
                                     }
-                                    Err(err) => return Some((Err(err), (raw_stream, true))),
+                                    Err(err) => {
+                                        return Some((Err(err), (raw_stream, true, saw_done)));
+                                    }
                                 }
                             }
                         }
@@ -644,7 +663,8 @@ struct SystemDevicesDto {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct DeviceGpuDto {
-    available: bool,
+    available: Option<bool>,
+    error: Option<String>,
     name: Option<String>,
     family: Option<String>,
     integrated: Option<bool>,
@@ -684,15 +704,10 @@ struct DownloadControlRequestDto<'a> {
 
 #[derive(Debug, Serialize)]
 struct SaveModelOptionsDto<'a> {
-    #[serde(skip_serializing_if = "Option::is_none")]
     ctx_size: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     llamacpp_backend: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     llamacpp_device: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     llamacpp_args: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     merge_args: Option<bool>,
 }
 
@@ -709,7 +724,7 @@ struct PullSseFrameDto {
     total_bytes: Option<u64>,
     percent: Option<f32>,
     done: Option<bool>,
-    error: Option<String>,
+    error: Option<serde_json::Value>,
     message: Option<String>,
     code: Option<String>,
 }
@@ -735,7 +750,7 @@ struct DownloadItemDto {
 struct ModelOptionsResponseDto {
     recipe: Option<String>,
     resolved_ctx_size: Option<u32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     effective: ModelOptionValuesDto,
     #[serde(default)]
     saved: serde_json::Value,
@@ -1127,7 +1142,9 @@ fn map_system_info(dto: SystemInfoDto, raw: serde_json::Value) -> SystemInfo {
         ("intel_gpu", dto.devices.intel_gpu),
     ] {
         for gpu in list {
-            if !gpu.available {
+            if gpu.available == Some(false)
+                || gpu.error.as_deref().is_some_and(|e| !e.trim().is_empty())
+            {
                 continue;
             }
             let Some(name) = non_empty_trimmed(gpu.name) else {
@@ -1140,7 +1157,7 @@ fn map_system_info(dto: SystemInfoDto, raw: serde_json::Value) -> SystemInfo {
                 vram_bytes: gpu.vram_gb.and_then(gib_to_bytes),
                 virtual_mem_bytes: gpu.virtual_mem_gb.and_then(gib_to_bytes),
                 integrated: gpu.integrated,
-                available: true,
+                available: gpu.available.unwrap_or(true),
             });
         }
     }
@@ -1177,14 +1194,32 @@ fn map_pull_sse_frame(
             message: format!("invalid /pull SSE frame JSON: {err}"),
         })?;
 
-    if is_error_event || dto.error.is_some() {
-        let detail = non_empty_trimmed(dto.error)
+    let is_error_status = dto
+        .status
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("error") || s.eq_ignore_ascii_case("failed"));
+    let error_text = dto.error.as_ref().and_then(|val| match val {
+        serde_json::Value::String(s) => non_empty_trimmed(Some(s.clone())),
+        serde_json::Value::Object(map) => map
+            .get("message")
+            .or_else(|| map.get("error"))
+            .and_then(|v| v.as_str())
+            .and_then(|s| non_empty_trimmed(Some(s.to_owned()))),
+        _ => None,
+    });
+    let nested_code = dto
+        .error
+        .as_ref()
+        .and_then(|val| val.get("code"))
+        .and_then(|v| v.as_str());
+
+    if is_error_event || is_error_status || dto.error.is_some() {
+        let detail = error_text
             .or_else(|| non_empty_trimmed(dto.message))
             .unwrap_or_else(|| "model pull failed".to_owned());
-        let is_not_found = dto
-            .code
-            .as_deref()
-            .is_some_and(|c| c == "unknown_model" || c == "model_not_found");
+        let effective_code = dto.code.as_deref().or(nested_code);
+        let is_not_found =
+            effective_code.is_some_and(|c| c == "unknown_model" || c == "model_not_found");
         if is_not_found {
             return Err(ProviderError::ModelNotFound { model: detail });
         }

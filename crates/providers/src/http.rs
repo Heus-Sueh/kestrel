@@ -501,8 +501,11 @@ pub(crate) fn classify_error_message(status: Option<u16>, raw_body: &str) -> Pro
     let parsed = serde_json::from_str::<serde_json::Value>(raw_body).ok();
     let error_code = parsed
         .as_ref()
-        .and_then(|val| val.get("error"))
-        .and_then(|err| err.get("code"))
+        .and_then(|val| {
+            val.get("error")
+                .and_then(|err| err.get("code"))
+                .or_else(|| val.get("code"))
+        })
         .and_then(|code| code.as_str())
         .map(str::to_ascii_lowercase);
 

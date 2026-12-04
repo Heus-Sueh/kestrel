@@ -8,9 +8,10 @@ use kestrel_core::domain::{
     ConversationId, ConversationRecord, ConversationSummary, DownloadAction, DownloadInfo,
     GpuDeviceInfo, InferenceStats, LoadOptions, LoadedModelInfo, Message, MessageFinalize,
     MessageId, ModelCapabilities, ModelCapabilityOverrides, ModelId, ModelInfo, ModelListFilter,
-    ModelLoadOptions, ModelServerOptions, ModelUserSettings, ProviderCapabilities, ProviderConfig,
-    ProviderId, ProviderKind, ProviderStatus, PullProgressEvent, PullRequest, RecipeBackends,
-    RecipeId, SamplingParams, SearchHit, SecretRef, StorageInfo, SystemInfo, SystemStats,
+    ModelLoadOptions, ModelLoadState, ModelServerOptions, ModelUserSettings, ProviderCapabilities,
+    ProviderConfig, ProviderId, ProviderKind, ProviderStatus, PullProgressEvent, PullRequest,
+    RecipeBackends, RecipeId, SamplingParams, SearchHit, SecretRef, StorageInfo, SystemInfo,
+    SystemStats,
 };
 use kestrel_core::error::{ProviderError, StorageError};
 use kestrel_core::events::{AppCommand, ControlEvent, RepaintSignal};
@@ -278,6 +279,9 @@ struct FakeM4Provider {
     chat_channels: Mutex<VecDeque<mpsc::Receiver<Result<ChatStreamEvent, ProviderError>>>>,
     deleted_models: Mutex<Vec<ModelId>>,
     unloaded_models: Mutex<Vec<Option<ModelId>>>,
+    lifecycle_ops: Mutex<Vec<String>>,
+    fail_next_unload: Mutex<Option<String>>,
+    fail_next_save_options: Mutex<Option<String>>,
     controlled_downloads: Mutex<Vec<(String, DownloadAction)>>,
     saved_server_options: Mutex<Vec<(ModelId, ModelLoadOptions)>>,
     system_info_calls: AtomicUsize,
@@ -294,6 +298,9 @@ impl FakeM4Provider {
             chat_channels: Mutex::new(VecDeque::new()),
             deleted_models: Mutex::new(Vec::new()),
             unloaded_models: Mutex::new(Vec::new()),
+            lifecycle_ops: Mutex::new(Vec::new()),
+            fail_next_unload: Mutex::new(None),
+            fail_next_save_options: Mutex::new(None),
             controlled_downloads: Mutex::new(Vec::new()),
             saved_server_options: Mutex::new(Vec::new()),
             system_info_calls: AtomicUsize::new(0),
@@ -414,6 +421,10 @@ impl ModelLifecycle for FakeM4Provider {
         _options: LoadOptions,
         _cancel: CancellationToken,
     ) -> BoxFuture<'a, Result<(), ProviderError>> {
+        self.lifecycle_ops
+            .lock()
+            .unwrap()
+            .push(format!("load:{model_id}"));
         let mut g = self.loaded.lock().unwrap();
         if !g.contains(model_id) {
             g.push(model_id.clone());
@@ -425,6 +436,18 @@ impl ModelLifecycle for FakeM4Provider {
         model_id: Option<&'a ModelId>,
         _cancel: CancellationToken,
     ) -> BoxFuture<'a, Result<(), ProviderError>> {
+        self.lifecycle_ops
+            .lock()
+            .unwrap()
+            .push(format!("unload:{}", model_id.map_or("*", ModelId::as_str)));
+        if let Some(msg) = self.fail_next_unload.lock().unwrap().take() {
+            return Box::pin(async move {
+                Err(ProviderError::ProtocolError {
+                    status: Some(500),
+                    message: msg,
+                })
+            });
+        }
         self.unloaded_models.lock().unwrap().push(model_id.cloned());
         let mut g = self.loaded.lock().unwrap();
         match model_id {
@@ -537,6 +560,14 @@ impl ModelOptions for FakeM4Provider {
         options: ModelLoadOptions,
         _cancel: CancellationToken,
     ) -> BoxFuture<'a, Result<(), ProviderError>> {
+        if let Some(msg) = self.fail_next_save_options.lock().unwrap().take() {
+            return Box::pin(async move {
+                Err(ProviderError::ProtocolError {
+                    status: Some(422),
+                    message: msg,
+                })
+            });
+        }
         self.saved_server_options
             .lock()
             .unwrap()
@@ -753,6 +784,18 @@ async fn pull_model_streams_progress_handles_cancel_and_blocks_duplicates() {
     })
     .await;
     drop(tx1);
+    let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    while tokio::time::Instant::now() < wait_deadline {
+        if provider
+            .controlled_downloads
+            .lock()
+            .unwrap()
+            .contains(&("dl-99".to_owned(), DownloadAction::Cancel))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert!(
         provider
             .controlled_downloads
@@ -1003,7 +1046,10 @@ async fn save_model_options_persists_server_and_sqlite_and_flags_reload_when_loa
             },
         })
         .unwrap();
-    recv_until(&mut handle, |e| matches!(e, ControlEvent::ErrorBanner(_))).await;
+    recv_until(&mut handle, |e| {
+        matches!(e, ControlEvent::ModelOptionsSaveFailed { .. })
+    })
+    .await;
     assert!(provider.saved_server_options.lock().unwrap().is_empty());
 
     // 3. Saving on unloaded model -> reload_required == false.
@@ -1156,6 +1202,147 @@ async fn hardware_telemetry_poller_runs_only_while_visible_and_stops_immediately
         count_later, count_after_hide,
         "zero background system_stats polls may happen after hiding Hardware tab"
     );
+
+    handle.send_command(AppCommand::Shutdown).unwrap();
+    join.await.unwrap();
+}
+
+#[tokio::test]
+async fn reload_model_serializes_unload_before_load_truncated_pull_fails_and_save_error_unwedges() {
+    let model = sample_model("Gemma-4-E4B-it-GGUF", true, true);
+    let provider = Arc::new(FakeM4Provider::new(
+        vec![model],
+        vec![ModelId::new("Gemma-4-E4B-it-GGUF")],
+    ));
+    let (tx_trunc, rx_trunc) = mpsc::channel(4);
+    provider.push_pull_channel(rx_trunc);
+
+    let deps = CoreDependencies::new(
+        Arc::new(MemSettings(Mutex::new(AppSettings::default()))),
+        Arc::new(MemConversations::default()),
+        Arc::new(MemProviders(Mutex::new(vec![lemonade_cfg()]))),
+        Arc::new(NoopSecrets),
+    )
+    .with_provider_factory(Arc::new(SingleFactory(provider.clone())));
+
+    let (mut handle, join) = AppCore::spawn(deps, Arc::new(NoopRepaint));
+    handle.send_command(AppCommand::LoadInitialState).unwrap();
+    recv_until(&mut handle, |e| {
+        matches!(e, ControlEvent::InitialStateLoaded { .. })
+    })
+    .await;
+
+    // 1. ReloadModel aborts on unload failure without calling load_model.
+    *provider.fail_next_unload.lock().unwrap() = Some("busy GPU".into());
+    handle
+        .send_command(AppCommand::ReloadModel {
+            provider_id: ProviderId::new("lemonade-local"),
+            model_id: ModelId::new("Gemma-4-E4B-it-GGUF"),
+            options: LoadOptions::default(),
+        })
+        .unwrap();
+    let fail_reload = recv_until(&mut handle, |e| {
+        matches!(
+            e,
+            ControlEvent::ModelLoadStateChanged {
+                state: ModelLoadState::Failed(_),
+                ..
+            }
+        )
+    })
+    .await;
+    assert!(!fail_reload.is_empty());
+    assert_eq!(
+        *provider.lifecycle_ops.lock().unwrap(),
+        vec!["unload:Gemma-4-E4B-it-GGUF".to_owned()]
+    );
+
+    // 2. ReloadModel strictly serializes unload before load under the provider lock.
+    provider.lifecycle_ops.lock().unwrap().clear();
+    handle
+        .send_command(AppCommand::ReloadModel {
+            provider_id: ProviderId::new("lemonade-local"),
+            model_id: ModelId::new("Gemma-4-E4B-it-GGUF"),
+            options: LoadOptions::default(),
+        })
+        .unwrap();
+    recv_until(&mut handle, |e| {
+        matches!(
+            e,
+            ControlEvent::ModelLoadStateChanged {
+                state: ModelLoadState::Loaded,
+                ..
+            }
+        )
+    })
+    .await;
+    assert_eq!(
+        *provider.lifecycle_ops.lock().unwrap(),
+        vec![
+            "unload:Gemma-4-E4B-it-GGUF".to_owned(),
+            "load:Gemma-4-E4B-it-GGUF".to_owned()
+        ]
+    );
+
+    // 3. Truncated pull stream (EOF without done: true) must emit ModelPullFailed (never ModelPullCompleted).
+    handle
+        .send_command(AppCommand::PullModel {
+            provider_id: ProviderId::new("lemonade-local"),
+            request: PullRequest {
+                model_id: ModelId::new("Truncated-Model"),
+                checkpoint: None,
+                recipe: None,
+            },
+        })
+        .unwrap();
+    tx_trunc
+        .send(Ok(PullProgressEvent {
+            status: "downloading".into(),
+            download_id: None,
+            file: None,
+            downloaded_bytes: Some(200),
+            total_bytes: Some(1000),
+            percent: Some(20.0),
+            done: false,
+        }))
+        .await
+        .unwrap();
+    drop(tx_trunc);
+    let trunc_events = recv_until(&mut handle, |e| {
+        matches!(e, ControlEvent::ModelPullFailed { .. })
+    })
+    .await;
+    assert!(
+        !trunc_events
+            .iter()
+            .any(|e| matches!(e, ControlEvent::ModelPullCompleted { .. }))
+    );
+
+    // 4. Failed SaveModelOptions must emit typed ModelOptionsSaveFailed (never leaving UI wedged).
+    *provider.fail_next_save_options.lock().unwrap() = Some("invalid llamacpp_args".into());
+    handle
+        .send_command(AppCommand::SaveModelOptions {
+            provider_id: ProviderId::new("lemonade-local"),
+            model_id: ModelId::new("Gemma-4-E4B-it-GGUF"),
+            server_options: Some(ModelLoadOptions::default()),
+            user_settings: ModelUserSettings {
+                provider_id: ProviderId::new("lemonade-local"),
+                model_id: ModelId::new("Gemma-4-E4B-it-GGUF"),
+                context_length_override: None,
+                sampling_params: SamplingParams::default(),
+                capability_overrides: Default::default(),
+                updated_at: 0,
+            },
+        })
+        .unwrap();
+    let save_err_events = recv_until(&mut handle, |e| {
+        matches!(e, ControlEvent::ModelOptionsSaveFailed { .. })
+    })
+    .await;
+    assert!(save_err_events.iter().any(|e| matches!(
+        e,
+        ControlEvent::ModelOptionsSaveFailed { error, .. } if error.contains("invalid llamacpp_args")
+    )));
 
     handle.send_command(AppCommand::Shutdown).unwrap();
     join.await.unwrap();

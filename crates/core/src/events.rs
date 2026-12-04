@@ -58,6 +58,12 @@ pub enum AppCommand {
         provider_id: ProviderId,
         model_id: Option<ModelId>,
     },
+    /// Serialized unload followed by load on a lifecycle-capable provider (e.g. after saving options).
+    ReloadModel {
+        provider_id: ProviderId,
+        model_id: ModelId,
+        options: LoadOptions,
+    },
     /// Starts a streaming quick-inference prompt on a provider and model.
     SendQuickPrompt {
         conversation_id: ConversationId,
@@ -285,12 +291,24 @@ pub enum ControlEvent {
         server_options: Option<ModelServerOptions>,
         user_settings: Option<ModelUserSettings>,
     },
+    /// Failed to load server-side or local SQLite options for a model.
+    ModelOptionsLoadFailed {
+        provider_id: ProviderId,
+        model_id: ModelId,
+        error: String,
+    },
     /// Saved server-side and/or local SQLite options for a model.
     ModelOptionsSaved {
         provider_id: ProviderId,
         model_id: ModelId,
         reload_required: bool,
         user_settings: ModelUserSettings,
+    },
+    /// Failed to save server-side or local SQLite options for a model.
+    ModelOptionsSaveFailed {
+        provider_id: ProviderId,
+        model_id: ModelId,
+        error: String,
     },
     /// Result of a host hardware & recipe/backend discovery fetch.
     SystemInfoUpdated {
