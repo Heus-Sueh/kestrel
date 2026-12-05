@@ -681,6 +681,7 @@ fn render_providers_pane(
 
     ui.add_space(12.0);
     standard_card_frame(tokens).show(ui, |ui| {
+        ui.set_width(ui.available_width());
         ui.label(
             RichText::new("Installed Models")
                 .strong()
@@ -991,6 +992,7 @@ fn render_settings_general(
     let card_frame = standard_card_frame(tokens);
 
     card_frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
         ui.label(
             RichText::new("Storage & Configuration")
                 .strong()
@@ -1032,6 +1034,7 @@ fn render_settings_general(
     ui.add_space(16.0);
 
     card_frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
         ui.label(
             RichText::new("Reset Preferences")
                 .strong()
@@ -1063,6 +1066,7 @@ fn render_settings_appearance(
     let card_frame = standard_card_frame(tokens);
 
     card_frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
         ui.label(RichText::new("Theme").strong().color(tokens.text_primary));
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
