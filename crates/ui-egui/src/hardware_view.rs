@@ -2,7 +2,8 @@
 //! discovered GPUs, and server-advertised open recipes & backends.
 
 use egui::{
-    Align, CornerRadius, Frame, Layout, Margin, ProgressBar, RichText, Role, Stroke, Ui, WidgetInfo,
+    Align, Button, CornerRadius, Frame, Layout, Margin, RichText, Role, Sense, Stroke, Ui,
+    WidgetInfo,
 };
 use kestrel_core::events::AppCommand;
 
@@ -49,6 +50,7 @@ pub fn render_hardware_settings(
 
     if let Some(ref err) = state.hardware.system_info_error {
         card_frame(tokens, tokens.status_warn).show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.label(
                 RichText::new("Hardware discovery unavailable")
                     .strong()
@@ -70,6 +72,7 @@ pub fn render_hardware_settings(
 
     // 1. Live utilization telemetry card.
     card_frame(tokens, tokens.border_subtle).show(ui, |ui| {
+        ui.set_width(ui.available_width());
         ui.label(
             RichText::new("Live Telemetry")
                 .strong()
@@ -160,6 +163,7 @@ pub fn render_hardware_settings(
     // 2. Host summary, GPUs, and storage card.
     if let Some(ref sys) = state.hardware.system_info {
         card_frame(tokens, tokens.border_subtle).show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.label(
                 RichText::new("Host & Accelerators")
                     .strong()
@@ -203,6 +207,7 @@ pub fn render_hardware_settings(
 
         // 3. Server-advertised open recipes & backends.
         card_frame(tokens, tokens.border_subtle).show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.label(
                 RichText::new("Discovered Recipes & Backends")
                     .strong()
@@ -225,7 +230,9 @@ pub fn render_hardware_settings(
                         .strong()
                         .color(tokens.text_primary),
                 );
+                ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
                     for backend in &recipe.backends {
                         let color = match backend.state.as_str() {
                             "installed" => tokens.status_ok,
@@ -242,21 +249,17 @@ pub fn render_hardware_settings(
                                 backend.devices.join(", ")
                             )
                         };
-                        Frame::NONE
-                            .fill(tokens.bg_sidebar)
-                            .stroke(Stroke::new(1.0, tokens.border_subtle))
-                            .corner_radius(CornerRadius::same(6))
-                            .inner_margin(Margin::symmetric(8, 3))
-                            .show(ui, |ui| {
-                                let lbl =
-                                    ui.label(RichText::new(text.clone()).small().color(color));
-                                lbl.widget_info(|| {
-                                    WidgetInfo::labeled(Role::Label, true, text.clone())
-                                });
-                            });
+                        let chip = ui.add(
+                            Button::new(RichText::new(&text).small().color(color))
+                                .fill(tokens.bg_sidebar)
+                                .stroke(Stroke::new(1.0, tokens.border_subtle))
+                                .corner_radius(CornerRadius::same(6))
+                                .sense(Sense::hover()),
+                        );
+                        chip.widget_info(|| WidgetInfo::labeled(Role::Label, true, text.clone()));
                     }
                 });
-                ui.add_space(8.0);
+                ui.add_space(10.0);
             }
         });
     }
@@ -271,18 +274,48 @@ fn card_frame(tokens: &ThemeTokens, border: egui::Color32) -> Frame {
 }
 
 fn meter_row(ui: &mut Ui, label: &str, frac: f32, text: String, tokens: &ThemeTokens) {
+    let clamped = frac.clamp(0.0, 1.0);
     ui.horizontal_wrapped(|ui| {
         ui.add_sized(
-            [52.0, 18.0],
-            egui::Label::new(RichText::new(label).small().color(tokens.text_secondary)),
+            [48.0, 18.0],
+            egui::Label::new(
+                RichText::new(label)
+                    .small()
+                    .strong()
+                    .color(tokens.text_secondary),
+            ),
         );
-        ui.add(
-            ProgressBar::new(frac)
-                .text(text.clone())
-                .desired_width(ui.available_width().clamp(120.0, 320.0)),
+
+        let bar_w = (ui.available_width() - 165.0).clamp(100.0, 360.0);
+        let (bar_rect, bar_resp) = ui.allocate_exact_size(egui::vec2(bar_w, 10.0), Sense::hover());
+        bar_resp.widget_info(|| {
+            WidgetInfo::labeled(Role::ProgressIndicator, true, format!("{label}: {text}"))
+        });
+        let painter = ui.painter();
+        painter.rect(
+            bar_rect,
+            CornerRadius::same(5),
+            tokens.bg_sidebar,
+            Stroke::new(1.0, tokens.border_subtle),
+            egui::StrokeKind::Inside,
         );
+        if clamped > 0.005 {
+            let fill_w = (bar_rect.width() * clamped).max(6.0).min(bar_rect.width());
+            let fill_rect =
+                egui::Rect::from_min_size(bar_rect.min, egui::vec2(fill_w, bar_rect.height()));
+            painter.rect_filled(fill_rect, CornerRadius::same(5), tokens.accent_primary);
+        }
+
+        ui.add_space(8.0);
+        let val_lbl = ui.label(
+            RichText::new(&text)
+                .small()
+                .monospace()
+                .color(tokens.text_primary),
+        );
+        val_lbl.widget_info(|| WidgetInfo::labeled(Role::Label, true, format!("{label} {text}")));
     });
-    ui.add_space(4.0);
+    ui.add_space(6.0);
 }
 
 fn kv_row(ui: &mut Ui, key: &str, value: &str, tokens: &ThemeTokens) {

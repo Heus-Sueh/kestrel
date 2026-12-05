@@ -4,7 +4,7 @@
 
 use egui::{
     Align, Button, Color32, ComboBox, CornerRadius, Frame, Layout, Margin, ProgressBar, RichText,
-    Role, Stroke, TextEdit, Ui, WidgetInfo,
+    Role, Sense, Stroke, TextEdit, Ui, WidgetInfo,
 };
 use kestrel_core::domain::{
     DownloadAction, LoadOptions, ModelInfo, ModelListFilter, ModelLoadState, ProviderId,
@@ -89,7 +89,7 @@ pub fn render_models_view(
         ui.add_space(8.0);
         let search = ui.add(
             TextEdit::singleline(&mut state.models_search_query)
-                .desired_width(ui.available_width().clamp(140.0, 280.0))
+                .desired_width(ui.available_width().clamp(180.0, 420.0))
                 .hint_text("Search models, recipes, labels…"),
         );
         search.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Search models"));
@@ -113,6 +113,7 @@ pub fn render_models_view(
             .corner_radius(CornerRadius::same(12))
             .inner_margin(Margin::same(14))
             .show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.label(
                     RichText::new("Lemonade Server is offline")
                         .strong()
@@ -170,6 +171,7 @@ pub fn render_models_view(
             .corner_radius(CornerRadius::same(12))
             .inner_margin(Margin::same(18))
             .show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.label(
                     RichText::new(
                         "No models match the current filter. Click Refresh Catalog to fetch available models.",
@@ -217,6 +219,7 @@ fn render_catalog_row(
         .corner_radius(CornerRadius::same(12))
         .inner_margin(Margin::symmetric(14, 12))
         .show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(&display).strong().color(tokens.text_primary));
 
@@ -534,6 +537,7 @@ fn render_model_options_drawer(
         .corner_radius(CornerRadius::same(12))
         .inner_margin(Margin::same(16))
         .show(ui, |ui| {
+            ui.set_width(ui.available_width());
             let Some(drawer) = state.model_options_drawer.as_mut() else {
                 return;
             };
@@ -762,15 +766,14 @@ fn render_model_options_drawer(
 }
 
 fn badge_pill(ui: &mut Ui, text: &str, color: Color32, tokens: &ThemeTokens) {
-    Frame::NONE
-        .fill(tokens.bg_sidebar)
-        .stroke(Stroke::new(1.0, tokens.border_subtle))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::symmetric(6, 2))
-        .show(ui, |ui| {
-            let lbl = ui.label(RichText::new(text).small().color(color));
-            lbl.widget_info(|| WidgetInfo::labeled(Role::Label, true, text.to_owned()));
-        });
+    let chip = ui.add(
+        Button::new(RichText::new(text).small().color(color))
+            .fill(tokens.bg_sidebar)
+            .stroke(Stroke::new(1.0, tokens.border_subtle))
+            .corner_radius(CornerRadius::same(6))
+            .sense(Sense::hover()),
+    );
+    chip.widget_info(|| WidgetInfo::labeled(Role::Label, true, text.to_owned()));
 }
 
 fn model_matches_query(model: &ModelInfo, query: &str) -> bool {
