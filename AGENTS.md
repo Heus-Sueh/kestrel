@@ -17,8 +17,9 @@ Build a native, high-performance desktop AI client in Rust + `egui`/`eframe` ins
   - `M1 — Foundations` (merged to `main` at `ef520bf`; live Hyprland/Wayland first-frame paint verified at `501.14 ms` with clean shutdown).
   - `M2 — Lemonade Provider` (merged to `main` at `176b6b5`; 98 workspace tests + `fmt` + `clippy -D warnings` passing; live `lemond` `2026.42.1` integration test `lemonade_live_server_smoke_lifecycle_stream_cancel_and_stats` passed in `26.64s` and live Hyprland/Wayland GUI streaming verified with `Gemma-4-E4B-it-GGUF` at `48.9 tok/s`, `TTFT 483 ms`).
   - `M3 — Functional Chat & Conversation Persistence` (merged to `main` at `4ddf5e4`; 136 workspace tests + `fmt` + `clippy -D warnings` passing; live `lemond` `2026.42.1` integration test passed in `49.56s`; live Hyprland/Wayland GUI verified with `Gemma-4-E4B-it-GGUF` at `46.0 tok/s`, collapsible reasoning, server context gauge `332 / 131072 tokens`, and warm Claude/ChatGPT desktop layout).
-- **Active milestone:** `M4 — Model Management & Hardware Telemetry` (installed/catalog models view, live Lemonade pull/download progress & pause/cancel/delete, hardware telemetry polling via `/v1/system-info` & `/v1/health`, and per-model settings UI).
-- **Next milestone:** `M5 — Remote OpenAI-Compatible Providers & Assistants`.
+  - `M4 — Model Management & Hardware Telemetry` (merged to `main` at `5f08cec`; 154 workspace tests + `fmt` + `clippy -D warnings` passing; both live `lemond` `2026.42.1` integration tests `lemonade_live_m4_catalog_options_and_hardware_telemetry` and `lemonade_live_server_smoke_lifecycle_stream_cancel_and_stats` passed in `41.45s`; live Hyprland/Wayland GUI verified with `137.45 ms` first-frame paint, 100-model catalog, per-model options drawer & serialized reload, and visible-only 5 s hardware telemetry for `AMD Radeon RX 7600 (gfx1102)` + 16 recipes).
+- **Active milestone:** `M5 — Remote OpenAI-Compatible Providers & Assistants` (OpenAI-compatible remote provider adapter, OS keyring & `env:VAR` API key resolution, HTTPS enforcement with explicit insecure-HTTP warning, multi-provider/custom models UI, and Assistants/system-prompt templates).
+- **Next milestone:** `M6 — Search, Polish, Performance Hardening & Packaging`.
 - **Rule:** Do not start implementing a milestone before the preceding milestone's acceptance criteria are verified. Never claim M2+ Lemonade milestones complete using only mocked HTTP servers; live Lemonade server verification is mandatory for sign-off.
 
 ## 3. Workspace & Crate Responsibilities *(Target M1+ Layout)*
@@ -115,6 +116,6 @@ Document any skipped or environment-gated test (e.g., live Lemonade server tests
 
 ## 9. Known Limitations & Open Risks
 
-- Local `lemond` `2026.42.1` is installed on the development host (`localhost:13305`, `/v1` prefix verified live in M2). Endpoints deferred to M4 (`/v1/downloads`, `/v1/downloads/control`, `POST /v1/pull` SSE schema, `GET /v1/system-info` recipe/backend tier structure on Linux + AMD RDNA3, `POST /v1/delete` confirmation semantics) must still be verified against the live `lemond` instance at the start of M4.
-- Default `egui` bundled fonts do not cover all modern color/Unicode emoji glyphs (observed as `▯` at the end of a live Gemma 4 response in M2); address font/emoji fallback in typography polish (M3/M6).
+- Local `lemond` `2026.42.1` is installed on the development host (`localhost:13305`, `/v1` prefix and M2/M4 endpoints `/v1/health`, `/v1/models?show_all=true`, `/v1/models/{id}/options`, `/v1/pull`, `/v1/delete`, `/v1/downloads`, `/v1/downloads/control`, `/v1/system-info`, `/v1/system-stats`, `/v1/stats`, `/v1/chat/completions` verified live against `lemond` `2026.42.1`).
+- Default `egui` bundled fonts do not cover all modern color/Unicode emoji glyphs (observed as `▯` in live Gemma 4 responses); address font/emoji fallback in typography polish (M6).
 - Project name `kestrel` remains provisional.
