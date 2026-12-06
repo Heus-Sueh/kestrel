@@ -1441,10 +1441,16 @@ fn render_model_picker_combo(
     salt: &str,
     on_command: &mut dyn FnMut(AppCommand),
 ) {
-    let show_provider_prefix = state.providers.len() > 1;
+    let show_provider_prefix = state
+        .providers
+        .values()
+        .filter(|p| p.config.enabled)
+        .count()
+        > 1;
     let selected_text = resolve_selected_model_label(state, show_provider_prefix);
 
     let mut newly_selected: Option<(ProviderId, ModelId)> = None;
+    let selected_text_for_a11y = selected_text.clone();
     let combo_resp = ComboBox::from_id_salt(salt)
         .width(ui.available_width().min(300.0))
         .selected_text(selected_text)
@@ -1468,9 +1474,11 @@ fn render_model_picker_combo(
                 }
             }
         });
-    combo_resp
-        .response
-        .widget_info(|| WidgetInfo::labeled(Role::ComboBox, true, "Model selector"));
+    combo_resp.response.widget_info(|| {
+        let mut info = WidgetInfo::labeled(Role::ComboBox, true, "Model selector");
+        info.current_text_value = Some(selected_text_for_a11y.clone());
+        info
+    });
 
     if let Some((pid, mid)) = newly_selected {
         state.select_model(pid.clone(), mid.clone());
@@ -1510,7 +1518,8 @@ fn collect_picker_entries(state: &UiViewState) -> Vec<PickerEntry> {
                 provider_name: provider.config.display_name.clone(),
                 model_id: model.id.clone(),
                 display_name,
-                loaded: model.loaded,
+                loaded: provider.config.kind == kestrel_core::domain::ProviderKind::Lemonade
+                    && model.loaded,
             }
         })
         .collect()

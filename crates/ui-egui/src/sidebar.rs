@@ -395,13 +395,22 @@ pub fn render_sidebar(
                 state.request_delete_conversation(conv_id, title);
             }
 
-            let (footer_status_color, footer_status_text) = match state.active_provider() {
+            let (footer_status_color, mut footer_status_text) = match state
+                .providers
+                .values()
+                .find(|p| p.config.kind == kestrel_core::domain::ProviderKind::Lemonade)
+                .or_else(|| state.active_provider())
+            {
                 Some(provider) => (
                     provider_status_color(provider, tokens),
                     provider.sidebar_status_text(),
                 ),
                 None => (tokens.text_muted, "Lemonade: Not probed".to_owned()),
             };
+            let remote_count = state.remote_enabled_provider_count();
+            if remote_count > 0 {
+                footer_status_text.push_str(&format!(" · +{remote_count} remote"));
+            }
 
             ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
                 ui.add_space(2.0);

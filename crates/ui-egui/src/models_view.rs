@@ -7,8 +7,8 @@ use egui::{
     Role, Sense, Stroke, TextEdit, Ui, WidgetInfo,
 };
 use kestrel_core::domain::{
-    DownloadAction, LoadOptions, ModelInfo, ModelListFilter, ModelLoadState, ProviderId,
-    PullRequest,
+    CapabilitySupport, DownloadAction, LoadOptions, ModelInfo, ModelListFilter, ModelLoadState,
+    ProviderId, ProviderKind, PullRequest,
 };
 use kestrel_core::events::AppCommand;
 
@@ -23,13 +23,22 @@ pub fn render_models_view(
     on_command: &mut dyn FnMut(AppCommand),
 ) {
     let dark_mode = ui.visuals().dark_mode;
-    let provider_id = state.active_provider_id_or_default();
+    let provider_id = state.models_active_provider_id();
+    let is_lemonade = state
+        .providers
+        .get(&provider_id)
+        .is_none_or(|p| p.config.kind == ProviderKind::Lemonade);
 
     ui.horizontal_wrapped(|ui| {
         ui.heading(RichText::new("Models").color(tokens.text_primary));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let refresh_label = if is_lemonade {
+                "Refresh Catalog"
+            } else {
+                "Refresh Models"
+            };
             let refresh_btn = ui.add(
-                Button::new(RichText::new("Refresh Catalog").color(tokens.text_primary))
+                Button::new(RichText::new(refresh_label).color(tokens.text_primary))
                     .fill(tokens.bg_elevated)
                     .stroke(Stroke::new(1.0, tokens.border_subtle))
                     .corner_radius(CornerRadius::same(8)),
@@ -39,54 +48,127 @@ pub fn render_models_view(
             if refresh_btn.clicked() {
                 on_command(AppCommand::RefreshModels {
                     provider_id: provider_id.clone(),
-                    filter: ModelListFilter::AllCatalog,
+                    filter: if is_lemonade {
+                        ModelListFilter::AllCatalog
+                    } else {
+                        ModelListFilter::InstalledOnly
+                    },
                 });
-                on_command(AppCommand::FetchSystemInfo {
-                    provider_id: provider_id.clone(),
-                });
+                if is_lemonade {
+                    on_command(AppCommand::FetchSystemInfo {
+                        provider_id: provider_id.clone(),
+                    });
+                }
             }
         });
     });
     ui.add_space(4.0);
     ui.label(
-        RichText::new(
-            "Browse local and catalog models, download with live progress, and tune per-model runtime options.",
-        )
+        RichText::new(if is_lemonade {
+            "Browse local and catalog models, download with live progress, and tune per-model runtime options."
+        } else {
+            "Browse discovered and manual models for this provider and configure per-model context, sampling, and capability overrides."
+        })
         .color(tokens.text_secondary),
     );
-    ui.add_space(14.0);
+    ui.add_space(10.0);
 
-    // Filter tabs + Search bar.
-    ui.horizontal_wrapped(|ui| {
-        for (tab, label) in [
-            (ModelsFilterTab::All, "All"),
-            (ModelsFilterTab::Installed, "Installed"),
-            (ModelsFilterTab::Loaded, "Loaded"),
-        ] {
-            let selected = state.models_filter == tab;
-            let btn = ui.add(
-                Button::new(RichText::new(label).color(if selected {
-                    tokens.text_primary
-                } else {
-                    tokens.text_secondary
-                }))
-                .fill(if selected {
-                    ThemeTokens::surface_selected(dark_mode)
-                } else {
-                    Color32::TRANSPARENT
-                })
-                .stroke(Stroke::new(1.0, tokens.border_subtle))
-                .corner_radius(CornerRadius::same(8)),
-            );
-            btn.widget_info(|| {
-                WidgetInfo::selected(Role::Tab, true, selected, format!("Filter models: {label}"))
-            });
-            if btn.clicked() {
-                state.models_filter = tab;
+    // Multi-provider switcher strip when more than 1 enabled provider exists.
+    let mut enabled_providers: Vec<(ProviderId, String, ProviderKind)> = state
+        .providers
+        .values()
+        .filter(|p| p.config.enabled)
+        .map(|p| {
+            (
+                p.config.id.clone(),
+                p.config.display_name.clone(),
+                p.config.kind,
+            )
+        })
+        .collect();
+    if enabled_providers.len() > 1 {
+        enabled_providers.sort_by_key(|(id, _, kind)| {
+            (*kind != ProviderKind::Lemonade, id.as_str().to_owned())
+        });
+        ui.horizontal_wrapped(|ui| {
+            for (pid, name, kind) in enabled_providers {
+                let selected = pid == provider_id;
+                let btn = ui.add(
+                    Button::new(RichText::new(&name).color(if selected {
+                        tokens.text_primary
+                    } else {
+                        tokens.text_secondary
+                    }))
+                    .fill(if selected {
+                        ThemeTokens::surface_selected(dark_mode)
+                    } else {
+                        Color32::TRANSPARENT
+                    })
+                    .stroke(Stroke::new(1.0, tokens.border_subtle))
+                    .corner_radius(CornerRadius::same(8)),
+                );
+                btn.widget_info(|| {
+                    WidgetInfo::selected(
+                        Role::Tab,
+                        true,
+                        selected,
+                        format!("Models provider: {name}"),
+                    )
+                });
+                if btn.clicked() && !selected {
+                    state.models_selected_provider_id = Some(pid.clone());
+                    on_command(AppCommand::RefreshModels {
+                        provider_id: pid,
+                        filter: if kind == ProviderKind::Lemonade {
+                            ModelListFilter::AllCatalog
+                        } else {
+                            ModelListFilter::InstalledOnly
+                        },
+                    });
+                }
             }
-        }
+        });
+        ui.add_space(10.0);
+    }
 
-        ui.add_space(8.0);
+    // Filter tabs (Lemonade catalog only) + Search bar.
+    ui.horizontal_wrapped(|ui| {
+        if is_lemonade {
+            for (tab, label) in [
+                (ModelsFilterTab::All, "All"),
+                (ModelsFilterTab::Installed, "Installed"),
+                (ModelsFilterTab::Loaded, "Loaded"),
+            ] {
+                let selected = state.models_filter == tab;
+                let btn = ui.add(
+                    Button::new(RichText::new(label).color(if selected {
+                        tokens.text_primary
+                    } else {
+                        tokens.text_secondary
+                    }))
+                    .fill(if selected {
+                        ThemeTokens::surface_selected(dark_mode)
+                    } else {
+                        Color32::TRANSPARENT
+                    })
+                    .stroke(Stroke::new(1.0, tokens.border_subtle))
+                    .corner_radius(CornerRadius::same(8)),
+                );
+                btn.widget_info(|| {
+                    WidgetInfo::selected(
+                        Role::Tab,
+                        true,
+                        selected,
+                        format!("Filter models: {label}"),
+                    )
+                });
+                if btn.clicked() {
+                    state.models_filter = tab;
+                }
+            }
+
+            ui.add_space(8.0);
+        }
         let search = ui.add(
             TextEdit::singleline(&mut state.models_search_query)
                 .id_salt("kestrel_models_search")
@@ -108,8 +190,8 @@ pub fn render_models_view(
         ui.add_space(12.0);
     }
 
-    // Offline hint if active provider is unreachable.
-    if let Some(provider) = state.active_provider()
+    // Offline hint if selected provider is unreachable.
+    if let Some(provider) = state.providers.get(&provider_id)
         && let Some(hint) = provider.unreachable_hint()
     {
         Frame::NONE
@@ -120,9 +202,13 @@ pub fn render_models_view(
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(
-                    RichText::new("Lemonade Server is offline")
-                        .strong()
-                        .color(tokens.status_warn),
+                    RichText::new(if is_lemonade {
+                        "Lemonade Server is offline"
+                    } else {
+                        "Remote provider is unreachable"
+                    })
+                    .strong()
+                    .color(tokens.status_warn),
                 );
                 ui.add_space(4.0);
                 ui.label(RichText::new(hint).small().color(tokens.text_secondary));
@@ -140,12 +226,16 @@ pub fn render_models_view(
                 .models
                 .iter()
                 .filter_map(|model| {
-                    let is_loaded = provider.is_model_loaded(&model.id);
-                    let is_installed = model.downloaded || is_loaded;
-                    let matches_tab = match state.models_filter {
-                        ModelsFilterTab::All => true,
-                        ModelsFilterTab::Installed => is_installed,
-                        ModelsFilterTab::Loaded => is_loaded,
+                    let is_loaded = is_lemonade && provider.is_model_loaded(&model.id);
+                    let is_installed = !is_lemonade || model.downloaded || is_loaded;
+                    let matches_tab = if !is_lemonade {
+                        true
+                    } else {
+                        match state.models_filter {
+                            ModelsFilterTab::All => true,
+                            ModelsFilterTab::Installed => is_installed,
+                            ModelsFilterTab::Loaded => is_loaded,
+                        }
                     };
                     if !matches_tab {
                         return None;
@@ -156,13 +246,22 @@ pub fn render_models_view(
                     let key = (provider_id.clone(), model.id.clone());
                     Some(CatalogRow {
                         provider_id: provider_id.clone(),
+                        is_lemonade,
                         model: model.clone(),
                         is_loaded,
                         is_installed,
-                        is_busy: provider.is_model_busy(&model.id),
-                        load_state: provider.model_load_state(&model.id).cloned(),
-                        pull_state: state.active_pulls.get(&key).cloned(),
-                        reload_required: state.reload_required_models.contains(&key),
+                        is_busy: is_lemonade && provider.is_model_busy(&model.id),
+                        load_state: if is_lemonade {
+                            provider.model_load_state(&model.id).cloned()
+                        } else {
+                            None
+                        },
+                        pull_state: if is_lemonade {
+                            state.active_pulls.get(&key).cloned()
+                        } else {
+                            None
+                        },
+                        reload_required: is_lemonade && state.reload_required_models.contains(&key),
                     })
                 })
                 .collect()
@@ -210,6 +309,7 @@ pub fn render_models_view(
 
 struct CatalogRow {
     provider_id: ProviderId,
+    is_lemonade: bool,
     model: ModelInfo,
     is_loaded: bool,
     is_installed: bool,
@@ -243,16 +343,31 @@ fn render_catalog_row(
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(&display).strong().color(tokens.text_primary));
 
-                if row.is_loaded {
-                    badge_pill(ui, "Loaded", tokens.status_ok, tokens);
-                } else if row.is_installed {
-                    badge_pill(ui, "Installed", tokens.text_secondary, tokens);
+                if row.is_lemonade {
+                    if row.is_loaded {
+                        badge_pill(ui, "Loaded", tokens.status_ok, tokens);
+                    } else if row.is_installed {
+                        badge_pill(ui, "Installed", tokens.text_secondary, tokens);
+                    } else {
+                        badge_pill(ui, "Available", tokens.text_muted, tokens);
+                    }
+                    if row.reload_required {
+                        badge_pill(ui, "Reload to apply", tokens.status_warn, tokens);
+                    }
                 } else {
-                    badge_pill(ui, "Available", tokens.text_muted, tokens);
-                }
-
-                if row.reload_required {
-                    badge_pill(ui, "Reload to apply", tokens.status_warn, tokens);
+                    if let Some(ctx_len) = row.model.capabilities.context_length {
+                        badge_pill(ui, &format!("{ctx_len} ctx"), tokens.text_secondary, tokens);
+                    }
+                    if row.model.capabilities.supports_assistant_prefill
+                        == CapabilitySupport::Supported
+                    {
+                        badge_pill(ui, "Prefill", tokens.status_ok, tokens);
+                    }
+                    if row.model.capabilities.supports_extended_samplers
+                        == CapabilitySupport::Supported
+                    {
+                        badge_pill(ui, "Ext. Samplers", tokens.status_ok, tokens);
+                    }
                 }
             });
 
@@ -387,13 +502,77 @@ fn render_catalog_row(
                         });
                     }
                 } else {
-                    if row.is_loaded {
-                        if row.reload_required {
-                            let reload_btn = ui
+                    if row.is_lemonade {
+                        if row.is_loaded {
+                            if row.reload_required {
+                                let reload_btn = ui
+                                    .add_enabled(
+                                        !row.is_busy,
+                                        Button::new(
+                                            RichText::new("Reload Now")
+                                                .small()
+                                                .strong()
+                                                .color(tokens.accent_text),
+                                        )
+                                        .fill(tokens.accent_primary)
+                                        .stroke(Stroke::NONE)
+                                        .corner_radius(CornerRadius::same(8)),
+                                    )
+                                    .on_disabled_hover_text("Model lifecycle operation in progress");
+                                if reload_btn.has_focus() {
+                                    ui.painter().rect_stroke(
+                                        reload_btn.rect,
+                                        CornerRadius::same(8),
+                                        Stroke::new(2.0, tokens.focus_ring),
+                                        egui::StrokeKind::Outside,
+                                    );
+                                }
+                                reload_btn.widget_info(|| {
+                                    WidgetInfo::labeled(
+                                        Role::Button,
+                                        !row.is_busy,
+                                        format!("Reload {model_id} to apply options"),
+                                    )
+                                });
+                                if reload_btn.clicked() {
+                                    on_command(AppCommand::ReloadModel {
+                                        provider_id: row.provider_id.clone(),
+                                        model_id: model_id.clone(),
+                                        options: LoadOptions::default(),
+                                    });
+                                }
+                            }
+
+                            let unload_text = match row.load_state {
+                                Some(ModelLoadState::Unloading) => "Unloading…",
+                                _ => "Unload",
+                            };
+                            let unload_btn = ui
+                                .add_enabled(!row.is_busy, Button::new(unload_text).small())
+                                .on_disabled_hover_text("Model lifecycle operation in progress");
+                            unload_btn.widget_info(|| {
+                                WidgetInfo::labeled(
+                                    Role::Button,
+                                    !row.is_busy,
+                                    format!("Unload {model_id}"),
+                                )
+                            });
+                            if unload_btn.clicked() {
+                                on_command(AppCommand::UnloadModel {
+                                    provider_id: row.provider_id.clone(),
+                                    model_id: Some(model_id.clone()),
+                                });
+                            }
+                        } else {
+                            let load_text = match row.load_state {
+                                Some(ModelLoadState::Loading) => "Loading…",
+                                _ => "Load",
+                            };
+                            let load_btn = ui
                                 .add_enabled(
                                     !row.is_busy,
                                     Button::new(
-                                        RichText::new("Reload Now")
+                                        RichText::new(load_text)
                                             .small()
                                             .strong()
                                             .color(tokens.accent_text),
@@ -403,90 +582,28 @@ fn render_catalog_row(
                                     .corner_radius(CornerRadius::same(8)),
                                 )
                                 .on_disabled_hover_text("Model lifecycle operation in progress");
-                            if reload_btn.has_focus() {
+                            if load_btn.has_focus() {
                                 ui.painter().rect_stroke(
-                                    reload_btn.rect,
+                                    load_btn.rect,
                                     CornerRadius::same(8),
                                     Stroke::new(2.0, tokens.focus_ring),
                                     egui::StrokeKind::Outside,
                                 );
                             }
-                            reload_btn.widget_info(|| {
+                            load_btn.widget_info(|| {
                                 WidgetInfo::labeled(
                                     Role::Button,
                                     !row.is_busy,
-                                    format!("Reload {model_id} to apply options"),
+                                    format!("Load {model_id}"),
                                 )
                             });
-                            if reload_btn.clicked() {
-                                on_command(AppCommand::ReloadModel {
+                            if load_btn.clicked() {
+                                on_command(AppCommand::LoadModel {
                                     provider_id: row.provider_id.clone(),
                                     model_id: model_id.clone(),
                                     options: LoadOptions::default(),
                                 });
                             }
-                        }
-
-                        let unload_text = match row.load_state {
-                            Some(ModelLoadState::Unloading) => "Unloading…",
-                            _ => "Unload",
-                        };
-                        let unload_btn = ui
-                            .add_enabled(!row.is_busy, Button::new(unload_text).small())
-                            .on_disabled_hover_text("Model lifecycle operation in progress");
-                        unload_btn.widget_info(|| {
-                            WidgetInfo::labeled(
-                                Role::Button,
-                                !row.is_busy,
-                                format!("Unload {model_id}"),
-                            )
-                        });
-                        if unload_btn.clicked() {
-                            on_command(AppCommand::UnloadModel {
-                                provider_id: row.provider_id.clone(),
-                                model_id: Some(model_id.clone()),
-                            });
-                        }
-                    } else {
-                        let load_text = match row.load_state {
-                            Some(ModelLoadState::Loading) => "Loading…",
-                            _ => "Load",
-                        };
-                        let load_btn = ui
-                            .add_enabled(
-                                !row.is_busy,
-                                Button::new(
-                                    RichText::new(load_text)
-                                        .small()
-                                        .strong()
-                                        .color(tokens.accent_text),
-                                )
-                                .fill(tokens.accent_primary)
-                                .stroke(Stroke::NONE)
-                                .corner_radius(CornerRadius::same(8)),
-                            )
-                            .on_disabled_hover_text("Model lifecycle operation in progress");
-                        if load_btn.has_focus() {
-                            ui.painter().rect_stroke(
-                                load_btn.rect,
-                                CornerRadius::same(8),
-                                Stroke::new(2.0, tokens.focus_ring),
-                                egui::StrokeKind::Outside,
-                            );
-                        }
-                        load_btn.widget_info(|| {
-                            WidgetInfo::labeled(
-                                Role::Button,
-                                !row.is_busy,
-                                format!("Load {model_id}"),
-                            )
-                        });
-                        if load_btn.clicked() {
-                            on_command(AppCommand::LoadModel {
-                                provider_id: row.provider_id.clone(),
-                                model_id: model_id.clone(),
-                                options: LoadOptions::default(),
-                            });
                         }
                     }
 
@@ -506,32 +623,36 @@ fn render_catalog_row(
                         }
                     }
 
-                    let del_btn = ui
-                        .add_enabled(
-                            !row.is_busy,
-                            Button::new(RichText::new("Delete").small().color(tokens.status_error))
+                    if row.is_lemonade {
+                        let del_btn = ui
+                            .add_enabled(
+                                !row.is_busy,
+                                Button::new(
+                                    RichText::new("Delete").small().color(tokens.status_error),
+                                )
                                 .frame(false),
-                        )
-                        .on_disabled_hover_text(
-                            "Wait for model operation to finish before deleting",
-                        );
-                    if del_btn.has_focus() {
-                        ui.painter().rect_stroke(
-                            del_btn.rect,
-                            CornerRadius::same(6),
-                            Stroke::new(2.0, tokens.focus_ring),
-                            egui::StrokeKind::Outside,
-                        );
-                    }
-                    del_btn.widget_info(|| {
-                        WidgetInfo::labeled(
-                            Role::Button,
-                            !row.is_busy,
-                            format!("Delete {model_id}"),
-                        )
-                    });
-                    if del_btn.clicked() {
-                        state.request_delete_model(row.provider_id.clone(), model_id.clone());
+                            )
+                            .on_disabled_hover_text(
+                                "Wait for model operation to finish before deleting",
+                            );
+                        if del_btn.has_focus() {
+                            ui.painter().rect_stroke(
+                                del_btn.rect,
+                                CornerRadius::same(6),
+                                Stroke::new(2.0, tokens.focus_ring),
+                                egui::StrokeKind::Outside,
+                            );
+                        }
+                        del_btn.widget_info(|| {
+                            WidgetInfo::labeled(
+                                Role::Button,
+                                !row.is_busy,
+                                format!("Delete {model_id}"),
+                            )
+                        });
+                        if del_btn.clicked() {
+                            state.request_delete_model(row.provider_id.clone(), model_id.clone());
+                        }
                     }
                 }
             });
@@ -558,6 +679,16 @@ fn render_model_options_drawer(
                 .map(|r| r.as_str().to_owned()),
         )
     };
+    let is_lemonade_drawer = state
+        .providers
+        .get(&drawer_provider_id)
+        .is_none_or(|p| p.config.kind == ProviderKind::Lemonade);
+    let base_ext_supported = state
+        .providers
+        .get(&drawer_provider_id)
+        .and_then(|p| p.models.iter().find(|m| m.id == drawer_model_id))
+        .is_some_and(|m| m.capabilities.supports_extended_samplers == CapabilitySupport::Supported);
+
     let recipe_name = drawer_recipe_from_server
         .or_else(|| {
             state
@@ -638,115 +769,145 @@ fn render_model_options_drawer(
 
                 ui.add_space(10.0);
 
-                // Server-advertised open backend selector.
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new("Backend")
-                            .small()
-                            .color(tokens.text_secondary),
-                    );
-                    let selected_label = if drawer.backend_draft.trim().is_empty() {
-                        "Server default".to_owned()
-                    } else {
-                        drawer.backend_draft.clone()
-                    };
-                    let combo = ComboBox::from_id_salt("kestrel_model_opts_backend")
-                        .selected_text(selected_label)
-                        .show_ui(ui, |ui| {
-                            if ui
-                                .selectable_label(
-                                    drawer.backend_draft.trim().is_empty(),
-                                    "Server default",
-                                )
-                                .clicked()
-                            {
-                                drawer.backend_draft.clear();
-                            }
-                            for (backend_id, state_str, devices) in &discovered_backends {
-                                let label = if devices.is_empty() {
-                                    format!("{backend_id} ({state_str})")
-                                } else {
-                                    format!("{backend_id} ({state_str} · {})", devices.join(", "))
-                                };
+                if is_lemonade_drawer {
+                    // Server-advertised open backend selector.
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("Backend")
+                                .small()
+                                .color(tokens.text_secondary),
+                        );
+                        let selected_label = if drawer.backend_draft.trim().is_empty() {
+                            "Server default".to_owned()
+                        } else {
+                            drawer.backend_draft.clone()
+                        };
+                        let combo = ComboBox::from_id_salt("kestrel_model_opts_backend")
+                            .selected_text(selected_label)
+                            .show_ui(ui, |ui| {
                                 if ui
-                                    .selectable_label(drawer.backend_draft == *backend_id, &label)
+                                    .selectable_label(
+                                        drawer.backend_draft.trim().is_empty(),
+                                        "Server default",
+                                    )
                                     .clicked()
                                 {
-                                    drawer.backend_draft.clone_from(backend_id);
+                                    drawer.backend_draft.clear();
                                 }
-                            }
+                                for (backend_id, state_str, devices) in &discovered_backends {
+                                    let label = if devices.is_empty() {
+                                        format!("{backend_id} ({state_str})")
+                                    } else {
+                                        format!(
+                                            "{backend_id} ({state_str} · {})",
+                                            devices.join(", ")
+                                        )
+                                    };
+                                    if ui
+                                        .selectable_label(
+                                            drawer.backend_draft == *backend_id,
+                                            &label,
+                                        )
+                                        .clicked()
+                                    {
+                                        drawer.backend_draft.clone_from(backend_id);
+                                    }
+                                }
+                            });
+                        combo.response.widget_info(|| {
+                            WidgetInfo::labeled(Role::ComboBox, true, "Model backend")
                         });
-                    combo
-                        .response
-                        .widget_info(|| WidgetInfo::labeled(Role::ComboBox, true, "Model backend"));
 
-                    // Also show open backend status tags visibly for quick inspection & AccessKit discoverability.
-                    for (backend_id, state_str, _) in &discovered_backends {
-                        let color = match state_str.as_str() {
-                            "installed" => tokens.status_ok,
-                            "installable" => tokens.text_secondary,
-                            _ => tokens.text_muted,
-                        };
-                        let tag_text = format!("{backend_id}: {state_str}");
-                        let lbl = ui.label(RichText::new(tag_text.clone()).small().color(color));
-                        lbl.widget_info(|| {
-                            WidgetInfo::labeled(Role::Label, true, tag_text.clone())
-                        });
-                    }
-                });
-
-                ui.add_space(8.0);
-                ui.horizontal_wrapped(|ui| {
-                    let ctx_hint = drawer
-                        .server_options
-                        .as_ref()
-                        .and_then(|o| o.resolved_ctx_size)
-                        .map(|c| format!("auto ({c})"))
-                        .unwrap_or_else(|| "auto".to_owned());
-                    ui.label(
-                        RichText::new("Context Size")
-                            .small()
-                            .color(tokens.text_secondary),
-                    );
-                    let ctx_edit = ui.add(
-                        TextEdit::singleline(&mut drawer.ctx_size_draft)
-                            .id_salt("model_opts_ctx_size")
-                            .desired_width(90.0)
-                            .hint_text(ctx_hint),
-                    );
-                    ctx_edit.widget_info(|| {
-                        WidgetInfo::labeled(Role::TextInput, true, "Model context size")
+                        // Also show open backend status tags visibly for quick inspection & AccessKit discoverability.
+                        for (backend_id, state_str, _) in &discovered_backends {
+                            let color = match state_str.as_str() {
+                                "installed" => tokens.status_ok,
+                                "installable" => tokens.text_secondary,
+                                _ => tokens.text_muted,
+                            };
+                            let tag_text = format!("{backend_id}: {state_str}");
+                            let lbl = ui.label(RichText::new(tag_text.clone()).small().color(color));
+                            lbl.widget_info(|| {
+                                WidgetInfo::labeled(Role::Label, true, tag_text.clone())
+                            });
+                        }
                     });
 
                     ui.add_space(8.0);
-                    ui.label(RichText::new("Device").small().color(tokens.text_secondary));
-                    let dev_edit = ui.add(
-                        TextEdit::singleline(&mut drawer.device_draft)
-                            .id_salt("model_opts_device")
-                            .desired_width(120.0)
-                            .hint_text("e.g. Vulkan0"),
+                    ui.horizontal_wrapped(|ui| {
+                        let ctx_hint = drawer
+                            .server_options
+                            .as_ref()
+                            .and_then(|o| o.resolved_ctx_size)
+                            .map(|c| format!("auto ({c})"))
+                            .unwrap_or_else(|| "auto".to_owned());
+                        ui.label(
+                            RichText::new("Context Size")
+                                .small()
+                                .color(tokens.text_secondary),
+                        );
+                        let ctx_edit = ui.add(
+                            TextEdit::singleline(&mut drawer.ctx_size_draft)
+                                .id_salt("model_opts_ctx_size")
+                                .desired_width(90.0)
+                                .hint_text(ctx_hint),
+                        );
+                        ctx_edit.widget_info(|| {
+                            WidgetInfo::labeled(Role::TextInput, true, "Model context size")
+                        });
+
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("Device").small().color(tokens.text_secondary));
+                        let dev_edit = ui.add(
+                            TextEdit::singleline(&mut drawer.device_draft)
+                                .id_salt("model_opts_device")
+                                .desired_width(120.0)
+                                .hint_text("e.g. Vulkan0"),
+                        );
+                        dev_edit.widget_info(|| {
+                            WidgetInfo::labeled(Role::TextInput, true, "Model device")
+                        });
+
+                        ui.checkbox(&mut drawer.merge_args_draft, "Merge extra args");
+                    });
+
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("Extra llama.cpp Args")
+                            .small()
+                            .color(tokens.text_secondary),
                     );
-                    dev_edit
-                        .widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Model device"));
-
-                    ui.checkbox(&mut drawer.merge_args_draft, "Merge extra args");
-                });
-
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new("Extra llama.cpp Args")
-                        .small()
-                        .color(tokens.text_secondary),
-                );
-                let args_edit = ui.add(
-                    TextEdit::singleline(&mut drawer.extra_args_draft)
-                        .id_salt("model_opts_extra_args")
-                        .desired_width(f32::INFINITY)
-                        .hint_text("--temp 1.0 --parallel 1"),
-                );
-                args_edit.widget_info(|| {
-                    WidgetInfo::labeled(Role::TextInput, true, "Extra llama.cpp args")
-                });
+                    let args_edit = ui.add(
+                        TextEdit::singleline(&mut drawer.extra_args_draft)
+                            .id_salt("model_opts_extra_args")
+                            .desired_width(f32::INFINITY)
+                            .hint_text("--temp 1.0 --parallel 1"),
+                    );
+                    args_edit.widget_info(|| {
+                        WidgetInfo::labeled(Role::TextInput, true, "Extra llama.cpp args")
+                    });
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("Context Length Override")
+                                .small()
+                                .color(tokens.text_secondary),
+                        );
+                        let ctx_edit = ui.add(
+                            TextEdit::singleline(&mut drawer.ctx_size_draft)
+                                .id_salt("model_opts_ctx_size")
+                                .desired_width(110.0)
+                                .hint_text("server default"),
+                        );
+                        ctx_edit.widget_info(|| {
+                            WidgetInfo::labeled(
+                                Role::TextInput,
+                                true,
+                                "Model context length override",
+                            )
+                        });
+                    });
+                }
 
                 ui.add_space(8.0);
                 ui.label(
@@ -790,6 +951,82 @@ fn render_model_options_drawer(
                         WidgetInfo::labeled(Role::TextInput, true, "Per-model max tokens")
                     });
                 });
+
+                // Wired per-model capability overrides (only capabilities backed by active runtime behavior).
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("Capability Overrides")
+                        .small()
+                        .color(tokens.text_secondary),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    render_capability_override_combo(
+                        ui,
+                        "Assistant Prefill (Continue)",
+                        "kestrel_model_opts_prefill",
+                        &mut drawer.capability_overrides.supports_assistant_prefill,
+                        tokens,
+                    );
+                    ui.add_space(8.0);
+                    render_capability_override_combo(
+                        ui,
+                        "Extended Samplers",
+                        "kestrel_model_opts_ext_samplers",
+                        &mut drawer.capability_overrides.supports_extended_samplers,
+                        tokens,
+                    );
+                });
+
+                let extended_enabled = match drawer.capability_overrides.supports_extended_samplers {
+                    Some(CapabilitySupport::Supported) => true,
+                    Some(CapabilitySupport::Unsupported) => false,
+                    Some(CapabilitySupport::Unknown) | None => base_ext_supported,
+                };
+                if extended_enabled {
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Top-K").small().color(tokens.text_secondary));
+                        let tk = ui.add(
+                            TextEdit::singleline(&mut drawer.top_k_draft)
+                                .id_salt("model_opts_top_k")
+                                .desired_width(60.0)
+                                .hint_text("default"),
+                        );
+                        tk.widget_info(|| {
+                            WidgetInfo::labeled(Role::TextInput, true, "Per-model top_k")
+                        });
+
+                        ui.label(RichText::new("Min-P").small().color(tokens.text_secondary));
+                        let mp = ui.add(
+                            TextEdit::singleline(&mut drawer.min_p_draft)
+                                .id_salt("model_opts_min_p")
+                                .desired_width(60.0)
+                                .hint_text("default"),
+                        );
+                        mp.widget_info(|| {
+                            WidgetInfo::labeled(Role::TextInput, true, "Per-model min_p")
+                        });
+
+                        ui.label(
+                            RichText::new("Repeat Penalty")
+                                .small()
+                                .color(tokens.text_secondary),
+                        );
+                        let rp = ui.add(
+                            TextEdit::singleline(&mut drawer.repeat_penalty_draft)
+                                .id_salt("model_opts_repeat_penalty")
+                                .desired_width(64.0)
+                                .hint_text("default"),
+                        );
+                        rp.widget_info(|| {
+                            WidgetInfo::labeled(
+                                Role::TextInput,
+                                true,
+                                "Per-model repeat_penalty",
+                            )
+                        });
+                    });
+                }
 
                 if let Some(ref err) = drawer.validation_error {
                     ui.add_space(6.0);
@@ -845,6 +1082,33 @@ fn render_model_options_drawer(
     if close_drawer {
         state.model_options_drawer = None;
     }
+}
+
+fn render_capability_override_combo(
+    ui: &mut Ui,
+    label: &str,
+    salt: &str,
+    value: &mut Option<CapabilitySupport>,
+    tokens: &ThemeTokens,
+) {
+    ui.label(RichText::new(label).small().color(tokens.text_secondary));
+    let selected_text = match value {
+        None => "Default",
+        Some(CapabilitySupport::Supported) => "Supported",
+        Some(CapabilitySupport::Unsupported) => "Unsupported",
+        Some(CapabilitySupport::Unknown) => "Unknown",
+    };
+    let combo = ComboBox::from_id_salt(salt)
+        .selected_text(selected_text)
+        .width(110.0)
+        .show_ui(ui, |ui| {
+            ui.selectable_value(value, None, "Default");
+            ui.selectable_value(value, Some(CapabilitySupport::Supported), "Supported");
+            ui.selectable_value(value, Some(CapabilitySupport::Unsupported), "Unsupported");
+        });
+    combo
+        .response
+        .widget_info(|| WidgetInfo::labeled(Role::ComboBox, true, label.to_owned()));
 }
 
 fn badge_pill(ui: &mut Ui, text: &str, color: Color32, tokens: &ThemeTokens) {

@@ -8,7 +8,7 @@ use egui::{
     Button, CentralPanel, Color32, CornerRadius, Frame, Id, Key, KeyboardShortcut, Margin, Modal,
     Modifiers, Panel, Popup, RichText, Role, Slider, Stroke, TextEdit, Ui, WidgetInfo,
 };
-use kestrel_core::domain::{ModelId, ModelLoadState, ProviderId, ThemePreference};
+use kestrel_core::domain::{ModelId, ProviderId, ThemePreference};
 use kestrel_core::events::AppCommand;
 use kestrel_core::runtime::CoreHandle;
 
@@ -16,10 +16,9 @@ use crate::chat_view::render_chat_view;
 use crate::hardware_view::render_hardware_settings;
 use crate::markdown::MarkdownBlockCache;
 use crate::models_view::render_models_view;
+use crate::providers_view::render_providers_view;
 use crate::sidebar::render_sidebar;
-use crate::state::{
-    ActiveView, PendingConfirmation, ProviderHealthState, ProviderUiState, SettingsTab, UiViewState,
-};
+use crate::state::{ActiveView, PendingConfirmation, SettingsTab, UiViewState};
 use crate::theme::{
     MAX_FONT_SCALE, MIN_FONT_SCALE, ThemeTokens, apply_theme, clamp_font_scale, theme_label,
 };
@@ -190,6 +189,9 @@ impl KestrelApp {
             }
             AppCommand::ProbeProvider { provider_id } => {
                 Some(RollbackAction::Probing(provider_id.clone()))
+            }
+            AppCommand::SaveProvider { config, .. } | AppCommand::UpdateProviderConfig(config) => {
+                Some(RollbackAction::Probing(config.id.clone()))
             }
             AppCommand::SaveModelOptions {
                 provider_id,
@@ -431,10 +433,14 @@ fn handle_global_shortcuts(
                 state.active_chat.renaming_title = None;
                 state.active_chat.editing_message = None;
             }
-        } else if state.active_chat.params_drawer_open || state.model_options_drawer.is_some() {
+        } else if state.active_chat.params_drawer_open
+            || state.model_options_drawer.is_some()
+            || state.new_provider_draft.is_some()
+        {
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
                 state.active_chat.params_drawer_open = false;
                 state.model_options_drawer = None;
+                state.cancel_add_provider();
             }
         } else if (state.active_conversation_streaming() || state.is_streaming())
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
@@ -570,7 +576,7 @@ fn render_central_workspace(
                                         render_models_view(ui, state, tokens, on_command);
                                     }
                                     ActiveView::Providers => {
-                                        render_providers_pane(ui, state, info, tokens, on_command);
+                                        render_providers_view(ui, state, info, tokens, on_command);
                                     }
                                     ActiveView::Settings(tab) => {
                                         render_settings_pane(
@@ -593,358 +599,6 @@ fn standard_card_frame(tokens: &ThemeTokens) -> Frame {
         .stroke(Stroke::new(1.0, tokens.border_subtle))
         .corner_radius(CornerRadius::same(12))
         .inner_margin(Margin::same(16))
-}
-
-fn render_providers_pane(
-    ui: &mut Ui,
-    state: &mut UiViewState,
-    info: &UiLaunchInfo,
-    tokens: &ThemeTokens,
-    on_command: &mut dyn FnMut(AppCommand),
-) {
-    ui.heading(RichText::new("Providers").color(tokens.text_primary));
-    ui.add_space(4.0);
-    ui.label(
-        RichText::new("Configure local Lemonade Server endpoint, check connectivity, and manage loaded models.")
-            .color(tokens.text_secondary),
-    );
-    ui.add_space(14.0);
-
-    if state.providers.len() > 1 {
-        let provider_tabs: Vec<(ProviderId, String)> = state
-            .providers
-            .values()
-            .map(|p| (p.config.id.clone(), p.config.display_name.clone()))
-            .collect();
-        let current_id = state.active_provider_id_or_default();
-        ui.horizontal_wrapped(|ui| {
-            for (pid, name) in provider_tabs {
-                let selected = pid == current_id;
-                let resp = ui.add(Button::selectable(selected, &name));
-                resp.widget_info(|| {
-                    WidgetInfo::selected(
-                        Role::Tab,
-                        true,
-                        selected,
-                        format!("Select provider {name}"),
-                    )
-                });
-                if resp.clicked() {
-                    state.active_provider_id = Some(pid);
-                }
-            }
-        });
-        ui.add_space(10.0);
-    }
-
-    let (
-        provider_id,
-        provider_title,
-        badge_text,
-        badge_color,
-        unreachable_hint,
-        non_unreachable_error,
-        model_rows,
-    ) = if let Some(provider) = state.active_provider() {
-        let non_unreachable_err = match &provider.health {
-            ProviderHealthState::Error {
-                message,
-                unreachable_hint: None,
-            } => Some(message.clone()),
-            _ => None,
-        };
-        let rows = collect_provider_model_rows(provider);
-        (
-            provider.config.id.clone(),
-            provider.config.display_name.clone(),
-            provider.status_badge_text(),
-            provider_status_color(provider, tokens),
-            provider.unreachable_hint().map(str::to_owned),
-            non_unreachable_err,
-            rows,
-        )
-    } else {
-        (
-            state.active_provider_id_or_default(),
-            "Lemonade (Local)".to_owned(),
-            "Not probed yet".to_owned(),
-            tokens.text_secondary,
-            None,
-            None,
-            Vec::new(),
-        )
-    };
-
-    standard_card_frame(tokens).show(ui, |ui| {
-        ui.push_id(provider_id.as_str(), |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(provider_title)
-                        .strong()
-                        .color(tokens.text_primary),
-                );
-                let (dot_rect, _) =
-                    ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-                ui.painter()
-                    .circle_filled(dot_rect.center(), 4.5, badge_color);
-                ui.label(RichText::new(badge_text).strong().color(badge_color));
-            });
-
-            ui.add_space(10.0);
-            ui.label(
-                RichText::new("Base URL")
-                    .small()
-                    .color(tokens.text_secondary),
-            );
-            let (base_url_ref, api_prefix_ref, validation_error) =
-                if let Some(provider) = state.active_provider_mut() {
-                    (
-                        &mut provider.draft_base_url,
-                        &mut provider.draft_api_prefix,
-                        &mut provider.validation_error,
-                    )
-                } else {
-                    (
-                        &mut state.unconfigured_base_url,
-                        &mut state.unconfigured_api_prefix,
-                        &mut state.unconfigured_validation_error,
-                    )
-                };
-
-            let base_url_resp = ui.add(
-                TextEdit::singleline(base_url_ref)
-                    .id_salt("provider_base_url")
-                    .desired_width(f32::INFINITY)
-                    .hint_text("http://127.0.0.1:13305"),
-            );
-            base_url_resp
-                .widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Provider Base URL"));
-            if base_url_resp.changed() {
-                *validation_error = None;
-            }
-
-            ui.add_space(8.0);
-            ui.label(
-                RichText::new("API Prefix")
-                    .small()
-                    .color(tokens.text_secondary),
-            );
-            let prefix_resp = ui.add(
-                TextEdit::singleline(api_prefix_ref)
-                    .id_salt("provider_api_prefix")
-                    .desired_width(f32::INFINITY)
-                    .hint_text("/v1"),
-            );
-            prefix_resp
-                .widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Provider API Prefix"));
-            if prefix_resp.changed() {
-                *validation_error = None;
-            }
-
-            if let Some(err) = validation_error.as_deref() {
-                ui.add_space(6.0);
-                ui.label(RichText::new(err).color(tokens.status_error));
-            }
-            if let Some(err) = non_unreachable_error.as_deref() {
-                ui.add_space(6.0);
-                ui.label(RichText::new(err).color(tokens.status_error));
-            }
-
-            ui.add_space(12.0);
-            ui.horizontal_wrapped(|ui| {
-                let save_btn = ui.add(
-                    Button::new(RichText::new("Save & Test").color(tokens.accent_text))
-                        .fill(tokens.accent_primary),
-                );
-                save_btn.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Save & Test"));
-                if save_btn.clicked()
-                    && let Some(cmd) = state.save_active_provider_config()
-                {
-                    on_command(cmd);
-                }
-
-                let refresh_btn = ui.button("Refresh");
-                refresh_btn.widget_info(|| {
-                    WidgetInfo::labeled(Role::Button, true, "Refresh provider and models")
-                });
-                if refresh_btn.clicked() {
-                    for cmd in state.refresh_active_provider() {
-                        on_command(cmd);
-                    }
-                }
-            });
-        });
-    });
-
-    if let Some(hint) = unreachable_hint {
-        ui.add_space(12.0);
-        render_offline_guidance_card(ui, state, info, tokens, &hint, on_command);
-    }
-
-    ui.add_space(12.0);
-    standard_card_frame(tokens).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.label(
-            RichText::new("Installed Models")
-                .strong()
-                .color(tokens.text_primary),
-        );
-        ui.add_space(8.0);
-
-        if model_rows.is_empty() {
-            ui.label(
-                RichText::new(
-                    "No installed models listed yet. Connect Lemonade Server and click Refresh.",
-                )
-                .color(tokens.text_muted),
-            );
-            return;
-        }
-
-        for (index, row) in model_rows.iter().enumerate() {
-            if index > 0 {
-                ui.add_space(6.0);
-                ui.separator();
-                ui.add_space(6.0);
-            }
-
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(&row.display_name)
-                        .strong()
-                        .color(tokens.text_primary),
-                );
-                if row.display_name != row.model_id.as_str() {
-                    ui.label(
-                        RichText::new(row.model_id.as_str())
-                            .monospace()
-                            .small()
-                            .color(tokens.text_muted),
-                    );
-                }
-                if row.is_loaded {
-                    ui.label(
-                        RichText::new("Loaded")
-                            .small()
-                            .strong()
-                            .color(tokens.status_ok),
-                    );
-                }
-            });
-
-            if let Some(meta) = format_model_metadata(row) {
-                ui.label(RichText::new(meta).small().color(tokens.text_secondary));
-            }
-
-            if let Some(ModelLoadState::Failed(err)) = &row.load_state {
-                ui.label(
-                    RichText::new(format!("Lifecycle error: {err}"))
-                        .small()
-                        .color(tokens.status_error),
-                );
-            }
-
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                if row.is_busy {
-                    let is_unloading = matches!(row.load_state, Some(ModelLoadState::Unloading))
-                        || row.unloading_all;
-                    let text = if is_unloading {
-                        "Unloading…"
-                    } else {
-                        "Loading…"
-                    };
-                    let access_prefix = if is_unloading { "Unloading" } else { "Loading" };
-                    let busy_btn = ui
-                        .add_enabled(false, Button::new(text))
-                        .on_disabled_hover_text("Model lifecycle operation in progress");
-                    busy_btn.widget_info(|| {
-                        WidgetInfo::labeled(
-                            Role::Button,
-                            false,
-                            format!("{access_prefix} {}", row.model_id),
-                        )
-                    });
-                } else if row.is_loaded {
-                    let unload_btn = ui.button("Unload");
-                    unload_btn.widget_info(|| {
-                        WidgetInfo::labeled(Role::Button, true, format!("Unload {}", row.model_id))
-                    });
-                    if unload_btn.clicked() {
-                        on_command(state.unload_model(provider_id.clone(), row.model_id.clone()));
-                    }
-                } else {
-                    let load_btn = ui.button("Load");
-                    load_btn.widget_info(|| {
-                        WidgetInfo::labeled(Role::Button, true, format!("Load {}", row.model_id))
-                    });
-                    if load_btn.clicked() {
-                        on_command(state.load_model(provider_id.clone(), row.model_id.clone()));
-                    }
-                }
-            });
-        }
-    });
-}
-
-fn render_offline_guidance_card(
-    ui: &mut Ui,
-    state: &mut UiViewState,
-    info: &UiLaunchInfo,
-    tokens: &ThemeTokens,
-    unreachable_hint: &str,
-    on_command: &mut dyn FnMut(AppCommand),
-) {
-    let offline_frame = Frame::NONE
-        .fill(tokens.bg_elevated)
-        .stroke(Stroke::new(1.0, tokens.status_warn))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::same(16));
-
-    offline_frame.show(ui, |ui| {
-        let heading = if info.lemonade_binary_detected {
-            "Lemonade Server is offline (`lemond` detected)"
-        } else {
-            "Lemonade Server is offline (`lemond` not detected on PATH)"
-        };
-        ui.label(RichText::new(heading).strong().color(tokens.status_warn));
-        ui.add_space(6.0);
-        ui.label(RichText::new(unreachable_hint).color(tokens.text_primary));
-        ui.add_space(6.0);
-
-        if info.lemonade_binary_detected {
-            ui.label(
-                RichText::new(
-                    "Start local Lemonade Server with `lemond` (or `lemonade-server serve`), verify with `lemonade status`, and stop later with `lemonade stop`.",
-                )
-                .color(tokens.text_secondary),
-            );
-        } else {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new("Install Lemonade Server from").color(tokens.text_secondary),
-                );
-                ui.hyperlink_to(
-                    "https://lemonade-server.ai/docs/",
-                    "https://lemonade-server.ai/docs/",
-                );
-                ui.label(
-                    RichText::new(
-                        "and run `lemond` (or verify with `lemonade status`), or set a reachable Base URL above.",
-                    )
-                    .color(tokens.text_secondary),
-                );
-            });
-        }
-
-        ui.add_space(10.0);
-        let retry_btn = ui.button("Retry");
-        retry_btn
-            .widget_info(|| WidgetInfo::labeled(Role::Button, true, "Retry connection"));
-        if retry_btn.clicked() {
-            on_command(state.probe_active_provider());
-        }
-    });
 }
 
 fn render_settings_pane(
@@ -1304,6 +958,13 @@ fn render_confirmation_modal(
             "Delete Model",
             "Confirm Delete Model",
         ),
+        PendingConfirmation::DeleteProvider { display_name, .. } => (
+            format!("Delete provider \"{display_name}\"?"),
+            "This removes the provider configuration, its per-model overrides, and any associated OS keyring or session secret. Existing conversation history is preserved.".to_owned(),
+            "Cancel Delete Provider",
+            "Delete Provider",
+            "Confirm Delete Provider",
+        ),
     };
 
     let modal_id = Id::unique("kestrel_confirm_modal");
@@ -1365,92 +1026,5 @@ fn render_confirmation_modal(
 
     if modal_resp.backdrop_response.clicked() {
         state.cancel_pending_confirmation();
-    }
-}
-
-struct ProviderModelRow {
-    model_id: ModelId,
-    display_name: String,
-    recipe: Option<String>,
-    backend: Option<String>,
-    size_bytes: Option<u64>,
-    is_loaded: bool,
-    is_busy: bool,
-    unloading_all: bool,
-    load_state: Option<ModelLoadState>,
-}
-
-fn collect_provider_model_rows(provider: &ProviderUiState) -> Vec<ProviderModelRow> {
-    provider
-        .models
-        .iter()
-        .filter(|model| model.downloaded || provider.is_model_loaded(&model.id))
-        .map(|model| {
-            let display_name = if model.display_name.trim().is_empty() {
-                model.id.to_string()
-            } else {
-                model.display_name.clone()
-            };
-            ProviderModelRow {
-                model_id: model.id.clone(),
-                display_name,
-                recipe: model.recipe.as_ref().map(ToString::to_string),
-                backend: model.backend.as_ref().map(ToString::to_string),
-                size_bytes: model.size_bytes,
-                is_loaded: provider.is_model_loaded(&model.id),
-                is_busy: provider.is_model_busy(&model.id),
-                unloading_all: provider.unloading_all,
-                load_state: provider.model_load_state(&model.id).cloned(),
-            }
-        })
-        .collect()
-}
-
-fn format_model_metadata(row: &ProviderModelRow) -> Option<String> {
-    let mut parts = Vec::new();
-    if let Some(recipe) = &row.recipe {
-        parts.push(format!("Recipe: {recipe}"));
-    }
-    if let Some(backend) = &row.backend {
-        parts.push(format!("Backend: {backend}"));
-    }
-    if let Some(size) = row.size_bytes {
-        parts.push(format_bytes(size));
-    }
-    (!parts.is_empty()).then(|| parts.join(" · "))
-}
-
-fn format_bytes(bytes: u64) -> String {
-    const KIB: f64 = 1024.0;
-    const MIB: f64 = KIB * 1024.0;
-    const GIB: f64 = MIB * 1024.0;
-    let value = bytes as f64;
-    if value >= GIB {
-        format!("{:.1} GiB", value / GIB)
-    } else if value >= MIB {
-        format!("{:.1} MiB", value / MIB)
-    } else if value >= KIB {
-        format!("{:.1} KiB", value / KIB)
-    } else {
-        format!("{bytes} B")
-    }
-}
-
-fn provider_status_color(provider: &ProviderUiState, tokens: &ThemeTokens) -> Color32 {
-    if provider.probing {
-        return tokens.status_warn;
-    }
-    match &provider.health {
-        ProviderHealthState::NotProbed => tokens.text_secondary,
-        ProviderHealthState::Connected(_) => tokens.status_ok,
-        ProviderHealthState::Error {
-            unreachable_hint, ..
-        } => {
-            if unreachable_hint.is_some() {
-                tokens.status_warn
-            } else {
-                tokens.status_error
-            }
-        }
     }
 }

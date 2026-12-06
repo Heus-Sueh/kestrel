@@ -3,14 +3,15 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use kestrel_core::domain::{
-    AppSettings, BackendId, ConversationId, ConversationRecord, ConversationSummary, DownloadInfo,
-    InferenceStats, LoadOptions, LoadedModelInfo, Message, MessageId, MessageStatus,
-    ModelCapabilities, ModelCapabilityOverrides, ModelId, ModelInfo, ModelListFilter,
-    ModelLoadOptions, ModelLoadState, ModelServerOptions, ModelUserSettings, ProviderConfig,
-    ProviderId, ProviderKind, ProviderStatus, PullProgressEvent, SamplingParams, SystemInfo,
-    SystemStats, ThemePreference, TokenUsage,
+    AppSettings, BackendId, CapabilitySupport, ConversationId, ConversationRecord,
+    ConversationSummary, DownloadInfo, InferenceStats, LoadOptions, LoadedModelInfo, Message,
+    MessageId, MessageStatus, ModelCapabilities, ModelCapabilityOverrides, ModelId, ModelInfo,
+    ModelListFilter, ModelLoadOptions, ModelLoadState, ModelServerOptions, ModelUserSettings,
+    ProviderConfig, ProviderId, ProviderKind, ProviderStatus, PullProgressEvent, SamplingParams,
+    SecretRef, SystemInfo, SystemStats, ThemePreference, TokenUsage, is_non_loopback_plain_http,
+    is_sensitive_custom_header,
 };
-use kestrel_core::events::{AppCommand, ControlEvent, StreamDelta};
+use kestrel_core::events::{AppCommand, ControlEvent, ProviderSecretUpdate, StreamDelta};
 
 use crate::theme::clamp_font_scale;
 
@@ -79,6 +80,26 @@ impl From<PullProgressEvent> for ModelPullUiState {
     }
 }
 
+/// Zero-disk API key mode selector for provider configuration forms.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum ProviderSecretMode {
+    #[default]
+    None,
+    Keyring,
+    EnvVar,
+    SessionOnly,
+}
+
+/// Optional quick-fill endpoint presets for adding an OpenAI-compatible provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProviderPreset {
+    Custom,
+    OpenAi,
+    OpenRouter,
+    Groq,
+    OllamaLocal,
+}
+
 /// Passive UI draft state for the per-model Options Drawer.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelOptionsDrawerState {
@@ -92,9 +113,13 @@ pub struct ModelOptionsDrawerState {
     pub device_draft: String,
     pub extra_args_draft: String,
     pub merge_args_draft: bool,
+    pub loaded_sampling_params: SamplingParams,
     pub temperature_draft: String,
     pub top_p_draft: String,
     pub max_tokens_draft: String,
+    pub top_k_draft: String,
+    pub min_p_draft: String,
+    pub repeat_penalty_draft: String,
     pub capability_overrides: ModelCapabilityOverrides,
     pub validation_error: Option<String>,
     pub saved_notice: Option<String>,
@@ -115,9 +140,13 @@ impl ModelOptionsDrawerState {
             device_draft: String::new(),
             extra_args_draft: String::new(),
             merge_args_draft: true,
+            loaded_sampling_params: SamplingParams::default(),
             temperature_draft: String::new(),
             top_p_draft: String::new(),
             max_tokens_draft: String::new(),
+            top_k_draft: String::new(),
+            min_p_draft: String::new(),
+            repeat_penalty_draft: String::new(),
             capability_overrides: ModelCapabilityOverrides::default(),
             validation_error: None,
             saved_notice: None,
@@ -183,15 +212,21 @@ impl ModelOptionsDrawerState {
         self.server_options = server_options;
 
         if let Some(user) = user_settings {
+            self.loaded_sampling_params = user.sampling_params.clone();
             self.temperature_draft = format_opt_f32(user.sampling_params.temperature);
             self.top_p_draft = format_opt_f32(user.sampling_params.top_p);
             self.max_tokens_draft = format_opt_u32(user.sampling_params.max_tokens);
+            self.top_k_draft = format_opt_u32(user.sampling_params.top_k);
+            self.min_p_draft = format_opt_f32(user.sampling_params.min_p);
+            self.repeat_penalty_draft = format_opt_f32(user.sampling_params.repeat_penalty);
             if self.ctx_size_draft.is_empty()
                 && let Some(ctx_override) = user.context_length_override
             {
                 self.ctx_size_draft = ctx_override.to_string();
             }
             self.capability_overrides = user.capability_overrides;
+        } else {
+            self.loaded_sampling_params = SamplingParams::default();
         }
     }
 }
@@ -223,8 +258,18 @@ pub enum ProviderHealthState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderUiState {
     pub config: ProviderConfig,
+    pub draft_display_name: String,
+    pub draft_enabled: bool,
     pub draft_base_url: String,
     pub draft_api_prefix: String,
+    pub draft_allow_insecure_http: bool,
+    pub draft_timeout_secs: String,
+    pub draft_secret_mode: ProviderSecretMode,
+    pub draft_secret_input: String,
+    pub draft_env_var: String,
+    pub draft_custom_headers: Vec<(String, String)>,
+    pub draft_custom_models: String,
+    pub has_session_secret: bool,
     pub validation_error: Option<String>,
     pub health: ProviderHealthState,
     pub probing: bool,
@@ -237,19 +282,146 @@ impl ProviderUiState {
     /// Initializes UI state from a persisted [`ProviderConfig`].
     #[must_use]
     pub fn from_config(config: ProviderConfig) -> Self {
-        let draft_base_url = config.base_url.clone();
-        let draft_api_prefix = config.api_prefix.clone();
-        Self {
+        let mut state = Self {
+            draft_display_name: String::new(),
+            draft_enabled: config.enabled,
+            draft_base_url: String::new(),
+            draft_api_prefix: String::new(),
+            draft_allow_insecure_http: config.allow_insecure_http,
+            draft_timeout_secs: String::new(),
+            draft_secret_mode: ProviderSecretMode::None,
+            draft_secret_input: String::new(),
+            draft_env_var: String::new(),
+            draft_custom_headers: Vec::new(),
+            draft_custom_models: String::new(),
+            has_session_secret: matches!(config.api_key_ref, Some(SecretRef::SessionOnly)),
             config,
-            draft_base_url,
-            draft_api_prefix,
             validation_error: None,
             health: ProviderHealthState::NotProbed,
             probing: false,
             models: Vec::new(),
             model_load_states: BTreeMap::new(),
             unloading_all: false,
+        };
+        state.sync_drafts_from_config();
+        state
+    }
+
+    /// Creates a fresh unsaved OpenAI-compatible provider draft prefilled from `preset`.
+    #[must_use]
+    pub fn new_openai_draft(preset: ProviderPreset) -> Self {
+        let id = ProviderId::new_ulid();
+        let mut state = Self::from_config(ProviderConfig {
+            id,
+            kind: ProviderKind::OpenAiCompatible,
+            display_name: "OpenAI Compatible".to_owned(),
+            base_url: "https://".to_owned(),
+            api_prefix: "/v1".to_owned(),
+            enabled: true,
+            api_key_ref: None,
+            allow_insecure_http: false,
+            custom_headers: BTreeMap::new(),
+            custom_models: Vec::new(),
+            request_timeout_secs: None,
+            created_at: 0,
+            updated_at: 0,
+        });
+        state.apply_preset(preset);
+        state
+    }
+
+    /// Applies an endpoint preset to this unsaved draft without performing any I/O.
+    pub fn apply_preset(&mut self, preset: ProviderPreset) {
+        self.validation_error = None;
+        self.draft_allow_insecure_http = false;
+        self.draft_secret_input.clear();
+        match preset {
+            ProviderPreset::Custom => {
+                self.draft_display_name = "Custom OpenAI-Compatible".to_owned();
+                self.draft_base_url = "https://".to_owned();
+                self.draft_api_prefix = "/v1".to_owned();
+                self.draft_secret_mode = ProviderSecretMode::None;
+                self.draft_env_var.clear();
+            }
+            ProviderPreset::OpenAi => {
+                self.draft_display_name = "OpenAI".to_owned();
+                self.draft_base_url = "https://api.openai.com".to_owned();
+                self.draft_api_prefix = "/v1".to_owned();
+                self.draft_secret_mode = ProviderSecretMode::EnvVar;
+                self.draft_env_var = "OPENAI_API_KEY".to_owned();
+            }
+            ProviderPreset::OpenRouter => {
+                self.draft_display_name = "OpenRouter".to_owned();
+                self.draft_base_url = "https://openrouter.ai/api".to_owned();
+                self.draft_api_prefix = "/v1".to_owned();
+                self.draft_secret_mode = ProviderSecretMode::EnvVar;
+                self.draft_env_var = "OPENROUTER_API_KEY".to_owned();
+            }
+            ProviderPreset::Groq => {
+                self.draft_display_name = "Groq".to_owned();
+                self.draft_base_url = "https://api.groq.com/openai".to_owned();
+                self.draft_api_prefix = "/v1".to_owned();
+                self.draft_secret_mode = ProviderSecretMode::EnvVar;
+                self.draft_env_var = "GROQ_API_KEY".to_owned();
+            }
+            ProviderPreset::OllamaLocal => {
+                self.draft_display_name = "Ollama (Local)".to_owned();
+                self.draft_base_url = "http://127.0.0.1:11434".to_owned();
+                self.draft_api_prefix = "/v1".to_owned();
+                self.draft_secret_mode = ProviderSecretMode::None;
+                self.draft_env_var.clear();
+            }
         }
+    }
+
+    /// Synchronizes editable form drafts from `self.config` (never echoing raw secrets).
+    pub fn sync_drafts_from_config(&mut self) {
+        self.draft_display_name = self.config.display_name.clone();
+        self.draft_enabled = self.config.enabled;
+        self.draft_base_url = self.config.base_url.clone();
+        self.draft_api_prefix = self.config.api_prefix.clone();
+        self.draft_allow_insecure_http = self.config.allow_insecure_http;
+        self.draft_timeout_secs = self
+            .config
+            .request_timeout_secs
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        self.draft_custom_headers = self
+            .config
+            .custom_headers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        self.draft_custom_models = self.config.custom_models.join(", ");
+        match &self.config.api_key_ref {
+            None => {
+                self.draft_secret_mode = ProviderSecretMode::None;
+                self.draft_env_var.clear();
+                self.has_session_secret = false;
+            }
+            Some(SecretRef::Keyring(_)) => {
+                self.draft_secret_mode = ProviderSecretMode::Keyring;
+                self.draft_env_var.clear();
+                self.has_session_secret = false;
+            }
+            Some(SecretRef::EnvVar(var)) => {
+                self.draft_secret_mode = ProviderSecretMode::EnvVar;
+                self.draft_env_var = var.clone();
+                self.has_session_secret = false;
+            }
+            Some(SecretRef::SessionOnly) => {
+                self.draft_secret_mode = ProviderSecretMode::SessionOnly;
+                self.draft_env_var.clear();
+                self.has_session_secret = true;
+            }
+        }
+        self.draft_secret_input.clear();
+    }
+
+    /// Returns `true` when this saved provider is explicitly configured to allow non-loopback plain HTTP.
+    #[must_use]
+    pub fn is_insecure_http_active(&self) -> bool {
+        self.config.allow_insecure_http && is_non_loopback_plain_http(&self.config.base_url)
     }
 
     fn placeholder(provider_id: ProviderId) -> Self {
@@ -298,24 +470,39 @@ impl ProviderUiState {
     /// Formats the provider connection status badge text for the Providers view.
     #[must_use]
     pub fn status_badge_text(&self) -> String {
+        if !self.config.enabled {
+            return "Disabled".to_owned();
+        }
         if self.probing {
             return "Probing…".to_owned();
         }
         match &self.health {
             ProviderHealthState::NotProbed => "Not probed yet".to_owned(),
             ProviderHealthState::Connected(status) => {
-                let loaded = self.loaded_count();
-                match status
-                    .version
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|ver| !ver.is_empty())
-                {
-                    Some(ver) => {
-                        let clean_ver = ver.trim_start_matches('v');
-                        format!("Connected v{clean_ver} · {loaded} loaded")
+                if self.config.kind == ProviderKind::OpenAiCompatible {
+                    match status
+                        .version
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|ver| !ver.is_empty())
+                    {
+                        Some(note) => format!("Connected · {note}"),
+                        None => "Connected".to_owned(),
                     }
-                    None => format!("Connected · {loaded} loaded"),
+                } else {
+                    let loaded = self.loaded_count();
+                    match status
+                        .version
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|ver| !ver.is_empty())
+                    {
+                        Some(ver) => {
+                            let clean_ver = ver.trim_start_matches('v');
+                            format!("Connected v{clean_ver} · {loaded} loaded")
+                        }
+                        None => format!("Connected · {loaded} loaded"),
+                    }
                 }
             }
             ProviderHealthState::Error {
@@ -587,6 +774,10 @@ pub enum PendingConfirmation {
         provider_id: ProviderId,
         model_id: ModelId,
     },
+    DeleteProvider {
+        provider_id: ProviderId,
+        display_name: String,
+    },
 }
 
 /// UI-cached wrapper for a persisted or actively streaming message node.
@@ -707,6 +898,8 @@ pub struct UiViewState {
     pub last_settings_tab: SettingsTab,
     pub providers: BTreeMap<ProviderId, ProviderUiState>,
     pub active_provider_id: Option<ProviderId>,
+    pub new_provider_draft: Option<ProviderUiState>,
+    pub models_selected_provider_id: Option<ProviderId>,
     pub unconfigured_base_url: String,
     pub unconfigured_api_prefix: String,
     pub unconfigured_validation_error: Option<String>,
@@ -748,6 +941,8 @@ impl Default for UiViewState {
             last_settings_tab: SettingsTab::default(),
             providers: BTreeMap::new(),
             active_provider_id: None,
+            new_provider_draft: None,
+            models_selected_provider_id: None,
             unconfigured_base_url: DEFAULT_LEMONADE_BASE_URL.to_owned(),
             unconfigured_api_prefix: DEFAULT_LEMONADE_API_PREFIX.to_owned(),
             unconfigured_validation_error: None,
@@ -963,11 +1158,21 @@ impl UiViewState {
             }
             ControlEvent::ProviderConfigSaved(config) => {
                 let id = config.id.clone();
+                if self
+                    .new_provider_draft
+                    .as_ref()
+                    .is_some_and(|draft| draft.config.id == id)
+                {
+                    self.new_provider_draft = None;
+                    self.active_provider_id = Some(id.clone());
+                }
                 if let Some(existing) = self.providers.get_mut(&id) {
-                    existing.config = config.clone();
-                    existing.draft_base_url = config.base_url;
-                    existing.draft_api_prefix = config.api_prefix;
+                    existing.config = config;
+                    existing.sync_drafts_from_config();
                     existing.validation_error = None;
+                    if !existing.config.enabled {
+                        existing.probing = false;
+                    }
                 } else {
                     self.providers
                         .insert(id.clone(), ProviderUiState::from_config(config));
@@ -976,7 +1181,37 @@ impl UiViewState {
                     self.active_provider_id = Some(id);
                 }
             }
-            ControlEvent::ProviderDeleted { .. } => {}
+            ControlEvent::ProviderDeleted { provider_id } => {
+                self.providers.remove(&provider_id);
+                self.active_pulls.retain(|(pid, _), _| pid != &provider_id);
+                self.reload_required_models
+                    .retain(|(pid, _)| pid != &provider_id);
+                if self
+                    .model_options_drawer
+                    .as_ref()
+                    .is_some_and(|d| d.provider_id == provider_id)
+                {
+                    self.model_options_drawer = None;
+                }
+                if self
+                    .selected_model
+                    .as_ref()
+                    .is_some_and(|(pid, _)| pid == &provider_id)
+                {
+                    self.selected_model = None;
+                }
+                if self.active_provider_id.as_ref() == Some(&provider_id) {
+                    self.active_provider_id = self
+                        .providers
+                        .values()
+                        .find(|p| p.config.kind == ProviderKind::Lemonade)
+                        .or_else(|| self.providers.values().next())
+                        .map(|p| p.config.id.clone());
+                }
+                if self.models_selected_provider_id.as_ref() == Some(&provider_id) {
+                    self.models_selected_provider_id = None;
+                }
+            }
             ControlEvent::GenerationStarted {
                 conversation_id,
                 message_id,
@@ -1701,54 +1936,95 @@ impl UiViewState {
         ]
     }
 
-    /// Validates draft endpoint fields, preserves existing `ProviderConfig` metadata,
-    /// and emits [`AppCommand::UpdateProviderConfig`].
+    /// Opens a fresh unsaved OpenAI-compatible provider form prefilled from `preset`.
+    pub fn begin_add_provider(&mut self, preset: ProviderPreset) {
+        self.new_provider_draft = Some(ProviderUiState::new_openai_draft(preset));
+    }
+
+    /// Applies an endpoint preset to the currently open unsaved provider draft.
+    pub fn apply_new_provider_preset(&mut self, preset: ProviderPreset) {
+        if let Some(draft) = self.new_provider_draft.as_mut() {
+            draft.apply_preset(preset);
+        }
+    }
+
+    /// Closes the unsaved new-provider draft form and clears any transient secret buffer.
+    pub fn cancel_add_provider(&mut self) {
+        if let Some(mut draft) = self.new_provider_draft.take() {
+            draft.draft_secret_input.clear();
+        }
+    }
+
+    /// Returns the provider ID currently selected in the Models view.
+    #[must_use]
+    pub fn models_active_provider_id(&self) -> ProviderId {
+        if let Some(ref pid) = self.models_selected_provider_id
+            && self
+                .providers
+                .get(pid)
+                .is_some_and(|p| p.config.enabled)
+        {
+            return pid.clone();
+        }
+        self.providers
+            .values()
+            .find(|p| p.config.enabled && p.config.kind == ProviderKind::Lemonade)
+            .or_else(|| self.providers.values().find(|p| p.config.enabled))
+            .or_else(|| self.active_provider())
+            .map(|p| p.config.id.clone())
+            .unwrap_or_else(|| ProviderId::new(DEFAULT_LEMONADE_PROVIDER_ID))
+    }
+
+    /// Returns the count of enabled non-Lemonade remote providers for the sidebar status suffix.
+    #[must_use]
+    pub fn remote_enabled_provider_count(&self) -> usize {
+        self.providers
+            .values()
+            .filter(|p| p.config.enabled && p.config.kind == ProviderKind::OpenAiCompatible)
+            .count()
+    }
+
+    /// Opens the confirmation modal before deleting a custom provider.
+    pub fn request_delete_provider(&mut self, provider_id: ProviderId, display_name: String) {
+        self.confirm_reset_open = false;
+        self.pending_confirmation = Some(PendingConfirmation::DeleteProvider {
+            provider_id,
+            display_name,
+        });
+    }
+
+    /// Validates draft endpoint/security/secret fields and emits [`AppCommand::SaveProvider`]
+    /// (or [`AppCommand::UpdateProviderConfig`] when editing an existing provider with unchanged secret).
     #[must_use]
     pub fn save_active_provider_config(&mut self) -> Option<AppCommand> {
+        if let Some(draft) = self.new_provider_draft.as_mut() {
+            return build_provider_save_command(draft, true);
+        }
+
         if let Some(provider) = self.active_provider_mut() {
-            match validate_and_normalize_provider_fields(
-                &provider.draft_base_url,
-                &provider.draft_api_prefix,
-            ) {
-                Ok((base_url, api_prefix)) => {
-                    provider.validation_error = None;
-                    provider.draft_base_url = base_url.clone();
-                    provider.draft_api_prefix = api_prefix.clone();
-                    let mut next = provider.config.clone();
-                    next.base_url = base_url;
-                    next.api_prefix = api_prefix;
-                    if next.enabled {
-                        provider.probing = true;
-                    }
-                    Some(AppCommand::UpdateProviderConfig(next))
-                }
-                Err(reason) => {
-                    provider.validation_error = Some(reason);
-                    None
-                }
+            return build_provider_save_command(provider, false);
+        }
+
+        match validate_and_normalize_provider_fields(
+            &self.unconfigured_base_url,
+            &self.unconfigured_api_prefix,
+        ) {
+            Ok((base_url, api_prefix)) => {
+                self.unconfigured_validation_error = None;
+                self.unconfigured_base_url = base_url.clone();
+                self.unconfigured_api_prefix = api_prefix.clone();
+                Some(AppCommand::UpdateProviderConfig(
+                    default_lemonade_provider_config(
+                        ProviderId::new(DEFAULT_LEMONADE_PROVIDER_ID),
+                        "Lemonade (Local)".to_owned(),
+                        base_url,
+                        api_prefix,
+                    ),
+                ))
             }
-        } else {
-            match validate_and_normalize_provider_fields(
-                &self.unconfigured_base_url,
-                &self.unconfigured_api_prefix,
-            ) {
-                Ok((base_url, api_prefix)) => {
-                    self.unconfigured_validation_error = None;
-                    self.unconfigured_base_url = base_url.clone();
-                    self.unconfigured_api_prefix = api_prefix.clone();
-                    Some(AppCommand::UpdateProviderConfig(
-                        default_lemonade_provider_config(
-                            ProviderId::new(DEFAULT_LEMONADE_PROVIDER_ID),
-                            "Lemonade (Local)".to_owned(),
-                            base_url,
-                            api_prefix,
-                        ),
-                    ))
-                }
-                Err(reason) => {
-                    self.unconfigured_validation_error = Some(reason);
-                    None
-                }
+            Err(reason) => {
+                self.unconfigured_validation_error = Some(reason);
+                None
             }
         }
     }
@@ -2144,18 +2420,29 @@ impl UiViewState {
                     confirm: true,
                 });
             }
+            PendingConfirmation::DeleteProvider { provider_id, .. } => {
+                commands.push(AppCommand::DeleteProvider { provider_id });
+            }
         }
     }
 
     /// Switches to the Models catalog view and requests a full catalog + system-info refresh.
     pub fn open_models(&mut self, commands: &mut Vec<AppCommand>) {
         self.active_view = ActiveView::Models;
-        let provider_id = self.active_provider_id_or_default();
+        let provider_id = self.models_active_provider_id();
+        let is_lemonade = self
+            .providers
+            .get(&provider_id)
+            .is_none_or(|p| p.config.kind == ProviderKind::Lemonade);
         commands.push(AppCommand::RefreshModels {
             provider_id: provider_id.clone(),
-            filter: ModelListFilter::AllCatalog,
+            filter: if is_lemonade {
+                ModelListFilter::AllCatalog
+            } else {
+                ModelListFilter::InstalledOnly
+            },
         });
-        if self.hardware.system_info.is_none() {
+        if is_lemonade && self.hardware.system_info.is_none() {
             commands.push(AppCommand::FetchSystemInfo { provider_id });
         }
     }
@@ -2167,6 +2454,10 @@ impl UiViewState {
         model_id: ModelId,
         commands: &mut Vec<AppCommand>,
     ) {
+        let is_lemonade = self
+            .providers
+            .get(&provider_id)
+            .is_none_or(|p| p.config.kind == ProviderKind::Lemonade);
         self.model_options_drawer = Some(ModelOptionsDrawerState::loading(
             provider_id.clone(),
             model_id.clone(),
@@ -2175,13 +2466,35 @@ impl UiViewState {
             provider_id: provider_id.clone(),
             model_id,
         });
-        if self.hardware.system_info.is_none() {
+        if is_lemonade && self.hardware.system_info.is_none() {
             commands.push(AppCommand::FetchSystemInfo { provider_id });
         }
     }
 
     /// Validates the active model options drawer and emits [`AppCommand::SaveModelOptions`].
     pub fn save_model_options_draft(&mut self, commands: &mut Vec<AppCommand>) {
+        let Some(drawer_pid) = self
+            .model_options_drawer
+            .as_ref()
+            .map(|d| d.provider_id.clone())
+        else {
+            return;
+        };
+        let is_lemonade = self
+            .providers
+            .get(&drawer_pid)
+            .is_none_or(|p| p.config.kind == ProviderKind::Lemonade);
+        let base_ext_supported = self
+            .providers
+            .get(&drawer_pid)
+            .and_then(|p| {
+                let mid = &self.model_options_drawer.as_ref()?.model_id;
+                p.models.iter().find(|m| &m.id == mid)
+            })
+            .is_some_and(|m| {
+                m.capabilities.supports_extended_samplers == CapabilitySupport::Supported
+            });
+
         let Some(drawer) = self.model_options_drawer.as_mut() else {
             return;
         };
@@ -2215,37 +2528,72 @@ impl UiViewState {
             }
         };
 
-        let sampling_params = SamplingParams {
-            temperature,
-            top_p,
-            max_tokens,
-            ..Default::default()
+        let extended_enabled = match drawer.capability_overrides.supports_extended_samplers {
+            Some(CapabilitySupport::Supported) => true,
+            Some(CapabilitySupport::Unsupported) => false,
+            Some(CapabilitySupport::Unknown) | None => base_ext_supported,
         };
+
+        // Preserve previously loaded SamplingParams fields not directly edited in this drawer.
+        let mut sampling_params = drawer.loaded_sampling_params.clone();
+        sampling_params.temperature = temperature;
+        sampling_params.top_p = top_p;
+        sampling_params.max_tokens = max_tokens;
+        if extended_enabled {
+            sampling_params.top_k = match parse_optional_u32(&drawer.top_k_draft, "Top-K") {
+                Ok(val) => val,
+                Err(msg) => {
+                    drawer.validation_error = Some(msg);
+                    return;
+                }
+            };
+            sampling_params.min_p = match parse_optional_f32(&drawer.min_p_draft, "Min-P") {
+                Ok(val) => val,
+                Err(msg) => {
+                    drawer.validation_error = Some(msg);
+                    return;
+                }
+            };
+            sampling_params.repeat_penalty =
+                match parse_optional_f32(&drawer.repeat_penalty_draft, "Repeat penalty") {
+                    Ok(val) => val,
+                    Err(msg) => {
+                        drawer.validation_error = Some(msg);
+                        return;
+                    }
+                };
+        }
+
         if let Err(err) = sampling_params.validate() {
             drawer.validation_error = Some(err.to_string());
             return;
         }
 
-        let backend = {
-            let trimmed = drawer.backend_draft.trim();
-            (!trimmed.is_empty()).then(|| BackendId::new(trimmed.to_owned()))
-        };
-        let device = {
-            let trimmed = drawer.device_draft.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_owned())
-        };
-        let extra_args = {
-            let trimmed = drawer.extra_args_draft.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        let server_options = if is_lemonade {
+            let backend = {
+                let trimmed = drawer.backend_draft.trim();
+                (!trimmed.is_empty()).then(|| BackendId::new(trimmed.to_owned()))
+            };
+            let device = {
+                let trimmed = drawer.device_draft.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            };
+            let extra_args = {
+                let trimmed = drawer.extra_args_draft.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            };
+            Some(ModelLoadOptions {
+                ctx_size,
+                backend,
+                device,
+                extra_args,
+                merge_args: Some(drawer.merge_args_draft),
+            })
+        } else {
+            None
         };
 
-        let server_options = Some(ModelLoadOptions {
-            ctx_size,
-            backend,
-            device,
-            extra_args,
-            merge_args: Some(drawer.merge_args_draft),
-        });
+        drawer.loaded_sampling_params = sampling_params.clone();
         let user_settings = ModelUserSettings {
             provider_id: drawer.provider_id.clone(),
             model_id: drawer.model_id.clone(),
@@ -2417,6 +2765,186 @@ impl UiViewState {
         self.settings.window_size = size;
         Some(AppCommand::UpdateSettings(self.settings.clone()))
     }
+}
+
+fn build_provider_save_command(
+    provider: &mut ProviderUiState,
+    is_new: bool,
+) -> Option<AppCommand> {
+    let display_name = provider.draft_display_name.trim().to_owned();
+    if display_name.is_empty() {
+        provider.validation_error = Some("Provider name must not be empty.".to_owned());
+        return None;
+    }
+
+    let (base_url, api_prefix) = match validate_and_normalize_provider_fields(
+        &provider.draft_base_url,
+        &provider.draft_api_prefix,
+    ) {
+        Ok(pair) => pair,
+        Err(reason) => {
+            provider.validation_error = Some(reason);
+            return None;
+        }
+    };
+
+    let request_timeout_secs = match parse_optional_u64(
+        &provider.draft_timeout_secs,
+        "Request timeout",
+    ) {
+        Ok(v) => v,
+        Err(reason) => {
+            provider.validation_error = Some(reason);
+            return None;
+        }
+    };
+
+    let mut custom_headers = BTreeMap::new();
+    for (raw_key, raw_val) in &provider.draft_custom_headers {
+        let key = raw_key.trim();
+        let val = raw_val.trim();
+        if key.is_empty() && val.is_empty() {
+            continue;
+        }
+        if key.is_empty() {
+            provider.validation_error = Some("Custom header name must not be empty.".to_owned());
+            return None;
+        }
+        if is_sensitive_custom_header(key) {
+            provider.validation_error = Some(format!(
+                "Custom header '{key}' carries credentials and cannot be saved in plaintext. Use the zero-disk API Key field above instead."
+            ));
+            return None;
+        }
+        custom_headers.insert(key.to_owned(), val.to_owned());
+    }
+
+    let mut custom_models = Vec::new();
+    for part in provider.draft_custom_models.split([',', '\n']) {
+        let trimmed = part.trim();
+        if !trimmed.is_empty()
+            && !custom_models
+                .iter()
+                .any(|existing: &String| existing == trimmed)
+        {
+            custom_models.push(trimmed.to_owned());
+        }
+    }
+
+    let secret_update = match provider.draft_secret_mode {
+        ProviderSecretMode::None => {
+            if provider.config.api_key_ref.is_some() || provider.has_session_secret {
+                ProviderSecretUpdate::Clear
+            } else {
+                ProviderSecretUpdate::Unchanged
+            }
+        }
+        ProviderSecretMode::Keyring => {
+            let trimmed_secret = provider.draft_secret_input.trim();
+            if trimmed_secret.is_empty() {
+                if matches!(provider.config.api_key_ref, Some(SecretRef::Keyring(_))) {
+                    ProviderSecretUpdate::Unchanged
+                } else {
+                    provider.validation_error =
+                        Some("Enter an API key to store in the OS keyring.".to_owned());
+                    return None;
+                }
+            } else {
+                let key = match &provider.config.api_key_ref {
+                    Some(SecretRef::Keyring(existing)) => existing.clone(),
+                    _ => format!("provider-{}", provider.config.id),
+                };
+                ProviderSecretUpdate::StoreKeyring {
+                    key,
+                    secret: trimmed_secret.to_owned(),
+                }
+            }
+        }
+        ProviderSecretMode::EnvVar => {
+            let var = provider.draft_env_var.trim();
+            if var.is_empty() || var.contains('=') || var.chars().any(char::is_whitespace) {
+                provider.validation_error = Some(
+                    "Environment variable name must be non-empty without spaces or '='.".to_owned(),
+                );
+                return None;
+            }
+            if provider.config.api_key_ref.as_ref() == Some(&SecretRef::EnvVar(var.to_owned())) {
+                ProviderSecretUpdate::Unchanged
+            } else {
+                ProviderSecretUpdate::SetEnvVar(var.to_owned())
+            }
+        }
+        ProviderSecretMode::SessionOnly => {
+            let trimmed_secret = provider.draft_secret_input.trim();
+            if trimmed_secret.is_empty() {
+                if provider.has_session_secret {
+                    ProviderSecretUpdate::Unchanged
+                } else {
+                    provider.validation_error =
+                        Some("Enter an API key for Session Only (Memory) mode.".to_owned());
+                    return None;
+                }
+            } else {
+                ProviderSecretUpdate::SetSessionOnly(trimmed_secret.to_owned())
+            }
+        }
+    };
+
+    let will_have_credentials = !matches!(provider.draft_secret_mode, ProviderSecretMode::None);
+    if is_non_loopback_plain_http(&base_url)
+        && will_have_credentials
+        && !provider.draft_allow_insecure_http
+    {
+        provider.validation_error = Some(
+            "Sending credentials over unencrypted HTTP to a non-loopback host is blocked. Switch to https:// or explicitly confirm unencrypted HTTP below."
+                .to_owned(),
+        );
+        return None;
+    }
+
+    provider.validation_error = None;
+    provider.draft_display_name = display_name.clone();
+    provider.draft_base_url = base_url.clone();
+    provider.draft_api_prefix = api_prefix.clone();
+    // Always clear raw secret input immediately on dispatch so credentials do not linger in UI memory.
+    provider.draft_secret_input.clear();
+
+    let mut next = provider.config.clone();
+    next.display_name = display_name;
+    next.base_url = base_url;
+    next.api_prefix = api_prefix;
+    next.enabled = provider.draft_enabled;
+    next.allow_insecure_http = provider.draft_allow_insecure_http;
+    next.request_timeout_secs = request_timeout_secs;
+    next.custom_headers = custom_headers;
+    next.custom_models = custom_models;
+
+    if next.enabled {
+        provider.probing = true;
+    }
+
+    if is_new || secret_update != ProviderSecretUpdate::Unchanged {
+        Some(AppCommand::SaveProvider {
+            config: next,
+            secret_update,
+        })
+    } else {
+        Some(AppCommand::UpdateProviderConfig(next))
+    }
+}
+
+fn parse_optional_u64(raw: &str, label: &str) -> Result<Option<u64>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let val = trimmed
+        .parse::<u64>()
+        .map_err(|_| format!("{label} must be a positive integer."))?;
+    if val == 0 {
+        return Err(format!("{label} must be greater than zero."));
+    }
+    Ok(Some(val))
 }
 
 fn default_lemonade_provider_config(

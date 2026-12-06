@@ -5,6 +5,7 @@ pub mod chat_view;
 pub mod hardware_view;
 pub mod markdown;
 pub mod models_view;
+pub mod providers_view;
 pub mod repaint;
 pub mod sidebar;
 pub mod state;
@@ -17,7 +18,8 @@ pub use markdown::{
 pub use repaint::EguiRepaintSignal;
 pub use state::{
     ActiveConversationState, ActiveView, HardwareUiState, MessageUiEntry, ModelOptionsDrawerState,
-    ModelPullUiState, ModelsFilterTab, PendingConfirmation, ProviderHealthState, ProviderUiState,
-    QuickStreamState, QuickStreamStatus, SettingsTab, UiViewState,
+    ModelPullUiState, ModelsFilterTab, PendingConfirmation, ProviderHealthState, ProviderPreset,
+    ProviderSecretMode, ProviderUiState, QuickStreamState, QuickStreamStatus, SettingsTab,
+    UiViewState,
 };
 pub use theme::{ThemeTokens, apply_theme, dark_visuals, light_visuals};
