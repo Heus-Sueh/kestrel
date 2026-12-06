@@ -20,12 +20,13 @@ use crate::domain::{
     ConversationRecord, ConversationSummary, DownloadAction, InferenceStats, LoadOptions, Message,
     MessageFinalize, MessageId, MessageRole, MessageStatus, ModelCapabilities, ModelId, ModelInfo,
     ModelListFilter, ModelLoadOptions, ModelLoadState, ModelUserSettings, ProviderConfig,
-    ProviderId, ProviderKind, PullRequest, SamplingParams, TokenUsage,
+    ProviderId, ProviderKind, PullRequest, SamplingParams, SecretRef, TokenUsage,
+    is_sensitive_custom_header,
 };
 use crate::error::{CoreError, ProviderError, StorageError};
 use crate::events::{
-    AppCommand, COMMAND_CHANNEL_CAPACITY, CONTROL_CHANNEL_CAPACITY, ControlEvent, RepaintSignal,
-    StreamDelta, StreamDeltaCoalescer, emit_control_event,
+    AppCommand, COMMAND_CHANNEL_CAPACITY, CONTROL_CHANNEL_CAPACITY, ControlEvent,
+    ProviderSecretUpdate, RepaintSignal, StreamDelta, StreamDeltaCoalescer, emit_control_event,
 };
 use crate::model_service::{ModelEnsureOutcome, ModelService, ModelSwitchError};
 use crate::ports::BoxFuture;
@@ -38,6 +39,7 @@ use crate::ports::storage::{
 
 const STATS_FETCH_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_TELEMETRY_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const BUILTIN_LEMONADE_PROVIDER_ID: &str = "lemonade-local";
 
 struct NoopModelSettingsRepository;
 
@@ -496,18 +498,34 @@ async fn dispatch_command(
 ) {
     match cmd {
         AppCommand::LoadInitialState => {
-            let event = match load_initial_state(ctx, registry_hydrated).await {
-                Ok((settings, conversations, providers)) => ControlEvent::InitialStateLoaded {
-                    settings,
-                    conversations,
-                    providers,
-                },
+            match load_initial_state(ctx, registry_hydrated).await {
+                Ok((settings, conversations, providers, startup_issues)) => {
+                    emit_ignoring_closed(
+                        ctx,
+                        ControlEvent::InitialStateLoaded {
+                            settings,
+                            conversations,
+                            providers,
+                        },
+                    )
+                    .await;
+                    for (provider_id, reason) in startup_issues {
+                        emit_ignoring_closed(
+                            ctx,
+                            ControlEvent::ProviderHealthUpdated {
+                                provider_id,
+                                status: Err(reason),
+                                unreachable_hint: None,
+                            },
+                        )
+                        .await;
+                    }
+                }
                 Err(err) => {
                     tracing::error!(error = %err, "failed to load initial state");
-                    ControlEvent::ErrorBanner(err.to_string())
+                    emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
                 }
-            };
-            emit_ignoring_closed(ctx, event).await;
+            }
         }
         AppCommand::UpdateSettings(next) => {
             let event = match ctx.settings_service.update(next).await {
@@ -727,14 +745,18 @@ async fn dispatch_command(
         }
         AppCommand::UpdateProviderConfig(config) => {
             ensure_registry_hydrated(ctx, registry_hydrated).await;
-            handle_update_provider_config(ctx, config, tasks).await;
+            handle_save_provider(ctx, config, ProviderSecretUpdate::Unchanged, tasks).await;
         }
-        AppCommand::SaveProvider { .. } | AppCommand::DeleteProvider { .. } => {
-            emit_ignoring_closed(
-                ctx,
-                ControlEvent::ErrorBanner("provider CRUD not yet wired".to_owned()),
-            )
-            .await;
+        AppCommand::SaveProvider {
+            config,
+            secret_update,
+        } => {
+            ensure_registry_hydrated(ctx, registry_hydrated).await;
+            handle_save_provider(ctx, config, secret_update, tasks).await;
+        }
+        AppCommand::DeleteProvider { provider_id } => {
+            ensure_registry_hydrated(ctx, registry_hydrated).await;
+            handle_delete_provider(ctx, provider_id).await;
         }
         AppCommand::PullModel {
             provider_id,
@@ -814,20 +836,29 @@ async fn emit_ignoring_closed(ctx: &RuntimeCtx, event: ControlEvent) {
     }
 }
 
+type InitialStatePayload = (
+    AppSettings,
+    Vec<ConversationSummary>,
+    Vec<ProviderConfig>,
+    Vec<(ProviderId, String)>,
+);
+
 async fn load_initial_state(
     ctx: &RuntimeCtx,
     registry_hydrated: &mut bool,
-) -> Result<(AppSettings, Vec<ConversationSummary>, Vec<ProviderConfig>), CoreError> {
+) -> Result<InitialStatePayload, CoreError> {
     let settings = ctx.settings_service.load().await?;
     let conversations = ctx.deps.conversations.list_conversations().await?;
     let providers = ctx.deps.providers.list_providers().await?;
 
-    if !*registry_hydrated {
-        hydrate_registry_from_configs(ctx, &providers).await;
+    let startup_issues = if !*registry_hydrated {
         *registry_hydrated = true;
-    }
+        hydrate_registry_from_configs(ctx, &providers).await
+    } else {
+        Vec::new()
+    };
 
-    Ok((settings, conversations, providers))
+    Ok((settings, conversations, providers, startup_issues))
 }
 
 async fn ensure_registry_hydrated(ctx: &RuntimeCtx, registry_hydrated: &mut bool) {
@@ -837,7 +868,7 @@ async fn ensure_registry_hydrated(ctx: &RuntimeCtx, registry_hydrated: &mut bool
 
     match ctx.deps.providers.list_providers().await {
         Ok(providers) => {
-            hydrate_registry_from_configs(ctx, &providers).await;
+            let _ = hydrate_registry_from_configs(ctx, &providers).await;
         }
         Err(err) => {
             tracing::warn!(error = %err, "failed to list providers during registry hydration");
@@ -846,23 +877,77 @@ async fn ensure_registry_hydrated(ctx: &RuntimeCtx, registry_hydrated: &mut bool
     *registry_hydrated = true;
 }
 
-async fn hydrate_registry_from_configs(ctx: &RuntimeCtx, configs: &[ProviderConfig]) {
+async fn hydrate_registry_from_configs(
+    ctx: &RuntimeCtx,
+    configs: &[ProviderConfig],
+) -> Vec<(ProviderId, String)> {
     let mut built = Vec::new();
+    let mut issues = Vec::new();
+
     for cfg in configs {
         if !cfg.enabled {
             continue;
         }
-        let secret = match resolve_provider_secret(ctx, cfg).await {
-            Ok(secret) => secret,
-            Err(err) => {
-                tracing::warn!(
-                    provider_id = %cfg.id,
-                    error = %err,
-                    "failed to resolve secret for provider during startup hydration"
-                );
-                None
+
+        let secret = match cfg.api_key_ref.as_ref() {
+            Some(secret_ref @ SecretRef::Keyring(key)) => {
+                match ctx.deps.secrets.resolve(&cfg.id, secret_ref).await {
+                    Ok(Some(secret)) => Some(secret),
+                    Ok(None) => {
+                        issues.push((
+                            cfg.id.clone(),
+                            format!(
+                                "Keyring secret 'keyring:{key}' was not found. Re-enter the API key or switch to env:VAR_NAME / Session Only."
+                            ),
+                        ));
+                        continue;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            provider_id = %cfg.id,
+                            error = %err,
+                            "failed to resolve keyring secret during startup hydration"
+                        );
+                        issues.push((
+                            cfg.id.clone(),
+                            format!(
+                                "OS keyring unavailable for 'keyring:{key}': {err}. Use env:VAR_NAME or Session Only (Memory) instead."
+                            ),
+                        ));
+                        continue;
+                    }
+                }
             }
+            Some(secret_ref @ SecretRef::EnvVar(var)) => {
+                match ctx.deps.secrets.resolve(&cfg.id, secret_ref).await {
+                    Ok(Some(secret)) => Some(secret),
+                    Ok(None) => {
+                        issues.push((
+                            cfg.id.clone(),
+                            format!(
+                                "Environment variable '{var}' is not set or empty. Export {var} and refresh."
+                            ),
+                        ));
+                        continue;
+                    }
+                    Err(err) => {
+                        issues.push((cfg.id.clone(), err.to_string()));
+                        continue;
+                    }
+                }
+            }
+            Some(secret_ref @ SecretRef::SessionOnly) => {
+                match ctx.deps.secrets.resolve(&cfg.id, secret_ref).await {
+                    Ok(secret) => secret,
+                    Err(err) => {
+                        issues.push((cfg.id.clone(), err.to_string()));
+                        continue;
+                    }
+                }
+            }
+            None => None,
         };
+
         match ctx.deps.provider_factory.build(cfg, secret) {
             Ok(provider) => built.push(provider),
             Err(ProviderError::Unsupported { capability }) => {
@@ -878,6 +963,7 @@ async fn hydrate_registry_from_configs(ctx: &RuntimeCtx, configs: &[ProviderConf
                     error = %err,
                     "failed to build provider during startup hydration"
                 );
+                issues.push((cfg.id.clone(), err.to_string()));
             }
         }
     }
@@ -886,43 +972,236 @@ async fn hydrate_registry_from_configs(ctx: &RuntimeCtx, configs: &[ProviderConf
     for provider in built {
         registry.register(provider);
     }
+
+    issues
 }
 
-async fn resolve_provider_secret(
+async fn handle_save_provider(
     ctx: &RuntimeCtx,
-    config: &ProviderConfig,
-) -> Result<Option<String>, CoreError> {
-    let Some(secret_ref) = &config.api_key_ref else {
-        return Ok(None);
-    };
-    Ok(ctx.deps.secrets.resolve(&config.id, secret_ref).await?)
-}
-
-async fn handle_update_provider_config(
-    ctx: &RuntimeCtx,
-    config: ProviderConfig,
+    mut config: ProviderConfig,
+    secret_update: ProviderSecretUpdate,
     tasks: &mut JoinSet<()>,
 ) {
-    if config.id.as_str().trim().is_empty() || config.base_url.trim().is_empty() {
+    config.display_name = config.display_name.trim().to_owned();
+    config.base_url = config.base_url.trim().to_owned();
+    config.api_prefix = config.api_prefix.trim().to_owned();
+
+    if config.display_name.is_empty() || config.base_url.is_empty() {
         emit_ignoring_closed(
             ctx,
-            ControlEvent::ErrorBanner("provider id and base_url must not be empty".to_owned()),
+            ControlEvent::ErrorBanner(
+                "provider display_name and base_url must not be empty".to_owned(),
+            ),
         )
         .await;
         return;
     }
 
-    let secret = match resolve_provider_secret(ctx, &config).await {
-        Ok(secret) => secret,
-        Err(err) => {
-            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+    if config.id.as_str().trim().is_empty() {
+        config.id = ProviderId::new_ulid();
+    }
+
+    // Deduplicate and trim custom models preserving order.
+    let mut cleaned_models = Vec::new();
+    for raw in config.custom_models {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty()
+            && !cleaned_models
+                .iter()
+                .any(|existing: &String| existing == trimmed)
+        {
+            cleaned_models.push(trimmed.to_owned());
+        }
+    }
+    config.custom_models = cleaned_models;
+
+    // Validate custom headers: reject empty keys and credential-bearing headers (zero-disk rule).
+    let mut cleaned_headers = std::collections::BTreeMap::new();
+    for (raw_key, raw_val) in config.custom_headers {
+        let key = raw_key.trim().to_owned();
+        if key.is_empty() {
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::ErrorBanner("custom header name must not be empty".to_owned()),
+            )
+            .await;
             return;
         }
+        if is_sensitive_custom_header(&key) {
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::ErrorBanner(format!(
+                    "Custom header '{key}' carries credentials and cannot be persisted in plaintext. Configure credentials using the zero-disk API Key field instead."
+                )),
+            )
+            .await;
+            return;
+        }
+        cleaned_headers.insert(key, raw_val.trim().to_owned());
+    }
+    config.custom_headers = cleaned_headers;
+
+    // Refuse disabling a provider with an active chat stream.
+    if !config.enabled
+        && !active_models_for_provider(&ctx.active_streams, &config.id, None).is_empty()
+    {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner(
+                "Stop active generation on this provider before disabling it.".to_owned(),
+            ),
+        )
+        .await;
+        return;
+    }
+
+    let existing_config = ctx
+        .deps
+        .providers
+        .list_providers()
+        .await
+        .ok()
+        .and_then(|list| list.into_iter().find(|p| p.id == config.id));
+    let previous_keyring_key = existing_config.as_ref().and_then(|p| match &p.api_key_ref {
+        Some(SecretRef::Keyring(key)) => Some(key.clone()),
+        _ => None,
+    });
+
+    // Resolve prospective secret ref and credential value BEFORE mutating secrets or SQLite.
+    let mut env_unset_error: Option<String> = None;
+    let (prospective_ref, prospective_secret) = match &secret_update {
+        ProviderSecretUpdate::Unchanged => {
+            let current_ref = config.api_key_ref.clone();
+            let resolved = match current_ref.as_ref() {
+                Some(secret_ref @ SecretRef::Keyring(key)) => {
+                    match ctx.deps.secrets.resolve(&config.id, secret_ref).await {
+                        Ok(Some(secret)) => Some(secret),
+                        Ok(None) if config.enabled => {
+                            emit_ignoring_closed(
+                                ctx,
+                                ControlEvent::ErrorBanner(format!(
+                                    "Keyring secret 'keyring:{key}' was not found. Re-enter the API key or switch to env:VAR_NAME / Session Only."
+                                )),
+                            )
+                            .await;
+                            return;
+                        }
+                        Ok(None) => None,
+                        Err(err) if config.enabled => {
+                            emit_ignoring_closed(
+                                ctx,
+                                ControlEvent::ErrorBanner(format!(
+                                    "OS keyring unavailable ({err}). Switch to env:VAR_NAME or Session Only (Memory) instead."
+                                )),
+                            )
+                            .await;
+                            return;
+                        }
+                        Err(_) => None,
+                    }
+                }
+                Some(secret_ref @ SecretRef::EnvVar(var)) => {
+                    match ctx.deps.secrets.resolve(&config.id, secret_ref).await {
+                        Ok(Some(secret)) => Some(secret),
+                        Ok(None) => {
+                            if config.enabled {
+                                env_unset_error = Some(format!(
+                                    "Environment variable '{var}' is not set or empty. Export {var} and refresh."
+                                ));
+                            }
+                            None
+                        }
+                        Err(err) => {
+                            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string()))
+                                .await;
+                            return;
+                        }
+                    }
+                }
+                Some(secret_ref @ SecretRef::SessionOnly) => {
+                    match ctx.deps.secrets.resolve(&config.id, secret_ref).await {
+                        Ok(secret) => secret,
+                        Err(err) => {
+                            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string()))
+                                .await;
+                            return;
+                        }
+                    }
+                }
+                None => None,
+            };
+            (current_ref, resolved)
+        }
+        ProviderSecretUpdate::StoreKeyring { key, secret } => {
+            if let Err(err) = SecretRef::parse(&format!("keyring:{key}")) {
+                emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+                return;
+            }
+            if secret.trim().is_empty() {
+                emit_ignoring_closed(
+                    ctx,
+                    ControlEvent::ErrorBanner(
+                        "API key cannot be empty when storing in OS keyring.".to_owned(),
+                    ),
+                )
+                .await;
+                return;
+            }
+            (Some(SecretRef::Keyring(key.clone())), Some(secret.clone()))
+        }
+        ProviderSecretUpdate::SetEnvVar(var) => {
+            let parsed = match SecretRef::parse(&format!("env:{var}")) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+                    return;
+                }
+            };
+            let resolved = match ctx.deps.secrets.resolve(&config.id, &parsed).await {
+                Ok(Some(secret)) => Some(secret),
+                Ok(None) => {
+                    if config.enabled {
+                        env_unset_error = Some(format!(
+                            "Environment variable '{var}' is not set or empty. Export {var} and refresh."
+                        ));
+                    }
+                    None
+                }
+                Err(err) => {
+                    emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+                    return;
+                }
+            };
+            (Some(parsed), resolved)
+        }
+        ProviderSecretUpdate::SetSessionOnly(secret) => {
+            if secret.trim().is_empty() {
+                emit_ignoring_closed(
+                    ctx,
+                    ControlEvent::ErrorBanner(
+                        "API key cannot be empty for Session Only mode.".to_owned(),
+                    ),
+                )
+                .await;
+                return;
+            }
+            (Some(SecretRef::SessionOnly), Some(secret.clone()))
+        }
+        ProviderSecretUpdate::Clear => (None, None),
     };
 
+    config.api_key_ref = prospective_ref;
+
+    // Pre-validate URL, headers, and HTTPS transport security BEFORE mutating secrets or SQLite.
     let built_provider = if config.enabled {
-        match ctx.deps.provider_factory.build(&config, secret) {
-            Ok(provider) => Some(provider),
+        match ctx.deps.provider_factory.build(&config, prospective_secret) {
+            Ok(provider) => {
+                if env_unset_error.is_some() {
+                    None
+                } else {
+                    Some(provider)
+                }
+            }
             Err(ProviderError::Unsupported { .. }) => None,
             Err(err) => {
                 emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
@@ -932,6 +1211,63 @@ async fn handle_update_provider_config(
     } else {
         None
     };
+
+    // Commit zero-disk secret mutations only after validation and transport security pass.
+    match secret_update {
+        ProviderSecretUpdate::Unchanged => {}
+        ProviderSecretUpdate::StoreKeyring { key, secret } => {
+            if let Err(err) = ctx.deps.secrets.store_keyring(&key, &secret).await {
+                let message = match err {
+                    StorageError::KeyringUnavailable(detail) => format!(
+                        "OS keyring unavailable ({detail}). Use an environment variable (env:VAR_NAME) or Session Only (Memory) instead — API keys are never written to disk."
+                    ),
+                    other => other.to_string(),
+                };
+                emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(message)).await;
+                return;
+            }
+            if let Some(old_key) = previous_keyring_key.as_deref()
+                && old_key != key
+            {
+                let _ = ctx.deps.secrets.delete_keyring(old_key).await;
+            }
+            let _ = ctx.deps.secrets.clear_session_secret(&config.id).await;
+        }
+        ProviderSecretUpdate::SetEnvVar(_) => {
+            if let Some(old_key) = previous_keyring_key.as_deref() {
+                let _ = ctx.deps.secrets.delete_keyring(old_key).await;
+            }
+            let _ = ctx.deps.secrets.clear_session_secret(&config.id).await;
+        }
+        ProviderSecretUpdate::SetSessionOnly(secret) => {
+            if let Err(err) = ctx.deps.secrets.set_session_secret(&config.id, secret).await {
+                emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+                return;
+            }
+            if let Some(old_key) = previous_keyring_key.as_deref() {
+                let _ = ctx.deps.secrets.delete_keyring(old_key).await;
+            }
+        }
+        ProviderSecretUpdate::Clear => {
+            if let Some(old_key) = previous_keyring_key.as_deref() {
+                let _ = ctx.deps.secrets.delete_keyring(old_key).await;
+            }
+            let _ = ctx.deps.secrets.clear_session_secret(&config.id).await;
+        }
+    }
+
+    let now = unix_timestamp_secs();
+    config.created_at = existing_config.as_ref().map_or(
+        if config.created_at > 0 {
+            config.created_at
+        } else {
+            now
+        },
+        |p| p.created_at,
+    );
+    if config.updated_at <= 0 {
+        config.updated_at = now;
+    }
 
     if let Err(err) = ctx.deps.providers.upsert_provider(config.clone()).await {
         emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
@@ -949,20 +1285,96 @@ async fn handle_update_provider_config(
 
     emit_ignoring_closed(ctx, ControlEvent::ProviderConfigSaved(config.clone())).await;
 
-    if let Some(provider) = built_provider {
+    if let Some(reason) = env_unset_error {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ProviderHealthUpdated {
+                provider_id: config.id,
+                status: Err(reason),
+                unreachable_hint: None,
+            },
+        )
+        .await;
+    } else if let Some(provider) = built_provider {
         let task_ctx = ctx.clone();
         let provider_id = config.id;
+        let is_lemonade = config.kind == ProviderKind::Lemonade;
         tasks.spawn(async move {
-            run_probe_provider(task_ctx, provider_id, Some(provider)).await;
+            let healthy = run_probe_provider(task_ctx.clone(), provider_id.clone(), Some(Arc::clone(&provider))).await;
+            if healthy {
+                let filter = if is_lemonade {
+                    ModelListFilter::AllCatalog
+                } else {
+                    ModelListFilter::InstalledOnly
+                };
+                run_refresh_models(task_ctx, provider_id, Some(provider), filter).await;
+            }
         });
     }
+}
+
+async fn handle_delete_provider(ctx: &RuntimeCtx, provider_id: ProviderId) {
+    if provider_id.as_str() == BUILTIN_LEMONADE_PROVIDER_ID {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner(
+                "The built-in local Lemonade provider cannot be deleted; disable it instead."
+                    .to_owned(),
+            ),
+        )
+        .await;
+        return;
+    }
+
+    if !active_models_for_provider(&ctx.active_streams, &provider_id, None).is_empty() {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner(
+                "Stop active generation on this provider before deleting it.".to_owned(),
+            ),
+        )
+        .await;
+        return;
+    }
+
+    let existing = ctx
+        .deps
+        .providers
+        .list_providers()
+        .await
+        .ok()
+        .and_then(|list| list.into_iter().find(|p| p.id == provider_id));
+
+    if let Some(SecretRef::Keyring(key)) = existing.as_ref().and_then(|p| p.api_key_ref.as_ref()) {
+        let _ = ctx.deps.secrets.delete_keyring(key).await;
+    }
+    let _ = ctx.deps.secrets.clear_session_secret(&provider_id).await;
+
+    {
+        let mut registry = ctx.registry.write().await;
+        registry.remove(&provider_id);
+    }
+    {
+        let mut cache = ctx
+            .model_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        cache.retain(|(pid, _), _| pid != &provider_id);
+    }
+
+    if let Err(err) = ctx.deps.providers.delete_provider(&provider_id).await {
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        return;
+    }
+
+    emit_ignoring_closed(ctx, ControlEvent::ProviderDeleted { provider_id }).await;
 }
 
 async fn run_probe_provider(
     ctx: RuntimeCtx,
     provider_id: ProviderId,
     provider: Option<Arc<dyn AiProvider>>,
-) {
+) -> bool {
     let Some(provider) = provider else {
         emit_ignoring_closed(
             &ctx,
@@ -973,15 +1385,16 @@ async fn run_probe_provider(
             },
         )
         .await;
-        return;
+        return false;
     };
 
     let cancel = ctx.shutdown_token.child_token();
     let res = provider.health_check(cancel).await;
     if matches!(res, Err(ProviderError::Cancelled)) && ctx.shutdown_token.is_cancelled() {
-        return;
+        return false;
     }
 
+    let ok = res.is_ok();
     let unreachable_hint = match &res {
         Err(ProviderError::Unreachable { endpoint, .. }) => {
             Some(unreachable_guidance(provider.kind(), endpoint))
@@ -998,6 +1411,7 @@ async fn run_probe_provider(
         },
     )
     .await;
+    ok
 }
 
 fn unreachable_guidance(kind: ProviderKind, endpoint: &str) -> String {
@@ -1006,7 +1420,7 @@ fn unreachable_guidance(kind: ProviderKind, endpoint: &str) -> String {
             "Unable to reach Lemonade Server at {endpoint}. Start local `lemond` / `lemonade-server serve` or verify the Base URL and API prefix."
         ),
         ProviderKind::OpenAiCompatible => format!(
-            "Unable to reach endpoint at {endpoint}. Verify the server is running and the Base URL is correct."
+            "Unable to reach OpenAI-compatible endpoint at {endpoint}. Verify the Base URL, network connectivity, and TLS/firewall settings."
         ),
     }
 }

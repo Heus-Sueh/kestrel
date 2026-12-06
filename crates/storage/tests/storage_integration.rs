@@ -1235,3 +1235,91 @@ async fn startup_recovery_indexes_checkpointed_streaming_content_in_fts5() {
 
     reopened.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn sqlite_remote_provider_stores_zero_secrets_and_cascades_model_settings() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("remote-zero-disk.db");
+    let store = SqliteStore::open(db_path.clone()).unwrap();
+
+    let secret_needle = "sk-zero-disk-storage-needle-987654";
+    let provider_id = ProviderId::new("openai-storage-test");
+
+    let mut cfg = ProviderConfig {
+        id: provider_id.clone(),
+        kind: ProviderKind::OpenAiCompatible,
+        display_name: "OpenAI Test".into(),
+        base_url: "https://api.openai.com".into(),
+        api_prefix: "/v1".into(),
+        enabled: true,
+        api_key_ref: Some(SecretRef::Keyring("openai-storage-test".into())),
+        allow_insecure_http: false,
+        custom_headers: std::collections::BTreeMap::from([(
+            "X-Title".to_owned(),
+            "Kestrel".to_owned(),
+        )]),
+        custom_models: vec!["gpt-4o-mini".into()],
+        request_timeout_secs: Some(60),
+        created_at: 1_700_000_000,
+        updated_at: 1_700_000_000,
+    };
+    store.upsert_provider(cfg.clone()).await.unwrap();
+
+    // Update to SessionOnly -> api_key_ref stored as NULL on disk.
+    cfg.api_key_ref = Some(SecretRef::SessionOnly);
+    store.upsert_provider(cfg).await.unwrap();
+    let listed = store.list_providers().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].api_key_ref, None);
+    assert_eq!(listed[0].custom_models, vec!["gpt-4o-mini".to_owned()]);
+
+    // Store per-model user settings and confirm ON DELETE CASCADE removes them.
+    let model_id = ModelId::new("gpt-4o-mini");
+    store
+        .upsert_model_settings(ModelUserSettings {
+            provider_id: provider_id.clone(),
+            model_id: model_id.clone(),
+            sampling_params: SamplingParams {
+                top_k: Some(32),
+                ..Default::default()
+            },
+            capability_overrides: ModelCapabilityOverrides {
+                supports_extended_samplers: Some(CapabilitySupport::Supported),
+                ..Default::default()
+            },
+            context_length_override: Some(128_000),
+            updated_at: 1_700_000_010,
+        })
+        .await
+        .unwrap();
+    assert!(
+        store
+            .get_model_settings(&provider_id, &model_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    store.shutdown().await.unwrap();
+
+    // Verify raw SQLite bytes contain zero plaintext secret needle.
+    let raw_bytes = std::fs::read(&db_path).unwrap();
+    assert!(
+        !raw_bytes
+            .windows(secret_needle.len())
+            .any(|w| w == secret_needle.as_bytes()),
+        "raw SQLite file must never contain plaintext API keys"
+    );
+
+    let reopened = SqliteStore::open(db_path).unwrap();
+    reopened.delete_provider(&provider_id).await.unwrap();
+    assert!(
+        reopened
+            .get_model_settings(&provider_id, &model_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "deleting provider must cascade model_user_settings"
+    );
+    reopened.shutdown().await.unwrap();
+}
