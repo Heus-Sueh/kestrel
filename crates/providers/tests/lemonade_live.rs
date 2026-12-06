@@ -129,10 +129,10 @@ async fn lemonade_live_server_smoke_lifecycle_stream_cancel_and_stats() {
         .chat_stream(
             ChatRequest {
                 model: model_id.clone(),
-                messages: vec![ChatMessage {
-                    role: MessageRole::User,
-                    content: "Reply with one short sentence confirming you are online.".to_owned(),
-                }],
+                messages: vec![ChatMessage::text(
+                    MessageRole::User,
+                    "Reply with one short sentence confirming you are online.",
+                )],
                 params: SamplingParams {
                     max_tokens: Some(64),
                     temperature: Some(0.2),
@@ -170,10 +170,10 @@ async fn lemonade_live_server_smoke_lifecycle_stream_cancel_and_stats() {
         .chat_stream(
             ChatRequest {
                 model: model_id.clone(),
-                messages: vec![ChatMessage {
-                    role: MessageRole::User,
-                    content: "Count slowly from 1 to 500 with one number per line.".to_owned(),
-                }],
+                messages: vec![ChatMessage::text(
+                    MessageRole::User,
+                    "Count slowly from 1 to 500 with one number per line.",
+                )],
                 params: SamplingParams {
                     max_tokens: Some(256),
                     temperature: Some(0.2),

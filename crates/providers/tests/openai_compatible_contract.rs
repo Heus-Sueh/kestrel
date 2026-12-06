@@ -240,10 +240,7 @@ async fn openai_compatible_chat_stream_forwards_headers_filters_samplers_and_han
     // 1. Standard params (extended samplers omitted).
     let req = ChatRequest {
         model: ModelId::new("gpt-4o-mini"),
-        messages: vec![ChatMessage {
-            role: MessageRole::User,
-            content: "Say hi".into(),
-        }],
+        messages: vec![ChatMessage::text(MessageRole::User, "Say hi")],
         params: SamplingParams {
             temperature: Some(0.5),
             ..Default::default()
@@ -285,10 +282,7 @@ async fn openai_compatible_chat_stream_forwards_headers_filters_samplers_and_han
     // 2. When extended samplers ARE populated in ChatRequest (after capability check), they are sent.
     let req_ext = ChatRequest {
         model: ModelId::new("gpt-4o-mini"),
-        messages: vec![ChatMessage {
-            role: MessageRole::User,
-            content: "With extended".into(),
-        }],
+        messages: vec![ChatMessage::text(MessageRole::User, "With extended")],
         params: SamplingParams {
             top_k: Some(40),
             min_p: Some(0.05),
@@ -361,10 +355,7 @@ async fn openai_compatible_maps_auth_rate_limit_context_limit_and_timeout_errors
         .await;
     let req = ChatRequest {
         model: ModelId::new("gpt-4o-mini"),
-        messages: vec![ChatMessage {
-            role: MessageRole::User,
-            content: "huge prompt".into(),
-        }],
+        messages: vec![ChatMessage::text(MessageRole::User, "huge prompt")],
         params: SamplingParams::default(),
         assistant_prefill: None,
     };

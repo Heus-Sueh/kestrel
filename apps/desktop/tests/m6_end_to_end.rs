@@ -139,10 +139,7 @@ async fn e2e_temporary_chat_streams_and_leaves_zero_rows_in_sqlite_and_fts5() {
             assistant_message_id: temp_asst.clone(),
             provider_id: ProviderId::new("openai-m6"),
             model_id: ModelId::new("m6-model"),
-            history: vec![ChatMessage {
-                role: MessageRole::User,
-                content: sentinel_prompt.to_owned(),
-            }],
+            history: vec![ChatMessage::text(MessageRole::User, sentinel_prompt)],
             system_prompt: String::new(),
             params: SamplingParams::default(),
         })

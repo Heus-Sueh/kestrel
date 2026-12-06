@@ -806,10 +806,10 @@ async fn send_ephemeral_message_streams_filters_samplers_cancels_and_writes_zero
             assistant_message_id: asst_id.clone(),
             provider_id: ProviderId::new("p1"),
             model_id: ModelId::new("m1"),
-            history: vec![ChatMessage {
-                role: MessageRole::User,
-                content: "Secret temporary prompt".into(),
-            }],
+            history: vec![ChatMessage::text(
+                MessageRole::User,
+                "Secret temporary prompt",
+            )],
             system_prompt: "Be brief.".into(),
             params: SamplingParams {
                 temperature: Some(0.5),
@@ -882,10 +882,7 @@ async fn send_ephemeral_message_streams_filters_samplers_cancels_and_writes_zero
             assistant_message_id: cancel_asst.clone(),
             provider_id: ProviderId::new("p1"),
             model_id: ModelId::new("m1"),
-            history: vec![ChatMessage {
-                role: MessageRole::User,
-                content: "Cancel me".into(),
-            }],
+            history: vec![ChatMessage::text(MessageRole::User, "Cancel me")],
             system_prompt: String::new(),
             params: SamplingParams::default(),
         })

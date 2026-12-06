@@ -1,6 +1,7 @@
 //! Shared OpenAI-compatible chat completion request DTOs and `/models` response shapes
 //! reused across [`crate::LemonadeProvider`] and [`crate::OpenAiCompatibleProvider`].
 
+use base64::Engine as _;
 use kestrel_core::domain::{ChatRequest, MessageRole};
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -33,7 +34,26 @@ pub(crate) struct ChatCompletionRequestDto<'a> {
 #[derive(Debug, Serialize)]
 pub(crate) struct ChatMessageDto<'a> {
     pub(crate) role: &'static str,
-    pub(crate) content: &'a str,
+    pub(crate) content: ChatMessageContentDto<'a>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub(crate) enum ChatMessageContentDto<'a> {
+    Text(&'a str),
+    Parts(Vec<ChatContentPartDto<'a>>),
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum ChatContentPartDto<'a> {
+    Text { text: &'a str },
+    ImageUrl { image_url: ImageUrlDto },
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct ImageUrlDto {
+    pub(crate) url: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -75,9 +95,30 @@ pub(crate) fn build_chat_request_dto(request: &ChatRequest) -> ChatCompletionReq
     let mut messages: Vec<ChatMessageDto<'_>> = request
         .messages
         .iter()
-        .map(|msg| ChatMessageDto {
-            role: msg.role.as_str(),
-            content: msg.content.as_str(),
+        .map(|msg| {
+            let content = if msg.images.is_empty() {
+                ChatMessageContentDto::Text(msg.content.as_str())
+            } else {
+                let mut parts = Vec::with_capacity(msg.images.len() + 1);
+                if !msg.content.is_empty() {
+                    parts.push(ChatContentPartDto::Text {
+                        text: msg.content.as_str(),
+                    });
+                }
+                for img in &msg.images {
+                    let encoded = base64::engine::general_purpose::STANDARD.encode(&img.bytes);
+                    parts.push(ChatContentPartDto::ImageUrl {
+                        image_url: ImageUrlDto {
+                            url: format!("data:{};base64,{encoded}", img.mime_type),
+                        },
+                    });
+                }
+                ChatMessageContentDto::Parts(parts)
+            };
+            ChatMessageDto {
+                role: msg.role.as_str(),
+                content,
+            }
         })
         .collect();
 
@@ -88,7 +129,7 @@ pub(crate) fn build_chat_request_dto(request: &ChatRequest) -> ChatCompletionReq
     {
         messages.push(ChatMessageDto {
             role: MessageRole::Assistant.as_str(),
-            content: prefill,
+            content: ChatMessageContentDto::Text(prefill),
         });
     }
 

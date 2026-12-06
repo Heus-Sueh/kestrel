@@ -652,14 +652,8 @@ async fn lemonade_load_unload_system_info_stats_and_chat_stream_contracts() {
     let request = ChatRequest {
         model: ModelId::new("Qwen3-0.6B-GGUF"),
         messages: vec![
-            ChatMessage {
-                role: MessageRole::System,
-                content: "Be brief.".to_owned(),
-            },
-            ChatMessage {
-                role: MessageRole::User,
-                content: "Hello".to_owned(),
-            },
+            ChatMessage::text(MessageRole::System, "Be brief."),
+            ChatMessage::text(MessageRole::User, "Hello"),
         ],
         params: SamplingParams {
             temperature: Some(0.5),
@@ -845,10 +839,7 @@ async fn lemonade_supports_custom_api_prefix_headers_and_live_lemond_system_info
         .chat_stream(
             ChatRequest {
                 model: ModelId::new("test-model"),
-                messages: vec![ChatMessage {
-                    role: MessageRole::User,
-                    content: "ping".to_owned(),
-                }],
+                messages: vec![ChatMessage::text(MessageRole::User, "ping")],
                 params: SamplingParams::default(),
                 assistant_prefill: None,
             },
@@ -1033,10 +1024,7 @@ async fn lemonade_chat_stream_forwards_all_sampling_params_prefill_and_timeout()
         .chat_stream(
             ChatRequest {
                 model: ModelId::new("Qwen3-0.6B-GGUF"),
-                messages: vec![ChatMessage {
-                    role: MessageRole::User,
-                    content: "Complete this".to_owned(),
-                }],
+                messages: vec![ChatMessage::text(MessageRole::User, "Complete this")],
                 params: SamplingParams {
                     temperature: Some(0.25),
                     top_p: Some(0.9),
@@ -1081,10 +1069,7 @@ async fn lemonade_chat_stream_forwards_all_sampling_params_prefill_and_timeout()
         .chat_stream(
             ChatRequest {
                 model: ModelId::new("Qwen3-0.6B-GGUF"),
-                messages: vec![ChatMessage {
-                    role: MessageRole::User,
-                    content: "Hello".to_owned(),
-                }],
+                messages: vec![ChatMessage::text(MessageRole::User, "Hello")],
                 params: SamplingParams::default(),
                 assistant_prefill: None,
             },

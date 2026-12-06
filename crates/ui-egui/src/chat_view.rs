@@ -5,7 +5,7 @@
 //! context gauge, and IME-safe composer.
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use egui::{
     Align, Button, Color32, ComboBox, CornerRadius, Frame, Id, Key, Label, Layout, Margin,
@@ -56,6 +56,18 @@ pub fn render_chat_view(
         .map(|entry| entry.message.id.clone())
         .collect();
     md_cache.retain_messages(&active_ids);
+
+    // Handle drag-and-drop image files anywhere over the chat workspace (zero UI disk I/O:
+    // we only stage the dropped file path here; `kestrel-core` reads and validates off-thread).
+    let dropped_files = ui.input(|i| i.raw.dropped_files.clone());
+    if !dropped_files.is_empty() {
+        for file in dropped_files {
+            let path = file.path().to_path_buf();
+            if !path.as_os_str().is_empty() {
+                state.stage_image_file(path);
+            }
+        }
+    }
 
     let show_active_thread = (!state.active_chat.ephemeral
         && state.active_chat.conversation.is_some())
@@ -864,6 +876,7 @@ fn render_message_stream(
                     .is_some_and(|(id, _)| id == &msg_id);
 
                 if role == MessageRole::User {
+                    let msg_attachments = state.attachment_badges_for_message(&msg_id);
                     // ChatGPT/Claude-inspired right-aligned warm rounded user bubble.
                     let max_user_w = if is_editing_this {
                         col_width
@@ -885,6 +898,45 @@ fn render_message_stream(
                             .show(ui, |ui| {
                                 ui.with_layout(Layout::top_down(Align::Min), |ui| {
                                     ui.set_max_width((max_user_w - 32.0).max(140.0));
+                                    if !msg_attachments.is_empty() {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                                            for (filename, _mime, size_bytes) in &msg_attachments {
+                                                let size_text = format_attachment_size(*size_bytes);
+                                                let chip_text = format!("{filename} · {size_text}");
+                                                let a11y = format!("Attached image {chip_text}");
+                                                Frame::NONE
+                                                    .fill(tokens.bg_elevated)
+                                                    .stroke(Stroke::new(1.0, tokens.border_subtle))
+                                                    .corner_radius(CornerRadius::same(8))
+                                                    .inner_margin(Margin::symmetric(8, 4))
+                                                    .show(ui, |ui| {
+                                                        ui.horizontal(|ui| {
+                                                            ui.spacing_mut().item_spacing.x = 5.0;
+                                                            ui.add(
+                                                                Icon::Image
+                                                                    .image(tokens.text_secondary, 13.0),
+                                                            );
+                                                            let lbl = ui.label(
+                                                                RichText::new(&chip_text)
+                                                                    .small()
+                                                                    .color(tokens.text_primary),
+                                                            );
+                                                            lbl.widget_info(|| {
+                                                                WidgetInfo::labeled(
+                                                                    Role::Label,
+                                                                    true,
+                                                                    a11y.clone(),
+                                                                )
+                                                            });
+                                                        });
+                                                    });
+                                            }
+                                        });
+                                        if !content.is_empty() || is_editing_this {
+                                            ui.add_space(6.0);
+                                        }
+                                    }
                                     if is_editing_this {
                                         render_inline_message_editor(
                                             ui,
@@ -1525,11 +1577,19 @@ fn render_floating_composer(
     let dark_mode = ui.visuals().dark_mode;
     let is_streaming = state.active_conversation_streaming() || state.is_streaming();
     let has_model = state.selected_model.is_some();
-    let can_send = has_model && !is_streaming && !state.active_chat.composer_text.trim().is_empty();
+    let supports_vision = state.active_model_supports_vision();
+    let has_staged_images = !state.active_chat.staged_images.is_empty();
+    let can_send = has_model
+        && !is_streaming
+        && (!state.active_chat.composer_text.trim().is_empty() || has_staged_images)
+        && (!has_staged_images || supports_vision);
+    let dragging_files = ui.input(|i| !i.raw.hovered_files.is_empty());
 
     let prompt_id = ui.make_persistent_id("kestrel_chat_composer_input");
     let composer_focused = ui.memory(|m| m.has_focus(prompt_id));
-    let composer_stroke = if composer_focused {
+    let composer_stroke = if dragging_files && supports_vision {
+        Stroke::new(2.0, tokens.accent_primary)
+    } else if composer_focused {
         Stroke::new(2.0, tokens.border_focus)
     } else {
         Stroke::new(1.0, tokens.border_subtle)
@@ -1541,6 +1601,75 @@ fn render_floating_composer(
         .inner_margin(Margin::symmetric(16, 12));
 
     composer_frame.show(ui, |ui| {
+        if dragging_files {
+            let drop_msg = if supports_vision {
+                "Drop image (PNG, JPEG, WebP, GIF) to attach"
+            } else {
+                "Selected model does not report vision support"
+            };
+            ui.label(
+                RichText::new(drop_msg)
+                    .small()
+                    .strong()
+                    .color(if supports_vision {
+                        tokens.accent_primary
+                    } else {
+                        tokens.status_warn
+                    }),
+            );
+            ui.add_space(6.0);
+        }
+
+        if !state.active_chat.staged_images.is_empty() {
+            let mut remove_idx: Option<usize> = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                for (idx, item) in state.active_chat.staged_images.iter().enumerate() {
+                    let chip_label = match item.size_bytes {
+                        Some(sz) => format!("{} · {}", item.filename, format_attachment_size(sz)),
+                        None => item.filename.clone(),
+                    };
+                    Frame::NONE
+                        .fill(tokens.bg_input)
+                        .stroke(Stroke::new(1.0, tokens.border_subtle))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(8, 4))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                ui.add(Icon::Image.image(tokens.text_secondary, 13.0));
+                                ui.label(
+                                    RichText::new(&chip_label)
+                                        .small()
+                                        .color(tokens.text_primary),
+                                );
+                                let rm_btn = ui
+                                    .add(
+                                        Button::new(icon_atom(
+                                            Icon::Close,
+                                            11.0,
+                                            tokens.text_muted,
+                                        ))
+                                        .frame(false)
+                                        .min_size(Vec2::splat(16.0)),
+                                    )
+                                    .on_hover_text("Remove staged image");
+                                let rm_a11y = format!("Remove staged image {}", item.filename);
+                                rm_btn.widget_info(|| {
+                                    WidgetInfo::labeled(Role::Button, true, rm_a11y.clone())
+                                });
+                                if rm_btn.clicked() {
+                                    remove_idx = Some(idx);
+                                }
+                            });
+                        });
+                }
+            });
+            if let Some(idx) = remove_idx {
+                state.remove_staged_image(idx);
+            }
+            ui.add_space(8.0);
+        }
         // ArrowUp on an empty focused composer recalls the last submitted prompt.
         if composer_focused
             && state.active_chat.composer_text.is_empty()
@@ -1596,6 +1725,57 @@ fn render_floating_composer(
 
         ui.add_space(8.0);
 
+        if state.active_chat.attach_popover_open && supports_vision && !state.active_chat.ephemeral
+        {
+            Frame::NONE
+                .fill(tokens.bg_input)
+                .stroke(Stroke::new(1.0, tokens.border_subtle))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let path_edit = ui.add(
+                            TextEdit::singleline(&mut state.active_chat.attach_path_draft)
+                                .id_salt("kestrel_attach_image_path_input")
+                                .desired_width((ui.available_width() - 130.0).max(120.0))
+                                .hint_text("Local image path (PNG, JPEG, WebP, GIF)…"),
+                        );
+                        path_edit.widget_info(|| {
+                            WidgetInfo::labeled(Role::TextInput, true, "Image file path")
+                        });
+                        let enter_pressed = path_edit.lost_focus()
+                            && ui.input(|i| i.key_pressed(Key::Enter));
+                        let draft_trimmed = state.active_chat.attach_path_draft.trim().to_owned();
+                        let attach_btn = ui.add_enabled(
+                            !draft_trimmed.is_empty(),
+                            Button::new("Attach").small(),
+                        );
+                        attach_btn.widget_info(|| {
+                            WidgetInfo::labeled(
+                                Role::Button,
+                                !draft_trimmed.is_empty(),
+                                "Confirm attach image path",
+                            )
+                        });
+                        if (attach_btn.clicked() || enter_pressed)
+                            && !draft_trimmed.is_empty()
+                            && state.stage_image_file(PathBuf::from(draft_trimmed))
+                        {
+                            state.active_chat.attach_path_draft.clear();
+                            state.active_chat.attach_popover_open = false;
+                        }
+                        let close_btn = ui.small_button("Close");
+                        close_btn.widget_info(|| {
+                            WidgetInfo::labeled(Role::Button, true, "Close image path bar")
+                        });
+                        if close_btn.clicked() {
+                            state.active_chat.attach_popover_open = false;
+                        }
+                    });
+                });
+            ui.add_space(6.0);
+        }
+
         // Reference-inspired integrated bottom action row: real left controls + circular Send/Stop right.
         let mut submit_now = enter_should_send;
         ui.horizontal_wrapped(|ui| {
@@ -1641,6 +1821,58 @@ fn render_floating_composer(
             });
             if params_btn.clicked() {
                 state.active_chat.params_drawer_open = !params_open;
+            }
+
+            let can_attach =
+                has_model && !is_streaming && supports_vision && !state.active_chat.ephemeral;
+            let attach_open = state.active_chat.attach_popover_open && can_attach;
+            let attach_disabled_reason = if !has_model {
+                "Select a model first"
+            } else if is_streaming {
+                "Stop active generation before attaching images"
+            } else if !supports_vision {
+                "Selected model does not report vision support. Pick a vision model or set Vision -> Supported in Models -> Options."
+            } else {
+                "Temporary Chat accepts in-memory drag-and-drop images only (zero disk I/O)."
+            };
+            let attach_btn = ui
+                .add_enabled(
+                    can_attach,
+                    Button::new(icon_atom(
+                        Icon::Image,
+                        15.0,
+                        if attach_open {
+                            tokens.text_primary
+                        } else if can_attach {
+                            tokens.text_secondary
+                        } else {
+                            tokens.text_muted
+                        },
+                    ))
+                    .fill(if attach_open {
+                        ThemeTokens::surface_selected(dark_mode)
+                    } else {
+                        tokens.bg_input
+                    })
+                    .stroke(Stroke::new(1.0, tokens.border_subtle))
+                    .corner_radius(CornerRadius::same(14))
+                    .min_size(Vec2::splat(28.0)),
+                )
+                .on_hover_text("Attach image (or drag & drop PNG, JPEG, WebP, GIF)")
+                .on_disabled_hover_text(attach_disabled_reason);
+            if attach_btn.has_focus() {
+                ui.painter().rect_stroke(
+                    attach_btn.rect,
+                    CornerRadius::same(14),
+                    Stroke::new(2.0, tokens.focus_ring),
+                    egui::StrokeKind::Outside,
+                );
+            }
+            attach_btn.widget_info(|| {
+                WidgetInfo::selected(Role::Button, can_attach, attach_open, "Attach image")
+            });
+            if attach_btn.clicked() {
+                state.active_chat.attach_popover_open = !state.active_chat.attach_popover_open;
             }
 
             if is_empty_home {
@@ -1746,8 +1978,10 @@ fn render_floating_composer(
                     "Stop active generation before sending"
                 } else if !has_model {
                     "Select an installed model first"
+                } else if has_staged_images && !supports_vision {
+                    "Current model does not support vision; remove images or choose a vision model"
                 } else {
-                    "Enter a message to send"
+                    "Enter a message or attach an image to send"
                 };
                 let send_fill = if can_send {
                     tokens.accent_primary
@@ -2202,4 +2436,14 @@ fn format_inference_stats(stats: &InferenceStats) -> Option<String> {
         parts.push(format!("TTFT {ttft:.0} ms"));
     }
     (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+fn format_attachment_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
 }

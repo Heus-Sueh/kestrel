@@ -16,7 +16,9 @@ use kestrel_core::ports::provider::{AiProvider, ProviderFactory};
 use kestrel_core::ports::storage::{AssistantRepository, ProviderRepository};
 use kestrel_core::runtime::{AppCore, CoreDependencies, SettingsService};
 use kestrel_providers::{LemonadeProvider, OpenAiCompatibleProvider, default_lemonade_config};
-use kestrel_storage::{LocalExportFileStore, SqliteStore, StrictSecretStore, TomlSettingsStore};
+use kestrel_storage::{
+    LocalBlobStore, LocalExportFileStore, SqliteStore, StrictSecretStore, TomlSettingsStore,
+};
 use kestrel_ui::{EguiRepaintSignal, KestrelApp, UiLaunchInfo};
 use paths::AppPaths;
 use thiserror::Error;
@@ -267,6 +269,7 @@ async fn bootstrap(paths: &AppPaths) -> Result<BootstrapContext, BootstrapError>
         .with_model_settings(sqlite.clone())
         .with_assistants(sqlite.clone())
         .with_export_files(Arc::new(LocalExportFileStore::new()))
+        .with_blobs(Arc::new(LocalBlobStore::new(paths.blobs_dir.clone())))
         .with_provider_factory(Arc::new(DesktopProviderFactory));
 
     Ok(BootstrapContext {

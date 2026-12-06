@@ -1,11 +1,12 @@
 //! Pure headless chat domain logic: auto-titling, capability/sampling resolution,
 //! verbatim active-branch prompt assembly, and verifiable streaming checkpoint tracking.
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::domain::{
-    CapabilitySupport, ChatMessage, Message, MessageRole, MessageStatus, ModelCapabilities,
-    ModelCapabilityOverrides, SamplingParams,
+    CapabilitySupport, ChatMessage, ImagePart, Message, MessageId, MessageRole, MessageStatus,
+    ModelCapabilities, ModelCapabilityOverrides, SamplingParams,
 };
 use crate::error::ProviderError;
 
@@ -158,21 +159,34 @@ pub fn resolve_sampling_params(
 /// and the active conversation branch (zero silent history truncation).
 #[must_use]
 pub fn build_chat_messages(system_prompt: &str, branch: &[Message]) -> Vec<ChatMessage> {
+    build_chat_messages_with_images(system_prompt, branch, &HashMap::new())
+}
+
+/// Builds the verbatim outgoing provider `ChatMessage` sequence, hydrating any attached
+/// [`ImagePart`]s onto their corresponding messages in the active branch.
+#[must_use]
+pub fn build_chat_messages_with_images(
+    system_prompt: &str,
+    branch: &[Message],
+    images_by_message: &HashMap<MessageId, Vec<ImagePart>>,
+) -> Vec<ChatMessage> {
     let mut messages = Vec::with_capacity(branch.len() + 1);
     let trimmed_system = system_prompt.trim();
     if !trimmed_system.is_empty() {
-        messages.push(ChatMessage {
-            role: MessageRole::System,
-            content: trimmed_system.to_owned(),
-        });
+        messages.push(ChatMessage::text(
+            MessageRole::System,
+            trimmed_system.to_owned(),
+        ));
     }
 
     for msg in branch {
+        let images = images_by_message.get(&msg.id).cloned().unwrap_or_default();
         // Skip empty streaming/pending placeholders (e.g., the assistant row being generated).
         if matches!(
             msg.status,
             MessageStatus::Streaming | MessageStatus::Pending
         ) && msg.content.is_empty()
+            && images.is_empty()
         {
             continue;
         }
@@ -180,12 +194,14 @@ pub fn build_chat_messages(system_prompt: &str, branch: &[Message]) -> Vec<ChatM
         if msg.role == MessageRole::Assistant
             && msg.status == MessageStatus::Error
             && msg.content.is_empty()
+            && images.is_empty()
         {
             continue;
         }
         messages.push(ChatMessage {
             role: msg.role,
             content: msg.content.clone(),
+            images,
         });
     }
 

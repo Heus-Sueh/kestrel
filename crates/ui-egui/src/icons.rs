@@ -30,6 +30,7 @@ fastframe_icons::icons! {
         Edit => lucide "pencil",
         Trash => lucide "trash-2",
         Close => lucide "x",
+        Image => "image",
     }
 }
 

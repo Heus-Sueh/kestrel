@@ -5,8 +5,9 @@ use std::path::Path;
 
 use crate::domain::{
     AppSettings, AssistantId, AssistantProfile, ConversationId, ConversationRecord,
-    ConversationSummary, ImportSummary, Message, MessageBranchInfo, MessageFinalize, MessageId,
-    ModelId, ModelUserSettings, ProviderConfig, ProviderId, SearchHit, SecretRef,
+    ConversationSummary, ImageAttachment, ImportSummary, Message, MessageBranchInfo,
+    MessageFinalize, MessageId, ModelId, ModelUserSettings, ProviderConfig, ProviderId, SearchHit,
+    SecretRef, StoredBlob,
 };
 use crate::error::StorageError;
 use crate::ports::BoxFuture;
@@ -130,6 +131,38 @@ pub trait ConversationRepository: Send + Sync {
             ))
         })
     }
+
+    /// Persists image attachment metadata rows referencing `blobs/<sha256>` for a message.
+    fn attach_images(
+        &self,
+        _attachments: Vec<ImageAttachment>,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Lists persisted image attachments grouped by `message_id` for `conversation_id`.
+    fn list_conversation_attachments<'a>(
+        &'a self,
+        _conversation_id: &'a ConversationId,
+    ) -> BoxFuture<'a, Result<BTreeMap<MessageId, Vec<ImageAttachment>>, StorageError>> {
+        Box::pin(async { Ok(BTreeMap::new()) })
+    }
+}
+
+/// Content-addressed blob storage port (`<data_dir>/blobs/<sha256>`) for multimodal attachments.
+pub trait BlobStore: Send + Sync {
+    /// Validates image bytes, hashes via SHA-256, deduplicates, and writes atomically to `blobs/<sha256>`.
+    fn store_image_bytes(&self, bytes: Vec<u8>) -> BoxFuture<'_, Result<StoredBlob, StorageError>>;
+
+    /// Reads raw bytes for a previously stored relative blob path (`blobs/<sha256>`), rejecting traversal.
+    fn read_blob<'a>(&'a self, rel_path: &'a str) -> BoxFuture<'a, Result<Vec<u8>, StorageError>>;
+
+    /// Reads raw bytes from an external user-selected file path up to `max_bytes`.
+    fn read_file_bounded<'a>(
+        &'a self,
+        path: &'a Path,
+        max_bytes: usize,
+    ) -> BoxFuture<'a, Result<Vec<u8>, StorageError>>;
 }
 
 /// Repository port for reusable named assistant profiles (`assistants` table).

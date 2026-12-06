@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::PathBuf;
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
@@ -68,6 +69,10 @@ macro_rules! string_id {
 }
 
 string_id!(
+    /// Unique identifier for a persisted image attachment.
+    AttachmentId
+);
+string_id!(
     /// Unique identifier for a reusable assistant profile.
     AssistantId
 );
@@ -95,6 +100,14 @@ string_id!(
     /// Open identifier for a server-advertised inference backend (e.g. `vulkan`, `rocm`, `npu-future-v2`).
     BackendId
 );
+
+impl AttachmentId {
+    /// Creates a new ULID-backed attachment identifier.
+    #[must_use]
+    pub fn new_ulid() -> Self {
+        Self(new_ulid())
+    }
+}
 
 impl AssistantId {
     /// Creates a new ULID-backed assistant identifier.
@@ -796,11 +809,133 @@ pub struct SearchHit {
     pub snippet: String,
 }
 
+/// Maximum size allowed for a single attached image (16 MiB).
+pub const MAX_IMAGE_ATTACHMENT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum number of images attached to a single user turn.
+pub const MAX_IMAGES_PER_MESSAGE: usize = 8;
+
+/// Wire-ready image payload attached to an outgoing [`ChatMessage`].
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImagePart {
+    pub mime_type: String,
+    pub bytes: Vec<u8>,
+}
+
+impl fmt::Debug for ImagePart {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ImagePart")
+            .field("mime_type", &self.mime_type)
+            .field("bytes_len", &self.bytes.len())
+            .finish()
+    }
+}
+
+/// Persisted metadata for an image blob attached to a message (`attachments` table).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageAttachment {
+    pub id: AttachmentId,
+    pub message_id: MessageId,
+    pub filename: String,
+    pub mime_type: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+    pub rel_path: String,
+    pub created_at: i64,
+}
+
+/// Source of an image staged by the UI before core validates and stores it in `blobs/<sha256>`.
+#[derive(Clone, PartialEq, Eq)]
+pub enum StagedImageSource {
+    FilePath(PathBuf),
+    Bytes(Vec<u8>),
+}
+
+impl fmt::Debug for StagedImageSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::FilePath(p) => f.debug_tuple("FilePath").field(p).finish(),
+            Self::Bytes(b) => f
+                .debug_tuple("Bytes")
+                .field(&format!("<{} bytes>", b.len()))
+                .finish(),
+        }
+    }
+}
+
+/// User-staged image input submitted with a chat turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedImageInput {
+    pub filename: String,
+    pub source: StagedImageSource,
+}
+
+/// Content-addressed blob metadata returned by [`crate::ports::storage::BlobStore`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredBlob {
+    pub sha256: String,
+    pub rel_path: String,
+    pub mime_type: String,
+    pub size_bytes: u64,
+}
+
+/// Detects supported raster image MIME types strictly from magic-byte headers.
+#[must_use]
+pub fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 8 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("image/png");
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return Some("image/jpeg");
+    }
+    if bytes.len() >= 6 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    None
+}
+
+/// Validates image attachment byte bounds and magic-byte MIME signature.
+pub fn validate_image_bytes(bytes: &[u8]) -> Result<&'static str, StorageError> {
+    if bytes.is_empty() {
+        return Err(StorageError::InvalidConfig(
+            "image attachment is empty".to_owned(),
+        ));
+    }
+    if bytes.len() > MAX_IMAGE_ATTACHMENT_BYTES {
+        return Err(StorageError::InvalidConfig(format!(
+            "image attachment ({} bytes) exceeds maximum supported size ({MAX_IMAGE_ATTACHMENT_BYTES} bytes)",
+            bytes.len()
+        )));
+    }
+    detect_image_mime(bytes).ok_or_else(|| {
+        StorageError::InvalidConfig(
+            "unsupported image format (supported: PNG, JPEG, WebP, GIF)".to_owned(),
+        )
+    })
+}
+
 /// Single turn in an outgoing `ChatRequest`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: MessageRole,
     pub content: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImagePart>,
+}
+
+impl ChatMessage {
+    /// Constructs a text-only [`ChatMessage`] with no attached images.
+    #[must_use]
+    pub fn text(role: MessageRole, content: impl Into<String>) -> Self {
+        Self {
+            role,
+            content: content.into(),
+            images: Vec::new(),
+        }
+    }
 }
 
 /// Provider-agnostic streaming chat completion request.

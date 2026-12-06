@@ -755,10 +755,7 @@ fn sampling_precedence_and_capability_filtering() {
     let built = build_chat_messages("System rules", &[]);
     assert_eq!(
         built,
-        vec![ChatMessage {
-            role: MessageRole::System,
-            content: "System rules".into(),
-        }]
+        vec![ChatMessage::text(MessageRole::System, "System rules")]
     );
 }
 

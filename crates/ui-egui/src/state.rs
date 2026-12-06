@@ -3,15 +3,17 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
+use kestrel_core::chat_service::resolve_model_capabilities;
 use kestrel_core::domain::{
     AppSettings, AssistantId, AssistantProfile, BackendId, CapabilitySupport, ChatMessage,
     ConversationId, ConversationRecord, ConversationSummary, DownloadInfo, ExportFormat,
-    InferenceStats, LoadOptions, LoadedModelInfo, Message, MessageBranchInfo, MessageId,
-    MessageRole, MessageStatus, ModelCapabilities, ModelCapabilityOverrides, ModelId, ModelInfo,
-    ModelListFilter, ModelLoadOptions, ModelLoadState, ModelServerOptions, ModelUserSettings,
-    ProviderConfig, ProviderId, ProviderKind, ProviderStatus, PullProgressEvent, SamplingParams,
-    SearchHit, SecretRef, SystemInfo, SystemStats, ThemePreference, TokenUsage,
-    is_non_loopback_plain_http, is_sensitive_custom_header,
+    ImageAttachment, ImagePart, InferenceStats, LoadOptions, LoadedModelInfo,
+    MAX_IMAGES_PER_MESSAGE, Message, MessageBranchInfo, MessageId, MessageRole, MessageStatus,
+    ModelCapabilities, ModelCapabilityOverrides, ModelId, ModelInfo, ModelListFilter,
+    ModelLoadOptions, ModelLoadState, ModelServerOptions, ModelUserSettings, ProviderConfig,
+    ProviderId, ProviderKind, ProviderStatus, PullProgressEvent, SamplingParams, SearchHit,
+    SecretRef, StagedImageInput, StagedImageSource, SystemInfo, SystemStats, ThemePreference,
+    TokenUsage, is_non_loopback_plain_http, is_sensitive_custom_header, validate_image_bytes,
 };
 use kestrel_core::events::{AppCommand, ControlEvent, ProviderSecretUpdate, StreamDelta};
 
@@ -905,12 +907,26 @@ pub struct QuickSearchState {
     pub loading: bool,
 }
 
+/// Staged image awaiting submission in the chat composer (pure UI metadata; zero disk I/O).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedImageUi {
+    pub filename: String,
+    pub source: StagedImageSource,
+    pub size_bytes: Option<u64>,
+    pub mime_type: Option<String>,
+}
+
 /// UI cache for the currently open conversation thread and composer controls.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ActiveConversationState {
     pub conversation: Option<ConversationRecord>,
     pub ephemeral: bool,
     pub branch_siblings: BTreeMap<MessageId, MessageBranchInfo>,
+    pub attachments: BTreeMap<MessageId, Vec<ImageAttachment>>,
+    pub ephemeral_attachments: BTreeMap<MessageId, Vec<(String, ImagePart)>>,
+    pub staged_images: Vec<StagedImageUi>,
+    pub attach_popover_open: bool,
+    pub attach_path_draft: String,
     pub messages: Vec<MessageUiEntry>,
     pub composer_text: String,
     pub editing_message: Option<(MessageId, String)>,
@@ -939,6 +955,11 @@ impl Default for ActiveConversationState {
             conversation: None,
             ephemeral: false,
             branch_siblings: BTreeMap::new(),
+            attachments: BTreeMap::new(),
+            ephemeral_attachments: BTreeMap::new(),
+            staged_images: Vec::new(),
+            attach_popover_open: false,
+            attach_path_draft: String::new(),
             messages: Vec::new(),
             composer_text: String::new(),
             editing_message: None,
@@ -1027,6 +1048,8 @@ pub struct UiViewState {
     pub models_search_query: String,
     pub active_pulls: BTreeMap<(ProviderId, ModelId), ModelPullUiState>,
     pub reload_required_models: HashSet<(ProviderId, ModelId)>,
+    pub model_capability_overrides:
+        HashMap<(ProviderId, ModelId), (ModelCapabilityOverrides, Option<u32>)>,
     pub model_options_drawer: Option<ModelOptionsDrawerState>,
     pub hardware: HardwareUiState,
     pub quick_search: QuickSearchState,
@@ -1080,6 +1103,7 @@ impl Default for UiViewState {
             models_search_query: String::new(),
             active_pulls: BTreeMap::new(),
             reload_required_models: HashSet::new(),
+            model_capability_overrides: HashMap::new(),
             model_options_drawer: None,
             hardware: HardwareUiState::default(),
             quick_search: QuickSearchState::default(),
@@ -1646,6 +1670,8 @@ impl UiViewState {
                 }
                 self.active_chat.ephemeral = false;
                 self.active_chat.branch_siblings.clear();
+                self.active_chat.attachments.clear();
+                self.active_chat.ephemeral_attachments.clear();
                 self.active_chat.conversation = Some(conversation);
                 self.active_chat.messages = messages
                     .into_iter()
@@ -1677,6 +1703,9 @@ impl UiViewState {
                 if !same_conv {
                     self.active_chat.editing_message = None;
                     self.active_chat.renaming_title = None;
+                    self.active_chat.staged_images.clear();
+                    self.active_chat.attach_popover_open = false;
+                    self.active_chat.attach_path_draft.clear();
                     self.active_chat.sticky_scroll = true;
                     self.active_chat.pending_scroll_to_bottom = true;
                     self.active_chat.jump_to_bottom_visible = false;
@@ -1703,6 +1732,20 @@ impl UiViewState {
                         .is_some_and(|c| c.id == conversation_id)
                 {
                     self.active_chat.branch_siblings = branch_siblings;
+                }
+            }
+            ControlEvent::ConversationAttachments {
+                conversation_id,
+                attachments,
+            } => {
+                if !self.active_chat.ephemeral
+                    && self
+                        .active_chat
+                        .conversation
+                        .as_ref()
+                        .is_some_and(|c| c.id == conversation_id)
+                {
+                    self.active_chat.attachments = attachments;
                 }
             }
             ControlEvent::SearchResults {
@@ -1888,6 +1931,12 @@ impl UiViewState {
                 server_options,
                 user_settings,
             } => {
+                if let Some(ref user) = user_settings {
+                    self.model_capability_overrides.insert(
+                        (provider_id.clone(), model_id.clone()),
+                        (user.capability_overrides, user.context_length_override),
+                    );
+                }
                 if let Some(drawer) = self.model_options_drawer.as_mut()
                     && drawer.provider_id == provider_id
                     && drawer.model_id == model_id
@@ -1914,9 +1963,16 @@ impl UiViewState {
                 provider_id,
                 model_id,
                 reload_required,
-                ..
+                user_settings,
             } => {
                 let key = (provider_id.clone(), model_id.clone());
+                self.model_capability_overrides.insert(
+                    key.clone(),
+                    (
+                        user_settings.capability_overrides,
+                        user_settings.context_length_override,
+                    ),
+                );
                 if reload_required {
                     self.reload_required_models.insert(key);
                 } else {
@@ -2520,18 +2576,149 @@ impl UiViewState {
             .is_some_and(|c| self.is_conversation_streaming(&c.id))
     }
 
-    /// Resolves known capabilities for `(provider_id, model_id)` from cached provider model entries.
+    /// Resolves effective capabilities for `(provider_id, model_id)` merging cached provider
+    /// metadata with any local [`ModelUserSettings`] capability overrides loaded or saved in UI.
     #[must_use]
     pub fn resolved_model_capabilities(
         &self,
         provider_id: &ProviderId,
         model_id: &ModelId,
     ) -> ModelCapabilities {
-        self.providers
+        let base = self
+            .providers
             .get(provider_id)
             .and_then(|p| p.models.iter().find(|m| &m.id == model_id))
             .map(|m| m.capabilities)
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if let Some((overrides, ctx_override)) = self
+            .model_capability_overrides
+            .get(&(provider_id.clone(), model_id.clone()))
+        {
+            resolve_model_capabilities(base, Some(overrides), *ctx_override)
+        } else {
+            base
+        }
+    }
+
+    /// Returns `true` when the currently selected model resolves `supports_vision == Supported`.
+    #[must_use]
+    pub fn active_model_supports_vision(&self) -> bool {
+        self.selected_model.as_ref().is_some_and(|(pid, mid)| {
+            self.resolved_model_capabilities(pid, mid).supports_vision
+                == CapabilitySupport::Supported
+        })
+    }
+
+    /// Stages a local image file path for submission (read off-thread by `kestrel-core` on send).
+    pub fn stage_image_file(&mut self, path: PathBuf) -> bool {
+        if !self.active_model_supports_vision() {
+            self.error_banner = Some(
+                "Current model does not report vision support. Choose a vision model or set Vision -> Supported in Models -> Options."
+                    .to_owned(),
+            );
+            return false;
+        }
+        if self.active_chat.ephemeral {
+            self.error_banner = Some(
+                "Temporary Chat only accepts in-memory image drops; switch to a persisted chat to attach a file path."
+                    .to_owned(),
+            );
+            return false;
+        }
+        if self.active_chat.staged_images.len() >= MAX_IMAGES_PER_MESSAGE {
+            self.error_banner = Some(format!(
+                "At most {MAX_IMAGES_PER_MESSAGE} images can be attached to a single message."
+            ));
+            return false;
+        }
+        if path.as_os_str().is_empty() {
+            self.error_banner = Some("Image file path must not be empty.".to_owned());
+            return false;
+        }
+        let filename = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("image")
+            .to_owned();
+        self.active_chat.staged_images.push(StagedImageUi {
+            filename,
+            source: StagedImageSource::FilePath(path),
+            size_bytes: None,
+            mime_type: None,
+        });
+        true
+    }
+
+    /// Stages inline image bytes (e.g. from drag-and-drop payload), validating magic bytes & size.
+    pub fn stage_image_bytes(&mut self, filename: String, bytes: Vec<u8>) -> bool {
+        if !self.active_model_supports_vision() {
+            self.error_banner = Some(
+                "Current model does not report vision support. Choose a vision model or set Vision -> Supported in Models -> Options."
+                    .to_owned(),
+            );
+            return false;
+        }
+        if self.active_chat.staged_images.len() >= MAX_IMAGES_PER_MESSAGE {
+            self.error_banner = Some(format!(
+                "At most {MAX_IMAGES_PER_MESSAGE} images can be attached to a single message."
+            ));
+            return false;
+        }
+        let mime = match validate_image_bytes(&bytes) {
+            Ok(mime) => mime,
+            Err(err) => {
+                self.error_banner = Some(err.to_string());
+                return false;
+            }
+        };
+        let display_name = if filename.trim().is_empty() {
+            "image".to_owned()
+        } else {
+            filename.trim().to_owned()
+        };
+        let size_bytes = bytes.len() as u64;
+        self.active_chat.staged_images.push(StagedImageUi {
+            filename: display_name,
+            source: StagedImageSource::Bytes(bytes),
+            size_bytes: Some(size_bytes),
+            mime_type: Some(mime.to_owned()),
+        });
+        true
+    }
+
+    /// Removes a staged composer attachment by index.
+    pub fn remove_staged_image(&mut self, index: usize) {
+        if index < self.active_chat.staged_images.len() {
+            self.active_chat.staged_images.remove(index);
+        }
+    }
+
+    /// Returns `(filename, mime_type, size_bytes)` badges for a message in the active thread.
+    #[must_use]
+    pub fn attachment_badges_for_message(
+        &self,
+        message_id: &MessageId,
+    ) -> Vec<(String, String, u64)> {
+        if let Some(atts) = self.active_chat.attachments.get(message_id) {
+            return atts
+                .iter()
+                .map(|a| (a.filename.clone(), a.mime_type.clone(), a.size_bytes))
+                .collect();
+        }
+        if let Some(eph) = self.active_chat.ephemeral_attachments.get(message_id) {
+            return eph
+                .iter()
+                .map(|(name, part)| {
+                    (
+                        name.clone(),
+                        part.mime_type.clone(),
+                        part.bytes.len() as u64,
+                    )
+                })
+                .collect();
+        }
+        Vec::new()
     }
 
     /// Starts a fresh chat view, clears active thread selection, and requests composer focus.
@@ -2685,18 +2872,53 @@ impl UiViewState {
             return;
         };
         let content = self.active_chat.composer_text.trim().to_owned();
-        if content.is_empty() {
+        let has_staged_images = !self.active_chat.staged_images.is_empty();
+        if content.is_empty() && !has_staged_images {
             return;
         }
-        if !self.active_chat.ephemeral {
-            self.last_submitted_prompt = Some(content.clone());
+        if has_staged_images && !self.active_model_supports_vision() {
+            self.error_banner = Some(
+                "Current model does not report vision support. Remove attached images, pick a vision model, or set Vision -> Supported in Models -> Options."
+                    .to_owned(),
+            );
+            return;
         }
-        self.active_chat.composer_text.clear();
-        self.active_chat.sticky_scroll = true;
-        self.active_chat.pending_scroll_to_bottom = true;
-        self.active_chat.jump_to_bottom_visible = false;
 
         if self.active_chat.ephemeral {
+            let mut prepared_images: Vec<(String, ImagePart)> =
+                Vec::with_capacity(self.active_chat.staged_images.len());
+            for item in &self.active_chat.staged_images {
+                match &item.source {
+                    StagedImageSource::Bytes(bytes) => match validate_image_bytes(bytes) {
+                        Ok(mime) => prepared_images.push((
+                            item.filename.clone(),
+                            ImagePart {
+                                mime_type: mime.to_owned(),
+                                bytes: bytes.clone(),
+                            },
+                        )),
+                        Err(err) => {
+                            self.error_banner = Some(err.to_string());
+                            return;
+                        }
+                    },
+                    StagedImageSource::FilePath(_) => {
+                        self.error_banner = Some(
+                            "Temporary Chat only supports in-memory image drops (zero disk I/O)."
+                                .to_owned(),
+                        );
+                        return;
+                    }
+                }
+            }
+            self.active_chat.composer_text.clear();
+            self.active_chat.staged_images.clear();
+            self.active_chat.attach_popover_open = false;
+            self.active_chat.attach_path_draft.clear();
+            self.active_chat.sticky_scroll = true;
+            self.active_chat.pending_scroll_to_bottom = true;
+            self.active_chat.jump_to_bottom_visible = false;
+
             let conv_id = self
                 .active_chat
                 .conversation
@@ -2725,6 +2947,11 @@ impl UiViewState {
                 created_at: 0,
                 completed_at: Some(0),
             };
+            if !prepared_images.is_empty() {
+                self.active_chat
+                    .ephemeral_attachments
+                    .insert(user_msg.id.clone(), prepared_images);
+            }
             let assistant_id = MessageId::new_ulid();
             let assistant_msg = Message {
                 id: assistant_id.clone(),
@@ -2750,10 +2977,22 @@ impl UiViewState {
                 .active_chat
                 .messages
                 .iter()
-                .filter(|m| !m.message.content.is_empty())
-                .map(|m| ChatMessage {
-                    role: m.message.role,
-                    content: m.message.content.clone(),
+                .filter_map(|m| {
+                    let images: Vec<ImagePart> = self
+                        .active_chat
+                        .ephemeral_attachments
+                        .get(&m.message.id)
+                        .map(|list| list.iter().map(|(_, p)| p.clone()).collect())
+                        .unwrap_or_default();
+                    if m.message.content.is_empty() && images.is_empty() {
+                        None
+                    } else {
+                        Some(ChatMessage {
+                            role: m.message.role,
+                            content: m.message.content.clone(),
+                            images,
+                        })
+                    }
                 })
                 .collect();
             self.active_chat
@@ -2780,13 +3019,41 @@ impl UiViewState {
             return;
         }
 
+        if !content.is_empty() {
+            self.last_submitted_prompt = Some(content.clone());
+        }
+        self.active_chat.composer_text.clear();
+        let staged = std::mem::take(&mut self.active_chat.staged_images);
+        self.active_chat.attach_popover_open = false;
+        self.active_chat.attach_path_draft.clear();
+        self.active_chat.sticky_scroll = true;
+        self.active_chat.pending_scroll_to_bottom = true;
+        self.active_chat.jump_to_bottom_visible = false;
+
         let conversation_id = self.active_chat.conversation.as_ref().map(|c| c.id.clone());
-        commands.push(AppCommand::SendMessage {
-            conversation_id,
-            provider_id,
-            model_id,
-            content,
-        });
+        if staged.is_empty() {
+            commands.push(AppCommand::SendMessage {
+                conversation_id,
+                provider_id,
+                model_id,
+                content,
+            });
+        } else {
+            let images = staged
+                .into_iter()
+                .map(|item| StagedImageInput {
+                    filename: item.filename,
+                    source: item.source,
+                })
+                .collect();
+            commands.push(AppCommand::SendMessageWithImages {
+                conversation_id,
+                provider_id,
+                model_id,
+                content,
+                images,
+            });
+        }
     }
 
     /// Commits an active inline message edit (`EditMessage`).
@@ -2840,10 +3107,22 @@ impl UiViewState {
                 .active_chat
                 .messages
                 .iter()
-                .filter(|m| !m.message.content.is_empty())
-                .map(|m| ChatMessage {
-                    role: m.message.role,
-                    content: m.message.content.clone(),
+                .filter_map(|m| {
+                    let images: Vec<ImagePart> = self
+                        .active_chat
+                        .ephemeral_attachments
+                        .get(&m.message.id)
+                        .map(|list| list.iter().map(|(_, p)| p.clone()).collect())
+                        .unwrap_or_default();
+                    if m.message.content.is_empty() && images.is_empty() {
+                        None
+                    } else {
+                        Some(ChatMessage {
+                            role: m.message.role,
+                            content: m.message.content.clone(),
+                            images,
+                        })
+                    }
                 })
                 .collect();
             if history.is_empty() {

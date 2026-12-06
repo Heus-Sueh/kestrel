@@ -972,6 +972,14 @@ fn render_model_options_drawer(
                         &mut drawer.capability_overrides.supports_extended_samplers,
                         tokens,
                     );
+                    ui.add_space(8.0);
+                    render_capability_override_combo(
+                        ui,
+                        "Vision (Images)",
+                        "kestrel_model_opts_vision",
+                        &mut drawer.capability_overrides.supports_vision,
+                        tokens,
+                    );
                 });
 
                 let extended_enabled = match drawer.capability_overrides.supports_extended_samplers

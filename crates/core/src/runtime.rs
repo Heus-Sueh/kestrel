@@ -13,16 +13,18 @@ use tokio_util::sync::CancellationToken;
 
 use crate::chat_service::{
     CheckpointPolicy, DEFAULT_CONVERSATION_TITLE, StreamCheckpointTracker, auto_title_from_prompt,
-    build_chat_messages, error_code_for_provider_error, resolve_model_capabilities,
+    build_chat_messages_with_images, error_code_for_provider_error, resolve_model_capabilities,
     resolve_sampling_params, unix_timestamp_secs,
 };
 use crate::domain::{
-    AppSettings, AssistantId, AssistantProfile, CapabilitySupport, ChatMessage, ChatRequest,
-    ChatStreamEvent, ConversationId, ConversationRecord, ConversationSummary, DownloadAction,
-    ExportFormat, ExportedConversation, InferenceStats, LoadOptions, Message, MessageFinalize,
+    AppSettings, AssistantId, AssistantProfile, AttachmentId, CapabilitySupport, ChatMessage,
+    ChatRequest, ChatStreamEvent, ConversationId, ConversationRecord, ConversationSummary,
+    DownloadAction, ExportFormat, ExportedConversation, ImageAttachment, ImagePart, InferenceStats,
+    LoadOptions, MAX_IMAGE_ATTACHMENT_BYTES, MAX_IMAGES_PER_MESSAGE, Message, MessageFinalize,
     MessageId, MessageRole, MessageStatus, ModelCapabilities, ModelId, ModelInfo, ModelListFilter,
     ModelLoadOptions, ModelLoadState, ModelUserSettings, ProviderConfig, ProviderId, ProviderKind,
-    PullRequest, SamplingParams, SecretRef, TokenUsage, is_sensitive_custom_header,
+    PullRequest, SamplingParams, SecretRef, StagedImageInput, StagedImageSource, StoredBlob,
+    TokenUsage, is_sensitive_custom_header, validate_image_bytes,
 };
 use crate::error::{CoreError, ProviderError, StorageError};
 use crate::events::{
@@ -39,8 +41,8 @@ use crate::ports::provider::{
     AiProvider, ProviderFactory, ProviderRegistry, UnsupportedProviderFactory,
 };
 use crate::ports::storage::{
-    AssistantRepository, ConversationRepository, ExportFileStore, ModelSettingsRepository,
-    ProviderRepository, SecretStore, SettingsStore,
+    AssistantRepository, BlobStore, ConversationRepository, ExportFileStore,
+    ModelSettingsRepository, ProviderRepository, SecretStore, SettingsStore,
 };
 
 const STATS_FETCH_TIMEOUT: Duration = Duration::from_secs(2);
@@ -131,6 +133,41 @@ impl ExportFileStore for NoopExportFileStore {
     }
 }
 
+struct NoopBlobStore;
+
+impl BlobStore for NoopBlobStore {
+    fn store_image_bytes(
+        &self,
+        _bytes: Vec<u8>,
+    ) -> BoxFuture<'_, Result<StoredBlob, StorageError>> {
+        Box::pin(async {
+            Err(StorageError::Io(
+                "attachment blob store is not configured".to_owned(),
+            ))
+        })
+    }
+
+    fn read_blob<'a>(&'a self, _rel_path: &'a str) -> BoxFuture<'a, Result<Vec<u8>, StorageError>> {
+        Box::pin(async {
+            Err(StorageError::Io(
+                "attachment blob store is not configured".to_owned(),
+            ))
+        })
+    }
+
+    fn read_file_bounded<'a>(
+        &'a self,
+        _path: &'a Path,
+        _max_bytes: usize,
+    ) -> BoxFuture<'a, Result<Vec<u8>, StorageError>> {
+        Box::pin(async {
+            Err(StorageError::Io(
+                "attachment blob store is not configured".to_owned(),
+            ))
+        })
+    }
+}
+
 /// Port dependencies injected into [`AppCore::spawn`] by the composition root.
 #[derive(Clone)]
 pub struct CoreDependencies {
@@ -140,6 +177,7 @@ pub struct CoreDependencies {
     pub model_settings: Arc<dyn ModelSettingsRepository>,
     pub assistants: Arc<dyn AssistantRepository>,
     pub export_files: Arc<dyn ExportFileStore>,
+    pub blobs: Arc<dyn BlobStore>,
     pub secrets: Arc<dyn SecretStore>,
     pub provider_factory: Arc<dyn ProviderFactory>,
     pub checkpoint_policy: CheckpointPolicy,
@@ -162,6 +200,7 @@ impl CoreDependencies {
             model_settings: Arc::new(NoopModelSettingsRepository),
             assistants: Arc::new(NoopAssistantRepository),
             export_files: Arc::new(NoopExportFileStore),
+            blobs: Arc::new(NoopBlobStore),
             secrets,
             provider_factory: Arc::new(UnsupportedProviderFactory),
             checkpoint_policy: CheckpointPolicy::default(),
@@ -194,6 +233,13 @@ impl CoreDependencies {
     #[must_use]
     pub fn with_export_files(mut self, export_files: Arc<dyn ExportFileStore>) -> Self {
         self.export_files = export_files;
+        self
+    }
+
+    /// Replaces the [`BlobStore`] used for content-addressed image attachment storage.
+    #[must_use]
+    pub fn with_blobs(mut self, blobs: Arc<dyn BlobStore>) -> Self {
+        self.blobs = blobs;
         self
     }
 
@@ -794,6 +840,25 @@ async fn dispatch_command(
             ensure_registry_hydrated(ctx, registry_hydrated).await;
             handle_send_message_cmd(ctx, conversation_id, provider_id, model_id, content, tasks)
                 .await;
+        }
+        AppCommand::SendMessageWithImages {
+            conversation_id,
+            provider_id,
+            model_id,
+            content,
+            images,
+        } => {
+            ensure_registry_hydrated(ctx, registry_hydrated).await;
+            handle_send_message_with_images_cmd(
+                ctx,
+                conversation_id,
+                provider_id,
+                model_id,
+                content,
+                images,
+                tasks,
+            )
+            .await;
         }
         AppCommand::EditMessage {
             conversation_id,
@@ -2129,6 +2194,7 @@ async fn handle_load_conversation_cmd(ctx: &RuntimeCtx, conversation_id: Convers
             )
             .await;
             emit_branch_siblings_if_any(ctx, &conversation_id, &branch_for_siblings).await;
+            emit_conversation_attachments_if_any(ctx, &conversation_id).await;
         }
         Err(err) => {
             emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
@@ -2203,6 +2269,7 @@ async fn handle_rename_conversation_cmd(
         )
         .await;
         emit_branch_siblings_if_any(ctx, &conversation_id, &branch_for_siblings).await;
+        emit_conversation_attachments_if_any(ctx, &conversation_id).await;
     }
 }
 
@@ -2300,6 +2367,7 @@ async fn handle_update_conversation_config_cmd(
         )
         .await;
         emit_branch_siblings_if_any(ctx, &conversation_id, &branch_for_siblings).await;
+        emit_conversation_attachments_if_any(ctx, &conversation_id).await;
     }
 }
 
@@ -2341,11 +2409,59 @@ async fn handle_send_message_cmd(
     content: String,
     tasks: &mut JoinSet<()>,
 ) {
+    handle_send_message_with_images_cmd(
+        ctx,
+        conversation_id,
+        provider_id,
+        model_id,
+        content,
+        Vec::new(),
+        tasks,
+    )
+    .await;
+}
+
+fn vision_unsupported_message(model_id: &ModelId) -> String {
+    format!(
+        "model '{model_id}' does not report vision support. Choose a vision-capable model, or set Vision -> Supported in Models -> Options."
+    )
+}
+
+fn extension_for_mime(mime: &str) -> &'static str {
+    match mime {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        _ => "bin",
+    }
+}
+
+async fn handle_send_message_with_images_cmd(
+    ctx: &RuntimeCtx,
+    conversation_id: Option<ConversationId>,
+    provider_id: ProviderId,
+    model_id: ModelId,
+    content: String,
+    images: Vec<StagedImageInput>,
+    tasks: &mut JoinSet<()>,
+) {
     let trimmed = content.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() && images.is_empty() {
         emit_ignoring_closed(
             ctx,
             ControlEvent::ErrorBanner("message content must not be empty".to_owned()),
+        )
+        .await;
+        return;
+    }
+
+    if images.len() > MAX_IMAGES_PER_MESSAGE {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner(format!(
+                "at most {MAX_IMAGES_PER_MESSAGE} images can be attached to a single message"
+            )),
         )
         .await;
         return;
@@ -2364,14 +2480,94 @@ async fn handle_send_message_cmd(
         return;
     }
 
+    // Validate vision capability and materialize all image blobs BEFORE mutating SQLite.
+    let mut stored_attachments: Vec<(String, StoredBlob)> = Vec::with_capacity(images.len());
+    if !images.is_empty() {
+        let (caps, _) = resolve_effective_model_context(ctx, &provider_id, &model_id).await;
+        if caps.supports_vision != CapabilitySupport::Supported {
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::ErrorBanner(vision_unsupported_message(&model_id)),
+            )
+            .await;
+            return;
+        }
+
+        for image in images {
+            let (raw_bytes, fallback_name) = match image.source {
+                StagedImageSource::Bytes(bytes) => (bytes, None),
+                StagedImageSource::FilePath(path) => {
+                    let derived = path.file_name().and_then(|n| n.to_str()).map(str::to_owned);
+                    match ctx
+                        .deps
+                        .blobs
+                        .read_file_bounded(&path, MAX_IMAGE_ATTACHMENT_BYTES)
+                        .await
+                    {
+                        Ok(bytes) => (bytes, derived),
+                        Err(err) => {
+                            emit_ignoring_closed(
+                                ctx,
+                                ControlEvent::ErrorBanner(format!(
+                                    "failed to read image '{}': {err}",
+                                    path.display()
+                                )),
+                            )
+                            .await;
+                            return;
+                        }
+                    }
+                }
+            };
+
+            let mime = match validate_image_bytes(&raw_bytes) {
+                Ok(mime) => mime,
+                Err(err) => {
+                    emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+                    return;
+                }
+            };
+
+            let stored = match ctx.deps.blobs.store_image_bytes(raw_bytes).await {
+                Ok(stored) => stored,
+                Err(err) => {
+                    emit_ignoring_closed(
+                        ctx,
+                        ControlEvent::ErrorBanner(format!(
+                            "failed to store image attachment: {err}"
+                        )),
+                    )
+                    .await;
+                    return;
+                }
+            };
+
+            let filename = if !image.filename.trim().is_empty() {
+                image.filename.trim().to_owned()
+            } else if let Some(name) = fallback_name.filter(|s| !s.trim().is_empty()) {
+                name
+            } else {
+                format!("image.{}", extension_for_mime(mime))
+            };
+            stored_attachments.push((filename, stored));
+        }
+    }
+
     let settings = ctx.settings_service.load().await.unwrap_or_default();
     let now = unix_timestamp_secs();
+    let title_seed = if !trimmed.is_empty() {
+        trimmed.to_owned()
+    } else if let Some((first_name, _)) = stored_attachments.first() {
+        format!("Image: {first_name}")
+    } else {
+        DEFAULT_CONVERSATION_TITLE.to_owned()
+    };
 
     let (mut conv, created_new) = match conversation_id {
         None => {
             let new_conv = ConversationRecord {
                 id: ConversationId::new_ulid(),
-                title: auto_title_from_prompt(trimmed),
+                title: auto_title_from_prompt(&title_seed),
                 provider_id: Some(provider_id.clone()),
                 model_id: Some(model_id.clone()),
                 assistant_id: None,
@@ -2399,7 +2595,7 @@ async fn handle_send_message_cmd(
                 if existing.title == DEFAULT_CONVERSATION_TITLE
                     && existing.active_leaf_message_id.is_none()
                 {
-                    existing.title = auto_title_from_prompt(trimmed);
+                    existing.title = auto_title_from_prompt(&title_seed);
                     changed = true;
                 }
                 if existing.provider_id.as_ref() != Some(&provider_id)
@@ -2483,6 +2679,30 @@ async fn handle_send_message_cmd(
     }
     conv.active_leaf_message_id = Some(user_msg.id.clone());
 
+    if !stored_attachments.is_empty() {
+        let attachment_rows: Vec<ImageAttachment> = stored_attachments
+            .into_iter()
+            .map(|(filename, blob)| ImageAttachment {
+                id: AttachmentId::new_ulid(),
+                message_id: user_msg.id.clone(),
+                filename,
+                mime_type: blob.mime_type,
+                size_bytes: blob.size_bytes,
+                sha256: blob.sha256,
+                rel_path: blob.rel_path,
+                created_at: now,
+            })
+            .collect();
+        if let Err(err) = ctx.deps.conversations.attach_images(attachment_rows).await {
+            ctx.active_streams
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&conv.id);
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+            return;
+        }
+    }
+
     if created_new {
         emit_ignoring_closed(
             ctx,
@@ -2502,6 +2722,7 @@ async fn handle_send_message_cmd(
         )
         .await;
     }
+    emit_conversation_attachments_if_any(ctx, &conv.id).await;
     emit_conversations_list(ctx).await;
 
     let branch = match ctx.deps.conversations.list_active_branch(&conv.id).await {
@@ -2717,6 +2938,7 @@ async fn handle_edit_message_cmd(
             )
             .await;
             emit_branch_siblings_if_any(ctx, &conversation_id, &prompt_branch).await;
+            emit_conversation_attachments_if_any(ctx, &conversation_id).await;
             emit_conversations_list(ctx).await;
 
             spawn_persisted_assistant_turn(
@@ -2849,6 +3071,7 @@ async fn handle_regenerate_message_cmd(
     )
     .await;
     emit_branch_siblings_if_any(ctx, &conversation_id, &prompt_branch).await;
+    emit_conversation_attachments_if_any(ctx, &conversation_id).await;
 
     spawn_persisted_assistant_turn(
         ctx,
@@ -3059,6 +3282,34 @@ async fn emit_branch_siblings_if_any(
                 conversation_id = %conversation_id,
                 error = %err,
                 "failed to load branch sibling metadata"
+            );
+        }
+    }
+}
+
+async fn emit_conversation_attachments_if_any(ctx: &RuntimeCtx, conversation_id: &ConversationId) {
+    match ctx
+        .deps
+        .conversations
+        .list_conversation_attachments(conversation_id)
+        .await
+    {
+        Ok(attachments) if !attachments.is_empty() => {
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::ConversationAttachments {
+                    conversation_id: conversation_id.clone(),
+                    attachments,
+                },
+            )
+            .await;
+        }
+        Ok(_) => {}
+        Err(err) => {
+            tracing::warn!(
+                conversation_id = %conversation_id,
+                error = %err,
+                "failed to load conversation attachments"
             );
         }
     }
@@ -3397,6 +3648,35 @@ async fn run_ephemeral_chat_turn_inner(
 
     let (caps, per_model_sampling) =
         resolve_effective_model_context(ctx, provider_id, model_id).await;
+
+    let has_images = history.iter().any(|m| !m.images.is_empty());
+    if has_images {
+        if caps.supports_vision != CapabilitySupport::Supported {
+            return PersistedStreamOutcome::Failed {
+                code: "vision_unsupported",
+                message: vision_unsupported_message(model_id),
+            };
+        }
+        for msg in history {
+            if msg.images.len() > MAX_IMAGES_PER_MESSAGE {
+                return PersistedStreamOutcome::Failed {
+                    code: "invalid_attachment",
+                    message: format!(
+                        "at most {MAX_IMAGES_PER_MESSAGE} images can be attached to a single message"
+                    ),
+                };
+            }
+            for img in &msg.images {
+                if let Err(err) = validate_image_bytes(&img.bytes) {
+                    return PersistedStreamOutcome::Failed {
+                        code: "invalid_attachment",
+                        message: err.to_string(),
+                    };
+                }
+            }
+        }
+    }
+
     let params = resolve_sampling_params(
         conversation_params,
         None,
@@ -3412,10 +3692,10 @@ async fn run_ephemeral_chat_turn_inner(
     };
     let mut messages = Vec::with_capacity(history.len() + 1);
     if !effective_system.trim().is_empty() {
-        messages.push(ChatMessage {
-            role: MessageRole::System,
-            content: effective_system.to_owned(),
-        });
+        messages.push(ChatMessage::text(
+            MessageRole::System,
+            effective_system.to_owned(),
+        ));
     }
     messages.extend(history.iter().cloned());
 
@@ -3839,7 +4119,63 @@ async fn run_persisted_chat_turn_inner(
     } else {
         settings.default_system_prompt.as_str()
     };
-    let messages = build_chat_messages(effective_system, prompt_branch);
+    let mut images_by_message: HashMap<MessageId, Vec<ImagePart>> = HashMap::new();
+    match ctx
+        .deps
+        .conversations
+        .list_conversation_attachments(&conversation.id)
+        .await
+    {
+        Ok(attachments) if !attachments.is_empty() => {
+            let branch_ids: HashSet<&MessageId> = prompt_branch.iter().map(|m| &m.id).collect();
+            let active_attachments: Vec<ImageAttachment> = attachments
+                .into_iter()
+                .filter(|(mid, _)| branch_ids.contains(mid))
+                .flat_map(|(_, list)| list)
+                .collect();
+            if !active_attachments.is_empty() {
+                if caps.supports_vision != CapabilitySupport::Supported {
+                    return PersistedStreamOutcome::Failed {
+                        code: "vision_unsupported",
+                        message: vision_unsupported_message(model_id),
+                    };
+                }
+                for att in active_attachments {
+                    match ctx.deps.blobs.read_blob(&att.rel_path).await {
+                        Ok(bytes) => {
+                            images_by_message
+                                .entry(att.message_id)
+                                .or_default()
+                                .push(ImagePart {
+                                    mime_type: att.mime_type,
+                                    bytes,
+                                });
+                        }
+                        Err(err) => {
+                            return PersistedStreamOutcome::Failed {
+                                code: "attachment_read_failed",
+                                message: format!(
+                                    "failed to read attached image '{}': {err}",
+                                    att.filename
+                                ),
+                            };
+                        }
+                    }
+                }
+            }
+        }
+        Ok(_) => {}
+        Err(err) => {
+            tracing::warn!(
+                conversation_id = %conversation.id,
+                error = %err,
+                "failed to query conversation attachments"
+            );
+        }
+    }
+
+    let messages =
+        build_chat_messages_with_images(effective_system, prompt_branch, &images_by_message);
 
     let request = ChatRequest {
         model: model_id.clone(),
@@ -4125,10 +4461,7 @@ async fn run_quick_prompt_inner(
 
     let request = ChatRequest {
         model: model_id.clone(),
-        messages: vec![ChatMessage {
-            role: MessageRole::User,
-            content: prompt,
-        }],
+        messages: vec![ChatMessage::text(MessageRole::User, prompt)],
         params: SamplingParams::default(),
         assistant_prefill: None,
     };

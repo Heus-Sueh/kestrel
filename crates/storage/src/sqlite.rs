@@ -7,10 +7,11 @@ use std::sync::{Mutex, PoisonError};
 use std::thread::JoinHandle;
 
 use kestrel_core::domain::{
-    AssistantId, AssistantProfile, ConversationId, ConversationRecord, ConversationSummary,
-    ImportSummary, Message, MessageBranchInfo, MessageFinalize, MessageId, MessageRole,
-    MessageStatus, ModelCapabilityOverrides, ModelId, ModelUserSettings, ProviderConfig,
-    ProviderId, ProviderKind, SamplingParams, SearchHit, SecretRef, TokenUsage,
+    AssistantId, AssistantProfile, AttachmentId, ConversationId, ConversationRecord,
+    ConversationSummary, ImageAttachment, ImportSummary, Message, MessageBranchInfo,
+    MessageFinalize, MessageId, MessageRole, MessageStatus, ModelCapabilityOverrides, ModelId,
+    ModelUserSettings, ProviderConfig, ProviderId, ProviderKind, SamplingParams, SearchHit,
+    SecretRef, TokenUsage,
 };
 use kestrel_core::error::StorageError;
 use kestrel_core::ports::BoxFuture;
@@ -110,6 +111,14 @@ enum DbRequest {
         assistants: Vec<AssistantProfile>,
         conversations: Vec<(ConversationRecord, Vec<Message>)>,
         reply: oneshot::Sender<Result<ImportSummary, StorageError>>,
+    },
+    AttachImages {
+        attachments: Vec<ImageAttachment>,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    ListConversationAttachments {
+        conversation_id: ConversationId,
+        reply: oneshot::Sender<Result<BTreeMap<MessageId, Vec<ImageAttachment>>, StorageError>>,
     },
     ListAssistants {
         reply: oneshot::Sender<Result<Vec<AssistantProfile>, StorageError>>,
@@ -523,6 +532,30 @@ impl ConversationRepository for SqliteStore {
             .await
         })
     }
+
+    fn attach_images(
+        &self,
+        attachments: Vec<ImageAttachment>,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async move {
+            self.call(|reply| DbRequest::AttachImages { attachments, reply })
+                .await
+        })
+    }
+
+    fn list_conversation_attachments<'a>(
+        &'a self,
+        conversation_id: &'a ConversationId,
+    ) -> BoxFuture<'a, Result<BTreeMap<MessageId, Vec<ImageAttachment>>, StorageError>> {
+        Box::pin(async move {
+            let conversation_id = conversation_id.clone();
+            self.call(|reply| DbRequest::ListConversationAttachments {
+                conversation_id,
+                reply,
+            })
+            .await
+        })
+    }
 }
 
 impl AssistantRepository for SqliteStore {
@@ -782,6 +815,18 @@ fn worker_main(
                 reply,
             } => {
                 let _ = reply.send(handle_import_bundle(&mut conn, assistants, conversations));
+            }
+            DbRequest::AttachImages { attachments, reply } => {
+                let _ = reply.send(handle_attach_images(&mut conn, &attachments));
+            }
+            DbRequest::ListConversationAttachments {
+                conversation_id,
+                reply,
+            } => {
+                let _ = reply.send(handle_list_conversation_attachments(
+                    &conn,
+                    &conversation_id,
+                ));
             }
             DbRequest::ListAssistants { reply } => {
                 let _ = reply.send(handle_list_assistants(&conn));
@@ -2328,4 +2373,78 @@ fn handle_import_bundle(
 
     tx.commit().map_err(map_db_err)?;
     Ok(summary)
+}
+
+fn handle_attach_images(
+    conn: &mut Connection,
+    attachments: &[ImageAttachment],
+) -> Result<(), StorageError> {
+    if attachments.is_empty() {
+        return Ok(());
+    }
+    let tx = conn.transaction().map_err(map_db_err)?;
+    {
+        let mut stmt = tx
+            .prepare(
+                "INSERT INTO attachments (
+                    id, message_id, filename, mime_type, size_bytes, sha256, rel_path, created_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )
+            .map_err(map_db_err)?;
+        for att in attachments {
+            let size_i64 = i64::try_from(att.size_bytes).map_err(|_| {
+                StorageError::InvalidConfig("attachment size_bytes overflows i64".to_owned())
+            })?;
+            stmt.execute(params![
+                att.id.as_str(),
+                att.message_id.as_str(),
+                att.filename,
+                att.mime_type,
+                size_i64,
+                att.sha256,
+                att.rel_path,
+                att.created_at,
+            ])
+            .map_err(map_db_err)?;
+        }
+    }
+    tx.commit().map_err(map_db_err)?;
+    Ok(())
+}
+
+fn handle_list_conversation_attachments(
+    conn: &Connection,
+    conversation_id: &ConversationId,
+) -> Result<BTreeMap<MessageId, Vec<ImageAttachment>>, StorageError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT a.id, a.message_id, a.filename, a.mime_type, a.size_bytes, a.sha256, a.rel_path, a.created_at
+             FROM attachments a
+             INNER JOIN messages m ON m.id = a.message_id
+             WHERE m.conversation_id = ?1
+             ORDER BY a.created_at ASC, a.rowid ASC",
+        )
+        .map_err(map_db_err)?;
+    let rows = stmt
+        .query_map([conversation_id.as_str()], |row| {
+            let size_raw: i64 = row.get(4)?;
+            Ok(ImageAttachment {
+                id: AttachmentId::new(row.get::<_, String>(0)?),
+                message_id: MessageId::new(row.get::<_, String>(1)?),
+                filename: row.get(2)?,
+                mime_type: row.get(3)?,
+                size_bytes: u64::try_from(size_raw).unwrap_or(0),
+                sha256: row.get(5)?,
+                rel_path: row.get(6)?,
+                created_at: row.get(7)?,
+            })
+        })
+        .map_err(map_db_err)?;
+
+    let mut out: BTreeMap<MessageId, Vec<ImageAttachment>> = BTreeMap::new();
+    for row in rows {
+        let att = row.map_err(map_db_err)?;
+        out.entry(att.message_id.clone()).or_default().push(att);
+    }
+    Ok(out)
 }

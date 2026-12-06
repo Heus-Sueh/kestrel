@@ -10,11 +10,11 @@ use tokio::sync::mpsc;
 
 use crate::domain::{
     AppSettings, AssistantId, AssistantProfile, ChatMessage, ConversationId, ConversationRecord,
-    ConversationSummary, DownloadAction, DownloadInfo, ExportFormat, ImportSummary, InferenceStats,
-    LoadOptions, Message, MessageBranchInfo, MessageId, ModelId, ModelInfo, ModelListFilter,
-    ModelLoadOptions, ModelLoadState, ModelServerOptions, ModelUserSettings, ProviderConfig,
-    ProviderId, ProviderStatus, PullProgressEvent, PullRequest, SamplingParams, SearchHit,
-    SystemInfo, SystemStats,
+    ConversationSummary, DownloadAction, DownloadInfo, ExportFormat, ImageAttachment,
+    ImportSummary, InferenceStats, LoadOptions, Message, MessageBranchInfo, MessageId, ModelId,
+    ModelInfo, ModelListFilter, ModelLoadOptions, ModelLoadState, ModelServerOptions,
+    ModelUserSettings, ProviderConfig, ProviderId, ProviderStatus, PullProgressEvent, PullRequest,
+    SamplingParams, SearchHit, StagedImageInput, SystemInfo, SystemStats,
 };
 use crate::error::CoreError;
 
@@ -144,6 +144,14 @@ pub enum AppCommand {
         provider_id: ProviderId,
         model_id: ModelId,
         content: String,
+    },
+    /// Sends a user message with one or more staged image attachments (gated by `supports_vision`).
+    SendMessageWithImages {
+        conversation_id: Option<ConversationId>,
+        provider_id: ProviderId,
+        model_id: ModelId,
+        content: String,
+        images: Vec<StagedImageInput>,
     },
     /// Non-destructively edits a message (creates a sibling under the same `parent_id`).
     /// Editing a user message re-runs generation; editing an assistant message saves without re-running.
@@ -295,6 +303,11 @@ pub enum ControlEvent {
     ConversationBranchInfo {
         conversation_id: ConversationId,
         branch_siblings: BTreeMap<MessageId, MessageBranchInfo>,
+    },
+    /// Persisted image attachments grouped by message ID for `conversation_id`.
+    ConversationAttachments {
+        conversation_id: ConversationId,
+        attachments: BTreeMap<MessageId, Vec<ImageAttachment>>,
     },
     /// Results returned for an asynchronous `AppCommand::SearchConversations` query.
     SearchResults {

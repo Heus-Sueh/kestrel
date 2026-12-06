@@ -601,10 +601,7 @@ async fn port_traits_are_object_safe_and_invocable_via_arc_dyn() {
     };
     let _req = ChatRequest {
         model: ModelId::new("m1"),
-        messages: vec![ChatMessage {
-            role: MessageRole::User,
-            content: "hi".into(),
-        }],
+        messages: vec![ChatMessage::text(MessageRole::User, "hi")],
         params: SamplingParams::default(),
         assistant_prefill: None,
     };
