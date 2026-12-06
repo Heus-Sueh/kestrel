@@ -31,6 +31,8 @@ fastframe_icons::icons! {
         Trash => lucide "trash-2",
         Close => lucide "x",
         Image => "image",
+        Paperclip => "paperclip",
+        FileText => "file-text",
     }
 }
 

@@ -74,6 +74,8 @@ async fn m7b_e2e_attach_png_persists_blob_sends_data_uri_reloads_and_cascades_de
     let blobs_dir = dir.path().join("blobs");
     let png_path = dir.path().join("sample-chart.png");
     std::fs::write(&png_path, SAMPLE_PNG).unwrap();
+    let doc_path = dir.path().join("notes.md");
+    std::fs::write(&doc_path, "# Chart Notes\nRevenue grew 22%.").unwrap();
 
     let server = MockServer::start().await;
     Mock::given(method("GET"))
@@ -172,17 +174,23 @@ async fn m7b_e2e_attach_png_persists_blob_sends_data_uri_reloads_and_cascades_de
     })
     .await;
 
-    // 1. Send message attaching the local PNG file path.
+    // 1. Send message attaching BOTH a local PNG photo AND a Markdown document.
     handle
         .send_command(AppCommand::SendMessageWithImages {
             conversation_id: None,
             provider_id: pid.clone(),
             model_id: mid.clone(),
             content: "Explain this chart".into(),
-            images: vec![StagedImageInput {
-                filename: "sample-chart.png".into(),
-                source: StagedImageSource::FilePath(png_path),
-            }],
+            images: vec![
+                StagedImageInput {
+                    filename: "sample-chart.png".into(),
+                    source: StagedImageSource::FilePath(png_path),
+                },
+                StagedImageInput {
+                    filename: "notes.md".into(),
+                    source: StagedImageSource::FilePath(doc_path),
+                },
+            ],
         })
         .unwrap();
 
@@ -205,7 +213,9 @@ async fn m7b_e2e_attach_png_persists_blob_sends_data_uri_reloads_and_cascades_de
         })
         .expect("ConversationAttachments emitted on send");
     assert_eq!(emitted_atts.len(), 1);
-    let att = &emitted_atts.values().next().unwrap()[0];
+    let att_list = emitted_atts.values().next().unwrap();
+    assert_eq!(att_list.len(), 2);
+    let att = &att_list[0];
     assert_eq!(att.filename, "sample-chart.png");
     assert_eq!(att.mime_type, "image/png");
     assert!(blobs_dir.join(&att.sha256).is_file());
@@ -213,8 +223,11 @@ async fn m7b_e2e_attach_png_persists_blob_sends_data_uri_reloads_and_cascades_de
         std::fs::read(blobs_dir.join(&att.sha256)).unwrap(),
         SAMPLE_PNG
     );
+    assert_eq!(att_list[1].filename, "notes.md");
+    assert_eq!(att_list[1].mime_type, "text/markdown");
+    assert!(blobs_dir.join(&att_list[1].sha256).is_file());
 
-    // 2. Verify exact base64 data URI sent over HTTP to Lemonade /v1/chat/completions.
+    // 2. Verify exact base64 data URI AND injected document text sent over HTTP to Lemonade.
     let expected_url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGMAAQAABQABDQottAAAAABJRU5ErkJggg==";
     let recorded = server.received_requests().await.unwrap();
     let chat_req = recorded
@@ -226,7 +239,10 @@ async fn m7b_e2e_attach_png_persists_blob_sends_data_uri_reloads_and_cascades_de
         .as_array()
         .expect("multimodal content parts");
     assert_eq!(user_parts[0]["type"], "text");
-    assert_eq!(user_parts[0]["text"], "Explain this chart");
+    let text_part = user_parts[0]["text"].as_str().expect("text string");
+    assert!(text_part.contains("<attachment filename=\"notes.md\" mime=\"text/markdown\">"));
+    assert!(text_part.contains("Revenue grew 22%."));
+    assert!(text_part.contains("Explain this chart"));
     assert_eq!(user_parts[1]["type"], "image_url");
     assert_eq!(user_parts[1]["image_url"]["url"], expected_url);
 

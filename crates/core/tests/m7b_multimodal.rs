@@ -1,25 +1,25 @@
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::stream;
 use kestrel_core::domain::{
-    AppSettings, CapabilitySupport, ChatMessage, ChatRequest, ChatStreamEvent, ConversationId,
-    ConversationRecord, ConversationSummary, FinishReason, ImageAttachment, ImagePart,
-    MAX_IMAGE_ATTACHMENT_BYTES, Message, MessageFinalize, MessageId, MessageRole,
+    AppSettings, AttachmentKind, CapabilitySupport, ChatMessage, ChatRequest, ChatStreamEvent,
+    ConversationId, ConversationRecord, ConversationSummary, FinishReason, ImageAttachment,
+    ImagePart, MAX_IMAGE_ATTACHMENT_BYTES, Message, MessageFinalize, MessageId, MessageRole,
     ModelCapabilities, ModelCapabilityOverrides, ModelId, ModelInfo, ModelListFilter,
     ModelUserSettings, ProviderCapabilities, ProviderConfig, ProviderId, ProviderKind,
     ProviderStatus, SamplingParams, SearchHit, SecretRef, StagedImageInput, StagedImageSource,
-    StoredBlob, detect_image_mime, validate_image_bytes,
+    StoredBlob, classify_attachment_bytes, detect_image_mime, validate_image_bytes,
 };
 use kestrel_core::error::{ProviderError, StorageError};
 use kestrel_core::events::{AppCommand, ControlEvent, RepaintSignal};
 use kestrel_core::ports::BoxFuture;
 use kestrel_core::ports::provider::{AiProvider, ChatEventStream, ProviderFactory};
 use kestrel_core::ports::storage::{
-    BlobStore, ConversationRepository, ModelSettingsRepository, ProviderRepository, SecretStore,
-    SettingsStore,
+    BlobStore, ConversationRepository, FilePicker, ModelSettingsRepository, ProviderRepository,
+    SecretStore, SettingsStore,
 };
 use kestrel_core::runtime::{AppCore, CoreDependencies, CoreHandle};
 use tokio_util::sync::CancellationToken;
@@ -156,6 +156,27 @@ impl BlobStore for MemBlobStore {
             let mime = validate_image_bytes(&bytes)
                 .map_err(|e| StorageError::InvalidConfig(e.to_string()))?;
             let hash = format!("{:064x}", bytes.len());
+            let rel_path = format!("blobs/{hash}");
+            let size_bytes = bytes.len() as u64;
+            self.blobs.lock().unwrap().insert(rel_path.clone(), bytes);
+            *self.writes.lock().unwrap() += 1;
+            Ok(StoredBlob {
+                sha256: hash,
+                rel_path,
+                mime_type: mime.to_owned(),
+                size_bytes,
+            })
+        })
+    }
+
+    fn store_attachment_bytes(
+        &self,
+        filename: String,
+        bytes: Vec<u8>,
+    ) -> BoxFuture<'_, Result<StoredBlob, StorageError>> {
+        Box::pin(async move {
+            let (_, mime) = classify_attachment_bytes(&filename, &bytes)?;
+            let hash = format!("{:064x}", bytes.len() + filename.len() * 1000);
             let rel_path = format!("blobs/{hash}");
             let size_bytes = bytes.len() as u64;
             self.blobs.lock().unwrap().insert(rel_path.clone(), bytes);
@@ -482,6 +503,149 @@ fn magic_byte_mime_detection_and_size_caps_are_strict() {
     let mut oversized = vec![0u8; MAX_IMAGE_ATTACHMENT_BYTES + 1];
     oversized[..8].copy_from_slice(&SAMPLE_PNG[..8]);
     assert!(validate_image_bytes(&oversized).is_err());
+
+    // General attachment classification: images, PDFs, UTF-8 documents, reject binaries.
+    assert_eq!(
+        classify_attachment_bytes("notes.md", b"# Hello\nworld").unwrap(),
+        (AttachmentKind::Document, "text/markdown")
+    );
+    assert_eq!(
+        classify_attachment_bytes("data.json", b"{\"ok\":true}").unwrap(),
+        (AttachmentKind::Document, "application/json")
+    );
+    assert_eq!(
+        classify_attachment_bytes("spec.pdf", b"%PDF-1.7\n1 0 obj").unwrap(),
+        (AttachmentKind::Document, "application/pdf")
+    );
+    assert_eq!(
+        classify_attachment_bytes("shot.png", SAMPLE_PNG).unwrap(),
+        (AttachmentKind::Image, "image/png")
+    );
+    assert!(classify_attachment_bytes("app.bin", &[0x00, 0xFF, 0xFE, 0x00]).is_err());
+}
+
+struct FakeFilePicker(Vec<PathBuf>);
+impl FilePicker for FakeFilePicker {
+    fn pick_attachments(
+        &self,
+        _allow_images: bool,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<Vec<PathBuf>, StorageError>> {
+        let paths = self.0.clone();
+        Box::pin(async move { Ok(paths) })
+    }
+}
+
+#[tokio::test]
+async fn text_only_model_accepts_documents_and_file_picker_emits_picked_paths() {
+    let pid = ProviderId::new("p1");
+    let text_model = ModelId::new("text-only");
+    let provider = Arc::new(RecordingProvider {
+        id: pid.clone(),
+        models: vec![ModelInfo {
+            id: text_model.clone(),
+            provider_id: pid.clone(),
+            display_name: "Text Only".into(),
+            recipe: None,
+            backend: None,
+            size_bytes: None,
+            downloaded: true,
+            loaded: true,
+            labels: Vec::new(),
+            capabilities: ModelCapabilities {
+                supports_vision: CapabilitySupport::Unsupported,
+                ..Default::default()
+            },
+        }],
+        requests: Arc::new(Mutex::new(Vec::new())),
+    });
+
+    let convs = Arc::new(MemConversations::default());
+    let blobs = Arc::new(MemBlobStore::default());
+    let providers = Arc::new(MemProviders(Mutex::new(vec![ProviderConfig {
+        id: pid.clone(),
+        display_name: "Test Provider".into(),
+        kind: ProviderKind::OpenAiCompatible,
+        base_url: "https://example.invalid".into(),
+        api_prefix: "/v1".into(),
+        api_key_ref: None,
+        allow_insecure_http: false,
+        custom_headers: BTreeMap::new(),
+        custom_models: Vec::new(),
+        request_timeout_secs: None,
+        enabled: true,
+        created_at: 0,
+        updated_at: 0,
+    }])));
+
+    let picked = vec![PathBuf::from("/tmp/a.md"), PathBuf::from("/tmp/b.json")];
+    let deps = CoreDependencies::new(
+        Arc::new(MemSettings(Mutex::new(AppSettings::default()))),
+        convs,
+        providers,
+        Arc::new(MemSecrets),
+    )
+    .with_blobs(blobs)
+    .with_file_picker(Arc::new(FakeFilePicker(picked.clone())))
+    .with_provider_factory(Arc::new(StaticFactory(provider.clone())));
+
+    let (mut handle, join) = AppCore::spawn(deps, Arc::new(NoopRepaint));
+    handle.send_command(AppCommand::LoadInitialState).unwrap();
+    recv_until(&mut handle, |e| {
+        matches!(e, ControlEvent::InitialStateLoaded { .. })
+    })
+    .await;
+
+    // 1. OpenAttachmentPicker runs asynchronously and returns multiple paths.
+    handle
+        .send_command(AppCommand::OpenAttachmentPicker {
+            allow_images: false,
+        })
+        .unwrap();
+    let picker_events = recv_until(&mut handle, |e| {
+        matches!(e, ControlEvent::AttachmentsPicked { .. })
+    })
+    .await;
+    let got_paths = picker_events.into_iter().find_map(|e| match e {
+        ControlEvent::AttachmentsPicked { paths } => Some(paths),
+        _ => None,
+    });
+    assert_eq!(got_paths, Some(picked));
+
+    // 2. Sending a UTF-8 Markdown document on a text-only model succeeds and injects XML context.
+    handle
+        .send_command(AppCommand::SendMessageWithImages {
+            conversation_id: None,
+            provider_id: pid,
+            model_id: text_model,
+            content: "Summarize the doc".into(),
+            images: vec![StagedImageInput {
+                filename: "notes.md".into(),
+                source: StagedImageSource::Bytes(b"# Notes\nImportant point".to_vec()),
+            }],
+        })
+        .unwrap();
+    recv_until(&mut handle, |e| {
+        matches!(e, ControlEvent::GenerationCompleted { .. })
+    })
+    .await;
+
+    {
+        let reqs = provider.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        let user_msg = &reqs[0].messages[0];
+        assert!(user_msg.images.is_empty());
+        assert!(
+            user_msg
+                .content
+                .contains("<attachment filename=\"notes.md\" mime=\"text/markdown\">")
+        );
+        assert!(user_msg.content.contains("# Notes\nImportant point"));
+        assert!(user_msg.content.contains("Summarize the doc"));
+    }
+
+    handle.send_command(AppCommand::Shutdown).unwrap();
+    join.await.unwrap();
 }
 
 #[tokio::test]

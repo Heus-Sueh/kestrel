@@ -145,7 +145,8 @@ pub enum AppCommand {
         model_id: ModelId,
         content: String,
     },
-    /// Sends a user message with one or more staged image attachments (gated by `supports_vision`).
+    /// Sends a user message with one or more staged attachments (images and/or documents).
+    /// Images are gated by `supports_vision == Supported`; text/code/PDF documents work on all models.
     SendMessageWithImages {
         conversation_id: Option<ConversationId>,
         provider_id: ProviderId,
@@ -153,6 +154,8 @@ pub enum AppCommand {
         content: String,
         images: Vec<StagedImageInput>,
     },
+    /// Opens the native OS multi-file picker asynchronously to select one or more attachments.
+    OpenAttachmentPicker { allow_images: bool },
     /// Non-destructively edits a message (creates a sibling under the same `parent_id`).
     /// Editing a user message re-runs generation; editing an assistant message saves without re-running.
     EditMessage {
@@ -304,11 +307,13 @@ pub enum ControlEvent {
         conversation_id: ConversationId,
         branch_siblings: BTreeMap<MessageId, MessageBranchInfo>,
     },
-    /// Persisted image attachments grouped by message ID for `conversation_id`.
+    /// Persisted image or document attachments grouped by message ID for `conversation_id`.
     ConversationAttachments {
         conversation_id: ConversationId,
         attachments: BTreeMap<MessageId, Vec<ImageAttachment>>,
     },
+    /// Files selected by the user from the native OS multi-file picker dialog.
+    AttachmentsPicked { paths: Vec<PathBuf> },
     /// Results returned for an asynchronous `AppCommand::SearchConversations` query.
     SearchResults {
         request_id: u64,

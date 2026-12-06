@@ -1,3 +1,4 @@
+mod file_picker;
 mod paths;
 
 use std::ffi::{OsStr, OsString};
@@ -6,6 +7,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use file_picker::DesktopFilePicker;
 use kestrel_core::chat_service::unix_timestamp_secs;
 use kestrel_core::domain::{
     AppSettings, ModelListFilter, ProviderConfig, ProviderKind, default_assistant_profiles,
@@ -270,6 +272,7 @@ async fn bootstrap(paths: &AppPaths) -> Result<BootstrapContext, BootstrapError>
         .with_assistants(sqlite.clone())
         .with_export_files(Arc::new(LocalExportFileStore::new()))
         .with_blobs(Arc::new(LocalBlobStore::new(paths.blobs_dir.clone())))
+        .with_file_picker(Arc::new(DesktopFilePicker::new()))
         .with_provider_factory(Arc::new(DesktopProviderFactory));
 
     Ok(BootstrapContext {

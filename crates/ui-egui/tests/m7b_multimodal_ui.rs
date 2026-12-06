@@ -152,17 +152,42 @@ fn vision_gating_staging_drag_drop_and_attachment_badges_with_zero_idle_repaints
         ],
     });
 
-    // 1. Text-only model disables Attach image button.
+    // 1. Text-only model STILL enables Attach files (for PDFs & documents), while the
+    //    redundant composer sliders ("Toggle composer parameters") button is removed.
     state.selected_model = Some((pid.clone(), text_mid.clone()));
     assert!(!state.active_model_supports_vision());
     let (out, _) = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime, Vec::new());
     assert_eq!(
-        find_accesskit_node(&out, "Attach image"),
-        Some(false),
-        "Attach image button must be disabled for text-only model"
+        find_accesskit_node(&out, "Attach files"),
+        Some(true),
+        "Attach files button must be enabled for text-only models (documents/PDFs)"
+    );
+    assert_eq!(
+        find_accesskit_node(&out, "Toggle composer parameters"),
+        None,
+        "Redundant composer parameters sliders button must be removed"
     );
 
-    // 2. Saving a Vision -> Supported override unlocks Attach image immediately.
+    // Dropping a document + a photo on a text-only model stages the document and rejects the photo.
+    let mixed_drop: Vec<Arc<dyn egui::DroppedFile + Send + Sync>> = vec![
+        Arc::new(FakeDroppedFile(PathBuf::from("/tmp/notes.md"))),
+        Arc::new(FakeDroppedFile(PathBuf::from("/tmp/photo.png"))),
+    ];
+    let _ = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime, mixed_drop);
+    assert_eq!(state.active_chat.staged_images.len(), 1);
+    assert_eq!(state.active_chat.staged_images[0].filename, "notes.md");
+    assert!(!state.active_chat.staged_images[0].is_image);
+    assert!(
+        state
+            .error_banner
+            .as_deref()
+            .is_some_and(|e| e.contains("vision")),
+        "expected vision warning when dropping photo onto text-only model"
+    );
+    state.active_chat.staged_images.clear();
+    state.error_banner = None;
+
+    // 2. Saving a Vision -> Supported override unlocks image staging immediately.
     state.apply_control_event(ControlEvent::ModelOptionsSaved {
         provider_id: pid.clone(),
         model_id: text_mid.clone(),
@@ -180,20 +205,27 @@ fn vision_gating_staging_drag_drop_and_attachment_badges_with_zero_idle_repaints
         },
     });
     assert!(state.active_model_supports_vision());
-    let (out, _) = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime, Vec::new());
-    assert_eq!(
-        find_accesskit_node(&out, "Attach image"),
-        Some(true),
-        "Attach image button must be enabled after Vision override"
-    );
 
-    // 3. Drag-and-drop stages file path without calling DroppedFile::bytes() (zero UI disk I/O).
+    // 3. Multi-file native picker event stages multiple attachments (photo + document) cleanly.
+    state.apply_control_event(ControlEvent::AttachmentsPicked {
+        paths: vec![
+            PathBuf::from("/tmp/picked.md"),
+            PathBuf::from("/tmp/picked.png"),
+        ],
+    });
+    assert_eq!(state.active_chat.staged_images.len(), 2);
+    state.active_chat.staged_images.clear();
+
+    // 4. Drag-and-drop stages file paths without calling DroppedFile::bytes() (zero UI disk I/O).
     state.selected_model = Some((pid.clone(), vision_mid.clone()));
-    let dropped: Vec<Arc<dyn egui::DroppedFile + Send + Sync>> =
-        vec![Arc::new(FakeDroppedFile(PathBuf::from("/tmp/diagram.png")))];
+    let dropped: Vec<Arc<dyn egui::DroppedFile + Send + Sync>> = vec![
+        Arc::new(FakeDroppedFile(PathBuf::from("/tmp/diagram.png"))),
+        Arc::new(FakeDroppedFile(PathBuf::from("/tmp/spec.pdf"))),
+    ];
     let (out, _) = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime, dropped);
-    assert_eq!(state.active_chat.staged_images.len(), 1);
+    assert_eq!(state.active_chat.staged_images.len(), 2);
     assert_eq!(state.active_chat.staged_images[0].filename, "diagram.png");
+    assert_eq!(state.active_chat.staged_images[1].filename, "spec.pdf");
     assert!(matches!(
         state.active_chat.staged_images[0].source,
         StagedImageSource::FilePath(_)
@@ -203,15 +235,19 @@ fn vision_gating_staging_drag_drop_and_attachment_badges_with_zero_idle_repaints
         find_accesskit_node(&out2, "Remove staged image diagram.png"),
         Some(true)
     );
+    assert_eq!(
+        find_accesskit_node(&out2, "Remove staged file spec.pdf"),
+        Some(true)
+    );
     let _ = out;
 
-    // 4. Submit image-only message emits SendMessageWithImages and clears staged list.
+    // 5. Submit attachments-only message emits SendMessageWithImages and clears staged list.
     let mut cmds = Vec::new();
     state.submit_composer(&mut cmds);
     assert!(state.active_chat.staged_images.is_empty());
     assert!(matches!(
         cmds.as_slice(),
-        [AppCommand::SendMessageWithImages { images, .. }] if images.len() == 1
+        [AppCommand::SendMessageWithImages { images, .. }] if images.len() == 2
     ));
 
     // 5. Hydrating ConversationAttachments renders attachment chips on the message bubble.

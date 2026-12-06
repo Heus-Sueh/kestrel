@@ -13,7 +13,8 @@ use kestrel_core::domain::{
     ModelLoadOptions, ModelLoadState, ModelServerOptions, ModelUserSettings, ProviderConfig,
     ProviderId, ProviderKind, ProviderStatus, PullProgressEvent, SamplingParams, SearchHit,
     SecretRef, StagedImageInput, StagedImageSource, SystemInfo, SystemStats, ThemePreference,
-    TokenUsage, is_non_loopback_plain_http, is_sensitive_custom_header, validate_image_bytes,
+    TokenUsage, is_image_mime, is_non_loopback_plain_http, is_sensitive_custom_header,
+    looks_like_image_filename, validate_image_bytes,
 };
 use kestrel_core::events::{AppCommand, ControlEvent, ProviderSecretUpdate, StreamDelta};
 
@@ -907,13 +908,14 @@ pub struct QuickSearchState {
     pub loading: bool,
 }
 
-/// Staged image awaiting submission in the chat composer (pure UI metadata; zero disk I/O).
+/// Staged attachment (image or document) awaiting submission in the chat composer (zero disk I/O).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StagedImageUi {
     pub filename: String,
     pub source: StagedImageSource,
     pub size_bytes: Option<u64>,
     pub mime_type: Option<String>,
+    pub is_image: bool,
 }
 
 /// UI cache for the currently open conversation thread and composer controls.
@@ -1747,6 +1749,9 @@ impl UiViewState {
                 {
                     self.active_chat.attachments = attachments;
                 }
+            }
+            ControlEvent::AttachmentsPicked { paths } => {
+                self.stage_attachment_files(paths);
             }
             ControlEvent::SearchResults {
                 request_id,
@@ -2609,48 +2614,65 @@ impl UiViewState {
         })
     }
 
-    /// Stages a local image file path for submission (read off-thread by `kestrel-core` on send).
+    /// Stages a local file path (image or document) for submission (read off-thread by `kestrel-core`).
     pub fn stage_image_file(&mut self, path: PathBuf) -> bool {
-        if !self.active_model_supports_vision() {
-            self.error_banner = Some(
-                "Current model does not report vision support. Choose a vision model or set Vision -> Supported in Models -> Options."
-                    .to_owned(),
-            );
-            return false;
-        }
         if self.active_chat.ephemeral {
             self.error_banner = Some(
-                "Temporary Chat only accepts in-memory image drops; switch to a persisted chat to attach a file path."
+                "Temporary Chat does not read files from disk; switch to a regular chat to attach local files."
                     .to_owned(),
             );
-            return false;
-        }
-        if self.active_chat.staged_images.len() >= MAX_IMAGES_PER_MESSAGE {
-            self.error_banner = Some(format!(
-                "At most {MAX_IMAGES_PER_MESSAGE} images can be attached to a single message."
-            ));
             return false;
         }
         if path.as_os_str().is_empty() {
-            self.error_banner = Some("Image file path must not be empty.".to_owned());
+            self.error_banner = Some("Attachment file path must not be empty.".to_owned());
             return false;
+        }
+        if self.active_chat.staged_images.iter().any(
+            |existing| matches!(&existing.source, StagedImageSource::FilePath(p) if p == &path),
+        ) {
+            return true;
         }
         let filename = path
             .file_name()
             .and_then(|n| n.to_str())
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or("image")
+            .unwrap_or("attachment")
             .to_owned();
+        let is_image = looks_like_image_filename(&filename);
+        if is_image && !self.active_model_supports_vision() {
+            self.error_banner = Some(format!(
+                "Cannot attach image '{filename}': current model does not report vision support. Choose a vision model or set Vision -> Supported in Models -> Options."
+            ));
+            return false;
+        }
+        if self.active_chat.staged_images.len() >= MAX_IMAGES_PER_MESSAGE {
+            self.error_banner = Some(format!(
+                "At most {MAX_IMAGES_PER_MESSAGE} files can be attached to a single message."
+            ));
+            return false;
+        }
         self.active_chat.staged_images.push(StagedImageUi {
             filename,
             source: StagedImageSource::FilePath(path),
             size_bytes: None,
             mime_type: None,
+            is_image,
         });
         true
     }
 
-    /// Stages inline image bytes (e.g. from drag-and-drop payload), validating magic bytes & size.
+    /// Stages multiple local file paths (from drag-and-drop or the native multi-file dialog).
+    pub fn stage_attachment_files(&mut self, paths: Vec<PathBuf>) -> usize {
+        let mut staged = 0usize;
+        for path in paths {
+            if self.stage_image_file(path) {
+                staged += 1;
+            }
+        }
+        staged
+    }
+
+    /// Stages inline image bytes (e.g. from clipboard/memory), validating magic bytes & size.
     pub fn stage_image_bytes(&mut self, filename: String, bytes: Vec<u8>) -> bool {
         if !self.active_model_supports_vision() {
             self.error_banner = Some(
@@ -2661,7 +2683,7 @@ impl UiViewState {
         }
         if self.active_chat.staged_images.len() >= MAX_IMAGES_PER_MESSAGE {
             self.error_banner = Some(format!(
-                "At most {MAX_IMAGES_PER_MESSAGE} images can be attached to a single message."
+                "At most {MAX_IMAGES_PER_MESSAGE} files can be attached to a single message."
             ));
             return false;
         }
@@ -2683,6 +2705,7 @@ impl UiViewState {
             source: StagedImageSource::Bytes(bytes),
             size_bytes: Some(size_bytes),
             mime_type: Some(mime.to_owned()),
+            is_image: is_image_mime(mime),
         });
         true
     }
@@ -2872,11 +2895,12 @@ impl UiViewState {
             return;
         };
         let content = self.active_chat.composer_text.trim().to_owned();
-        let has_staged_images = !self.active_chat.staged_images.is_empty();
-        if content.is_empty() && !has_staged_images {
+        let has_staged_attachments = !self.active_chat.staged_images.is_empty();
+        let has_staged_raster_images = self.active_chat.staged_images.iter().any(|i| i.is_image);
+        if content.is_empty() && !has_staged_attachments {
             return;
         }
-        if has_staged_images && !self.active_model_supports_vision() {
+        if has_staged_raster_images && !self.active_model_supports_vision() {
             self.error_banner = Some(
                 "Current model does not report vision support. Remove attached images, pick a vision model, or set Vision -> Supported in Models -> Options."
                     .to_owned(),

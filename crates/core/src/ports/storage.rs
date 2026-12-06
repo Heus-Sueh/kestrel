@@ -1,13 +1,15 @@
 //! Persistence and secret-management port traits implemented by `kestrel-storage`.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+pub use tokio_util::sync::CancellationToken;
 
 use crate::domain::{
     AppSettings, AssistantId, AssistantProfile, ConversationId, ConversationRecord,
     ConversationSummary, ImageAttachment, ImportSummary, Message, MessageBranchInfo,
     MessageFinalize, MessageId, ModelId, ModelUserSettings, ProviderConfig, ProviderId, SearchHit,
-    SecretRef, StoredBlob,
+    SecretRef, StoredBlob, truncate_document_text,
 };
 use crate::error::StorageError;
 use crate::ports::BoxFuture;
@@ -154,6 +156,36 @@ pub trait BlobStore: Send + Sync {
     /// Validates image bytes, hashes via SHA-256, deduplicates, and writes atomically to `blobs/<sha256>`.
     fn store_image_bytes(&self, bytes: Vec<u8>) -> BoxFuture<'_, Result<StoredBlob, StorageError>>;
 
+    /// Validates any supported attachment (image, PDF, or UTF-8 text/code document), hashes via
+    /// SHA-256, deduplicates, and writes atomically to `blobs/<sha256>`.
+    fn store_attachment_bytes(
+        &self,
+        _filename: String,
+        bytes: Vec<u8>,
+    ) -> BoxFuture<'_, Result<StoredBlob, StorageError>> {
+        self.store_image_bytes(bytes)
+    }
+
+    /// Extracts prompt-ready UTF-8 text from a stored document blob (`text/*`, `application/json`,
+    /// `application/pdf`, etc.).
+    fn extract_document_text(
+        &self,
+        mime_type: String,
+        bytes: Vec<u8>,
+    ) -> BoxFuture<'_, Result<String, StorageError>> {
+        Box::pin(async move {
+            if mime_type == "application/pdf" {
+                return Err(StorageError::InvalidConfig(
+                    "PDF text extraction is not configured for this blob store".to_owned(),
+                ));
+            }
+            let text = String::from_utf8(bytes).map_err(|_| {
+                StorageError::InvalidConfig("document attachment is not valid UTF-8".to_owned())
+            })?;
+            Ok(truncate_document_text(&text))
+        })
+    }
+
     /// Reads raw bytes for a previously stored relative blob path (`blobs/<sha256>`), rejecting traversal.
     fn read_blob<'a>(&'a self, rel_path: &'a str) -> BoxFuture<'a, Result<Vec<u8>, StorageError>>;
 
@@ -163,6 +195,17 @@ pub trait BlobStore: Send + Sync {
         path: &'a Path,
         max_bytes: usize,
     ) -> BoxFuture<'a, Result<Vec<u8>, StorageError>>;
+}
+
+/// Non-blocking native OS multi-file picker port implemented by the desktop host.
+pub trait FilePicker: Send + Sync {
+    /// Opens a native OS dialog to select one or more attachment files (photos, PDFs, documents).
+    /// Returns `Ok(Vec::new())` when the user cancels the dialog.
+    fn pick_attachments(
+        &self,
+        allow_images: bool,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<Vec<PathBuf>, StorageError>>;
 }
 
 /// Repository port for reusable named assistant profiles (`assistants` table).

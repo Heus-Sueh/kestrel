@@ -4,8 +4,12 @@
 use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
-use kestrel_core::domain::{MAX_IMAGE_ATTACHMENT_BYTES, StoredBlob, validate_image_bytes};
+use kestrel_core::domain::{
+    MAX_EXTRACTED_DOCUMENT_CHARS, MAX_IMAGE_ATTACHMENT_BYTES, StoredBlob,
+    classify_attachment_bytes, truncate_document_text, validate_image_bytes,
+};
 use kestrel_core::error::StorageError;
 use kestrel_core::ports::BoxFuture;
 use kestrel_core::ports::storage::BlobStore;
@@ -38,6 +42,33 @@ impl BlobStore for LocalBlobStore {
             tokio::task::spawn_blocking(move || store_image_sync(&blobs_dir, &bytes))
                 .await
                 .map_err(|err| StorageError::Io(format!("blob writer task failed: {err}")))?
+        })
+    }
+
+    fn store_attachment_bytes(
+        &self,
+        filename: String,
+        bytes: Vec<u8>,
+    ) -> BoxFuture<'_, Result<StoredBlob, StorageError>> {
+        let blobs_dir = self.blobs_dir.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                store_attachment_sync(&blobs_dir, &filename, &bytes)
+            })
+            .await
+            .map_err(|err| StorageError::Io(format!("blob writer task failed: {err}")))?
+        })
+    }
+
+    fn extract_document_text(
+        &self,
+        mime_type: String,
+        bytes: Vec<u8>,
+    ) -> BoxFuture<'_, Result<String, StorageError>> {
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || extract_document_text_sync(&mime_type, &bytes))
+                .await
+                .map_err(|err| StorageError::Io(format!("document extract task failed: {err}")))?
         })
     }
 
@@ -91,6 +122,23 @@ fn validate_blob_rel_path(rel_path: &str) -> Result<&str, StorageError> {
 fn store_image_sync(blobs_dir: &Path, bytes: &[u8]) -> Result<StoredBlob, StorageError> {
     let mime =
         validate_image_bytes(bytes).map_err(|err| StorageError::InvalidConfig(err.to_string()))?;
+    write_blob_atomic_sync(blobs_dir, mime, bytes)
+}
+
+fn store_attachment_sync(
+    blobs_dir: &Path,
+    filename: &str,
+    bytes: &[u8],
+) -> Result<StoredBlob, StorageError> {
+    let (_, mime) = classify_attachment_bytes(filename, bytes)?;
+    write_blob_atomic_sync(blobs_dir, mime, bytes)
+}
+
+fn write_blob_atomic_sync(
+    blobs_dir: &Path,
+    mime: &str,
+    bytes: &[u8],
+) -> Result<StoredBlob, StorageError> {
     let sha256 = sha256_hex(bytes);
     let rel_path = format!("blobs/{sha256}");
     let target_path = blobs_dir.join(&sha256);
@@ -147,6 +195,82 @@ fn store_image_sync(blobs_dir: &Path, bytes: &[u8]) -> Result<StoredBlob, Storag
         mime_type: mime.to_owned(),
         size_bytes: bytes.len() as u64,
     })
+}
+
+fn extract_document_text_sync(mime_type: &str, bytes: &[u8]) -> Result<String, StorageError> {
+    if mime_type == "application/pdf" {
+        return extract_pdf_text_sync(bytes);
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| {
+        StorageError::InvalidConfig("document attachment is not valid UTF-8".to_owned())
+    })?;
+    Ok(truncate_document_text(text))
+}
+
+fn extract_pdf_text_sync(bytes: &[u8]) -> Result<String, StorageError> {
+    let mut child = Command::new("pdftotext")
+        .args(["-layout", "-", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                StorageError::InvalidConfig(
+                    "PDF text extraction requires 'pdftotext' (install poppler)".to_owned(),
+                )
+            } else {
+                StorageError::Io(format!("failed to start pdftotext: {err}"))
+            }
+        })?;
+
+    let mut stdin = child.stdin.take();
+    let pdf_data = bytes.to_vec();
+    let writer = std::thread::spawn(move || {
+        if let Some(mut pipe) = stdin.take() {
+            let _ = pipe.write_all(&pdf_data);
+        }
+    });
+
+    let max_read_bytes = MAX_EXTRACTED_DOCUMENT_CHARS
+        .saturating_mul(4)
+        .saturating_add(4096);
+    let mut stdout_buf = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        stdout
+            .take(max_read_bytes as u64)
+            .read_to_end(&mut stdout_buf)
+            .map_err(|err| StorageError::Io(format!("failed reading pdftotext output: {err}")))?;
+    }
+
+    let mut stderr_buf = Vec::new();
+    if let Some(stderr) = child.stderr.take() {
+        let _ = stderr.take(4096).read_to_end(&mut stderr_buf);
+    }
+
+    let _ = writer.join();
+    let status = child
+        .wait()
+        .map_err(|err| StorageError::Io(format!("failed waiting for pdftotext: {err}")))?;
+
+    if !status.success() {
+        let detail = String::from_utf8_lossy(&stderr_buf).trim().to_owned();
+        return Err(StorageError::InvalidConfig(if detail.is_empty() {
+            "pdftotext failed to extract text from PDF".to_owned()
+        } else {
+            format!("pdftotext failed: {detail}")
+        }));
+    }
+
+    let text = String::from_utf8_lossy(&stdout_buf);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(StorageError::InvalidConfig(
+            "PDF contains no extractable text (scanned image PDFs need a screenshot/image)"
+                .to_owned(),
+        ));
+    }
+    Ok(truncate_document_text(trimmed))
 }
 
 fn read_blob_sync(blobs_dir: &Path, rel_path: &str) -> Result<Vec<u8>, StorageError> {

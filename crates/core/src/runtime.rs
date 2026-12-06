@@ -13,18 +13,19 @@ use tokio_util::sync::CancellationToken;
 
 use crate::chat_service::{
     CheckpointPolicy, DEFAULT_CONVERSATION_TITLE, StreamCheckpointTracker, auto_title_from_prompt,
-    build_chat_messages_with_images, error_code_for_provider_error, resolve_model_capabilities,
-    resolve_sampling_params, unix_timestamp_secs,
+    build_chat_messages_with_attachments, error_code_for_provider_error,
+    resolve_model_capabilities, resolve_sampling_params, unix_timestamp_secs,
 };
 use crate::domain::{
-    AppSettings, AssistantId, AssistantProfile, AttachmentId, CapabilitySupport, ChatMessage,
-    ChatRequest, ChatStreamEvent, ConversationId, ConversationRecord, ConversationSummary,
-    DownloadAction, ExportFormat, ExportedConversation, ImageAttachment, ImagePart, InferenceStats,
-    LoadOptions, MAX_IMAGE_ATTACHMENT_BYTES, MAX_IMAGES_PER_MESSAGE, Message, MessageFinalize,
-    MessageId, MessageRole, MessageStatus, ModelCapabilities, ModelId, ModelInfo, ModelListFilter,
-    ModelLoadOptions, ModelLoadState, ModelUserSettings, ProviderConfig, ProviderId, ProviderKind,
-    PullRequest, SamplingParams, SecretRef, StagedImageInput, StagedImageSource, StoredBlob,
-    TokenUsage, is_sensitive_custom_header, validate_image_bytes,
+    AppSettings, AssistantId, AssistantProfile, AttachmentId, AttachmentKind, CapabilitySupport,
+    ChatMessage, ChatRequest, ChatStreamEvent, ConversationId, ConversationRecord,
+    ConversationSummary, DocumentPart, DownloadAction, ExportFormat, ExportedConversation,
+    ImageAttachment, ImagePart, InferenceStats, LoadOptions, MAX_IMAGE_ATTACHMENT_BYTES,
+    MAX_IMAGES_PER_MESSAGE, Message, MessageFinalize, MessageId, MessageRole, MessageStatus,
+    ModelCapabilities, ModelId, ModelInfo, ModelListFilter, ModelLoadOptions, ModelLoadState,
+    ModelUserSettings, ProviderConfig, ProviderId, ProviderKind, PullRequest, SamplingParams,
+    SecretRef, StagedImageInput, StagedImageSource, StoredBlob, TokenUsage,
+    classify_attachment_bytes, is_image_mime, is_sensitive_custom_header, validate_image_bytes,
 };
 use crate::error::{CoreError, ProviderError, StorageError};
 use crate::events::{
@@ -41,7 +42,7 @@ use crate::ports::provider::{
     AiProvider, ProviderFactory, ProviderRegistry, UnsupportedProviderFactory,
 };
 use crate::ports::storage::{
-    AssistantRepository, BlobStore, ConversationRepository, ExportFileStore,
+    AssistantRepository, BlobStore, ConversationRepository, ExportFileStore, FilePicker,
     ModelSettingsRepository, ProviderRepository, SecretStore, SettingsStore,
 };
 
@@ -168,6 +169,22 @@ impl BlobStore for NoopBlobStore {
     }
 }
 
+struct NoopFilePicker;
+
+impl FilePicker for NoopFilePicker {
+    fn pick_attachments(
+        &self,
+        _allow_images: bool,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<Vec<PathBuf>, StorageError>> {
+        Box::pin(async {
+            Err(StorageError::Io(
+                "native file picker is not configured on this host".to_owned(),
+            ))
+        })
+    }
+}
+
 /// Port dependencies injected into [`AppCore::spawn`] by the composition root.
 #[derive(Clone)]
 pub struct CoreDependencies {
@@ -178,6 +195,7 @@ pub struct CoreDependencies {
     pub assistants: Arc<dyn AssistantRepository>,
     pub export_files: Arc<dyn ExportFileStore>,
     pub blobs: Arc<dyn BlobStore>,
+    pub file_picker: Arc<dyn FilePicker>,
     pub secrets: Arc<dyn SecretStore>,
     pub provider_factory: Arc<dyn ProviderFactory>,
     pub checkpoint_policy: CheckpointPolicy,
@@ -201,6 +219,7 @@ impl CoreDependencies {
             assistants: Arc::new(NoopAssistantRepository),
             export_files: Arc::new(NoopExportFileStore),
             blobs: Arc::new(NoopBlobStore),
+            file_picker: Arc::new(NoopFilePicker),
             secrets,
             provider_factory: Arc::new(UnsupportedProviderFactory),
             checkpoint_policy: CheckpointPolicy::default(),
@@ -236,10 +255,17 @@ impl CoreDependencies {
         self
     }
 
-    /// Replaces the [`BlobStore`] used for content-addressed image attachment storage.
+    /// Replaces the [`BlobStore`] used for content-addressed attachment storage.
     #[must_use]
     pub fn with_blobs(mut self, blobs: Arc<dyn BlobStore>) -> Self {
         self.blobs = blobs;
+        self
+    }
+
+    /// Replaces the [`FilePicker`] used to open native OS multi-file selection dialogs.
+    #[must_use]
+    pub fn with_file_picker(mut self, file_picker: Arc<dyn FilePicker>) -> Self {
+        self.file_picker = file_picker;
         self
     }
 
@@ -859,6 +885,31 @@ async fn dispatch_command(
                 tasks,
             )
             .await;
+        }
+        AppCommand::OpenAttachmentPicker { allow_images } => {
+            let task_ctx = ctx.clone();
+            let cancel = ctx.shutdown_token.child_token();
+            tasks.spawn(async move {
+                match task_ctx
+                    .deps
+                    .file_picker
+                    .pick_attachments(allow_images, cancel)
+                    .await
+                {
+                    Ok(paths) if !paths.is_empty() => {
+                        emit_ignoring_closed(&task_ctx, ControlEvent::AttachmentsPicked { paths })
+                            .await;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        emit_ignoring_closed(
+                            &task_ctx,
+                            ControlEvent::ErrorBanner(format!("failed to open file picker: {err}")),
+                        )
+                        .await;
+                    }
+                }
+            });
         }
         AppCommand::EditMessage {
             conversation_id,
@@ -2480,21 +2531,16 @@ async fn handle_send_message_with_images_cmd(
         return;
     }
 
-    // Validate vision capability and materialize all image blobs BEFORE mutating SQLite.
+    // Validate attachments, check vision capability ONLY if any image is attached, and
+    // materialize all blobs BEFORE mutating SQLite.
     let mut stored_attachments: Vec<(String, StoredBlob)> = Vec::with_capacity(images.len());
     if !images.is_empty() {
-        let (caps, _) = resolve_effective_model_context(ctx, &provider_id, &model_id).await;
-        if caps.supports_vision != CapabilitySupport::Supported {
-            emit_ignoring_closed(
-                ctx,
-                ControlEvent::ErrorBanner(vision_unsupported_message(&model_id)),
-            )
-            .await;
-            return;
-        }
+        let mut prepared: Vec<(String, AttachmentKind, &'static str, Vec<u8>)> =
+            Vec::with_capacity(images.len());
+        let mut has_any_image = false;
 
-        for image in images {
-            let (raw_bytes, fallback_name) = match image.source {
+        for item in images {
+            let (raw_bytes, fallback_name) = match item.source {
                 StagedImageSource::Bytes(bytes) => (bytes, None),
                 StagedImageSource::FilePath(path) => {
                     let derived = path.file_name().and_then(|n| n.to_str()).map(str::to_owned);
@@ -2509,7 +2555,7 @@ async fn handle_send_message_with_images_cmd(
                             emit_ignoring_closed(
                                 ctx,
                                 ControlEvent::ErrorBanner(format!(
-                                    "failed to read image '{}': {err}",
+                                    "failed to read attachment '{}': {err}",
                                     path.display()
                                 )),
                             )
@@ -2520,34 +2566,79 @@ async fn handle_send_message_with_images_cmd(
                 }
             };
 
-            let mime = match validate_image_bytes(&raw_bytes) {
-                Ok(mime) => mime,
+            let provisional_name = if !item.filename.trim().is_empty() {
+                item.filename.trim().to_owned()
+            } else if let Some(name) = fallback_name.filter(|s| !s.trim().is_empty()) {
+                name
+            } else {
+                "attachment".to_owned()
+            };
+
+            let (kind, mime) = match classify_attachment_bytes(&provisional_name, &raw_bytes) {
+                Ok(classified) => classified,
                 Err(err) => {
                     emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
                     return;
                 }
             };
+            if kind == AttachmentKind::Image {
+                has_any_image = true;
+            }
+            let filename = if provisional_name == "attachment" {
+                format!("attachment.{}", extension_for_mime(mime))
+            } else {
+                provisional_name
+            };
+            prepared.push((filename, kind, mime, raw_bytes));
+        }
 
-            let stored = match ctx.deps.blobs.store_image_bytes(raw_bytes).await {
+        if has_any_image {
+            let (caps, _) = resolve_effective_model_context(ctx, &provider_id, &model_id).await;
+            if caps.supports_vision != CapabilitySupport::Supported {
+                emit_ignoring_closed(
+                    ctx,
+                    ControlEvent::ErrorBanner(vision_unsupported_message(&model_id)),
+                )
+                .await;
+                return;
+            }
+        }
+
+        for (filename, kind, mime, raw_bytes) in prepared {
+            if kind == AttachmentKind::Document
+                && let Err(err) = ctx
+                    .deps
+                    .blobs
+                    .extract_document_text(mime.to_owned(), raw_bytes.clone())
+                    .await
+            {
+                emit_ignoring_closed(
+                    ctx,
+                    ControlEvent::ErrorBanner(format!(
+                        "failed to extract text from '{filename}': {err}"
+                    )),
+                )
+                .await;
+                return;
+            }
+
+            let stored = match ctx
+                .deps
+                .blobs
+                .store_attachment_bytes(filename.clone(), raw_bytes)
+                .await
+            {
                 Ok(stored) => stored,
                 Err(err) => {
                     emit_ignoring_closed(
                         ctx,
                         ControlEvent::ErrorBanner(format!(
-                            "failed to store image attachment: {err}"
+                            "failed to store attachment '{filename}': {err}"
                         )),
                     )
                     .await;
                     return;
                 }
-            };
-
-            let filename = if !image.filename.trim().is_empty() {
-                image.filename.trim().to_owned()
-            } else if let Some(name) = fallback_name.filter(|s| !s.trim().is_empty()) {
-                name
-            } else {
-                format!("image.{}", extension_for_mime(mime))
             };
             stored_attachments.push((filename, stored));
         }
@@ -2557,8 +2648,12 @@ async fn handle_send_message_with_images_cmd(
     let now = unix_timestamp_secs();
     let title_seed = if !trimmed.is_empty() {
         trimmed.to_owned()
-    } else if let Some((first_name, _)) = stored_attachments.first() {
-        format!("Image: {first_name}")
+    } else if let Some((first_name, blob)) = stored_attachments.first() {
+        if is_image_mime(&blob.mime_type) {
+            format!("Image: {first_name}")
+        } else {
+            format!("File: {first_name}")
+        }
     } else {
         DEFAULT_CONVERSATION_TITLE.to_owned()
     };
@@ -4120,6 +4215,7 @@ async fn run_persisted_chat_turn_inner(
         settings.default_system_prompt.as_str()
     };
     let mut images_by_message: HashMap<MessageId, Vec<ImagePart>> = HashMap::new();
+    let mut docs_by_message: HashMap<MessageId, Vec<DocumentPart>> = HashMap::new();
     match ctx
         .deps
         .conversations
@@ -4134,31 +4230,61 @@ async fn run_persisted_chat_turn_inner(
                 .flat_map(|(_, list)| list)
                 .collect();
             if !active_attachments.is_empty() {
-                if caps.supports_vision != CapabilitySupport::Supported {
+                let has_images = active_attachments
+                    .iter()
+                    .any(|att| is_image_mime(&att.mime_type));
+                if has_images && caps.supports_vision != CapabilitySupport::Supported {
                     return PersistedStreamOutcome::Failed {
                         code: "vision_unsupported",
                         message: vision_unsupported_message(model_id),
                     };
                 }
                 for att in active_attachments {
-                    match ctx.deps.blobs.read_blob(&att.rel_path).await {
-                        Ok(bytes) => {
-                            images_by_message
-                                .entry(att.message_id)
-                                .or_default()
-                                .push(ImagePart {
-                                    mime_type: att.mime_type,
-                                    bytes,
-                                });
-                        }
+                    let bytes = match ctx.deps.blobs.read_blob(&att.rel_path).await {
+                        Ok(bytes) => bytes,
                         Err(err) => {
                             return PersistedStreamOutcome::Failed {
                                 code: "attachment_read_failed",
                                 message: format!(
-                                    "failed to read attached image '{}': {err}",
+                                    "failed to read attachment '{}': {err}",
                                     att.filename
                                 ),
                             };
+                        }
+                    };
+                    if is_image_mime(&att.mime_type) {
+                        images_by_message
+                            .entry(att.message_id)
+                            .or_default()
+                            .push(ImagePart {
+                                mime_type: att.mime_type,
+                                bytes,
+                            });
+                    } else {
+                        match ctx
+                            .deps
+                            .blobs
+                            .extract_document_text(att.mime_type.clone(), bytes)
+                            .await
+                        {
+                            Ok(text) => {
+                                docs_by_message.entry(att.message_id).or_default().push(
+                                    DocumentPart {
+                                        filename: att.filename,
+                                        mime_type: att.mime_type,
+                                        text,
+                                    },
+                                );
+                            }
+                            Err(err) => {
+                                return PersistedStreamOutcome::Failed {
+                                    code: "attachment_extract_failed",
+                                    message: format!(
+                                        "failed to extract text from '{}': {err}",
+                                        att.filename
+                                    ),
+                                };
+                            }
                         }
                     }
                 }
@@ -4174,8 +4300,12 @@ async fn run_persisted_chat_turn_inner(
         }
     }
 
-    let messages =
-        build_chat_messages_with_images(effective_system, prompt_branch, &images_by_message);
+    let messages = build_chat_messages_with_attachments(
+        effective_system,
+        prompt_branch,
+        &images_by_message,
+        &docs_by_message,
+    );
 
     let request = ChatRequest {
         model: model_id.clone(),

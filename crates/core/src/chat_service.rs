@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::domain::{
-    CapabilitySupport, ChatMessage, ImagePart, Message, MessageId, MessageRole, MessageStatus,
-    ModelCapabilities, ModelCapabilityOverrides, SamplingParams,
+    CapabilitySupport, ChatMessage, DocumentPart, ImagePart, Message, MessageId, MessageRole,
+    MessageStatus, ModelCapabilities, ModelCapabilityOverrides, SamplingParams,
 };
 use crate::error::ProviderError;
 
@@ -170,6 +170,18 @@ pub fn build_chat_messages_with_images(
     branch: &[Message],
     images_by_message: &HashMap<MessageId, Vec<ImagePart>>,
 ) -> Vec<ChatMessage> {
+    build_chat_messages_with_attachments(system_prompt, branch, images_by_message, &HashMap::new())
+}
+
+/// Builds the verbatim outgoing provider `ChatMessage` sequence, hydrating both raster
+/// [`ImagePart`]s and extracted [`DocumentPart`] text blocks onto their messages.
+#[must_use]
+pub fn build_chat_messages_with_attachments(
+    system_prompt: &str,
+    branch: &[Message],
+    images_by_message: &HashMap<MessageId, Vec<ImagePart>>,
+    docs_by_message: &HashMap<MessageId, Vec<DocumentPart>>,
+) -> Vec<ChatMessage> {
     let mut messages = Vec::with_capacity(branch.len() + 1);
     let trimmed_system = system_prompt.trim();
     if !trimmed_system.is_empty() {
@@ -181,12 +193,15 @@ pub fn build_chat_messages_with_images(
 
     for msg in branch {
         let images = images_by_message.get(&msg.id).cloned().unwrap_or_default();
+        let docs = docs_by_message.get(&msg.id);
+        let has_docs = docs.is_some_and(|d| !d.is_empty());
         // Skip empty streaming/pending placeholders (e.g., the assistant row being generated).
         if matches!(
             msg.status,
             MessageStatus::Streaming | MessageStatus::Pending
         ) && msg.content.is_empty()
             && images.is_empty()
+            && !has_docs
         {
             continue;
         }
@@ -195,12 +210,38 @@ pub fn build_chat_messages_with_images(
             && msg.status == MessageStatus::Error
             && msg.content.is_empty()
             && images.is_empty()
+            && !has_docs
         {
             continue;
         }
+
+        let content = if let Some(docs) = docs
+            && !docs.is_empty()
+        {
+            let mut combined = String::new();
+            for doc in docs {
+                combined.push_str("<attachment filename=\"");
+                combined.push_str(&doc.filename.replace('"', "'"));
+                combined.push_str("\" mime=\"");
+                combined.push_str(&doc.mime_type);
+                combined.push_str("\">\n");
+                combined.push_str(&doc.text);
+                if !doc.text.ends_with('\n') {
+                    combined.push('\n');
+                }
+                combined.push_str("</attachment>\n\n");
+            }
+            if !msg.content.is_empty() {
+                combined.push_str(&msg.content);
+            }
+            combined
+        } else {
+            msg.content.clone()
+        };
+
         messages.push(ChatMessage {
             role: msg.role,
-            content: msg.content.clone(),
+            content,
             images,
         });
     }

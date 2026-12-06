@@ -71,6 +71,21 @@ async fn local_blob_store_deduplicates_sha256_and_rejects_traversal() {
     let ok_bytes = store.read_file_bounded(&ext_file, 1024).await.unwrap();
     assert_eq!(ok_bytes, SAMPLE_PNG);
     assert!(store.read_file_bounded(&ext_file, 10).await.is_err());
+
+    // Document attachment storage & UTF-8 text extraction round-trip.
+    let md_bytes = b"# Release Plan\n- Ship attachments\n".to_vec();
+    let stored_doc = store
+        .store_attachment_bytes("plan.md".into(), md_bytes.clone())
+        .await
+        .expect("store markdown doc");
+    assert_eq!(stored_doc.mime_type, "text/markdown");
+    let raw_doc = store.read_blob(&stored_doc.rel_path).await.unwrap();
+    assert_eq!(raw_doc, md_bytes);
+    let extracted = store
+        .extract_document_text(stored_doc.mime_type, raw_doc)
+        .await
+        .expect("extract markdown text");
+    assert_eq!(extracted, "# Release Plan\n- Ship attachments\n");
 }
 
 #[tokio::test]

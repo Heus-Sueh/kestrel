@@ -809,11 +809,35 @@ pub struct SearchHit {
     pub snippet: String,
 }
 
-/// Maximum size allowed for a single attached image (16 MiB).
+/// Maximum size allowed for a single attached image or PDF (16 MiB).
 pub const MAX_IMAGE_ATTACHMENT_BYTES: usize = 16 * 1024 * 1024;
 
-/// Maximum number of images attached to a single user turn.
+/// Maximum size allowed for a single attached plain-text / code document (2 MiB).
+pub const MAX_DOCUMENT_ATTACHMENT_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum Unicode scalar values injected into a prompt per attached text/PDF document.
+pub const MAX_EXTRACTED_DOCUMENT_CHARS: usize = 120_000;
+
+/// Maximum number of attachments (images and/or documents) on a single user turn.
 pub const MAX_IMAGES_PER_MESSAGE: usize = 8;
+
+/// High-level category of a user-attached file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentKind {
+    /// Raster image sent via OpenAI/Lemonade multimodal `image_url` parts (requires vision model).
+    Image,
+    /// Text, code, structured data, or PDF document whose text is injected into prompt context.
+    Document,
+}
+
+/// Extracted text payload for an attached document ready to inject into a prompt turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocumentPart {
+    pub filename: String,
+    pub mime_type: String,
+    pub text: String,
+}
 
 /// Wire-ready image payload attached to an outgoing [`ChatMessage`].
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -831,7 +855,7 @@ impl fmt::Debug for ImagePart {
     }
 }
 
-/// Persisted metadata for an image blob attached to a message (`attachments` table).
+/// Persisted metadata for an image or document blob attached to a message (`attachments` table).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageAttachment {
     pub id: AttachmentId,
@@ -844,7 +868,7 @@ pub struct ImageAttachment {
     pub created_at: i64,
 }
 
-/// Source of an image staged by the UI before core validates and stores it in `blobs/<sha256>`.
+/// Source of an attachment staged by the UI before core validates and stores it in `blobs/<sha256>`.
 #[derive(Clone, PartialEq, Eq)]
 pub enum StagedImageSource {
     FilePath(PathBuf),
@@ -863,7 +887,7 @@ impl fmt::Debug for StagedImageSource {
     }
 }
 
-/// User-staged image input submitted with a chat turn.
+/// User-staged image or document input submitted with a chat turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StagedImageInput {
     pub filename: String,
@@ -877,6 +901,26 @@ pub struct StoredBlob {
     pub rel_path: String,
     pub mime_type: String,
     pub size_bytes: u64,
+}
+
+/// Returns `true` when `mime_type` represents a raster image sent via `image_url`.
+#[must_use]
+pub fn is_image_mime(mime_type: &str) -> bool {
+    mime_type.starts_with("image/")
+}
+
+/// Best-effort filename extension check used by passive UI before off-thread magic-byte inspection.
+#[must_use]
+pub fn looks_like_image_filename(filename: &str) -> bool {
+    let ext = filename
+        .rsplit('.')
+        .next()
+        .filter(|_| filename.contains('.'))
+        .map(str::to_ascii_lowercase);
+    matches!(
+        ext.as_deref(),
+        Some("png" | "jpg" | "jpeg" | "webp" | "gif")
+    )
 }
 
 /// Detects supported raster image MIME types strictly from magic-byte headers.
@@ -915,6 +959,83 @@ pub fn validate_image_bytes(bytes: &[u8]) -> Result<&'static str, StorageError> 
             "unsupported image format (supported: PNG, JPEG, WebP, GIF)".to_owned(),
         )
     })
+}
+
+/// Infers a clean text/document MIME type from a filename extension for valid UTF-8 documents.
+#[must_use]
+pub fn infer_text_mime(filename: &str) -> &'static str {
+    let ext = filename
+        .rsplit('.')
+        .next()
+        .filter(|_| filename.contains('.'))
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("md" | "markdown") => "text/markdown",
+        Some("json") => "application/json",
+        Some("csv") => "text/csv",
+        Some("tsv") => "text/tab-separated-values",
+        Some("html" | "htm") => "text/html",
+        Some("css") => "text/css",
+        Some("xml" | "svg") => "application/xml",
+        Some("yaml" | "yml") => "application/yaml",
+        Some("toml") => "application/toml",
+        Some("sql") => "application/sql",
+        _ => "text/plain",
+    }
+}
+
+/// Validates and classifies any supported attachment (raster image, PDF, or UTF-8 text/code document).
+pub fn classify_attachment_bytes(
+    filename: &str,
+    bytes: &[u8],
+) -> Result<(AttachmentKind, &'static str), StorageError> {
+    if bytes.is_empty() {
+        return Err(StorageError::InvalidConfig(format!(
+            "attachment '{filename}' is empty"
+        )));
+    }
+    if let Some(img_mime) = detect_image_mime(bytes) {
+        if bytes.len() > MAX_IMAGE_ATTACHMENT_BYTES {
+            return Err(StorageError::InvalidConfig(format!(
+                "image '{filename}' ({} bytes) exceeds maximum supported size ({MAX_IMAGE_ATTACHMENT_BYTES} bytes)",
+                bytes.len()
+            )));
+        }
+        return Ok((AttachmentKind::Image, img_mime));
+    }
+    if bytes.starts_with(b"%PDF-") {
+        if bytes.len() > MAX_IMAGE_ATTACHMENT_BYTES {
+            return Err(StorageError::InvalidConfig(format!(
+                "PDF '{filename}' ({} bytes) exceeds maximum supported size ({MAX_IMAGE_ATTACHMENT_BYTES} bytes)",
+                bytes.len()
+            )));
+        }
+        return Ok((AttachmentKind::Document, "application/pdf"));
+    }
+    if bytes.len() > MAX_DOCUMENT_ATTACHMENT_BYTES {
+        return Err(StorageError::InvalidConfig(format!(
+            "document '{filename}' ({} bytes) exceeds maximum text document size ({MAX_DOCUMENT_ATTACHMENT_BYTES} bytes)",
+            bytes.len()
+        )));
+    }
+    if bytes.contains(&0) || std::str::from_utf8(bytes).is_err() {
+        return Err(StorageError::InvalidConfig(format!(
+            "unsupported binary file '{filename}' (supported: PNG, JPEG, WebP, GIF, PDF, and UTF-8 text/code documents)"
+        )));
+    }
+    Ok((AttachmentKind::Document, infer_text_mime(filename)))
+}
+
+/// Safely caps extracted document text to [`MAX_EXTRACTED_DOCUMENT_CHARS`] on a UTF-8 char boundary.
+#[must_use]
+pub fn truncate_document_text(text: &str) -> String {
+    let mut chars = text.chars();
+    let truncated: String = chars.by_ref().take(MAX_EXTRACTED_DOCUMENT_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{truncated}\n\n[... truncated at {MAX_EXTRACTED_DOCUMENT_CHARS} characters ...]")
+    } else {
+        truncated
+    }
 }
 
 /// Single turn in an outgoing `ChatRequest`.
