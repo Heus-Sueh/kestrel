@@ -1,7 +1,6 @@
-Bundled Font Attributions (All licensed under SIL Open Font License, Version 1.1):
-- Inter (`Inter-Regular.ttf`): Copyright 2020 The Inter Project Authors (https://github.com/rsms/inter)
+Bundled Font Attribution (Licensed under SIL Open Font License, Version 1.1):
 - JetBrains Mono (`JetBrainsMono-Regular.ttf`): Copyright 2020 The JetBrains Mono Project Authors (https://github.com/JetBrains/JetBrainsMono)
-- Noto Sans Symbols & Noto Sans Symbols 2 (`NotoSansSymbols-Regular.ttf`, `NotoSansSymbols2-Regular.ttf`): Copyright 2020 The Noto Project Authors (https://github.com/notofonts)
+- UI sans-serif (`Inter` 4.001) and OS script fallbacks are provided via `fastframe-fonts` (MIT AND OFL-1.1).
 
 ---
 

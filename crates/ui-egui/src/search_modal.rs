@@ -9,7 +9,7 @@ use egui::{
 use kestrel_core::domain::ConversationId;
 use kestrel_core::events::AppCommand;
 
-use crate::icons::{Icon, icon_atom, paint_icon};
+use crate::icons::{Icon, icon_atom, show_icon};
 use crate::state::UiViewState;
 use crate::theme::ThemeTokens;
 
@@ -136,10 +136,9 @@ pub fn render_quick_search_modal(
     let modal_resp = Modal::new(Id::unique("kestrel_quick_search_modal")).show(ctx, |ui| {
         ui.set_width(modal_width);
 
-        // Search input row with non-interactive vector magnifier icon (never a dead Tab stop).
+        // Search input row with non-interactive Lucide magnifier icon (never a dead Tab stop).
         ui.horizontal(|ui| {
-            let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
-            paint_icon(ui.painter(), icon_rect, Icon::Search, tokens.text_muted);
+            show_icon(ui, Icon::Search, 16.0, tokens.text_muted);
             let edit = ui.add(
                 TextEdit::singleline(&mut state.quick_search.query)
                     .id(search_input_id)

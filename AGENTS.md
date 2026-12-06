@@ -59,9 +59,9 @@ kestrel/
 
 - **Rust edition & resolver:** Rust 2024 edition (`resolver = "2"`).
 - **Toolchain policy (kept distinct):**
-  - **MSRV:** `1.95.0` (governed by `egui`/`eframe 0.37.x` and Rust 2024 edition).
+  - **MSRV:** `1.98.0` (governed by `egui`/`eframe 0.38.0`, `fastframe v0.19.0`, and Rust 2024 edition).
   - **Development toolchain (tested locally):** `rustc 1.98.1` (newer stable releases such as `1.100.1` exist as of 2026-11-29).
-  - **CI toolchain:** Configured in M1 to validate both MSRV (`1.95.0`) and current stable.
+  - **CI toolchain:** Validate both MSRV (`1.98.0`) and current stable.
   - **Dependency versions:** Resolved and pinned via `Cargo.lock`.
 - **Workspace-wide `unsafe_code = "forbid"` enforcement:** `#![forbid(unsafe_code)]` is per-crate, NOT automatic across a workspace. Enforce it consistently across all workspace crates via root `Cargo.toml`:
   ```toml
@@ -118,5 +118,5 @@ Document any skipped or environment-gated test (e.g., live Lemonade server tests
 ## 9. Known Limitations & Open Risks
 
 - Local `lemond` `2026.42.1` is installed on the development host (`localhost:13305`, `/v1` prefix and M2/M4 endpoints `/v1/health`, `/v1/models?show_all=true`, `/v1/models/{id}/options`, `/v1/pull`, `/v1/delete`, `/v1/downloads`, `/v1/downloads/control`, `/v1/system-info`, `/v1/system-stats`, `/v1/stats`, `/v1/chat/completions` verified live against `lemond` `2026.42.1`).
-- Default `egui` bundled fonts do not cover all modern color/Unicode emoji glyphs (observed as `▯` in live Gemma 4 responses); address font/emoji fallback in typography polish (M6).
+- Native colour emoji rendering is now handled off the UI thread via `fastframe-emoji` (`EmojiPlugin` + platform emoji font discovery), superseding the earlier `egui` monochrome-only emoji `▯` limitation.
 - Project name `kestrel` remains provisional.

@@ -1,12 +1,11 @@
-//! Native WCAG AA color tokens, bundled modern OFL typography, and idempotent theme application.
+//! Native WCAG AA color tokens, `fastframe-fonts` / `fastframe-text` / `fastframe-emoji`
+//! typography & platform rendering, and idempotent theme application.
 
 use std::sync::Arc;
 
 use egui::style::{Selection, Spacing, TextCursorStyle, WidgetVisuals, Widgets};
-use egui::{
-    Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Id, Stroke, TextStyle,
-    Visuals,
-};
+use egui::{Color32, CornerRadius, FontData, FontFamily, FontId, Id, Stroke, TextStyle, Visuals};
+use fastframe_fonts::{FontSetup, Monospace, Primary, Weight};
 use kestrel_core::domain::{AppSettings, ThemePreference};
 
 /// Minimum supported UI scale factor in Appearance settings.
@@ -19,21 +18,11 @@ const VISUALS_INSTALLED_KEY: &str = "kestrel_theme_visuals_installed";
 const FONTS_INSTALLED_KEY: &str = "kestrel_fonts_installed";
 const LAST_FONT_SCALE_KEY: &str = "kestrel_last_applied_font_scale";
 
-/// Primary sans-serif font key (`Inter`, SIL OFL 1.1).
-pub const FONT_KEY_INTER: &str = "kestrel_inter";
 /// Primary monospace font key (`JetBrains Mono`, SIL OFL 1.1).
 pub const FONT_KEY_JETBRAINS_MONO: &str = "kestrel_jetbrains_mono";
-/// Monochrome Unicode symbol fallback keys (`Noto Sans Symbols` & `Symbols 2`, SIL OFL 1.1).
-const FONT_KEY_SYMBOLS: &str = "kestrel_noto_symbols";
-const FONT_KEY_SYMBOLS2: &str = "kestrel_noto_symbols2";
 
-static INTER_FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf");
 static JETBRAINS_MONO_FONT_BYTES: &[u8] =
     include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
-static NOTO_SYMBOLS_FONT_BYTES: &[u8] =
-    include_bytes!("../assets/fonts/NotoSansSymbols-Regular.ttf");
-static NOTO_SYMBOLS2_FONT_BYTES: &[u8] =
-    include_bytes!("../assets/fonts/NotoSansSymbols2-Regular.ttf");
 
 /// Semantic color tokens for Kestrel's Dark and Light palettes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,7 +155,6 @@ impl ThemeTokens {
         visuals.faint_bg_color = self.bg_sidebar;
         visuals.extreme_bg_color = self.bg_input;
         visuals.text_edit_bg_color = Some(self.bg_input);
-        visuals.code_bg_color = self.bg_elevated;
         visuals.warn_fg_color = self.status_warn;
         visuals.error_fg_color = self.status_error;
         visuals.panel_fill = self.bg_canvas;
@@ -244,7 +232,7 @@ pub fn light_visuals() -> Visuals {
     ThemeTokens::light().visuals(false)
 }
 
-/// Clamps a user-configured font scale to the supported UI bounds (`0.85..=1.40`).
+/// Clamps a user-configured font scale to the supported UI bounds (`0.85..=1.60`).
 #[must_use]
 pub fn clamp_font_scale(scale: f32) -> f32 {
     if !scale.is_finite() {
@@ -278,48 +266,37 @@ fn channel_linear(channel: u8) -> f64 {
     }
 }
 
-/// Installs Kestrel's bundled SIL OFL 1.1 fonts (`Inter`, `JetBrains Mono`, and monochrome
-/// `Noto Sans Symbols` fallbacks) idempotently on `ctx`, preserving `egui`'s built-in fallbacks.
+/// Installs `fastframe-fonts` (`Inter` 4.001 at 400/500/600/700 weights + OS script fallbacks +
+/// bundled `JetBrains Mono`), `fastframe-text` desktop hinting, `fastframe-icons` Lucide SVG
+/// loader, and `fastframe-emoji`'s off-thread colour emoji plugin idempotently on `ctx`.
 pub fn install_fonts(ctx: &egui::Context) {
     let marker_id = Id::unique(FONTS_INSTALLED_KEY);
     if ctx.data(|d| d.get_temp::<bool>(marker_id).unwrap_or(false)) {
         return;
     }
 
-    let mut fonts = FontDefinitions::default();
-    fonts.font_data.insert(
-        FONT_KEY_INTER.to_owned(),
-        Arc::new(FontData::from_static(INTER_FONT_BYTES)),
-    );
-    fonts.font_data.insert(
-        FONT_KEY_JETBRAINS_MONO.to_owned(),
-        Arc::new(FontData::from_static(JETBRAINS_MONO_FONT_BYTES)),
-    );
-    fonts.font_data.insert(
-        FONT_KEY_SYMBOLS.to_owned(),
-        Arc::new(FontData::from_static(NOTO_SYMBOLS_FONT_BYTES)),
-    );
-    fonts.font_data.insert(
-        FONT_KEY_SYMBOLS2.to_owned(),
-        Arc::new(FontData::from_static(NOTO_SYMBOLS2_FONT_BYTES)),
-    );
+    let mut fonts = FontSetup::default()
+        .primary(Primary::Inter)
+        .weights(&[Weight::Medium, Weight::SemiBold, Weight::Bold])
+        .monospace(Monospace::Font {
+            name: FONT_KEY_JETBRAINS_MONO.to_owned(),
+            data: Arc::new(FontData::from_static(JETBRAINS_MONO_FONT_BYTES)),
+        })
+        .system_fallbacks(true)
+        .definitions();
 
-    if let Some(prop) = fonts.families.get_mut(&FontFamily::Proportional) {
-        prop.insert(0, FONT_KEY_SYMBOLS2.to_owned());
-        prop.insert(0, FONT_KEY_SYMBOLS.to_owned());
-        prop.insert(0, FONT_KEY_INTER.to_owned());
-    }
-    if let Some(mono) = fonts.families.get_mut(&FontFamily::Monospace) {
-        mono.insert(0, FONT_KEY_SYMBOLS2.to_owned());
-        mono.insert(0, FONT_KEY_SYMBOLS.to_owned());
-        mono.insert(0, FONT_KEY_JETBRAINS_MONO.to_owned());
-    }
-
+    let rendering = fastframe_text::detect();
+    rendering.apply_to(&mut fonts);
     ctx.set_fonts(fonts);
+    ctx.all_styles_mut(|style| rendering.apply_to_visuals(&mut style.visuals));
+
+    crate::icons::install_icons(ctx);
+    ctx.add_plugin(fastframe_emoji::EmojiPlugin::default());
     ctx.data_mut(|d| d.insert_temp(marker_id, true));
 }
 
-/// Applies Kestrel's bundled fonts, Dark/Light styles, theme preference, and font scale idempotently.
+/// Applies Kestrel's `fastframe` fonts/icons/emoji, Dark/Light styles, theme preference, and font
+/// scale idempotently.
 ///
 /// Scales typography and spacing in the installed styles instead of changing `egui`'s
 /// global `zoom_factor` so `viewport().inner_rect` remains in OS logical pixels and
@@ -331,8 +308,13 @@ pub fn apply_theme(ctx: &egui::Context, settings: &AppSettings) {
     if !already_installed {
         // Keep zoom_factor locked to 1.0 so viewport inner_rect matches OS logical points.
         ctx.options_mut(|opt| opt.zoom_with_keyboard = false);
-        ctx.set_visuals_of(egui::Theme::Dark, dark_visuals());
-        ctx.set_visuals_of(egui::Theme::Light, light_visuals());
+        let rendering = fastframe_text::detect();
+        let mut dark = dark_visuals();
+        let mut light = light_visuals();
+        rendering.apply_to_visuals(&mut dark);
+        rendering.apply_to_visuals(&mut light);
+        ctx.set_visuals_of(egui::Theme::Dark, dark);
+        ctx.set_visuals_of(egui::Theme::Light, light);
         ctx.data_mut(|d| d.insert_temp(marker_id, true));
     }
     if (ctx.zoom_factor() - 1.0).abs() > 1e-4 {
@@ -370,10 +352,7 @@ fn scaled_text_styles(scale: f32) -> std::collections::BTreeMap<TextStyle, FontI
             TextStyle::Button,
             FontId::new(14.0 * scale, FontFamily::Proportional),
         ),
-        (
-            TextStyle::Heading,
-            FontId::new(18.0 * scale, FontFamily::Proportional),
-        ),
+        (TextStyle::Heading, Weight::SemiBold.font_id(18.0 * scale)),
         (
             TextStyle::Monospace,
             FontId::new(13.0 * scale, FontFamily::Monospace),

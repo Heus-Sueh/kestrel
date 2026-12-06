@@ -10,6 +10,7 @@ workspace = true
 [dependencies]
 dirs = { workspace = true }
 eframe = { workspace = true }
+fastframe-emoji = { workspace = true }
 kestrel-core = { path = "../../crates/core" }
 kestrel-providers = { path = "../../crates/providers" }
 kestrel-storage = { path = "../../crates/storage" }

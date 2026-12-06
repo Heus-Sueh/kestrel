@@ -148,6 +148,7 @@ pub struct KestrelApp {
     info: UiLaunchInfo,
     state: UiViewState,
     md_cache: MarkdownBlockCache,
+    scrolling: fastframe_scroll::Scrolling,
     ime_composing: bool,
     frame_ring: FrameTimeRing,
     logic_start: Option<Instant>,
@@ -181,6 +182,7 @@ impl KestrelApp {
             info,
             state,
             md_cache: MarkdownBlockCache::new(),
+            scrolling: fastframe_scroll::Scrolling::default(),
             ime_composing: false,
             frame_ring: FrameTimeRing::default(),
             logic_start: None,
@@ -292,6 +294,7 @@ impl eframe::App for KestrelApp {
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ui_start = self.logic_start.take().unwrap_or_else(Instant::now);
+        self.scrolling.apply(ui.ctx());
         let mut pending_commands = Vec::new();
         render_shell_with_cache(
             ui,

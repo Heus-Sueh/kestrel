@@ -487,6 +487,10 @@ fn run(startup_origin: Instant) -> Result<(), AppExit> {
         on_open_folder: Box::new(open_folder_in_os),
     };
 
+    // Initialize platform colour emoji off the UI thread before opening the native window.
+    fastframe_emoji::EmojiSetup::default().install();
+    std::thread::spawn(fastframe_emoji::warm_up);
+
     let ui_result = eframe::run_native(
         "Kestrel",
         native_options,

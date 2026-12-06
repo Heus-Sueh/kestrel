@@ -693,6 +693,77 @@ fn theme_tokens_meet_wcag_aa_contrast_and_apply_idempotently() {
 }
 
 #[test]
+fn fastframe_foundation_installs_inter_weights_jetbrains_mono_and_all_svg_icons() {
+    use fastframe_fonts::Weight;
+    use fastframe_icons::IconSet;
+    use kestrel_ui::icons::{Icon, icon_atom, show_icon};
+
+    assert_eq!(Icon::all().len(), 16, "expected 16 semantic icons");
+    for &icon in Icon::all() {
+        assert!(
+            icon.uri().starts_with("bytes://kestrel-icon-") && icon.uri().ends_with(".svg"),
+            "unexpected icon URI for {icon:?}: {}",
+            icon.uri()
+        );
+        let svg = std::str::from_utf8(icon.bytes())
+            .unwrap_or_else(|e| panic!("icon {icon:?} is not valid UTF-8 SVG: {e}"));
+        assert!(
+            svg.contains("<svg"),
+            "icon {icon:?} payload missing <svg root element"
+        );
+    }
+
+    let ctx = egui::Context::default();
+    let settings = AppSettings::default();
+    for _ in 0..3 {
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            apply_theme(ui.ctx(), &settings);
+            ui.heading("Heading SemiBold");
+            ui.monospace("let x = 42;");
+            for &icon in Icon::all() {
+                show_icon(ui, icon, 14.0, ThemeTokens::dark().text_primary);
+                let _ = ui.add(egui::Button::new(icon_atom(
+                    icon,
+                    16.0,
+                    ThemeTokens::dark().text_secondary,
+                )));
+            }
+        })
+        .drop_without_applying_deltas();
+    }
+
+    assert!(
+        !ctx.has_requested_repaint(),
+        "rendering all fastframe-icons SVGs triggered unexpected idle repaint: {:?}",
+        ctx.repaint_causes()
+    );
+
+    ctx.fonts(|fonts| {
+        let families = fonts.families();
+        for expected in [
+            egui::FontFamily::Proportional,
+            egui::FontFamily::Monospace,
+            Weight::Medium.family(),
+            Weight::SemiBold.family(),
+            Weight::Bold.family(),
+        ] {
+            assert!(
+                families.contains(&expected),
+                "expected font family {expected:?} to be installed, got {families:?}"
+            );
+        }
+    });
+
+    let heading = ctx
+        .global_style()
+        .text_styles
+        .get(&egui::TextStyle::Heading)
+        .expect("Heading text style present")
+        .clone();
+    assert_eq!(heading.family, Weight::SemiBold.family());
+}
+
+#[test]
 fn font_scale_changes_preserve_window_size_and_keep_idle_repaints_zero() {
     let ctx = egui::Context::default();
     let mut state = UiViewState::default();
