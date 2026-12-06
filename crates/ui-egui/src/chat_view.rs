@@ -294,8 +294,10 @@ fn render_active_conversation_header_contents(
         if state.active_chat.ephemeral {
             ui.label(
                 RichText::new("Temporary Chat")
-                    .size(15.0 * state.settings.font_scale.clamp(0.85, 1.60))
-                    .strong()
+                    .font(
+                        fastframe_fonts::Weight::SemiBold
+                            .font_id(16.0 * state.settings.font_scale.clamp(0.85, 1.60)),
+                    )
                     .color(tokens.text_primary),
             );
             let accent_fg = ui.visuals().hyperlink_color;
@@ -379,8 +381,10 @@ fn render_active_conversation_header_contents(
         } else {
             ui.label(
                 RichText::new(&current_title)
-                    .size(15.0 * state.settings.font_scale.clamp(0.85, 1.60))
-                    .strong()
+                    .font(
+                        fastframe_fonts::Weight::SemiBold
+                            .font_id(16.0 * state.settings.font_scale.clamp(0.85, 1.60)),
+                    )
                     .color(tokens.text_primary),
             );
             if conv_id.is_some() {
@@ -1707,8 +1711,7 @@ fn render_empty_chat_view(
                         };
                         ui.label(
                             RichText::new(heading)
-                                .size(25.0 * font_scale)
-                                .strong()
+                                .font(fastframe_fonts::Weight::SemiBold.font_id(28.0 * font_scale))
                                 .color(tokens.text_primary),
                         );
                         if state.active_chat.ephemeral {

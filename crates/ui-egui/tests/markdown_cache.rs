@@ -268,3 +268,130 @@ fn code_block_copy_button_triggers_clipboard_copy() {
         matches!(cmd, egui::OutputCommand::CopyText(text) if text == "println!(\"hello\");")
     }));
 }
+
+#[test]
+fn markdown_uses_inter_weights_and_gives_inline_emoji_full_room() {
+    use fastframe_fonts::Weight;
+    use kestrel_core::domain::AppSettings;
+    use kestrel_ui::theme::apply_theme;
+
+    let ctx = Context::default();
+    apply_theme(&ctx, &AppSettings::default());
+    let mut cache = MarkdownBlockCache::new();
+    let msg_id = MessageId::new("msg-emoji-weights");
+    let source = "### 📄 Opção 1: Tabela\n\nTexto com **negrito** e 💻 ✅ 📋.\n\n| Coluna | Valor |\n|---|---|\n| A | 1 |\n";
+    let style = MarkdownRenderStyle {
+        dark_mode: true,
+        font_scale: 1.0,
+        wrap_width: 680.0,
+    };
+
+    let (output, _) = run_markdown_frame(
+        &ctx,
+        &mut cache,
+        &ThemeTokens::dark(),
+        &msg_id,
+        1,
+        source,
+        style,
+    );
+
+    let mut found_semibold_heading = false;
+    let mut found_semibold_bold = false;
+    let mut found_semibold_table_head = false;
+    let mut found_full_width_page_emoji = false;
+
+    fn visit_shape(
+        shape: &egui::Shape,
+        found_semibold_heading: &mut bool,
+        found_semibold_bold: &mut bool,
+        found_semibold_table_head: &mut bool,
+        found_full_width_page_emoji: &mut bool,
+    ) {
+        match shape {
+            egui::Shape::Text(text) => {
+                let job = &text.galley.job;
+                if job.text.contains("Opção 1") {
+                    if job.sections.iter().any(|s| {
+                        s.format.font_id.family == Weight::SemiBold.family()
+                            && s.format.font_id.size >= 16.5
+                    }) {
+                        *found_semibold_heading = true;
+                    }
+                    // Verify real UTF-8 emoji is preserved for copy/paste and gets full room
+                    // when a colour emoji font is available on the host.
+                    assert!(job.text.contains('📄'));
+                    if let Some(first_row) = text.galley.rows.first()
+                        && let Some(emoji_glyph) =
+                            first_row.row.glyphs.iter().find(|g| g.chr == '📄')
+                    {
+                        if fastframe_emoji::available() {
+                            assert!(
+                                emoji_glyph.advance_width >= first_row.row.size.y * 0.95,
+                                "page emoji advance {} too narrow for row height {}",
+                                emoji_glyph.advance_width,
+                                first_row.row.size.y
+                            );
+                        }
+                        *found_full_width_page_emoji = true;
+                    }
+                }
+                if job.text.contains("negrito")
+                    && job
+                        .sections
+                        .iter()
+                        .any(|s| s.format.font_id.family == Weight::SemiBold.family())
+                {
+                    *found_semibold_bold = true;
+                }
+                if job.text == "Coluna"
+                    && job
+                        .sections
+                        .iter()
+                        .any(|s| s.format.font_id.family == Weight::SemiBold.family())
+                {
+                    *found_semibold_table_head = true;
+                }
+            }
+            egui::Shape::Vec(inner) => {
+                for s in inner {
+                    visit_shape(
+                        s,
+                        found_semibold_heading,
+                        found_semibold_bold,
+                        found_semibold_table_head,
+                        found_full_width_page_emoji,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for clipped in &output.shapes {
+        visit_shape(
+            &clipped.shape,
+            &mut found_semibold_heading,
+            &mut found_semibold_bold,
+            &mut found_semibold_table_head,
+            &mut found_full_width_page_emoji,
+        );
+    }
+
+    assert!(
+        found_semibold_heading,
+        "H3 heading should use Inter SemiBold >= 17pt"
+    );
+    assert!(
+        found_semibold_bold,
+        "Markdown **bold** should use Inter SemiBold"
+    );
+    assert!(
+        found_semibold_table_head,
+        "Markdown table header should use Inter SemiBold"
+    );
+    assert!(
+        found_full_width_page_emoji,
+        "Markdown heading should contain 📄 glyph"
+    );
+}

@@ -76,8 +76,7 @@ fn render_sidebar_contents(
     ui.horizontal(|ui| {
         ui.label(
             RichText::new("Kestrel")
-                .size(15.5 * font_scale)
-                .strong()
+                .font(fastframe_fonts::Weight::SemiBold.font_id(16.5 * font_scale))
                 .color(tokens.text_primary),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

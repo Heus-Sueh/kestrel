@@ -9,6 +9,8 @@ use std::sync::{Arc, OnceLock};
 
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, CornerRadius, FontFamily, FontId, Frame, Margin, Stroke, Ui};
+use fastframe_emoji::{Piece, pieces};
+use fastframe_fonts::Weight;
 use kestrel_core::domain::MessageId;
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use syntect::easy::HighlightLines;
@@ -41,7 +43,7 @@ pub struct MarkdownRenderStyle {
 }
 
 impl MarkdownRenderStyle {
-    fn key(self) -> StyleCacheKey {
+    fn key(self, has_weight_families: bool, emoji_available: bool) -> StyleCacheKey {
         let clamped_width = if self.wrap_width.is_finite() && self.wrap_width > 0.0 {
             self.wrap_width
         } else {
@@ -53,6 +55,8 @@ impl MarkdownRenderStyle {
             dark_mode: self.dark_mode,
             scale_centis,
             wrap_bucket,
+            has_weight_families,
+            emoji_available,
         }
     }
 
@@ -70,6 +74,8 @@ struct StyleCacheKey {
     dark_mode: bool,
     scale_centis: u32,
     wrap_bucket: u32,
+    has_weight_families: bool,
+    emoji_available: bool,
 }
 
 /// Observable cache metrics used by tests and performance diagnostics.
@@ -147,7 +153,14 @@ impl MarkdownBlockCache {
         source: &str,
         style: MarkdownRenderStyle,
     ) -> MarkdownRenderResponse {
-        self.ensure_parsed(tokens, message_id, content_revision, source, style);
+        self.ensure_parsed(
+            ui.ctx(),
+            tokens,
+            message_id,
+            content_revision,
+            source,
+            style,
+        );
 
         let mut response = MarkdownRenderResponse::default();
         if let Some(entry) = self.entries.get(message_id) {
@@ -200,13 +213,17 @@ impl MarkdownBlockCache {
 
     fn ensure_parsed(
         &mut self,
+        ctx: &egui::Context,
         tokens: &ThemeTokens,
         message_id: &MessageId,
         content_revision: u64,
         source: &str,
         style: MarkdownRenderStyle,
     ) {
-        let style_key = style.key();
+        let has_weight_families =
+            ctx.fonts(|fonts| fonts.families().contains(&Weight::SemiBold.family()));
+        let emoji_available = fastframe_emoji::available();
+        let style_key = style.key(has_weight_families, emoji_available);
         let needs_full_rebuild = match self.entries.get(message_id) {
             None => true,
             Some(entry) => {
@@ -231,12 +248,26 @@ impl MarkdownBlockCache {
             let frozen_blocks = if frozen_slice.trim().is_empty() {
                 Vec::new()
             } else {
-                parse_markdown_blocks(frozen_slice, tokens, style)
+                parse_markdown_blocks(
+                    ctx,
+                    frozen_slice,
+                    tokens,
+                    style,
+                    has_weight_families,
+                    emoji_available,
+                )
             };
             let trailing_blocks = if trailing_slice.trim().is_empty() {
                 Vec::new()
             } else {
-                parse_markdown_blocks(trailing_slice, tokens, style)
+                parse_markdown_blocks(
+                    ctx,
+                    trailing_slice,
+                    tokens,
+                    style,
+                    has_weight_families,
+                    emoji_available,
+                )
             };
 
             self.entries.insert(
@@ -267,9 +298,12 @@ impl MarkdownBlockCache {
             let newly_frozen_slice = &tail[..newly_frozen_rel];
             if !newly_frozen_slice.trim().is_empty() {
                 entry.frozen_blocks.extend(parse_markdown_blocks(
+                    ctx,
                     newly_frozen_slice,
                     tokens,
                     style,
+                    has_weight_families,
+                    emoji_available,
                 ));
             }
             entry.frozen_prefix_len += newly_frozen_rel;
@@ -279,7 +313,14 @@ impl MarkdownBlockCache {
         entry.trailing_blocks = if remaining_tail.trim().is_empty() {
             Vec::new()
         } else {
-            parse_markdown_blocks(remaining_tail, tokens, style)
+            parse_markdown_blocks(
+                ctx,
+                remaining_tail,
+                tokens,
+                style,
+                has_weight_families,
+                emoji_available,
+            )
         };
         entry.content_revision = content_revision;
         entry.source_len = source.len();
@@ -413,18 +454,41 @@ struct InlineStyleState {
     strikethrough: usize,
     link: usize,
     heading_level: Option<u8>,
+    table_head: bool,
 }
 
 impl InlineStyleState {
-    fn text_format(&self, tokens: &ThemeTokens, scale: f32, monospace: bool) -> TextFormat {
+    fn text_format(
+        &self,
+        tokens: &ThemeTokens,
+        scale: f32,
+        monospace: bool,
+        has_weight_families: bool,
+    ) -> TextFormat {
         let base_size = match self.heading_level {
-            Some(1) => 20.0,
-            Some(2) => 17.5,
-            Some(3) => 15.5,
-            Some(_) => 14.5,
-            None if monospace => 13.0,
-            None => 14.0,
+            Some(1) => 22.0,
+            Some(2) => 19.0,
+            Some(3) => 17.0,
+            Some(_) => 15.5,
+            None if monospace => 14.0,
+            None => 15.0,
         } * scale;
+
+        let family = if monospace {
+            FontFamily::Monospace
+        } else if has_weight_families {
+            if matches!(self.heading_level, Some(1))
+                || (self.heading_level.is_some() && self.strong > 0)
+            {
+                Weight::Bold.family()
+            } else if self.heading_level.is_some() || self.strong > 0 || self.table_head {
+                Weight::SemiBold.family()
+            } else {
+                FontFamily::Proportional
+            }
+        } else {
+            FontFamily::Proportional
+        };
 
         let link_color = tokens.visuals(tokens.bg_canvas.r() < 128).hyperlink_color;
         let color = if self.link > 0 {
@@ -434,14 +498,7 @@ impl InlineStyleState {
         };
 
         let mut fmt = TextFormat {
-            font_id: FontId::new(
-                base_size,
-                if monospace {
-                    FontFamily::Monospace
-                } else {
-                    FontFamily::Proportional
-                },
-            ),
+            font_id: FontId::new(base_size, family),
             color,
             italics: self.emphasis > 0,
             underline: if self.link > 0 {
@@ -460,12 +517,59 @@ impl InlineStyleState {
         if monospace {
             fmt.background = tokens.bg_elevated;
         }
-        if (self.strong > 0 || self.heading_level.is_some()) && self.link == 0 {
+        if (self.strong > 0 || self.heading_level.is_some() || self.table_head) && self.link == 0 {
             // Preserve link contrast when bold/heading links appear; use primary ink otherwise.
             fmt.color = tokens.text_primary;
         }
         fmt
     }
+}
+
+/// Appends Markdown text to `job`, preserving real UTF-8 emoji clusters (so selection and
+/// copy/paste stay native) while ensuring each emoji's layout width is wide enough for
+/// `fastframe-emoji`'s `EmojiPlugin` to paint it at full inline size.
+fn append_markdown_text(
+    ctx: &egui::Context,
+    job: &mut LayoutJob,
+    text: &str,
+    fmt: TextFormat,
+    emoji_available: bool,
+) {
+    if !emoji_available || text.is_ascii() {
+        job.append(text, 0.0, fmt);
+        return;
+    }
+
+    for piece in pieces(text) {
+        match piece {
+            Piece::Text(run) => job.append(run, 0.0, fmt.clone()),
+            Piece::Emoji(cluster) => {
+                let emoji_fmt = sized_emoji_format(ctx, cluster, &fmt);
+                job.append(cluster, 0.0, emoji_fmt);
+            }
+        }
+    }
+}
+
+fn sized_emoji_format(ctx: &egui::Context, cluster: &str, base: &TextFormat) -> TextFormat {
+    let (row_height, shaped_width) = ctx.fonts_mut(|fonts| {
+        let shaped = fonts.layout_no_wrap(
+            cluster.to_owned(),
+            base.font_id.clone(),
+            Color32::TRANSPARENT,
+        );
+        (fonts.row_height(&base.font_id), shaped.size().x)
+    });
+    // Colour emoji fonts (e.g. Noto Color Emoji) have ~1.25 width/height aspect ratio, and
+    // EmojiPlugin paints at 1.08x row height when the cluster box is wide enough.
+    let target_width = row_height * 1.25;
+    let mut emoji_fmt = base.clone();
+    if shaped_width > 0.0 && shaped_width < target_width {
+        let scale_up = (target_width / shaped_width).clamp(1.0, 3.0);
+        emoji_fmt.font_id.size *= scale_up;
+        emoji_fmt.line_height = Some(base.line_height.unwrap_or(row_height));
+    }
+    emoji_fmt
 }
 
 enum Container {
@@ -496,9 +600,12 @@ impl Container {
 }
 
 fn parse_markdown_blocks(
+    ctx: &egui::Context,
     source: &str,
     tokens: &ThemeTokens,
     style: MarkdownRenderStyle,
+    has_weight_families: bool,
+    emoji_available: bool,
 ) -> Vec<CachedBlock> {
     let options =
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
@@ -656,10 +763,12 @@ fn parse_markdown_blocks(
             }
             Event::Start(Tag::TableHead) => {
                 in_table_head = true;
+                inline_state.table_head = true;
                 current_row.clear();
             }
             Event::End(TagEnd::TableHead) => {
                 in_table_head = false;
+                inline_state.table_head = false;
                 table_headers = std::mem::take(&mut current_row);
             }
             Event::Start(Tag::TableRow) => {
@@ -698,20 +807,31 @@ fn parse_markdown_blocks(
                     buf.push_str(&text);
                 } else {
                     let job = active_job.get_or_insert_with(|| make_job(wrap_width));
-                    let fmt = inline_state.text_format(tokens, style.font_scale, false);
-                    job.append(&text, 0.0, fmt);
+                    let fmt = inline_state.text_format(
+                        tokens,
+                        style.font_scale,
+                        false,
+                        has_weight_families,
+                    );
+                    append_markdown_text(ctx, job, &text, fmt, emoji_available);
                 }
             }
             Event::Code(code) => {
                 let job = active_job.get_or_insert_with(|| make_job(wrap_width));
-                let fmt = inline_state.text_format(tokens, style.font_scale, true);
+                let fmt =
+                    inline_state.text_format(tokens, style.font_scale, true, has_weight_families);
                 job.append(&format!(" {code} "), 0.0, fmt);
             }
             Event::SoftBreak => {
                 if let Some((_, ref mut buf)) = active_code {
                     buf.push('\n');
                 } else if let Some(job) = active_job.as_mut() {
-                    let fmt = inline_state.text_format(tokens, style.font_scale, false);
+                    let fmt = inline_state.text_format(
+                        tokens,
+                        style.font_scale,
+                        false,
+                        has_weight_families,
+                    );
                     job.append(" ", 0.0, fmt);
                 }
             }
@@ -719,7 +839,12 @@ fn parse_markdown_blocks(
                 if let Some((_, ref mut buf)) = active_code {
                     buf.push('\n');
                 } else if let Some(job) = active_job.as_mut() {
-                    let fmt = inline_state.text_format(tokens, style.font_scale, false);
+                    let fmt = inline_state.text_format(
+                        tokens,
+                        style.font_scale,
+                        false,
+                        has_weight_families,
+                    );
                     job.append("\n", 0.0, fmt);
                 }
             }
@@ -732,12 +857,14 @@ fn parse_markdown_blocks(
             }
             Event::TaskListMarker(checked) => {
                 let job = active_job.get_or_insert_with(|| make_job(wrap_width));
-                let fmt = inline_state.text_format(tokens, style.font_scale, true);
+                let fmt =
+                    inline_state.text_format(tokens, style.font_scale, true, has_weight_families);
                 job.append(if checked { "[x] " } else { "[ ] " }, 0.0, fmt);
             }
             Event::Html(raw) | Event::InlineHtml(raw) if !in_table => {
                 let job = active_job.get_or_insert_with(|| make_job(wrap_width));
-                let fmt = inline_state.text_format(tokens, style.font_scale, true);
+                let fmt =
+                    inline_state.text_format(tokens, style.font_scale, true, has_weight_families);
                 job.append(&raw, 0.0, fmt);
             }
             _ => {}
@@ -828,7 +955,7 @@ fn highlight_code_job(
 ) -> LayoutJob {
     let mut job = LayoutJob::default();
     job.wrap.max_width = f32::INFINITY;
-    let font_id = FontId::new(13.0 * style.font_scale, FontFamily::Monospace);
+    let font_id = FontId::new(14.0 * style.font_scale, FontFamily::Monospace);
 
     if code.is_empty() {
         return job;

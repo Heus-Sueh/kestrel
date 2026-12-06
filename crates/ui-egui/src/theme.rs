@@ -8,6 +8,9 @@ use egui::{Color32, CornerRadius, FontData, FontFamily, FontId, Id, Stroke, Text
 use fastframe_fonts::{FontSetup, Monospace, Primary, Weight};
 use kestrel_core::domain::{AppSettings, ThemePreference};
 
+/// Default desktop body font size (logical points at `font_scale = 1.0`).
+pub const BASE_BODY_FONT_SIZE: f32 = 15.0;
+
 /// Minimum supported UI scale factor in Appearance settings.
 pub const MIN_FONT_SCALE: f32 = 0.85;
 
@@ -287,6 +290,14 @@ pub fn install_fonts(ctx: &egui::Context) {
 
     let rendering = fastframe_text::detect();
     rendering.apply_to(&mut fonts);
+    // epaint ships its monochrome emoji fallbacks shrunk (0.81 / 0.90), which narrows
+    // glyph advances and makes fastframe-emoji's EmojiPlugin fit colour emoji smaller
+    // than surrounding text. Restore full inline emoji room.
+    for key in ["NotoEmoji-Regular", "emoji-icon-font"] {
+        if let Some(data) = fonts.font_data.get_mut(key) {
+            Arc::make_mut(data).tweak.scale = 1.15;
+        }
+    }
     ctx.set_fonts(fonts);
     ctx.all_styles_mut(|style| rendering.apply_to_visuals(&mut style.visuals));
 
@@ -342,20 +353,20 @@ fn scaled_text_styles(scale: f32) -> std::collections::BTreeMap<TextStyle, FontI
     [
         (
             TextStyle::Small,
-            FontId::new(12.0 * scale, FontFamily::Proportional),
+            FontId::new(13.0 * scale, FontFamily::Proportional),
         ),
         (
             TextStyle::Body,
-            FontId::new(14.0 * scale, FontFamily::Proportional),
+            FontId::new(BASE_BODY_FONT_SIZE * scale, FontFamily::Proportional),
         ),
         (
             TextStyle::Button,
-            FontId::new(14.0 * scale, FontFamily::Proportional),
+            FontId::new(14.5 * scale, FontFamily::Proportional),
         ),
-        (TextStyle::Heading, Weight::SemiBold.font_id(18.0 * scale)),
+        (TextStyle::Heading, Weight::SemiBold.font_id(20.0 * scale)),
         (
             TextStyle::Monospace,
-            FontId::new(13.0 * scale, FontFamily::Monospace),
+            FontId::new(14.0 * scale, FontFamily::Monospace),
         ),
     ]
     .into()

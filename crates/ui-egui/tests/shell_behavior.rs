@@ -11,7 +11,9 @@ use kestrel_core::events::{AppCommand, ControlEvent, RepaintSignal, StreamDelta}
 use kestrel_ui::app::{UiLaunchInfo, render_shell};
 use kestrel_ui::repaint::EguiRepaintSignal;
 use kestrel_ui::state::{ActiveView, SettingsTab, UiViewState};
-use kestrel_ui::theme::{MAX_FONT_SCALE, MIN_FONT_SCALE, ThemeTokens, apply_theme, contrast_ratio};
+use kestrel_ui::theme::{
+    BASE_BODY_FONT_SIZE, MAX_FONT_SCALE, MIN_FONT_SCALE, ThemeTokens, apply_theme, contrast_ratio,
+};
 
 fn test_launch_info_with_lemonade(
     lemonade_binary_detected: bool,
@@ -689,7 +691,7 @@ fn theme_tokens_meet_wcag_aa_contrast_and_apply_idempotently() {
         .get(&egui::TextStyle::Body)
         .expect("Body text style present")
         .size;
-    assert!((body_size - 14.0 * 1.15).abs() < 1e-4);
+    assert!((body_size - BASE_BODY_FONT_SIZE * 1.15).abs() < 1e-4);
 }
 
 #[test]
