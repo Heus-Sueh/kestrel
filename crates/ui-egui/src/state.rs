@@ -1959,10 +1959,7 @@ impl UiViewState {
     #[must_use]
     pub fn models_active_provider_id(&self) -> ProviderId {
         if let Some(ref pid) = self.models_selected_provider_id
-            && self
-                .providers
-                .get(pid)
-                .is_some_and(|p| p.config.enabled)
+            && self.providers.get(pid).is_some_and(|p| p.config.enabled)
         {
             return pid.clone();
         }
@@ -2767,10 +2764,7 @@ impl UiViewState {
     }
 }
 
-fn build_provider_save_command(
-    provider: &mut ProviderUiState,
-    is_new: bool,
-) -> Option<AppCommand> {
+fn build_provider_save_command(provider: &mut ProviderUiState, is_new: bool) -> Option<AppCommand> {
     let display_name = provider.draft_display_name.trim().to_owned();
     if display_name.is_empty() {
         provider.validation_error = Some("Provider name must not be empty.".to_owned());
@@ -2788,16 +2782,14 @@ fn build_provider_save_command(
         }
     };
 
-    let request_timeout_secs = match parse_optional_u64(
-        &provider.draft_timeout_secs,
-        "Request timeout",
-    ) {
-        Ok(v) => v,
-        Err(reason) => {
-            provider.validation_error = Some(reason);
-            return None;
-        }
-    };
+    let request_timeout_secs =
+        match parse_optional_u64(&provider.draft_timeout_secs, "Request timeout") {
+            Ok(v) => v,
+            Err(reason) => {
+                provider.validation_error = Some(reason);
+                return None;
+            }
+        };
 
     let mut custom_headers = BTreeMap::new();
     for (raw_key, raw_val) in &provider.draft_custom_headers {

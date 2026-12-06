@@ -847,7 +847,10 @@ fn sensitive_custom_header_guard_and_redacted_debug() {
         updated_at: 2,
     };
     let cfg_dbg = format!("{cfg:?}");
-    assert!(cfg_dbg.contains("X-Title"), "expected header key in {cfg_dbg}");
+    assert!(
+        cfg_dbg.contains("X-Title"),
+        "expected header key in {cfg_dbg}"
+    );
     assert!(
         cfg_dbg.contains("<redacted>"),
         "expected <redacted> marker in {cfg_dbg}"

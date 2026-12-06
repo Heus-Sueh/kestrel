@@ -10,9 +10,7 @@ use kestrel_core::domain::{
 use kestrel_core::events::{AppCommand, ControlEvent, ProviderSecretUpdate};
 use kestrel_ui::app::{UiLaunchInfo, render_shell_with_cache};
 use kestrel_ui::markdown::MarkdownBlockCache;
-use kestrel_ui::state::{
-    ActiveView, ProviderPreset, ProviderSecretMode, UiViewState,
-};
+use kestrel_ui::state::{ActiveView, ProviderPreset, ProviderSecretMode, UiViewState};
 
 fn launch_info() -> UiLaunchInfo {
     UiLaunchInfo {
@@ -43,7 +41,12 @@ fn lemonade_config() -> ProviderConfig {
     }
 }
 
-fn openai_config(id: &str, name: &str, base_url: &str, allow_insecure_http: bool) -> ProviderConfig {
+fn openai_config(
+    id: &str,
+    name: &str,
+    base_url: &str,
+    allow_insecure_http: bool,
+) -> ProviderConfig {
     ProviderConfig {
         id: ProviderId::new(id),
         kind: ProviderKind::OpenAiCompatible,
@@ -151,7 +154,10 @@ fn find_label_center(out: &egui::FullOutput, target: &str) -> Option<egui::Pos2>
         .find_map(|(_, n)| {
             if n.label() == Some(target) {
                 let b = n.bounds()?;
-                Some(pos2(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32))
+                Some(pos2(
+                    ((b.x0 + b.x1) * 0.5) as f32,
+                    ((b.y0 + b.y1) * 0.5) as f32,
+                ))
             } else {
                 None
             }
@@ -223,7 +229,16 @@ fn providers_view_add_preset_insecure_http_guard_sensitive_header_and_secret_buf
     state.open_providers();
 
     // 1. Lemonade built-in does NOT show a Delete Provider button.
-    let (lem_out, _) = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime, screen, t, Vec::new());
+    let (lem_out, _) = run_frame(
+        &ctx,
+        &mut state,
+        &info,
+        &mut cache,
+        &mut ime,
+        screen,
+        t,
+        Vec::new(),
+    );
     let lem_labels = collect_labels(&lem_out);
     assert!(
         !lem_labels.iter().any(|l| l == "Delete Provider"),
@@ -231,7 +246,16 @@ fn providers_view_add_preset_insecure_http_guard_sensitive_header_and_secret_buf
     );
 
     // 2. Click + Add Provider and apply OpenAI preset.
-    let _ = click_button(&ctx, &mut state, &info, &mut cache, &mut ime, screen, &mut t, "Add Provider");
+    let _ = click_button(
+        &ctx,
+        &mut state,
+        &info,
+        &mut cache,
+        &mut ime,
+        screen,
+        &mut t,
+        "Add Provider",
+    );
     assert!(state.new_provider_draft.is_some());
     state.apply_new_provider_preset(ProviderPreset::OpenAi);
     let draft = state.new_provider_draft.as_ref().unwrap();
@@ -248,12 +272,19 @@ fn providers_view_add_preset_insecure_http_guard_sensitive_header_and_secret_buf
         draft.draft_secret_input = "sk-transient-ui-secret".into();
     }
     t += 0.1;
-    let (warn_out, _) = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime, screen, t, Vec::new());
+    let (warn_out, _) = run_frame(
+        &ctx,
+        &mut state,
+        &info,
+        &mut cache,
+        &mut ime,
+        screen,
+        t,
+        Vec::new(),
+    );
     let warn_labels = collect_labels(&warn_out);
     assert!(
-        warn_labels
-            .iter()
-            .any(|l| l.contains("unencrypted HTTP")),
+        warn_labels.iter().any(|l| l.contains("unencrypted HTTP")),
         "expected unencrypted HTTP warning/checkbox in {warn_labels:?}"
     );
 
@@ -265,8 +296,16 @@ fn providers_view_add_preset_insecure_http_guard_sensitive_header_and_secret_buf
             .draft_custom_headers
             .push(("X-Api-Key".into(), "sk-bad".into()));
     }
-    let blocked_cmds =
-        click_button(&ctx, &mut state, &info, &mut cache, &mut ime, screen, &mut t, "Save & Test");
+    let blocked_cmds = click_button(
+        &ctx,
+        &mut state,
+        &info,
+        &mut cache,
+        &mut ime,
+        screen,
+        &mut t,
+        "Save & Test",
+    );
     assert!(
         blocked_cmds.is_empty(),
         "sensitive custom header must block SaveProvider: {blocked_cmds:?}"
@@ -285,8 +324,16 @@ fn providers_view_add_preset_insecure_http_guard_sensitive_header_and_secret_buf
         draft.draft_custom_headers = vec![("X-Title".into(), "Kestrel".into())];
         draft.draft_custom_models = "manual-a, manual-b".into();
     }
-    let save_cmds =
-        click_button(&ctx, &mut state, &info, &mut cache, &mut ime, screen, &mut t, "Save & Test");
+    let save_cmds = click_button(
+        &ctx,
+        &mut state,
+        &info,
+        &mut cache,
+        &mut ime,
+        screen,
+        &mut t,
+        "Save & Test",
+    );
     assert_eq!(save_cmds.len(), 1);
     let saved_cfg = match &save_cmds[0] {
         AppCommand::SaveProvider {
@@ -296,7 +343,10 @@ fn providers_view_add_preset_insecure_http_guard_sensitive_header_and_secret_buf
             assert_eq!(config.kind, ProviderKind::OpenAiCompatible);
             assert!(config.allow_insecure_http);
             assert_eq!(config.custom_models, vec!["manual-a", "manual-b"]);
-            assert_eq!(config.custom_headers.get("X-Title").map(String::as_str), Some("Kestrel"));
+            assert_eq!(
+                config.custom_headers.get("X-Title").map(String::as_str),
+                Some("Kestrel")
+            );
             assert_eq!(
                 secret_update,
                 &ProviderSecretUpdate::SetSessionOnly("sk-transient-ui-secret".into())
@@ -318,7 +368,16 @@ fn providers_view_add_preset_insecure_http_guard_sensitive_header_and_secret_buf
     state.apply_control_event(ControlEvent::ProviderConfigSaved(saved_cfg));
     assert!(state.new_provider_draft.is_none());
     t += 0.1;
-    let (saved_out, _) = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime, screen, t, Vec::new());
+    let (saved_out, _) = run_frame(
+        &ctx,
+        &mut state,
+        &info,
+        &mut cache,
+        &mut ime,
+        screen,
+        t,
+        Vec::new(),
+    );
     let saved_labels = collect_labels(&saved_out);
     assert!(
         saved_labels.iter().any(|l| l.contains("Insecure HTTP")),
@@ -335,7 +394,10 @@ fn providers_view_add_preset_insecure_http_guard_sensitive_header_and_secret_buf
         &mut t,
         "Delete Provider",
     );
-    assert!(del_open_cmds.is_empty(), "Delete Provider must open modal first");
+    assert!(
+        del_open_cmds.is_empty(),
+        "Delete Provider must open modal first"
+    );
     let del_confirm_cmds = click_button(
         &ctx,
         &mut state,
@@ -384,7 +446,16 @@ fn models_view_remote_options_drawer_preserves_sampling_and_wires_extended_sampl
     state.models_selected_provider_id = Some(ProviderId::new("openai-1"));
 
     t += 0.1;
-    let (models_out, _) = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime, screen, t, Vec::new());
+    let (models_out, _) = run_frame(
+        &ctx,
+        &mut state,
+        &info,
+        &mut cache,
+        &mut ime,
+        screen,
+        t,
+        Vec::new(),
+    );
     let labels = collect_labels(&models_out);
     assert!(labels.iter().any(|l| l.contains("gpt-4o-mini")));
     assert!(
@@ -434,14 +505,25 @@ fn models_view_remote_options_drawer_preserves_sampling_and_wires_extended_sampl
     });
 
     t += 0.1;
-    let (drawer_out, _) = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime, screen, t, Vec::new());
+    let (drawer_out, _) = run_frame(
+        &ctx,
+        &mut state,
+        &info,
+        &mut cache,
+        &mut ime,
+        screen,
+        t,
+        Vec::new(),
+    );
     let drawer_labels = collect_labels(&drawer_out);
     assert!(
         !drawer_labels.iter().any(|l| l == "Extra llama.cpp args"),
         "remote Options drawer must hide Lemonade llama.cpp controls"
     );
     assert!(
-        !drawer_labels.iter().any(|l| l.contains("Reasoning / Thinking")),
+        !drawer_labels
+            .iter()
+            .any(|l| l.contains("Reasoning / Thinking")),
         "must not expose decorative Reasoning selector"
     );
 
@@ -456,7 +538,16 @@ fn models_view_remote_options_drawer_preserves_sampling_and_wires_extended_sampl
         drawer.ctx_size_draft = "64000".into();
     }
     t += 0.1;
-    let (ext_out, _) = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime, screen, t, Vec::new());
+    let (ext_out, _) = run_frame(
+        &ctx,
+        &mut state,
+        &info,
+        &mut cache,
+        &mut ime,
+        screen,
+        t,
+        Vec::new(),
+    );
     let ext_labels = collect_labels(&ext_out);
     assert!(
         ext_labels.iter().any(|l| l == "Per-model top_k"),
@@ -480,7 +571,10 @@ fn models_view_remote_options_drawer_preserves_sampling_and_wires_extended_sampl
             user_settings,
             ..
         } => {
-            assert!(server_options.is_none(), "remote save must send server_options: None");
+            assert!(
+                server_options.is_none(),
+                "remote save must send server_options: None"
+            );
             assert_eq!(user_settings.context_length_override, Some(64_000));
             assert_eq!(user_settings.sampling_params.top_k, Some(40));
             assert_eq!(user_settings.sampling_params.min_p, Some(0.05));
@@ -489,11 +583,15 @@ fn models_view_remote_options_drawer_preserves_sampling_and_wires_extended_sampl
             assert_eq!(user_settings.sampling_params.presence_penalty, Some(0.2));
             assert_eq!(user_settings.sampling_params.stop, vec!["END".to_owned()]);
             assert_eq!(
-                user_settings.capability_overrides.supports_extended_samplers,
+                user_settings
+                    .capability_overrides
+                    .supports_extended_samplers,
                 Some(CapabilitySupport::Supported)
             );
             assert_eq!(
-                user_settings.capability_overrides.supports_assistant_prefill,
+                user_settings
+                    .capability_overrides
+                    .supports_assistant_prefill,
                 Some(CapabilitySupport::Supported)
             );
         }
@@ -590,7 +688,16 @@ fn chat_picker_lists_multi_provider_models_and_320x240_settles_with_zero_idle_re
         }
         for _ in 0..6 {
             t += 0.5;
-            let _ = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime, compact, t, Vec::new());
+            let _ = run_frame(
+                &ctx,
+                &mut state,
+                &info,
+                &mut cache,
+                &mut ime,
+                compact,
+                t,
+                Vec::new(),
+            );
         }
         assert!(
             !ctx.has_requested_repaint(),

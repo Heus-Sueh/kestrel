@@ -65,9 +65,8 @@ pub fn render_providers_view(
             if add_btn.has_focus() {
                 draw_focus_ring(ui, add_btn.rect, 8, tokens);
             }
-            add_btn.widget_info(|| {
-                WidgetInfo::labeled(Role::Button, !is_adding_new, "Add Provider")
-            });
+            add_btn
+                .widget_info(|| WidgetInfo::labeled(Role::Button, !is_adding_new, "Add Provider"));
             if add_btn.clicked() {
                 state.begin_add_provider(ProviderPreset::Custom);
             }
@@ -138,7 +137,9 @@ pub fn render_providers_view(
                 };
 
                 let pill_text = if selected {
-                    RichText::new(format!("● {label}")).strong().color(text_color)
+                    RichText::new(format!("● {label}"))
+                        .strong()
+                        .color(text_color)
                 } else {
                     RichText::new(format!("● {label}")).color(text_color)
                 };
@@ -249,9 +250,8 @@ pub fn render_providers_view(
                             .strong()
                             .color(tokens.status_warn),
                     );
-                    warn_lbl.widget_info(|| {
-                        WidgetInfo::labeled(Role::Label, true, "Insecure HTTP")
-                    });
+                    warn_lbl
+                        .widget_info(|| WidgetInfo::labeled(Role::Label, true, "Insecure HTTP"));
                 }
 
                 if let Some(provider) = state.active_provider_mut() {
@@ -321,9 +321,8 @@ pub fn render_providers_view(
                     if del_btn.has_focus() {
                         draw_focus_ring(ui, del_btn.rect, 6, tokens);
                     }
-                    del_btn.widget_info(|| {
-                        WidgetInfo::labeled(Role::Button, true, "Delete Provider")
-                    });
+                    del_btn
+                        .widget_info(|| WidgetInfo::labeled(Role::Button, true, "Delete Provider"));
                     if del_btn.clicked() {
                         request_delete = true;
                     }
@@ -380,9 +379,11 @@ fn render_new_provider_card(
             );
             ui.add_space(4.0);
             ui.label(
-                RichText::new("Quick presets prefill endpoint fields only — you can edit any value below.")
-                    .small()
-                    .color(tokens.text_secondary),
+                RichText::new(
+                    "Quick presets prefill endpoint fields only — you can edit any value below.",
+                )
+                .small()
+                .color(tokens.text_secondary),
             );
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
@@ -444,11 +445,7 @@ fn render_new_provider_card(
     }
 }
 
-fn render_unconfigured_lemonade_fields(
-    ui: &mut Ui,
-    state: &mut UiViewState,
-    tokens: &ThemeTokens,
-) {
+fn render_unconfigured_lemonade_fields(ui: &mut Ui, state: &mut UiViewState, tokens: &ThemeTokens) {
     ui.add_space(10.0);
     ui.label(
         RichText::new("Base URL")
@@ -489,11 +486,7 @@ fn render_unconfigured_lemonade_fields(
     }
 }
 
-fn render_provider_form_fields(
-    ui: &mut Ui,
-    provider: &mut ProviderUiState,
-    tokens: &ThemeTokens,
-) {
+fn render_provider_form_fields(ui: &mut Ui, provider: &mut ProviderUiState, tokens: &ThemeTokens) {
     let is_openai = provider.config.kind == ProviderKind::OpenAiCompatible;
 
     if is_openai {
@@ -630,7 +623,11 @@ fn render_provider_form_fields(
                     .small()
                     .color(tokens.text_primary),
             );
-            ui.label(RichText::new(format!("· {status_note}")).small().color(tokens.text_muted));
+            ui.label(
+                RichText::new(format!("· {status_note}"))
+                    .small()
+                    .color(tokens.text_muted),
+            );
         });
         ui.add_space(4.0);
 
@@ -683,7 +680,11 @@ fn render_provider_form_fields(
             }
             ProviderSecretMode::EnvVar => {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("env:").monospace().color(tokens.text_secondary));
+                    ui.label(
+                        RichText::new("env:")
+                            .monospace()
+                            .color(tokens.text_secondary),
+                    );
                     let env_resp = ui.add(
                         TextEdit::singleline(&mut provider.draft_env_var)
                             .id_salt("provider_secret_env_var")
@@ -737,8 +738,7 @@ fn render_provider_form_fields(
                 .desired_width(f32::INFINITY)
                 .hint_text("Comma-separated model IDs (e.g. gpt-4o-mini, deepseek-chat)"),
         );
-        models_resp
-            .widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Manual model IDs"));
+        models_resp.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Manual model IDs"));
         if models_resp.changed() {
             provider.validation_error = None;
         }
@@ -752,9 +752,8 @@ fn render_provider_form_fields(
                     .color(tokens.text_secondary),
             );
             let add_hdr_btn = ui.small_button("+ Add Header");
-            add_hdr_btn.widget_info(|| {
-                WidgetInfo::labeled(Role::Button, true, "Add custom header")
-            });
+            add_hdr_btn
+                .widget_info(|| WidgetInfo::labeled(Role::Button, true, "Add custom header"));
             if add_hdr_btn.clicked() {
                 provider
                     .draft_custom_headers
@@ -1046,10 +1045,8 @@ fn render_remote_models_summary_card(
 
         if model_rows.is_empty() {
             ui.label(
-                RichText::new(
-                    "No models listed yet. Click Refresh or add manual model IDs above.",
-                )
-                .color(tokens.text_muted),
+                RichText::new("No models listed yet. Click Refresh or add manual model IDs above.")
+                    .color(tokens.text_muted),
             );
             return;
         }

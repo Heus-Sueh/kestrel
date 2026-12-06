@@ -376,6 +376,7 @@ struct RuntimeCtx {
     settings_service: SettingsService,
     model_service: ModelService,
     registry: Arc<AsyncRwLock<ProviderRegistry>>,
+    hydration_errors: Arc<StdMutex<HashMap<ProviderId, String>>>,
     model_cache: Arc<StdMutex<HashMap<(ProviderId, ModelId), ModelInfo>>>,
     active_streams: Arc<StdMutex<HashMap<ConversationId, ActiveStreamEntry>>>,
     active_pulls: Arc<StdMutex<HashMap<(ProviderId, ModelId), ActivePullEntry>>>,
@@ -398,6 +399,7 @@ async fn run_event_loop(
         settings_service: SettingsService::new(Arc::clone(&deps.settings)),
         model_service: ModelService::new(),
         registry: Arc::new(AsyncRwLock::new(ProviderRegistry::new())),
+        hydration_errors: Arc::new(StdMutex::new(HashMap::new())),
         model_cache: Arc::new(StdMutex::new(HashMap::new())),
         active_streams: Arc::new(StdMutex::new(HashMap::new())),
         active_pulls: Arc::new(StdMutex::new(HashMap::new())),
@@ -497,36 +499,34 @@ async fn dispatch_command(
     tasks: &mut JoinSet<()>,
 ) {
     match cmd {
-        AppCommand::LoadInitialState => {
-            match load_initial_state(ctx, registry_hydrated).await {
-                Ok((settings, conversations, providers, startup_issues)) => {
+        AppCommand::LoadInitialState => match load_initial_state(ctx, registry_hydrated).await {
+            Ok((settings, conversations, providers, startup_issues)) => {
+                emit_ignoring_closed(
+                    ctx,
+                    ControlEvent::InitialStateLoaded {
+                        settings,
+                        conversations,
+                        providers,
+                    },
+                )
+                .await;
+                for (provider_id, reason) in startup_issues {
                     emit_ignoring_closed(
                         ctx,
-                        ControlEvent::InitialStateLoaded {
-                            settings,
-                            conversations,
-                            providers,
+                        ControlEvent::ProviderHealthUpdated {
+                            provider_id,
+                            status: Err(reason),
+                            unreachable_hint: None,
                         },
                     )
                     .await;
-                    for (provider_id, reason) in startup_issues {
-                        emit_ignoring_closed(
-                            ctx,
-                            ControlEvent::ProviderHealthUpdated {
-                                provider_id,
-                                status: Err(reason),
-                                unreachable_hint: None,
-                            },
-                        )
-                        .await;
-                    }
-                }
-                Err(err) => {
-                    tracing::error!(error = %err, "failed to load initial state");
-                    emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
                 }
             }
-        }
+            Err(err) => {
+                tracing::error!(error = %err, "failed to load initial state");
+                emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+            }
+        },
         AppCommand::UpdateSettings(next) => {
             let event = match ctx.settings_service.update(next).await {
                 Ok(saved) => ControlEvent::SettingsUpdated(saved),
@@ -973,6 +973,17 @@ async fn hydrate_registry_from_configs(
         registry.register(provider);
     }
 
+    {
+        let mut guard = ctx
+            .hydration_errors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.clear();
+        for (pid, reason) in &issues {
+            guard.insert(pid.clone(), reason.clone());
+        }
+    }
+
     issues
 }
 
@@ -1240,7 +1251,12 @@ async fn handle_save_provider(
             let _ = ctx.deps.secrets.clear_session_secret(&config.id).await;
         }
         ProviderSecretUpdate::SetSessionOnly(secret) => {
-            if let Err(err) = ctx.deps.secrets.set_session_secret(&config.id, secret).await {
+            if let Err(err) = ctx
+                .deps
+                .secrets
+                .set_session_secret(&config.id, secret)
+                .await
+            {
                 emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
                 return;
             }
@@ -1283,6 +1299,18 @@ async fn handle_save_provider(
         }
     }
 
+    {
+        let mut guard = ctx
+            .hydration_errors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(ref reason) = env_unset_error {
+            guard.insert(config.id.clone(), reason.clone());
+        } else {
+            guard.remove(&config.id);
+        }
+    }
+
     emit_ignoring_closed(ctx, ControlEvent::ProviderConfigSaved(config.clone())).await;
 
     if let Some(reason) = env_unset_error {
@@ -1300,7 +1328,12 @@ async fn handle_save_provider(
         let provider_id = config.id;
         let is_lemonade = config.kind == ProviderKind::Lemonade;
         tasks.spawn(async move {
-            let healthy = run_probe_provider(task_ctx.clone(), provider_id.clone(), Some(Arc::clone(&provider))).await;
+            let healthy = run_probe_provider(
+                task_ctx.clone(),
+                provider_id.clone(),
+                Some(Arc::clone(&provider)),
+            )
+            .await;
             if healthy {
                 let filter = if is_lemonade {
                     ModelListFilter::AllCatalog
@@ -1361,6 +1394,12 @@ async fn handle_delete_provider(ctx: &RuntimeCtx, provider_id: ProviderId) {
             .unwrap_or_else(PoisonError::into_inner);
         cache.retain(|(pid, _), _| pid != &provider_id);
     }
+    {
+        ctx.hydration_errors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&provider_id);
+    }
 
     if let Err(err) = ctx.deps.providers.delete_provider(&provider_id).await {
         emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
@@ -1376,11 +1415,18 @@ async fn run_probe_provider(
     provider: Option<Arc<dyn AiProvider>>,
 ) -> bool {
     let Some(provider) = provider else {
+        let message = ctx
+            .hydration_errors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&provider_id)
+            .cloned()
+            .unwrap_or_else(|| "provider is not configured or is disabled".to_owned());
         emit_ignoring_closed(
             &ctx,
             ControlEvent::ProviderHealthUpdated {
                 provider_id,
-                status: Err("provider is not configured or is disabled".to_owned()),
+                status: Err(message),
                 unreachable_hint: None,
             },
         )
@@ -1432,13 +1478,20 @@ async fn run_refresh_models(
     filter: ModelListFilter,
 ) {
     let Some(provider) = provider else {
-        emit_ignoring_closed(
-            &ctx,
-            ControlEvent::ErrorBanner(format!(
-                "provider '{provider_id}' is not configured or is disabled"
-            )),
-        )
-        .await;
+        let has_hydration_err = ctx
+            .hydration_errors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(&provider_id);
+        if !has_hydration_err {
+            emit_ignoring_closed(
+                &ctx,
+                ControlEvent::ErrorBanner(format!(
+                    "provider '{provider_id}' is not configured or is disabled"
+                )),
+            )
+            .await;
+        }
         return;
     };
 

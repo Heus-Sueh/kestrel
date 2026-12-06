@@ -227,8 +227,7 @@ impl AiProvider for OpenAiCompatibleProvider {
                             continue;
                         }
                         let ctx = entry.effective_context_length();
-                        let info =
-                            self.build_model_info(trimmed.to_owned(), entry.name, ctx);
+                        let info = self.build_model_info(trimmed.to_owned(), entry.name, ctx);
                         by_id.insert(trimmed.to_owned(), info);
                     }
                 }

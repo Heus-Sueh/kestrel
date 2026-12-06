@@ -87,9 +87,8 @@ pub fn render_models_view(
         })
         .collect();
     if enabled_providers.len() > 1 {
-        enabled_providers.sort_by_key(|(id, _, kind)| {
-            (*kind != ProviderKind::Lemonade, id.as_str().to_owned())
-        });
+        enabled_providers
+            .sort_by_key(|(id, _, kind)| (*kind != ProviderKind::Lemonade, id.as_str().to_owned()));
         ui.horizontal_wrapped(|ui| {
             for (pid, name, kind) in enabled_providers {
                 let selected = pid == provider_id;
@@ -518,7 +517,9 @@ fn render_catalog_row(
                                         .stroke(Stroke::NONE)
                                         .corner_radius(CornerRadius::same(8)),
                                     )
-                                    .on_disabled_hover_text("Model lifecycle operation in progress");
+                                    .on_disabled_hover_text(
+                                        "Model lifecycle operation in progress",
+                                    );
                                 if reload_btn.has_focus() {
                                     ui.painter().rect_stroke(
                                         reload_btn.rect,
@@ -826,7 +827,8 @@ fn render_model_options_drawer(
                                 _ => tokens.text_muted,
                             };
                             let tag_text = format!("{backend_id}: {state_str}");
-                            let lbl = ui.label(RichText::new(tag_text.clone()).small().color(color));
+                            let lbl =
+                                ui.label(RichText::new(tag_text.clone()).small().color(color));
                             lbl.widget_info(|| {
                                 WidgetInfo::labeled(Role::Label, true, tag_text.clone())
                             });
@@ -977,7 +979,8 @@ fn render_model_options_drawer(
                     );
                 });
 
-                let extended_enabled = match drawer.capability_overrides.supports_extended_samplers {
+                let extended_enabled = match drawer.capability_overrides.supports_extended_samplers
+                {
                     Some(CapabilitySupport::Supported) => true,
                     Some(CapabilitySupport::Unsupported) => false,
                     Some(CapabilitySupport::Unknown) | None => base_ext_supported,
@@ -1019,11 +1022,7 @@ fn render_model_options_drawer(
                                 .hint_text("default"),
                         );
                         rp.widget_info(|| {
-                            WidgetInfo::labeled(
-                                Role::TextInput,
-                                true,
-                                "Per-model repeat_penalty",
-                            )
+                            WidgetInfo::labeled(Role::TextInput, true, "Per-model repeat_penalty")
                         });
                     });
                 }

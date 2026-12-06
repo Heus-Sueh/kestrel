@@ -77,7 +77,10 @@ fn openai_compatible_blocks_non_loopback_http_even_before_secret_resolves() {
     assert!(provider.as_hardware_telemetry().is_none());
 
     let dbg = format!("{provider:?}");
-    assert!(!dbg.contains("sk-remote-secret-777"), "API key leaked: {dbg}");
+    assert!(
+        !dbg.contains("sk-remote-secret-777"),
+        "API key leaked: {dbg}"
+    );
     assert!(
         !dbg.contains("secret-header-value-999"),
         "custom header value leaked: {dbg}"
@@ -184,8 +187,14 @@ async fn openai_compatible_models_merges_custom_and_falls_back_on_404_405() {
     assert_eq!(listed_manual[0].id.as_str(), "manual-model");
 
     let cfg_empty = sample_openai_config(&server_404.uri());
-    let prov_empty = OpenAiCompatibleProvider::new(cfg_empty, Some("sk-404".into())).expect("build");
-    assert!(prov_empty.health_check(CancellationToken::new()).await.is_err());
+    let prov_empty =
+        OpenAiCompatibleProvider::new(cfg_empty, Some("sk-404".into())).expect("build");
+    assert!(
+        prov_empty
+            .health_check(CancellationToken::new())
+            .await
+            .is_err()
+    );
     assert!(
         prov_empty
             .list_models(ModelListFilter::InstalledOnly, CancellationToken::new())
@@ -196,7 +205,7 @@ async fn openai_compatible_models_merges_custom_and_falls_back_on_404_405() {
 
 #[tokio::test]
 async fn openai_compatible_chat_stream_forwards_headers_filters_samplers_and_handles_reasoning_and_cancel()
-{
+ {
     let server = MockServer::start().await;
 
     let sse_body = concat!(
@@ -224,7 +233,8 @@ async fn openai_compatible_chat_stream_forwards_headers_filters_samplers_and_han
         .await;
 
     let mut cfg = sample_openai_config(&server.uri());
-    cfg.custom_headers.insert("X-Title".into(), "Kestrel".into());
+    cfg.custom_headers
+        .insert("X-Title".into(), "Kestrel".into());
     let provider = OpenAiCompatibleProvider::new(cfg, Some("sk-live".into())).expect("build");
 
     // 1. Standard params (extended samplers omitted).
@@ -253,7 +263,9 @@ async fn openai_compatible_chat_stream_forwards_headers_filters_samplers_and_han
         match item.expect("valid sse event") {
             ChatStreamEvent::ReasoningDelta(r) => reasoning.push_str(&r),
             ChatStreamEvent::ContentDelta(c) => content.push_str(&c),
-            ChatStreamEvent::Usage(u) => usage_tokens = Some((u.prompt_tokens, u.completion_tokens)),
+            ChatStreamEvent::Usage(u) => {
+                usage_tokens = Some((u.prompt_tokens, u.completion_tokens))
+            }
             ChatStreamEvent::Finished { finish_reason } => finish = Some(finish_reason),
         }
     }

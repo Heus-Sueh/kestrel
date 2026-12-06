@@ -12,7 +12,7 @@ use kestrel_core::events::AppCommand;
 use kestrel_core::ports::provider::{AiProvider, ProviderFactory};
 use kestrel_core::ports::storage::ProviderRepository;
 use kestrel_core::runtime::{AppCore, CoreDependencies, SettingsService};
-use kestrel_providers::{LemonadeProvider, default_lemonade_config};
+use kestrel_providers::{LemonadeProvider, OpenAiCompatibleProvider, default_lemonade_config};
 use kestrel_storage::{SqliteStore, StrictSecretStore, TomlSettingsStore};
 use kestrel_ui::{EguiRepaintSignal, KestrelApp, UiLaunchInfo};
 use paths::AppPaths;
@@ -129,9 +129,10 @@ impl ProviderFactory for DesktopProviderFactory {
     ) -> Result<Arc<dyn AiProvider>, ProviderError> {
         match config.kind {
             ProviderKind::Lemonade => Ok(Arc::new(LemonadeProvider::new(config.clone(), secret)?)),
-            ProviderKind::OpenAiCompatible => Err(ProviderError::Unsupported {
-                capability: "openai_compatible (scheduled for M5)",
-            }),
+            ProviderKind::OpenAiCompatible => Ok(Arc::new(OpenAiCompatibleProvider::new(
+                config.clone(),
+                secret,
+            )?)),
         }
     }
 }
@@ -285,7 +286,7 @@ fn enqueue_startup_provider_probes(
     providers: &[ProviderConfig],
 ) {
     for provider in providers {
-        if !provider.enabled || provider.kind != ProviderKind::Lemonade {
+        if !provider.enabled {
             continue;
         }
         if let Err(err) = command_tx.try_send(AppCommand::ProbeProvider {
@@ -982,7 +983,6 @@ mod tests {
 
     #[test]
     fn desktop_provider_factory_builds_lemonade_provider_and_registers_on_bootstrap() {
-        use kestrel_core::error::ProviderError;
         use kestrel_core::ports::provider::ProviderFactory;
 
         let dir = tempfile::tempdir().unwrap();
@@ -1018,10 +1018,22 @@ mod tests {
                 created_at: 1,
                 updated_at: 1,
             };
-            assert!(matches!(
-                DesktopProviderFactory.build(&openai_cfg, None),
-                Err(ProviderError::Unsupported { .. })
-            ));
+            let built_openai = DesktopProviderFactory
+                .build(&openai_cfg, Some("sk-test".into()))
+                .unwrap();
+            assert_eq!(built_openai.id().as_str(), "openai-remote");
+            assert_eq!(built_openai.kind(), ProviderKind::OpenAiCompatible);
+            assert!(built_openai.as_model_lifecycle().is_none());
+
+            let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+            enqueue_startup_provider_probes(&tx, &[lemonade_cfg.clone(), openai_cfg]);
+            let mut probed_ids = Vec::new();
+            while let Ok(cmd) = rx.try_recv() {
+                if let AppCommand::ProbeProvider { provider_id } = cmd {
+                    probed_ids.push(provider_id.into_inner());
+                }
+            }
+            assert_eq!(probed_ids, vec!["lemonade-local", "openai-remote"]);
 
             let built_from_deps = ctx.deps.provider_factory.build(lemonade_cfg, None).unwrap();
             assert_eq!(built_from_deps.id().as_str(), "lemonade-local");

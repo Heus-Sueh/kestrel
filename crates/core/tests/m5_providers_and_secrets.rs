@@ -11,9 +11,7 @@ use kestrel_core::domain::{
     ProviderStatus, SamplingParams, SearchHit, SecretRef,
 };
 use kestrel_core::error::{ProviderError, StorageError};
-use kestrel_core::events::{
-    AppCommand, ControlEvent, ProviderSecretUpdate, RepaintSignal,
-};
+use kestrel_core::events::{AppCommand, ControlEvent, ProviderSecretUpdate, RepaintSignal};
 use kestrel_core::ports::BoxFuture;
 use kestrel_core::ports::provider::{AiProvider, ChatEventStream, ProviderFactory};
 use kestrel_core::ports::storage::{
@@ -108,10 +106,10 @@ impl ModelSettingsRepository for MemModelSettingsRepo {
         settings: ModelUserSettings,
     ) -> BoxFuture<'_, Result<(), StorageError>> {
         Box::pin(async move {
-            self.0
-                .lock()
-                .unwrap()
-                .insert((settings.provider_id.clone(), settings.model_id.clone()), settings);
+            self.0.lock().unwrap().insert(
+                (settings.provider_id.clone(), settings.model_id.clone()),
+                settings,
+            );
             Ok(())
         })
     }
@@ -194,7 +192,12 @@ impl ConversationRepository for MemConvRepo {
         Box::pin(async move {
             let cid = msg.conversation_id.clone();
             let mid = msg.id.clone();
-            self.msgs.lock().unwrap().entry(cid.clone()).or_default().push(msg);
+            self.msgs
+                .lock()
+                .unwrap()
+                .entry(cid.clone())
+                .or_default()
+                .push(msg);
             if let Some(conv) = self.convs.lock().unwrap().get_mut(&cid) {
                 conv.active_leaf_message_id = Some(mid);
             }
@@ -301,7 +304,10 @@ impl FakeSecretStore {
         *self.keyring_unavailable.lock().unwrap() = unavailable;
     }
     fn set_env(&self, key: &str, val: &str) {
-        self.env.lock().unwrap().insert(key.to_owned(), val.to_owned());
+        self.env
+            .lock()
+            .unwrap()
+            .insert(key.to_owned(), val.to_owned());
     }
     fn keyring_get(&self, key: &str) -> Option<String> {
         self.keyring.lock().unwrap().get(key).cloned()
@@ -334,7 +340,9 @@ impl SecretStore for FakeSecretStore {
                     .get(var)
                     .filter(|v| !v.is_empty())
                     .cloned()),
-                SecretRef::SessionOnly => Ok(self.session.lock().unwrap().get(provider_id).cloned()),
+                SecretRef::SessionOnly => {
+                    Ok(self.session.lock().unwrap().get(provider_id).cloned())
+                }
             }
         })
     }
@@ -368,7 +376,10 @@ impl SecretStore for FakeSecretStore {
         secret: String,
     ) -> BoxFuture<'a, Result<(), StorageError>> {
         Box::pin(async move {
-            self.session.lock().unwrap().insert(provider_id.clone(), secret);
+            self.session
+                .lock()
+                .unwrap()
+                .insert(provider_id.clone(), secret);
             Ok(())
         })
     }
@@ -453,7 +464,10 @@ impl AiProvider for FakeRemoteProvider {
             recorded.lock().unwrap().push(request);
             let s = stream::unfold((0u8, gate, cancel), |(step, gate, cancel)| async move {
                 match step {
-                    0 => Some((Ok(ChatStreamEvent::ContentDelta("chunk ".into())), (1, gate, cancel))),
+                    0 => Some((
+                        Ok(ChatStreamEvent::ContentDelta("chunk ".into())),
+                        (1, gate, cancel),
+                    )),
                     1 => {
                         if let Some(ref notify) = gate {
                             tokio::select! {
@@ -537,7 +551,10 @@ async fn recv_until(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
         let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-        assert!(!rem.is_zero(), "timed out waiting for event; got: {events:?}");
+        assert!(
+            !rem.is_zero(),
+            "timed out waiting for event; got: {events:?}"
+        );
         if let Ok(Some(ev)) = tokio::time::timeout(rem, handle.recv_control()).await {
             let matched = pred(&ev);
             events.push(ev);
@@ -565,7 +582,10 @@ async fn save_provider_supports_keyring_env_session_clear_and_unchanged_atomical
     let (mut handle, task) = AppCore::spawn(deps, Arc::new(NoopRepaint));
 
     handle.send_command(AppCommand::LoadInitialState).unwrap();
-    recv_until(&mut handle, |e| matches!(e, ControlEvent::InitialStateLoaded { .. })).await;
+    recv_until(&mut handle, |e| {
+        matches!(e, ControlEvent::InitialStateLoaded { .. })
+    })
+    .await;
 
     // 1. StoreKeyring persists keyring:<id>, stores secret, probes, and refreshes models.
     let cfg = remote_config("openai-1", "https://api.openai.com");
@@ -589,7 +609,14 @@ async fn save_provider_supports_keyring_env_session_clear_and_unchanged_atomical
     )));
     assert_eq!(secrets.keyring_get("openai-1").as_deref(), Some("sk-kr-1"));
     assert_eq!(
-        factory.built_secrets.lock().unwrap().last().unwrap().1.as_deref(),
+        factory
+            .built_secrets
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .1
+            .as_deref(),
         Some("sk-kr-1")
     );
 
@@ -623,7 +650,14 @@ async fn save_provider_supports_keyring_env_session_clear_and_unchanged_atomical
     .await;
     assert_eq!(secrets.session_get(&ProviderId::new("openai-1")), None);
     assert_eq!(
-        factory.built_secrets.lock().unwrap().last().unwrap().1.as_deref(),
+        factory
+            .built_secrets
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .1
+            .as_deref(),
         Some("sk-from-env")
     );
 
@@ -668,9 +702,10 @@ async fn save_provider_supports_keyring_env_session_clear_and_unchanged_atomical
             secret_update: ProviderSecretUpdate::Clear,
         })
         .unwrap();
-    recv_until(&mut handle, |e| {
-        matches!(e, ControlEvent::ProviderConfigSaved(saved) if saved.api_key_ref.is_none())
-    })
+    recv_until(
+        &mut handle,
+        |e| matches!(e, ControlEvent::ProviderConfigSaved(saved) if saved.api_key_ref.is_none()),
+    )
     .await;
 
     handle.send_command(AppCommand::Shutdown).unwrap();
@@ -819,9 +854,15 @@ async fn delete_and_disable_provider_enforce_builtin_and_active_stream_guards() 
     let mut openai = remote_config("openai-stream", "https://api.openai.com");
     openai.api_key_ref = Some(SecretRef::Keyring("openai-stream".into()));
 
-    let repo = Arc::new(MemProviderRepo::with_providers(vec![lemonade, openai.clone()]));
+    let repo = Arc::new(MemProviderRepo::with_providers(vec![
+        lemonade,
+        openai.clone(),
+    ]));
     let secrets = Arc::new(FakeSecretStore::default());
-    secrets.store_keyring("openai-stream", "sk-stream").await.unwrap();
+    secrets
+        .store_keyring("openai-stream", "sk-stream")
+        .await
+        .unwrap();
     let gate = Arc::new(Notify::new());
     let factory = Arc::new(FakeFactory::default());
     *factory.stream_gate.lock().unwrap() = Some(Arc::clone(&gate));
@@ -836,7 +877,10 @@ async fn delete_and_disable_provider_enforce_builtin_and_active_stream_guards() 
     let (mut handle, task) = AppCore::spawn(deps, Arc::new(NoopRepaint));
 
     handle.send_command(AppCommand::LoadInitialState).unwrap();
-    recv_until(&mut handle, |e| matches!(e, ControlEvent::InitialStateLoaded { .. })).await;
+    recv_until(&mut handle, |e| {
+        matches!(e, ControlEvent::InitialStateLoaded { .. })
+    })
+    .await;
 
     // 1. Built-in lemonade-local cannot be deleted.
     handle
@@ -845,7 +889,11 @@ async fn delete_and_disable_provider_enforce_builtin_and_active_stream_guards() 
         })
         .unwrap();
     recv_until(&mut handle, |e| matches!(e, ControlEvent::ErrorBanner(_))).await;
-    assert!(repo.snapshot().iter().any(|p| p.id.as_str() == "lemonade-local"));
+    assert!(
+        repo.snapshot()
+            .iter()
+            .any(|p| p.id.as_str() == "lemonade-local")
+    );
 
     // 2. Start streaming on openai-stream -> both Disable and Delete must be rejected while active.
     handle
@@ -856,7 +904,10 @@ async fn delete_and_disable_provider_enforce_builtin_and_active_stream_guards() 
             content: "Hold stream open".into(),
         })
         .unwrap();
-    recv_until(&mut handle, |e| matches!(e, ControlEvent::GenerationStarted { .. })).await;
+    recv_until(&mut handle, |e| {
+        matches!(e, ControlEvent::GenerationStarted { .. })
+    })
+    .await;
 
     let mut disabled = openai.clone();
     disabled.enabled = false;
@@ -874,11 +925,18 @@ async fn delete_and_disable_provider_enforce_builtin_and_active_stream_guards() 
         })
         .unwrap();
     recv_until(&mut handle, |e| matches!(e, ControlEvent::ErrorBanner(_))).await;
-    assert!(repo.snapshot().iter().any(|p| p.id.as_str() == "openai-stream"));
+    assert!(
+        repo.snapshot()
+            .iter()
+            .any(|p| p.id.as_str() == "openai-stream")
+    );
 
     // 3. Release stream -> DeleteProvider succeeds and cleans keyring + repo.
     gate.notify_waiters();
-    recv_until(&mut handle, |e| matches!(e, ControlEvent::GenerationCompleted { .. })).await;
+    recv_until(&mut handle, |e| {
+        matches!(e, ControlEvent::GenerationCompleted { .. })
+    })
+    .await;
 
     handle
         .send_command(AppCommand::DeleteProvider {
@@ -889,7 +947,12 @@ async fn delete_and_disable_provider_enforce_builtin_and_active_stream_guards() 
         matches!(e, ControlEvent::ProviderDeleted { provider_id } if provider_id.as_str() == "openai-stream")
     })
     .await;
-    assert!(!repo.snapshot().iter().any(|p| p.id.as_str() == "openai-stream"));
+    assert!(
+        !repo
+            .snapshot()
+            .iter()
+            .any(|p| p.id.as_str() == "openai-stream")
+    );
     assert_eq!(secrets.keyring_get("openai-stream"), None);
 
     handle.send_command(AppCommand::Shutdown).unwrap();
@@ -914,7 +977,10 @@ async fn remote_model_user_settings_overrides_apply_to_chat_sampling_and_continu
     let (mut handle, task) = AppCore::spawn(deps, Arc::new(NoopRepaint));
 
     handle.send_command(AppCommand::LoadInitialState).unwrap();
-    recv_until(&mut handle, |e| matches!(e, ControlEvent::InitialStateLoaded { .. })).await;
+    recv_until(&mut handle, |e| {
+        matches!(e, ControlEvent::InitialStateLoaded { .. })
+    })
+    .await;
 
     handle
         .send_command(AppCommand::SaveModelOptions {
@@ -947,7 +1013,10 @@ async fn remote_model_user_settings_overrides_apply_to_chat_sampling_and_continu
     .await;
     assert!(evs.iter().any(|e| matches!(
         e,
-        ControlEvent::ModelOptionsSaved { reload_required: false, .. }
+        ControlEvent::ModelOptionsSaved {
+            reload_required: false,
+            ..
+        }
     )));
     let listed = evs
         .iter()
@@ -974,7 +1043,10 @@ async fn remote_model_user_settings_overrides_apply_to_chat_sampling_and_continu
             content: "Test extended samplers".into(),
         })
         .unwrap();
-    recv_until(&mut handle, |e| matches!(e, ControlEvent::GenerationCompleted { .. })).await;
+    recv_until(&mut handle, |e| {
+        matches!(e, ControlEvent::GenerationCompleted { .. })
+    })
+    .await;
 
     {
         let reqs = factory.recorded_requests.lock().unwrap();
