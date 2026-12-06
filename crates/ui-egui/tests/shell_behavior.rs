@@ -642,10 +642,30 @@ fn theme_tokens_meet_wcag_aa_contrast_and_apply_idempotently() {
         ..AppSettings::default()
     };
 
-    // Apply theme and font_scale without mutating egui zoom_factor.
+    // Apply theme, bundled Inter + JetBrains Mono fonts, and font_scale without mutating egui zoom_factor.
     for _ in 0..3 {
         ctx.run_ui(egui::RawInput::default(), |ui| {
             apply_theme(ui.ctx(), &settings);
+            ui.label("Inter + símbolos ✓ →");
+            ui.monospace("fn main() {}");
+            for icon in [
+                kestrel_ui::icons::Icon::NewChat,
+                kestrel_ui::icons::Icon::TemporaryChat,
+                kestrel_ui::icons::Icon::Search,
+                kestrel_ui::icons::Icon::Models,
+                kestrel_ui::icons::Icon::Providers,
+                kestrel_ui::icons::Icon::Settings,
+                kestrel_ui::icons::Icon::SidebarToggle,
+                kestrel_ui::icons::Icon::Sliders,
+                kestrel_ui::icons::Icon::SendArrow,
+                kestrel_ui::icons::Icon::StopSquare,
+            ] {
+                let _ = ui.add(egui::Button::new(kestrel_ui::icons::icon_atom(
+                    icon,
+                    14.0,
+                    ThemeTokens::light().text_primary,
+                )));
+            }
         })
         .drop_without_applying_deltas();
     }
@@ -657,6 +677,12 @@ fn theme_tokens_meet_wcag_aa_contrast_and_apply_idempotently() {
     assert_eq!(ctx.theme(), egui::Theme::Light);
     assert!((ctx.zoom_factor() - 1.0).abs() < 1e-4);
     assert!(ctx.options(|o| !o.zoom_with_keyboard));
+    ctx.fonts(|fonts| {
+        assert_eq!(
+            fonts.families().first(),
+            Some(&egui::FontFamily::Proportional)
+        );
+    });
     let body_size = ctx
         .global_style()
         .text_styles
@@ -1834,7 +1860,9 @@ fn compact_viewport_providers_and_streaming_home_scroll_without_idle_repaints() 
 
     settle_compact_frames(&ctx, &mut state, &info, &mut time_secs, 4)
         .drop_without_applying_deltas();
-    // Providers view at 320x240 @ 1.40x exceeds one 600pt scroll step across 3 cards; scroll twice to reach bottom.
+    // Providers view at 320x240 @ 1.40x with Inter metrics spans ~1225pt across 3 cards; scroll three times to reach bottom.
+    scroll_compact_workspace_and_settle(&ctx, &mut state, &info, &mut time_secs)
+        .drop_without_applying_deltas();
     scroll_compact_workspace_and_settle(&ctx, &mut state, &info, &mut time_secs)
         .drop_without_applying_deltas();
     let scrolled_providers =

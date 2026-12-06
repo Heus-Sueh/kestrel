@@ -3,6 +3,7 @@
 pub mod app;
 pub mod chat_view;
 pub mod hardware_view;
+pub mod icons;
 pub mod markdown;
 pub mod models_view;
 pub mod providers_view;

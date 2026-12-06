@@ -1,7 +1,12 @@
-//! Native WCAG AA color tokens, typography scale, and idempotent theme application.
+//! Native WCAG AA color tokens, bundled modern OFL typography, and idempotent theme application.
+
+use std::sync::Arc;
 
 use egui::style::{Selection, Spacing, TextCursorStyle, WidgetVisuals, Widgets};
-use egui::{Color32, CornerRadius, FontFamily, FontId, Id, Stroke, TextStyle, Visuals};
+use egui::{
+    Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Id, Stroke, TextStyle,
+    Visuals,
+};
 use kestrel_core::domain::{AppSettings, ThemePreference};
 
 /// Minimum supported UI scale factor in Appearance settings.
@@ -11,7 +16,24 @@ pub const MIN_FONT_SCALE: f32 = 0.85;
 pub const MAX_FONT_SCALE: f32 = 1.60;
 
 const VISUALS_INSTALLED_KEY: &str = "kestrel_theme_visuals_installed";
+const FONTS_INSTALLED_KEY: &str = "kestrel_fonts_installed";
 const LAST_FONT_SCALE_KEY: &str = "kestrel_last_applied_font_scale";
+
+/// Primary sans-serif font key (`Inter`, SIL OFL 1.1).
+pub const FONT_KEY_INTER: &str = "kestrel_inter";
+/// Primary monospace font key (`JetBrains Mono`, SIL OFL 1.1).
+pub const FONT_KEY_JETBRAINS_MONO: &str = "kestrel_jetbrains_mono";
+/// Monochrome Unicode symbol fallback keys (`Noto Sans Symbols` & `Symbols 2`, SIL OFL 1.1).
+const FONT_KEY_SYMBOLS: &str = "kestrel_noto_symbols";
+const FONT_KEY_SYMBOLS2: &str = "kestrel_noto_symbols2";
+
+static INTER_FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf");
+static JETBRAINS_MONO_FONT_BYTES: &[u8] =
+    include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
+static NOTO_SYMBOLS_FONT_BYTES: &[u8] =
+    include_bytes!("../assets/fonts/NotoSansSymbols-Regular.ttf");
+static NOTO_SYMBOLS2_FONT_BYTES: &[u8] =
+    include_bytes!("../assets/fonts/NotoSansSymbols2-Regular.ttf");
 
 /// Semantic color tokens for Kestrel's Dark and Light palettes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,69 +57,69 @@ pub struct ThemeTokens {
 }
 
 impl ThemeTokens {
-    /// Default WCAG AA dark theme tokens (warm Claude/ChatGPT charcoal + terracotta accent).
+    /// Default WCAG AA dark theme tokens (cool slate canvas + cyan-teal accent).
     #[must_use]
     pub const fn dark() -> Self {
         Self {
-            bg_canvas: Color32::from_rgb(33, 33, 32),
-            bg_sidebar: Color32::from_rgb(24, 24, 23),
-            bg_elevated: Color32::from_rgb(45, 45, 43),
-            bg_input: Color32::from_rgb(28, 28, 26),
-            text_primary: Color32::from_rgb(238, 237, 233),
-            text_secondary: Color32::from_rgb(184, 182, 174),
-            text_muted: Color32::from_rgb(160, 158, 150),
-            accent_primary: Color32::from_rgb(217, 119, 87),
-            accent_text: Color32::from_rgb(24, 24, 23),
-            status_ok: Color32::from_rgb(110, 214, 150),
+            bg_canvas: Color32::from_rgb(20, 23, 28),
+            bg_sidebar: Color32::from_rgb(15, 18, 23),
+            bg_elevated: Color32::from_rgb(30, 35, 42),
+            bg_input: Color32::from_rgb(24, 28, 34),
+            text_primary: Color32::from_rgb(238, 242, 246),
+            text_secondary: Color32::from_rgb(171, 182, 196),
+            text_muted: Color32::from_rgb(152, 164, 180),
+            accent_primary: Color32::from_rgb(10, 128, 158),
+            accent_text: Color32::from_rgb(255, 255, 255),
+            status_ok: Color32::from_rgb(94, 212, 148),
             status_warn: Color32::from_rgb(245, 194, 107),
             status_error: Color32::from_rgb(242, 129, 129),
-            border_subtle: Color32::from_rgb(82, 82, 76),
-            border_control: Color32::from_rgb(122, 120, 112),
-            border_focus: Color32::from_rgb(217, 119, 87),
+            border_subtle: Color32::from_rgb(64, 74, 88),
+            border_control: Color32::from_rgb(118, 130, 146),
+            border_focus: Color32::from_rgb(10, 128, 158),
             focus_ring: Color32::from_rgb(255, 255, 255),
         }
     }
 
-    /// WCAG AA light theme tokens (warm Claude alabaster + terracotta accent).
+    /// WCAG AA light theme tokens (crisp white canvas + soft ice-cyan sidebar + cyan-teal accent).
     #[must_use]
     pub const fn light() -> Self {
         Self {
-            bg_canvas: Color32::from_rgb(250, 249, 245),
-            bg_sidebar: Color32::from_rgb(243, 242, 236),
+            bg_canvas: Color32::from_rgb(255, 255, 255),
+            bg_sidebar: Color32::from_rgb(234, 246, 251),
             bg_elevated: Color32::from_rgb(255, 255, 255),
-            bg_input: Color32::from_rgb(238, 236, 228),
-            text_primary: Color32::from_rgb(31, 30, 28),
-            text_secondary: Color32::from_rgb(88, 85, 78),
-            text_muted: Color32::from_rgb(108, 104, 96),
-            accent_primary: Color32::from_rgb(184, 83, 48),
+            bg_input: Color32::from_rgb(244, 248, 251),
+            text_primary: Color32::from_rgb(18, 24, 33),
+            text_secondary: Color32::from_rgb(72, 84, 100),
+            text_muted: Color32::from_rgb(90, 102, 118),
+            accent_primary: Color32::from_rgb(8, 124, 152),
             accent_text: Color32::from_rgb(255, 255, 255),
-            status_ok: Color32::from_rgb(21, 115, 66),
-            status_warn: Color32::from_rgb(154, 74, 12),
-            status_error: Color32::from_rgb(185, 45, 45),
-            border_subtle: Color32::from_rgb(210, 206, 196),
-            border_control: Color32::from_rgb(142, 138, 128),
-            border_focus: Color32::from_rgb(184, 83, 48),
-            focus_ring: Color32::from_rgb(31, 30, 28),
+            status_ok: Color32::from_rgb(19, 115, 68),
+            status_warn: Color32::from_rgb(150, 74, 12),
+            status_error: Color32::from_rgb(186, 40, 46),
+            border_subtle: Color32::from_rgb(204, 218, 226),
+            border_control: Color32::from_rgb(122, 136, 150),
+            border_focus: Color32::from_rgb(8, 124, 152),
+            focus_ring: Color32::from_rgb(18, 24, 33),
         }
     }
 
-    /// Subtle warm fill for user chat message bubbles (Claude/ChatGPT pill style).
+    /// Subtle cool fill for user chat message bubbles.
     #[must_use]
     pub const fn user_bubble_fill(dark_mode: bool) -> Color32 {
         if dark_mode {
-            Color32::from_rgb(47, 47, 44)
+            Color32::from_rgb(34, 41, 49)
         } else {
-            Color32::from_rgb(240, 238, 231)
+            Color32::from_rgb(236, 245, 249)
         }
     }
 
-    /// Subtle neutral surface fill for selected sidebar rows and quiet pills.
+    /// Subtle surface fill for selected sidebar rows and quiet pills.
     #[must_use]
     pub const fn surface_selected(dark_mode: bool) -> Color32 {
         if dark_mode {
-            Color32::from_rgb(56, 56, 52)
+            Color32::from_rgb(38, 49, 58)
         } else {
-            Color32::from_rgb(224, 221, 211)
+            Color32::from_rgb(212, 235, 245)
         }
     }
 
@@ -121,19 +143,19 @@ impl ThemeTokens {
 
         let (hover_bg, active_bg, open_bg, selection_bg, hyperlink) = if dark_mode {
             (
-                Color32::from_rgb(56, 56, 52),
-                Color32::from_rgb(66, 66, 61),
-                Color32::from_rgb(50, 50, 47),
-                Color32::from_rgb(92, 54, 41),
-                Color32::from_rgb(238, 158, 128),
+                Color32::from_rgb(38, 46, 56),
+                Color32::from_rgb(48, 58, 70),
+                Color32::from_rgb(34, 41, 50),
+                Color32::from_rgb(21, 74, 92),
+                Color32::from_rgb(86, 204, 228),
             )
         } else {
             (
-                Color32::from_rgb(232, 230, 222),
-                Color32::from_rgb(222, 219, 209),
-                Color32::from_rgb(238, 236, 228),
-                Color32::from_rgb(245, 224, 214),
-                Color32::from_rgb(164, 68, 35),
+                Color32::from_rgb(222, 239, 247),
+                Color32::from_rgb(208, 231, 242),
+                Color32::from_rgb(232, 244, 250),
+                Color32::from_rgb(208, 238, 247),
+                Color32::from_rgb(6, 110, 136),
             )
         };
 
@@ -256,12 +278,54 @@ fn channel_linear(channel: u8) -> f64 {
     }
 }
 
-/// Applies Kestrel's Dark/Light styles, theme preference, and font scale idempotently.
+/// Installs Kestrel's bundled SIL OFL 1.1 fonts (`Inter`, `JetBrains Mono`, and monochrome
+/// `Noto Sans Symbols` fallbacks) idempotently on `ctx`, preserving `egui`'s built-in fallbacks.
+pub fn install_fonts(ctx: &egui::Context) {
+    let marker_id = Id::unique(FONTS_INSTALLED_KEY);
+    if ctx.data(|d| d.get_temp::<bool>(marker_id).unwrap_or(false)) {
+        return;
+    }
+
+    let mut fonts = FontDefinitions::default();
+    fonts.font_data.insert(
+        FONT_KEY_INTER.to_owned(),
+        Arc::new(FontData::from_static(INTER_FONT_BYTES)),
+    );
+    fonts.font_data.insert(
+        FONT_KEY_JETBRAINS_MONO.to_owned(),
+        Arc::new(FontData::from_static(JETBRAINS_MONO_FONT_BYTES)),
+    );
+    fonts.font_data.insert(
+        FONT_KEY_SYMBOLS.to_owned(),
+        Arc::new(FontData::from_static(NOTO_SYMBOLS_FONT_BYTES)),
+    );
+    fonts.font_data.insert(
+        FONT_KEY_SYMBOLS2.to_owned(),
+        Arc::new(FontData::from_static(NOTO_SYMBOLS2_FONT_BYTES)),
+    );
+
+    if let Some(prop) = fonts.families.get_mut(&FontFamily::Proportional) {
+        prop.insert(0, FONT_KEY_SYMBOLS2.to_owned());
+        prop.insert(0, FONT_KEY_SYMBOLS.to_owned());
+        prop.insert(0, FONT_KEY_INTER.to_owned());
+    }
+    if let Some(mono) = fonts.families.get_mut(&FontFamily::Monospace) {
+        mono.insert(0, FONT_KEY_SYMBOLS2.to_owned());
+        mono.insert(0, FONT_KEY_SYMBOLS.to_owned());
+        mono.insert(0, FONT_KEY_JETBRAINS_MONO.to_owned());
+    }
+
+    ctx.set_fonts(fonts);
+    ctx.data_mut(|d| d.insert_temp(marker_id, true));
+}
+
+/// Applies Kestrel's bundled fonts, Dark/Light styles, theme preference, and font scale idempotently.
 ///
 /// Scales typography and spacing in the installed styles instead of changing `egui`'s
 /// global `zoom_factor` so `viewport().inner_rect` remains in OS logical pixels and
 /// `window_size` is never distorted across restarts.
 pub fn apply_theme(ctx: &egui::Context, settings: &AppSettings) {
+    install_fonts(ctx);
     let marker_id = Id::unique(VISUALS_INSTALLED_KEY);
     let already_installed = ctx.data(|d| d.get_temp::<bool>(marker_id).unwrap_or(false));
     if !already_installed {
