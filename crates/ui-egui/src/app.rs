@@ -7,11 +7,11 @@ use std::time::Instant;
 
 use egui::{
     Button, CentralPanel, CornerRadius, Frame, Id, Key, KeyboardShortcut, Margin, Modifiers, Panel,
-    Popup, RichText, Role, Slider, Stroke, TextEdit, Ui, WidgetInfo,
+    Popup, RichText, Role, Stroke, TextEdit, Ui, WidgetInfo,
 };
 use fastframe_ui::{
-    Alert, Button as FfButton, ButtonRole, Dialog, DialogEntrance, Kbd, TabBar, alert_styles,
-    tab_bar_styles,
+    Alert, Button as FfButton, ButtonRole, Dialog, DialogEntrance, Kbd, Slider as FfSlider, TabBar,
+    alert_styles, tab_bar_styles,
 };
 use kestrel_core::domain::{ConversationId, MessageId, ModelId, ProviderId, ThemePreference};
 use kestrel_core::events::AppCommand;
@@ -989,11 +989,13 @@ fn render_settings_appearance(
 
         let mut scale = clamp_font_scale(state.settings.font_scale);
         ui.horizontal_wrapped(|ui| {
+            let slider_len = ui.available_width().clamp(100.0, 220.0);
             let slider_resp = ui.add(
-                Slider::new(&mut scale, MIN_FONT_SCALE..=MAX_FONT_SCALE)
-                    .step_by(0.05)
-                    .max_decimals(2)
-                    .suffix("×"),
+                FfSlider::new(&mut scale, MIN_FONT_SCALE..=MAX_FONT_SCALE)
+                    .step(0.05)
+                    .length(slider_len)
+                    .bar_color(tokens.accent_primary)
+                    .label("Font Scale"),
             );
             slider_resp.widget_info(|| WidgetInfo::slider(true, f64::from(scale), "Font Scale"));
             if slider_resp.changed()
@@ -1001,6 +1003,12 @@ fn render_settings_appearance(
             {
                 on_command(cmd);
             }
+
+            ui.label(
+                RichText::new(format!("{scale:.2}×"))
+                    .monospace()
+                    .color(tokens.text_primary),
+            );
 
             let is_default_scale = (state.settings.font_scale - 1.0).abs() <= 1e-3;
             let reset_scale = ui
