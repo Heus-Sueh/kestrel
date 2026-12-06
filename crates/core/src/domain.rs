@@ -68,6 +68,10 @@ macro_rules! string_id {
 }
 
 string_id!(
+    /// Unique identifier for a reusable assistant profile.
+    AssistantId
+);
+string_id!(
     /// Unique identifier for a conversation thread.
     ConversationId
 );
@@ -91,6 +95,14 @@ string_id!(
     /// Open identifier for a server-advertised inference backend (e.g. `vulkan`, `rocm`, `npu-future-v2`).
     BackendId
 );
+
+impl AssistantId {
+    /// Creates a new ULID-backed assistant identifier.
+    #[must_use]
+    pub fn new_ulid() -> Self {
+        Self(new_ulid())
+    }
+}
 
 impl ConversationId {
     /// Creates a new ULID-backed conversation identifier.
@@ -1002,4 +1014,103 @@ pub struct InferenceStats {
     pub completion_tokens: Option<u32>,
     pub tokens_per_second: Option<f64>,
     pub time_to_first_token_ms: Option<f64>,
+}
+
+/// Named reusable assistant profile persisted in SQLite (`assistants` table).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AssistantProfile {
+    pub id: AssistantId,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub system_prompt: String,
+    #[serde(default)]
+    pub default_provider_id: Option<ProviderId>,
+    #[serde(default)]
+    pub default_model_id: Option<ModelId>,
+    #[serde(default)]
+    pub params: SamplingParams,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+impl AssistantProfile {
+    /// Validates assistant profile fields prior to persistence or backup import.
+    pub fn validate(&self) -> Result<(), StorageError> {
+        if self.id.as_str().trim().is_empty() {
+            return Err(StorageError::InvalidConfig(
+                "assistant id must not be empty".to_owned(),
+            ));
+        }
+        let trimmed_name = self.name.trim();
+        if trimmed_name.is_empty() {
+            return Err(StorageError::InvalidConfig(
+                "assistant name must not be empty".to_owned(),
+            ));
+        }
+        if trimmed_name.chars().count() > 120 {
+            return Err(StorageError::InvalidConfig(
+                "assistant name must be 120 characters or fewer".to_owned(),
+            ));
+        }
+        if self.default_model_id.is_some() && self.default_provider_id.is_none() {
+            return Err(StorageError::InvalidConfig(
+                "assistant default_model_id requires default_provider_id".to_owned(),
+            ));
+        }
+        self.params.validate()?;
+        Ok(())
+    }
+}
+
+/// Supported conversation export formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportFormat {
+    /// Human-readable active-branch Markdown transcript.
+    Markdown,
+    /// Lossless versioned Kestrel JSON bundle (full branched message tree, zero secrets).
+    Json,
+}
+
+impl ExportFormat {
+    /// Canonical lowercase file extension without a leading dot.
+    #[must_use]
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::Markdown => "md",
+            Self::Json => "json",
+        }
+    }
+}
+
+/// Current JSON backup/export bundle schema version supported by this build.
+pub const CURRENT_BACKUP_SCHEMA_VERSION: u32 = 1;
+
+/// Lossless serialized conversation with its full message tree (all branches).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExportedConversation {
+    pub conversation: ConversationRecord,
+    pub messages: Vec<Message>,
+}
+
+/// Versioned, zero-secret Kestrel backup/export JSON payload.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KestrelBackupV1 {
+    pub schema_version: u32,
+    pub exported_at: i64,
+    #[serde(default)]
+    pub assistants: Vec<AssistantProfile>,
+    #[serde(default)]
+    pub conversations: Vec<ExportedConversation>,
+}
+
+/// Summary of entities restored by an atomic backup import operation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportSummary {
+    pub assistants_imported: usize,
+    pub conversations_imported: usize,
+    pub messages_imported: usize,
+    pub remapped_ids: usize,
 }

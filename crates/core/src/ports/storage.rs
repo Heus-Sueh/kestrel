@@ -1,11 +1,12 @@
 //! Persistence and secret-management port traits implemented by `kestrel-storage`.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use crate::domain::{
-    AppSettings, ConversationId, ConversationRecord, ConversationSummary, Message,
-    MessageBranchInfo, MessageFinalize, MessageId, ModelId, ModelUserSettings, ProviderConfig,
-    ProviderId, SearchHit, SecretRef,
+    AppSettings, AssistantId, AssistantProfile, ConversationId, ConversationRecord,
+    ConversationSummary, ImportSummary, Message, MessageBranchInfo, MessageFinalize, MessageId,
+    ModelId, ModelUserSettings, ProviderConfig, ProviderId, SearchHit, SecretRef,
 };
 use crate::error::StorageError;
 use crate::ports::BoxFuture;
@@ -106,6 +107,66 @@ pub trait ConversationRepository: Send + Sync {
             ))
         })
     }
+
+    /// Lists every persisted message in `conversation_id` across all branches (ordered by
+    /// `created_at ASC, id ASC`) for lossless JSON export and backup.
+    fn list_all_messages<'a>(
+        &'a self,
+        conversation_id: &'a ConversationId,
+    ) -> BoxFuture<'a, Result<Vec<Message>, StorageError>> {
+        self.list_active_branch(conversation_id)
+    }
+
+    /// Atomically imports validated assistants and conversations (with full message trees)
+    /// and indexes all imported messages in `search_fts`.
+    fn import_bundle(
+        &self,
+        _assistants: Vec<AssistantProfile>,
+        _conversations: Vec<(ConversationRecord, Vec<Message>)>,
+    ) -> BoxFuture<'_, Result<ImportSummary, StorageError>> {
+        Box::pin(async {
+            Err(StorageError::Database(
+                "import_bundle is not supported by this repository".to_owned(),
+            ))
+        })
+    }
+}
+
+/// Repository port for reusable named assistant profiles (`assistants` table).
+pub trait AssistantRepository: Send + Sync {
+    fn list_assistants(&self) -> BoxFuture<'_, Result<Vec<AssistantProfile>, StorageError>>;
+
+    fn get_assistant<'a>(
+        &'a self,
+        assistant_id: &'a AssistantId,
+    ) -> BoxFuture<'a, Result<Option<AssistantProfile>, StorageError>>;
+
+    fn upsert_assistant(
+        &self,
+        assistant: AssistantProfile,
+    ) -> BoxFuture<'_, Result<(), StorageError>>;
+
+    /// Deletes `assistant_id` and detaches it from any referencing conversations (`assistant_id = NULL`)
+    /// without deleting conversation history.
+    fn delete_assistant<'a>(
+        &'a self,
+        assistant_id: &'a AssistantId,
+    ) -> BoxFuture<'a, Result<(), StorageError>>;
+}
+
+/// Port for atomic UTF-8 export writes and size-bounded import reads outside `kestrel-core`.
+pub trait ExportFileStore: Send + Sync {
+    fn write_utf8_atomic<'a>(
+        &'a self,
+        path: &'a Path,
+        contents: &'a str,
+    ) -> BoxFuture<'a, Result<(), StorageError>>;
+
+    fn read_utf8_bounded<'a>(
+        &'a self,
+        path: &'a Path,
+        max_bytes: usize,
+    ) -> BoxFuture<'a, Result<String, StorageError>>;
 }
 
 /// Repository port for configured AI providers.

@@ -1,16 +1,17 @@
 //! Pure UI view state and race-free core event folding.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
 
 use kestrel_core::domain::{
-    AppSettings, BackendId, CapabilitySupport, ChatMessage, ConversationId, ConversationRecord,
-    ConversationSummary, DownloadInfo, InferenceStats, LoadOptions, LoadedModelInfo, Message,
-    MessageBranchInfo, MessageId, MessageRole, MessageStatus, ModelCapabilities,
-    ModelCapabilityOverrides, ModelId, ModelInfo, ModelListFilter, ModelLoadOptions,
-    ModelLoadState, ModelServerOptions, ModelUserSettings, ProviderConfig, ProviderId,
-    ProviderKind, ProviderStatus, PullProgressEvent, SamplingParams, SearchHit, SecretRef,
-    SystemInfo, SystemStats, ThemePreference, TokenUsage, is_non_loopback_plain_http,
-    is_sensitive_custom_header,
+    AppSettings, AssistantId, AssistantProfile, BackendId, CapabilitySupport, ChatMessage,
+    ConversationId, ConversationRecord, ConversationSummary, DownloadInfo, ExportFormat,
+    InferenceStats, LoadOptions, LoadedModelInfo, Message, MessageBranchInfo, MessageId,
+    MessageRole, MessageStatus, ModelCapabilities, ModelCapabilityOverrides, ModelId, ModelInfo,
+    ModelListFilter, ModelLoadOptions, ModelLoadState, ModelServerOptions, ModelUserSettings,
+    ProviderConfig, ProviderId, ProviderKind, ProviderStatus, PullProgressEvent, SamplingParams,
+    SearchHit, SecretRef, SystemInfo, SystemStats, ThemePreference, TokenUsage,
+    is_non_loopback_plain_http, is_sensitive_custom_header,
 };
 use kestrel_core::events::{AppCommand, ControlEvent, ProviderSecretUpdate, StreamDelta};
 
@@ -41,6 +42,7 @@ pub enum SettingsTab {
 pub enum ActiveView {
     #[default]
     Home,
+    Assistants,
     Models,
     Providers,
     Settings(SettingsTab),
@@ -815,6 +817,57 @@ pub enum PendingConfirmation {
         provider_id: ProviderId,
         display_name: String,
     },
+    DeleteAssistant {
+        assistant_id: AssistantId,
+        name: String,
+    },
+}
+
+/// Editable draft state for creating or updating a reusable [`AssistantProfile`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AssistantDraft {
+    pub editing_id: Option<AssistantId>,
+    pub created_at: i64,
+    pub name: String,
+    pub description: String,
+    pub system_prompt: String,
+    pub default_provider_id: Option<ProviderId>,
+    pub default_model_id: Option<ModelId>,
+    pub temperature: String,
+    pub top_p: String,
+    pub max_tokens: String,
+    pub validation_error: Option<String>,
+}
+
+impl AssistantDraft {
+    #[must_use]
+    pub fn from_profile(profile: &AssistantProfile) -> Self {
+        Self {
+            editing_id: Some(profile.id.clone()),
+            created_at: profile.created_at,
+            name: profile.name.clone(),
+            description: profile.description.clone(),
+            system_prompt: profile.system_prompt.clone(),
+            default_provider_id: profile.default_provider_id.clone(),
+            default_model_id: profile.default_model_id.clone(),
+            temperature: profile
+                .params
+                .temperature
+                .map(|v| format!("{v}"))
+                .unwrap_or_default(),
+            top_p: profile
+                .params
+                .top_p
+                .map(|v| format!("{v}"))
+                .unwrap_or_default(),
+            max_tokens: profile
+                .params
+                .max_tokens
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+            validation_error: None,
+        }
+    }
 }
 
 /// UI-cached wrapper for a persisted or actively streaming message node.
@@ -978,6 +1031,13 @@ pub struct UiViewState {
     pub hardware: HardwareUiState,
     pub quick_search: QuickSearchState,
     pub last_submitted_prompt: Option<String>,
+    pub assistants: Vec<AssistantProfile>,
+    pub assistant_draft: Option<AssistantDraft>,
+    pub pending_export_copy: Option<(ExportFormat, String)>,
+    pub export_status_notice: Option<String>,
+    pub backup_export_path_draft: String,
+    pub backup_import_path_draft: String,
+    pub backup_import_json_draft: String,
     ephemeral_stream_ids: HashSet<ConversationId>,
     hardware_telemetry_active: bool,
     pending_stream_deltas: HashMap<(ConversationId, MessageId), (String, String)>,
@@ -1024,6 +1084,13 @@ impl Default for UiViewState {
             hardware: HardwareUiState::default(),
             quick_search: QuickSearchState::default(),
             last_submitted_prompt: None,
+            assistants: Vec::new(),
+            assistant_draft: None,
+            pending_export_copy: None,
+            export_status_notice: None,
+            backup_export_path_draft: String::new(),
+            backup_import_path_draft: String::new(),
+            backup_import_json_draft: String::new(),
             ephemeral_stream_ids: HashSet::new(),
             hardware_telemetry_active: false,
             pending_stream_deltas: HashMap::new(),
@@ -1906,6 +1973,54 @@ impl UiViewState {
                         self.hardware.system_stats_error = Some(err);
                     }
                 }
+            }
+            ControlEvent::AssistantsUpdated(list) => {
+                self.assistants = list;
+                self.assistant_draft = None;
+            }
+            ControlEvent::ConversationExported {
+                format,
+                content,
+                saved_path,
+                ..
+            } => {
+                let format_name = match format {
+                    ExportFormat::Markdown => "Markdown",
+                    ExportFormat::Json => "JSON",
+                };
+                if let Some(path) = saved_path {
+                    self.export_status_notice =
+                        Some(format!("Saved {format_name} export to {}", path.display()));
+                } else {
+                    self.pending_export_copy = Some((format, content));
+                    self.export_status_notice =
+                        Some(format!("Copied {format_name} export to clipboard."));
+                }
+            }
+            ControlEvent::BackupExported {
+                path,
+                assistants_count,
+                conversations_count,
+                messages_count,
+            } => {
+                self.export_status_notice = Some(format!(
+                    "Saved backup to {} ({assistants_count} assistants, {conversations_count} chats, {messages_count} messages).",
+                    path.display()
+                ));
+            }
+            ControlEvent::BackupImported { summary } => {
+                self.backup_import_json_draft.clear();
+                let remap_note = if summary.remapped_ids > 0 {
+                    format!(" ({} colliding IDs remapped)", summary.remapped_ids)
+                } else {
+                    String::new()
+                };
+                self.export_status_notice = Some(format!(
+                    "Imported {} assistants, {} chats, {} messages{remap_note}.",
+                    summary.assistants_imported,
+                    summary.conversations_imported,
+                    summary.messages_imported
+                ));
             }
             ControlEvent::ErrorBanner(message) => {
                 if let Some(provider) = self.active_provider_mut() {
@@ -2903,7 +3018,175 @@ impl UiViewState {
             PendingConfirmation::DeleteProvider { provider_id, .. } => {
                 commands.push(AppCommand::DeleteProvider { provider_id });
             }
+            PendingConfirmation::DeleteAssistant { assistant_id, .. } => {
+                commands.push(AppCommand::DeleteAssistant { assistant_id });
+            }
         }
+    }
+
+    /// Switches to the Assistants management view.
+    pub fn open_assistants(&mut self) {
+        self.active_view = ActiveView::Assistants;
+    }
+
+    /// Starts creating a new assistant profile draft.
+    pub fn begin_new_assistant(&mut self) {
+        self.assistant_draft = Some(AssistantDraft::default());
+    }
+
+    /// Opens an existing assistant profile for editing.
+    pub fn begin_edit_assistant(&mut self, profile: &AssistantProfile) {
+        self.assistant_draft = Some(AssistantDraft::from_profile(profile));
+    }
+
+    /// Closes the active assistant profile editor without saving.
+    pub fn cancel_assistant_draft(&mut self) {
+        self.assistant_draft = None;
+    }
+
+    /// Validates the active assistant draft and emits [`AppCommand::UpsertAssistant`].
+    pub fn save_assistant_draft(&mut self, commands: &mut Vec<AppCommand>) {
+        let Some(draft) = self.assistant_draft.as_mut() else {
+            return;
+        };
+        let name = draft.name.trim().to_owned();
+        if name.is_empty() {
+            draft.validation_error = Some("Assistant name is required.".to_owned());
+            return;
+        }
+        let temperature = match parse_optional_f32(&draft.temperature, "Temperature") {
+            Ok(v) => v,
+            Err(e) => {
+                draft.validation_error = Some(e);
+                return;
+            }
+        };
+        let top_p = match parse_optional_f32(&draft.top_p, "Top-P") {
+            Ok(v) => v,
+            Err(e) => {
+                draft.validation_error = Some(e);
+                return;
+            }
+        };
+        let max_tokens = match parse_optional_u32(&draft.max_tokens, "Max tokens") {
+            Ok(v) => v,
+            Err(e) => {
+                draft.validation_error = Some(e);
+                return;
+            }
+        };
+        let params = SamplingParams {
+            temperature,
+            top_p,
+            max_tokens,
+            ..SamplingParams::default()
+        };
+        let profile = AssistantProfile {
+            id: draft
+                .editing_id
+                .clone()
+                .unwrap_or_else(AssistantId::new_ulid),
+            name,
+            description: draft.description.trim().to_owned(),
+            system_prompt: draft.system_prompt.clone(),
+            default_provider_id: draft.default_provider_id.clone(),
+            default_model_id: draft.default_model_id.clone(),
+            params,
+            created_at: draft.created_at,
+            updated_at: 0,
+        };
+        if let Err(err) = profile.validate() {
+            draft.validation_error = Some(err.to_string());
+            return;
+        }
+        draft.validation_error = None;
+        commands.push(AppCommand::UpsertAssistant(profile));
+    }
+
+    /// Opens the destructive confirmation modal for deleting an assistant profile.
+    pub fn request_delete_assistant(&mut self, assistant_id: AssistantId, name: String) {
+        self.confirm_reset_open = false;
+        self.pending_confirmation =
+            Some(PendingConfirmation::DeleteAssistant { assistant_id, name });
+    }
+
+    /// Starts a new persisted conversation bound to `assistant` (prefilling its default model lazily).
+    pub fn start_chat_with_assistant(
+        &mut self,
+        assistant: &AssistantProfile,
+        commands: &mut Vec<AppCommand>,
+    ) {
+        self.active_view = ActiveView::Home;
+        self.active_chat.ephemeral = false;
+        self.active_chat.focus_composer_requested = true;
+        if let (Some(pid), Some(mid)) = (
+            assistant.default_provider_id.as_ref(),
+            assistant.default_model_id.as_ref(),
+        ) {
+            self.selected_model = Some((pid.clone(), mid.clone()));
+        }
+        commands.push(AppCommand::CreateConversationWithAssistant {
+            assistant_id: Some(assistant.id.clone()),
+            provider_id: assistant.default_provider_id.clone(),
+            model_id: assistant.default_model_id.clone(),
+        });
+    }
+
+    /// Requests exporting `conversation_id` to `format` (clipboard when `target_path` is `None`).
+    pub fn request_export_conversation(
+        &mut self,
+        conversation_id: ConversationId,
+        format: ExportFormat,
+        target_path: Option<PathBuf>,
+        commands: &mut Vec<AppCommand>,
+    ) {
+        self.export_status_notice = None;
+        commands.push(AppCommand::ExportConversation {
+            conversation_id,
+            format,
+            target_path,
+        });
+    }
+
+    /// Requests a full zero-secret JSON backup export to `target_path`.
+    pub fn request_export_all_backup(
+        &mut self,
+        target_path: PathBuf,
+        commands: &mut Vec<AppCommand>,
+    ) {
+        self.export_status_notice = None;
+        commands.push(AppCommand::ExportAllBackup { target_path });
+    }
+
+    /// Requests importing a backup JSON file from `path`.
+    pub fn request_import_backup_path(&mut self, commands: &mut Vec<AppCommand>) {
+        let trimmed = self.backup_import_path_draft.trim();
+        if trimmed.is_empty() {
+            self.error_banner = Some("Enter a backup JSON file path to import.".to_owned());
+            return;
+        }
+        self.export_status_notice = None;
+        commands.push(AppCommand::ImportBackupFromPath {
+            path: PathBuf::from(trimmed),
+        });
+    }
+
+    /// Requests importing a pasted JSON backup payload.
+    pub fn request_import_backup_json(&mut self, commands: &mut Vec<AppCommand>) {
+        let trimmed = self.backup_import_json_draft.trim();
+        if trimmed.is_empty() {
+            self.error_banner = Some("Paste a Kestrel backup JSON payload to import.".to_owned());
+            return;
+        }
+        self.export_status_notice = None;
+        commands.push(AppCommand::ImportBackupJson {
+            json: trimmed.to_owned(),
+        });
+    }
+
+    /// Dismisses the export/import success notice banner.
+    pub fn dismiss_export_notice(&mut self) {
+        self.export_status_notice = None;
     }
 
     /// Switches to the Models catalog view and requests a full catalog + system-info refresh.

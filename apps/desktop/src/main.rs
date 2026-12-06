@@ -13,7 +13,7 @@ use kestrel_core::ports::provider::{AiProvider, ProviderFactory};
 use kestrel_core::ports::storage::ProviderRepository;
 use kestrel_core::runtime::{AppCore, CoreDependencies, SettingsService};
 use kestrel_providers::{LemonadeProvider, OpenAiCompatibleProvider, default_lemonade_config};
-use kestrel_storage::{SqliteStore, StrictSecretStore, TomlSettingsStore};
+use kestrel_storage::{LocalExportFileStore, SqliteStore, StrictSecretStore, TomlSettingsStore};
 use kestrel_ui::{EguiRepaintSignal, KestrelApp, UiLaunchInfo};
 use paths::AppPaths;
 use thiserror::Error;
@@ -258,6 +258,8 @@ async fn bootstrap(paths: &AppPaths) -> Result<BootstrapContext, BootstrapError>
     let secret_store = Arc::new(StrictSecretStore::new(KEYRING_SERVICE_NAME));
     let deps = CoreDependencies::new(settings_store, sqlite.clone(), sqlite.clone(), secret_store)
         .with_model_settings(sqlite.clone())
+        .with_assistants(sqlite.clone())
+        .with_export_files(Arc::new(LocalExportFileStore::new()))
         .with_provider_factory(Arc::new(DesktopProviderFactory));
 
     Ok(BootstrapContext {
@@ -905,8 +907,8 @@ mod tests {
 
             // Stalled Core task must have been aborted (dropping its CoreDependencies Arc clones)
             // and SqliteStore must already be shut down and WAL-checkpointed without manual cleanup.
-            // Remaining 4 refs: ctx.sqlite + ctx.deps.{conversations, providers, model_settings}.
-            assert_eq!(Arc::strong_count(&ctx.sqlite), 4);
+            // Remaining 5 refs: ctx.sqlite + ctx.deps.{conversations, providers, model_settings, assistants}.
+            assert_eq!(Arc::strong_count(&ctx.sqlite), 5);
             assert!(matches!(
                 ctx.sqlite.list_conversations().await,
                 Err(StorageError::WorkerUnavailable)

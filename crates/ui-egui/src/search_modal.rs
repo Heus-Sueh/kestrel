@@ -35,12 +35,13 @@ enum QuickSearchEntry {
 enum QuickActionKind {
     NewChat,
     TemporaryChat,
+    OpenAssistants,
     OpenModels,
     OpenProviders,
     OpenSettings,
 }
 
-const ALL_QUICK_ACTIONS: [(Icon, &str, &str, QuickActionKind); 5] = [
+const ALL_QUICK_ACTIONS: [(Icon, &str, &str, QuickActionKind); 6] = [
     (
         Icon::NewChat,
         "New Chat",
@@ -52,6 +53,12 @@ const ALL_QUICK_ACTIONS: [(Icon, &str, &str, QuickActionKind); 5] = [
         "New Temporary Chat",
         "Memory-only chat, never saved to SQLite or search",
         QuickActionKind::TemporaryChat,
+    ),
+    (
+        Icon::Assistants,
+        "Open Assistants",
+        "Create and launch reusable assistant personas",
+        QuickActionKind::OpenAssistants,
     ),
     (
         Icon::Models,
@@ -401,6 +408,7 @@ fn execute_entry(
         QuickSearchEntry::Action { kind, .. } => match kind {
             QuickActionKind::NewChat => state.begin_new_chat(&mut cmds),
             QuickActionKind::TemporaryChat => state.begin_temporary_chat(&mut cmds),
+            QuickActionKind::OpenAssistants => state.open_assistants(),
             QuickActionKind::OpenModels => state.open_models(&mut cmds),
             QuickActionKind::OpenProviders => state.open_providers(),
             QuickActionKind::OpenSettings => state.open_last_settings(),

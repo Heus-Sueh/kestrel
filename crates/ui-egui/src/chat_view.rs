@@ -5,16 +5,19 @@
 //! context gauge, and IME-safe composer.
 
 use std::collections::HashSet;
+use std::path::Path;
 
 use egui::{
     Align, Button, Color32, ComboBox, CornerRadius, Frame, Id, Key, Label, Layout, Margin,
     Modifiers, Panel, RichText, Role, Stroke, TextEdit, Ui, Vec2, WidgetInfo,
 };
+use kestrel_core::chat_service::unix_timestamp_secs;
 use kestrel_core::domain::{
-    CapabilitySupport, InferenceStats, MessageId, MessageRole, MessageStatus, ModelId, ProviderId,
-    TokenUsage,
+    AssistantId, CapabilitySupport, ExportFormat, InferenceStats, MessageId, MessageRole,
+    MessageStatus, ModelId, ProviderId, TokenUsage,
 };
 use kestrel_core::events::AppCommand;
+use kestrel_core::export::suggested_export_filename;
 
 use crate::icons::{Icon, icon_atom};
 use crate::markdown::{MarkdownBlockCache, MarkdownRenderStyle};
@@ -34,9 +37,11 @@ struct PickerEntry {
 }
 
 /// Renders the primary Chat workspace (active persisted thread or fresh new-chat empty state).
+#[expect(clippy::too_many_arguments)]
 pub fn render_chat_view(
     ui: &mut Ui,
     state: &mut UiViewState,
+    exports_dir: &Path,
     tokens: &ThemeTokens,
     md_cache: &mut MarkdownBlockCache,
     ime_composing: &mut bool,
@@ -60,6 +65,7 @@ pub fn render_chat_view(
         render_active_chat_layout(
             ui,
             state,
+            exports_dir,
             tokens,
             md_cache,
             ime_composing,
@@ -78,9 +84,11 @@ pub fn render_chat_view(
     }
 }
 
+#[expect(clippy::too_many_arguments)]
 fn render_active_chat_layout(
     ui: &mut Ui,
     state: &mut UiViewState,
+    exports_dir: &Path,
     tokens: &ThemeTokens,
     md_cache: &mut MarkdownBlockCache,
     ime_composing: &mut bool,
@@ -100,7 +108,13 @@ fn render_active_chat_layout(
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 Frame::NONE.inner_margin(Margin::same(12)).show(ui, |ui| {
-                    render_active_conversation_header_contents(ui, state, tokens, on_command);
+                    render_active_conversation_header_contents(
+                        ui,
+                        state,
+                        exports_dir,
+                        tokens,
+                        on_command,
+                    );
                     if state.active_chat.params_drawer_open {
                         ui.add_space(8.0);
                         render_params_drawer(ui, state, tokens, on_command);
@@ -130,7 +144,7 @@ fn render_active_chat_layout(
         .frame(header_frame)
         .show_separator_line(true)
         .show(ui, |ui| {
-            render_active_conversation_header_contents(ui, state, tokens, on_command);
+            render_active_conversation_header_contents(ui, state, exports_dir, tokens, on_command);
         });
 
     // 2. Optional collapsible system prompt & sampling drawer directly beneath header.
@@ -273,6 +287,7 @@ fn render_expand_sidebar_button(
 fn render_active_conversation_header_contents(
     ui: &mut Ui,
     state: &mut UiViewState,
+    exports_dir: &Path,
     tokens: &ThemeTokens,
     on_command: &mut dyn FnMut(AppCommand),
 ) {
@@ -438,6 +453,152 @@ fn render_active_conversation_header_contents(
         });
         if params_btn.clicked() {
             state.active_chat.params_drawer_open = !state.active_chat.params_drawer_open;
+        }
+
+        // Assistant selector and export menu for persisted conversations.
+        if !state.active_chat.ephemeral
+            && let Some(conv) = state.active_chat.conversation.clone()
+        {
+            if !state.assistants.is_empty() {
+                let is_streaming = state.active_conversation_streaming();
+                let current_assistant_name = conv
+                    .assistant_id
+                    .as_deref()
+                    .and_then(|aid| state.assistants.iter().find(|a| a.id.as_str() == aid))
+                    .map(|a| a.name.clone())
+                    .unwrap_or_else(|| "No assistant".to_owned());
+
+                let mut chosen_assistant: Option<Option<AssistantId>> = None;
+                ui.add_enabled_ui(!is_streaming, |ui| {
+                    let combo =
+                        ComboBox::from_id_salt(("kestrel_chat_assistant", conv.id.as_str()))
+                            .selected_text(current_assistant_name)
+                            .width(150.0)
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_label(conv.assistant_id.is_none(), "No assistant")
+                                    .clicked()
+                                    && conv.assistant_id.is_some()
+                                {
+                                    chosen_assistant = Some(None);
+                                }
+                                for assistant in &state.assistants {
+                                    let selected =
+                                        conv.assistant_id.as_deref() == Some(assistant.id.as_str());
+                                    if ui.selectable_label(selected, &assistant.name).clicked()
+                                        && !selected
+                                    {
+                                        chosen_assistant = Some(Some(assistant.id.clone()));
+                                    }
+                                }
+                            });
+                    combo.response.widget_info(|| {
+                        WidgetInfo::labeled(Role::ComboBox, !is_streaming, "Conversation assistant")
+                    });
+                });
+                if let Some(next_assistant) = chosen_assistant {
+                    on_command(AppCommand::SetConversationAssistant {
+                        conversation_id: conv.id.clone(),
+                        assistant_id: next_assistant,
+                    });
+                }
+            }
+
+            let export_btn = ui
+                .menu_button(
+                    (
+                        icon_atom(Icon::Download, 13.0, tokens.text_secondary),
+                        RichText::new("Export").small().color(tokens.text_secondary),
+                    ),
+                    |ui| {
+                        let copy_md = ui.button("Copy Markdown");
+                        copy_md.widget_info(|| {
+                            WidgetInfo::labeled(Role::Button, true, "Copy conversation as Markdown")
+                        });
+                        if copy_md.clicked() {
+                            let mut cmds = Vec::new();
+                            state.request_export_conversation(
+                                conv.id.clone(),
+                                ExportFormat::Markdown,
+                                None,
+                                &mut cmds,
+                            );
+                            for cmd in cmds {
+                                on_command(cmd);
+                            }
+                            ui.close();
+                        }
+
+                        let copy_json = ui.button("Copy JSON");
+                        copy_json.widget_info(|| {
+                            WidgetInfo::labeled(Role::Button, true, "Copy conversation as JSON")
+                        });
+                        if copy_json.clicked() {
+                            let mut cmds = Vec::new();
+                            state.request_export_conversation(
+                                conv.id.clone(),
+                                ExportFormat::Json,
+                                None,
+                                &mut cmds,
+                            );
+                            for cmd in cmds {
+                                on_command(cmd);
+                            }
+                            ui.close();
+                        }
+
+                        ui.separator();
+
+                        let save_md = ui.button("Save Markdown to Exports");
+                        save_md.widget_info(|| {
+                            WidgetInfo::labeled(Role::Button, true, "Save Markdown export file")
+                        });
+                        if save_md.clicked() {
+                            let file = suggested_export_filename(
+                                &conv.title,
+                                ExportFormat::Markdown,
+                                unix_timestamp_secs(),
+                            );
+                            let mut cmds = Vec::new();
+                            state.request_export_conversation(
+                                conv.id.clone(),
+                                ExportFormat::Markdown,
+                                Some(exports_dir.join(file)),
+                                &mut cmds,
+                            );
+                            for cmd in cmds {
+                                on_command(cmd);
+                            }
+                            ui.close();
+                        }
+
+                        let save_json = ui.button("Save JSON to Exports");
+                        save_json.widget_info(|| {
+                            WidgetInfo::labeled(Role::Button, true, "Save JSON export file")
+                        });
+                        if save_json.clicked() {
+                            let file = suggested_export_filename(
+                                &conv.title,
+                                ExportFormat::Json,
+                                unix_timestamp_secs(),
+                            );
+                            let mut cmds = Vec::new();
+                            state.request_export_conversation(
+                                conv.id.clone(),
+                                ExportFormat::Json,
+                                Some(exports_dir.join(file)),
+                                &mut cmds,
+                            );
+                            for cmd in cmds {
+                                on_command(cmd);
+                            }
+                            ui.close();
+                        }
+                    },
+                )
+                .response;
+            export_btn
+                .widget_info(|| WidgetInfo::labeled(Role::Button, true, "Export conversation"));
         }
     });
 }
@@ -1733,6 +1894,40 @@ fn render_empty_chat_view(
                     if state.active_chat.params_drawer_open {
                         ui.add_space(10.0);
                         render_params_drawer(ui, state, tokens, on_command);
+                    }
+
+                    if !state.active_chat.ephemeral && !state.assistants.is_empty() {
+                        ui.add_space(12.0);
+                        let mut launch_assistant = None;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new("Start with assistant:")
+                                    .small()
+                                    .color(tokens.text_muted),
+                            );
+                            for assistant in state.assistants.iter().take(6) {
+                                let btn = ui.add(
+                                    fastframe_ui::Button::ghost(&assistant.name).small(),
+                                );
+                                btn.widget_info(|| {
+                                    WidgetInfo::labeled(
+                                        Role::Button,
+                                        true,
+                                        format!("Start chat with assistant {}", assistant.name),
+                                    )
+                                });
+                                if btn.clicked() {
+                                    launch_assistant = Some(assistant.clone());
+                                }
+                            }
+                        });
+                        if let Some(profile) = launch_assistant {
+                            let mut cmds = Vec::new();
+                            state.start_chat_with_assistant(&profile, &mut cmds);
+                            for cmd in cmds {
+                                on_command(cmd);
+                            }
+                        }
                     }
 
                     let has_installed_models = state.has_any_installed_model();

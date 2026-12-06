@@ -1564,3 +1564,90 @@ async fn sqlite_fts5_search_latency_on_10000_messages() {
     eprintln!("[M6 FTS5 10k messages] p50_ms={p50:.2} p95_ms={p95:.2} p99_ms={p99:.2}");
     store.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn sqlite_assistants_crud_detach_on_delete_and_atomic_bundle_import_with_fts5() {
+    use kestrel_core::domain::{AssistantId, AssistantProfile};
+    use kestrel_core::ports::storage::AssistantRepository;
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("m7a.db");
+    let store = SqliteStore::open(db_path).unwrap();
+
+    let assistant = AssistantProfile {
+        id: AssistantId::new("asst-sql-1"),
+        name: "Systems Architect".to_owned(),
+        description: "Focuses on low-latency Rust.".to_owned(),
+        system_prompt: "Prefer zero-copy designs.".to_owned(),
+        default_provider_id: Some(ProviderId::new("lemonade-local")),
+        default_model_id: Some(ModelId::new("Gemma-4-E4B-it-GGUF")),
+        params: SamplingParams {
+            temperature: Some(0.2),
+            ..SamplingParams::default()
+        },
+        created_at: 100,
+        updated_at: 100,
+    };
+    store.upsert_assistant(assistant.clone()).await.unwrap();
+    let listed = store.list_assistants().await.unwrap();
+    assert_eq!(listed, vec![assistant.clone()]);
+
+    let mut conv = make_conversation("conv-asst-1", "Architecture Notes", 101);
+    conv.assistant_id = Some(assistant.id.as_str().to_owned());
+    store.create_conversation(conv.clone()).await.unwrap();
+
+    // Deleting an assistant must detach referencing conversations without deleting them.
+    store.delete_assistant(&assistant.id).await.unwrap();
+    assert!(store.list_assistants().await.unwrap().is_empty());
+    let reloaded = store.get_conversation(&conv.id).await.unwrap().unwrap();
+    assert_eq!(reloaded.assistant_id, None);
+
+    // Atomic import_bundle restores assistant, branched conversation, and indexes FTS5.
+    let imp_conv_id = ConversationId::new("conv-imported-1");
+    let m1 = make_message(
+        "imp-u1",
+        &imp_conv_id,
+        None,
+        MessageRole::User,
+        "How does WAL checkpointing work in Kestrel?",
+        MessageStatus::Completed,
+        200,
+    );
+    let m2 = make_message(
+        "imp-a1",
+        &imp_conv_id,
+        Some(&m1.id),
+        MessageRole::Assistant,
+        "First branch reply about SQLite journaling.",
+        MessageStatus::Completed,
+        201,
+    );
+    let m3 = make_message(
+        "imp-a2",
+        &imp_conv_id,
+        Some(&m1.id),
+        MessageRole::Assistant,
+        "Second branch reply with unique keyword ZephyrIndexToken.",
+        MessageStatus::Completed,
+        202,
+    );
+    let mut imp_conv = make_conversation("conv-imported-1", "Imported Thread", 200);
+    imp_conv.assistant_id = Some(assistant.id.as_str().to_owned());
+    imp_conv.active_leaf_message_id = Some(m3.id.clone());
+
+    let summary = store
+        .import_bundle(vec![assistant.clone()], vec![(imp_conv, vec![m1, m2, m3])])
+        .await
+        .unwrap();
+    assert_eq!(summary.assistants_imported, 1);
+    assert_eq!(summary.conversations_imported, 1);
+    assert_eq!(summary.messages_imported, 3);
+
+    let all_msgs = store.list_all_messages(&imp_conv_id).await.unwrap();
+    assert_eq!(all_msgs.len(), 3);
+    let fts_hits = store.search_fts("ZephyrIndexToken", 10).await.unwrap();
+    assert_eq!(fts_hits.len(), 1);
+    assert_eq!(fts_hits[0].conversation_id, imp_conv_id);
+
+    store.shutdown().await.unwrap();
+}

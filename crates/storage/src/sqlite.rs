@@ -7,15 +7,15 @@ use std::sync::{Mutex, PoisonError};
 use std::thread::JoinHandle;
 
 use kestrel_core::domain::{
-    ConversationId, ConversationRecord, ConversationSummary, Message, MessageBranchInfo,
-    MessageFinalize, MessageId, MessageRole, MessageStatus, ModelCapabilityOverrides, ModelId,
-    ModelUserSettings, ProviderConfig, ProviderId, ProviderKind, SamplingParams, SearchHit,
-    SecretRef, TokenUsage,
+    AssistantId, AssistantProfile, ConversationId, ConversationRecord, ConversationSummary,
+    ImportSummary, Message, MessageBranchInfo, MessageFinalize, MessageId, MessageRole,
+    MessageStatus, ModelCapabilityOverrides, ModelId, ModelUserSettings, ProviderConfig,
+    ProviderId, ProviderKind, SamplingParams, SearchHit, SecretRef, TokenUsage,
 };
 use kestrel_core::error::StorageError;
 use kestrel_core::ports::BoxFuture;
 use kestrel_core::ports::storage::{
-    ConversationRepository, ModelSettingsRepository, ProviderRepository,
+    AssistantRepository, ConversationRepository, ModelSettingsRepository, ProviderRepository,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -101,6 +101,30 @@ enum DbRequest {
         conversation_id: ConversationId,
         target_message_id: MessageId,
         reply: oneshot::Sender<Result<MessageId, StorageError>>,
+    },
+    ListAllMessages {
+        conversation_id: ConversationId,
+        reply: oneshot::Sender<Result<Vec<Message>, StorageError>>,
+    },
+    ImportBundle {
+        assistants: Vec<AssistantProfile>,
+        conversations: Vec<(ConversationRecord, Vec<Message>)>,
+        reply: oneshot::Sender<Result<ImportSummary, StorageError>>,
+    },
+    ListAssistants {
+        reply: oneshot::Sender<Result<Vec<AssistantProfile>, StorageError>>,
+    },
+    GetAssistant {
+        assistant_id: AssistantId,
+        reply: oneshot::Sender<Result<Option<AssistantProfile>, StorageError>>,
+    },
+    UpsertAssistant {
+        assistant: AssistantProfile,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    DeleteAssistant {
+        assistant_id: AssistantId,
+        reply: oneshot::Sender<Result<(), StorageError>>,
     },
     ListProviders {
         reply: oneshot::Sender<Result<Vec<ProviderConfig>, StorageError>>,
@@ -470,6 +494,79 @@ impl ConversationRepository for SqliteStore {
             .await
         })
     }
+
+    fn list_all_messages<'a>(
+        &'a self,
+        conversation_id: &'a ConversationId,
+    ) -> BoxFuture<'a, Result<Vec<Message>, StorageError>> {
+        Box::pin(async move {
+            let conversation_id = conversation_id.clone();
+            self.call(|reply| DbRequest::ListAllMessages {
+                conversation_id,
+                reply,
+            })
+            .await
+        })
+    }
+
+    fn import_bundle(
+        &self,
+        assistants: Vec<AssistantProfile>,
+        conversations: Vec<(ConversationRecord, Vec<Message>)>,
+    ) -> BoxFuture<'_, Result<ImportSummary, StorageError>> {
+        Box::pin(async move {
+            self.call(|reply| DbRequest::ImportBundle {
+                assistants,
+                conversations,
+                reply,
+            })
+            .await
+        })
+    }
+}
+
+impl AssistantRepository for SqliteStore {
+    fn list_assistants(&self) -> BoxFuture<'_, Result<Vec<AssistantProfile>, StorageError>> {
+        Box::pin(async move { self.call(|reply| DbRequest::ListAssistants { reply }).await })
+    }
+
+    fn get_assistant<'a>(
+        &'a self,
+        assistant_id: &'a AssistantId,
+    ) -> BoxFuture<'a, Result<Option<AssistantProfile>, StorageError>> {
+        Box::pin(async move {
+            let assistant_id = assistant_id.clone();
+            self.call(|reply| DbRequest::GetAssistant {
+                assistant_id,
+                reply,
+            })
+            .await
+        })
+    }
+
+    fn upsert_assistant(
+        &self,
+        assistant: AssistantProfile,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async move {
+            self.call(|reply| DbRequest::UpsertAssistant { assistant, reply })
+                .await
+        })
+    }
+
+    fn delete_assistant<'a>(
+        &'a self,
+        assistant_id: &'a AssistantId,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async move {
+            let assistant_id = assistant_id.clone();
+            self.call(|reply| DbRequest::DeleteAssistant {
+                assistant_id,
+                reply,
+            })
+            .await
+        })
+    }
 }
 
 impl ProviderRepository for SqliteStore {
@@ -672,6 +769,37 @@ fn worker_main(
                     &conversation_id,
                     &target_message_id,
                 ));
+            }
+            DbRequest::ListAllMessages {
+                conversation_id,
+                reply,
+            } => {
+                let _ = reply.send(handle_list_all_messages(&conn, &conversation_id));
+            }
+            DbRequest::ImportBundle {
+                assistants,
+                conversations,
+                reply,
+            } => {
+                let _ = reply.send(handle_import_bundle(&mut conn, assistants, conversations));
+            }
+            DbRequest::ListAssistants { reply } => {
+                let _ = reply.send(handle_list_assistants(&conn));
+            }
+            DbRequest::GetAssistant {
+                assistant_id,
+                reply,
+            } => {
+                let _ = reply.send(handle_get_assistant(&conn, &assistant_id));
+            }
+            DbRequest::UpsertAssistant { assistant, reply } => {
+                let _ = reply.send(handle_upsert_assistant(&conn, assistant));
+            }
+            DbRequest::DeleteAssistant {
+                assistant_id,
+                reply,
+            } => {
+                let _ = reply.send(handle_delete_assistant(&mut conn, &assistant_id));
             }
             DbRequest::ListProviders { reply } => {
                 let _ = reply.send(handle_list_providers(&conn));
@@ -1952,4 +2080,252 @@ fn handle_delete_model_settings(
     )
     .map_err(map_db_err)?;
     Ok(())
+}
+
+fn handle_list_all_messages(
+    conn: &Connection,
+    conversation_id: &ConversationId,
+) -> Result<Vec<Message>, StorageError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, conversation_id, parent_id, role, content, reasoning,
+                    status, provider_id, model_id, error_code, error_message,
+                    prompt_tokens, completion_tokens, tokens_per_second,
+                    metadata_json, created_at, completed_at
+             FROM messages
+             WHERE conversation_id = ?1
+             ORDER BY created_at ASC, id ASC",
+        )
+        .map_err(map_db_err)?;
+
+    let mut rows = stmt.query([conversation_id.as_str()]).map_err(map_db_err)?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().map_err(map_db_err)? {
+        out.push(read_message_row(row)?);
+    }
+    Ok(out)
+}
+
+fn read_assistant_row(row: &rusqlite::Row<'_>) -> Result<AssistantProfile, StorageError> {
+    let id: String = row.get(0).map_err(map_db_err)?;
+    let name: String = row.get(1).map_err(map_db_err)?;
+    let description: String = row.get(2).map_err(map_db_err)?;
+    let system_prompt: String = row.get(3).map_err(map_db_err)?;
+    let default_provider_id: Option<String> = row.get(4).map_err(map_db_err)?;
+    let default_model_id: Option<String> = row.get(5).map_err(map_db_err)?;
+    let params_json: String = row.get(6).map_err(map_db_err)?;
+    let created_at: i64 = row.get(7).map_err(map_db_err)?;
+    let updated_at: i64 = row.get(8).map_err(map_db_err)?;
+    let params: SamplingParams = deserialize_json(&params_json)?;
+
+    Ok(AssistantProfile {
+        id: AssistantId::new(id),
+        name,
+        description,
+        system_prompt,
+        default_provider_id: default_provider_id.map(ProviderId::new),
+        default_model_id: default_model_id.map(ModelId::new),
+        params,
+        created_at,
+        updated_at,
+    })
+}
+
+fn handle_list_assistants(conn: &Connection) -> Result<Vec<AssistantProfile>, StorageError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, name, description, system_prompt, default_provider_id,
+                    default_model_id, params_json, created_at, updated_at
+             FROM assistants
+             ORDER BY name COLLATE NOCASE ASC, created_at ASC",
+        )
+        .map_err(map_db_err)?;
+
+    let mut rows = stmt.query([]).map_err(map_db_err)?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().map_err(map_db_err)? {
+        out.push(read_assistant_row(row)?);
+    }
+    Ok(out)
+}
+
+fn handle_get_assistant(
+    conn: &Connection,
+    assistant_id: &AssistantId,
+) -> Result<Option<AssistantProfile>, StorageError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, name, description, system_prompt, default_provider_id,
+                    default_model_id, params_json, created_at, updated_at
+             FROM assistants
+             WHERE id = ?1",
+        )
+        .map_err(map_db_err)?;
+
+    let mut rows = stmt.query([assistant_id.as_str()]).map_err(map_db_err)?;
+    match rows.next().map_err(map_db_err)? {
+        Some(row) => Ok(Some(read_assistant_row(row)?)),
+        None => Ok(None),
+    }
+}
+
+fn upsert_assistant_on_conn(
+    conn: &Connection,
+    assistant: &AssistantProfile,
+) -> Result<(), StorageError> {
+    assistant.validate()?;
+    let params_json = serialize_json(&assistant.params)?;
+    conn.execute(
+        "INSERT INTO assistants (
+            id, name, description, system_prompt, default_provider_id,
+            default_model_id, params_json, created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+        ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            description = excluded.description,
+            system_prompt = excluded.system_prompt,
+            default_provider_id = excluded.default_provider_id,
+            default_model_id = excluded.default_model_id,
+            params_json = excluded.params_json,
+            updated_at = excluded.updated_at",
+        params![
+            assistant.id.as_str(),
+            assistant.name,
+            assistant.description,
+            assistant.system_prompt,
+            assistant.default_provider_id.as_ref().map(|p| p.as_str()),
+            assistant.default_model_id.as_ref().map(|m| m.as_str()),
+            params_json,
+            assistant.created_at,
+            assistant.updated_at,
+        ],
+    )
+    .map_err(map_db_err)?;
+    Ok(())
+}
+
+fn handle_upsert_assistant(
+    conn: &Connection,
+    assistant: AssistantProfile,
+) -> Result<(), StorageError> {
+    upsert_assistant_on_conn(conn, &assistant)
+}
+
+fn handle_delete_assistant(
+    conn: &mut Connection,
+    assistant_id: &AssistantId,
+) -> Result<(), StorageError> {
+    let tx = conn.transaction().map_err(map_db_err)?;
+    // Preserve conversation history when an assistant profile is removed.
+    tx.execute(
+        "UPDATE conversations SET assistant_id = NULL WHERE assistant_id = ?1",
+        [assistant_id.as_str()],
+    )
+    .map_err(map_db_err)?;
+    tx.execute(
+        "DELETE FROM assistants WHERE id = ?1",
+        [assistant_id.as_str()],
+    )
+    .map_err(map_db_err)?;
+    tx.commit().map_err(map_db_err)?;
+    Ok(())
+}
+
+fn handle_import_bundle(
+    conn: &mut Connection,
+    assistants: Vec<AssistantProfile>,
+    conversations: Vec<(ConversationRecord, Vec<Message>)>,
+) -> Result<ImportSummary, StorageError> {
+    let tx = conn.transaction().map_err(map_db_err)?;
+    let mut summary = ImportSummary::default();
+
+    for assistant in &assistants {
+        upsert_assistant_on_conn(&tx, assistant)?;
+        summary.assistants_imported += 1;
+    }
+
+    for (conv, messages) in &conversations {
+        let params_json = serialize_json(&conv.params)?;
+        tx.execute(
+            "INSERT INTO conversations (
+                id, title, provider_id, model_id, assistant_id, active_leaf_message_id,
+                system_prompt, params_json, archived, created_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                conv.id.as_str(),
+                conv.title,
+                conv.provider_id.as_ref().map(|p| p.as_str()),
+                conv.model_id.as_ref().map(|m| m.as_str()),
+                conv.assistant_id.as_deref(),
+                conv.active_leaf_message_id.as_ref().map(|m| m.as_str()),
+                conv.system_prompt,
+                params_json,
+                i64::from(conv.archived),
+                conv.created_at,
+                conv.updated_at,
+            ],
+        )
+        .map_err(map_db_err)?;
+
+        tx.execute(
+            "INSERT INTO search_fts (conversation_id, message_id, title, content)
+             VALUES (?1, NULL, ?2, '')",
+            params![conv.id.as_str(), conv.title],
+        )
+        .map_err(map_db_err)?;
+
+        for msg in messages {
+            let metadata_json = serialize_json(&msg.metadata)?;
+            let (prompt_tokens, completion_tokens, tokens_per_second) = match &msg.usage {
+                Some(u) => (
+                    u.prompt_tokens.map(i64::from),
+                    u.completion_tokens.map(i64::from),
+                    u.tokens_per_second,
+                ),
+                None => (None, None, None),
+            };
+            tx.execute(
+                "INSERT INTO messages (
+                    id, conversation_id, parent_id, role, content, reasoning, status,
+                    provider_id, model_id, error_code, error_message,
+                    prompt_tokens, completion_tokens, tokens_per_second,
+                    metadata_json, created_at, completed_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                params![
+                    msg.id.as_str(),
+                    msg.conversation_id.as_str(),
+                    msg.parent_id.as_ref().map(|p| p.as_str()),
+                    msg.role.as_str(),
+                    msg.content,
+                    msg.reasoning,
+                    msg.status.as_str(),
+                    msg.provider_id.as_ref().map(|p| p.as_str()),
+                    msg.model_id.as_ref().map(|m| m.as_str()),
+                    msg.error_code,
+                    msg.error_message,
+                    prompt_tokens,
+                    completion_tokens,
+                    tokens_per_second,
+                    metadata_json,
+                    msg.created_at,
+                    msg.completed_at,
+                ],
+            )
+            .map_err(map_db_err)?;
+
+            if !msg.content.trim().is_empty() {
+                tx.execute(
+                    "INSERT INTO search_fts (conversation_id, message_id, title, content)
+                     VALUES (?1, ?2, '', ?3)",
+                    params![msg.conversation_id.as_str(), msg.id.as_str(), msg.content],
+                )
+                .map_err(map_db_err)?;
+            }
+            summary.messages_imported += 1;
+        }
+        summary.conversations_imported += 1;
+    }
+
+    tx.commit().map_err(map_db_err)?;
+    Ok(summary)
 }

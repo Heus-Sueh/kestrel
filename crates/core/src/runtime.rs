@@ -1,7 +1,8 @@
 //! Headless core runtime loop, UI handle, provider orchestration, and validated settings service.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -16,17 +17,21 @@ use crate::chat_service::{
     resolve_sampling_params, unix_timestamp_secs,
 };
 use crate::domain::{
-    AppSettings, CapabilitySupport, ChatMessage, ChatRequest, ChatStreamEvent, ConversationId,
-    ConversationRecord, ConversationSummary, DownloadAction, InferenceStats, LoadOptions, Message,
-    MessageFinalize, MessageId, MessageRole, MessageStatus, ModelCapabilities, ModelId, ModelInfo,
-    ModelListFilter, ModelLoadOptions, ModelLoadState, ModelUserSettings, ProviderConfig,
-    ProviderId, ProviderKind, PullRequest, SamplingParams, SecretRef, TokenUsage,
-    is_sensitive_custom_header,
+    AppSettings, AssistantId, AssistantProfile, CapabilitySupport, ChatMessage, ChatRequest,
+    ChatStreamEvent, ConversationId, ConversationRecord, ConversationSummary, DownloadAction,
+    ExportFormat, ExportedConversation, InferenceStats, LoadOptions, Message, MessageFinalize,
+    MessageId, MessageRole, MessageStatus, ModelCapabilities, ModelId, ModelInfo, ModelListFilter,
+    ModelLoadOptions, ModelLoadState, ModelUserSettings, ProviderConfig, ProviderId, ProviderKind,
+    PullRequest, SamplingParams, SecretRef, TokenUsage, is_sensitive_custom_header,
 };
 use crate::error::{CoreError, ProviderError, StorageError};
 use crate::events::{
     AppCommand, COMMAND_CHANNEL_CAPACITY, CONTROL_CHANNEL_CAPACITY, ControlEvent,
     ProviderSecretUpdate, RepaintSignal, StreamDelta, StreamDeltaCoalescer, emit_control_event,
+};
+use crate::export::{
+    MAX_IMPORT_BYTES, exporter_for, parse_and_validate_backup, prepare_backup_for_import,
+    serialize_backup,
 };
 use crate::model_service::{ModelEnsureOutcome, ModelService, ModelSwitchError};
 use crate::ports::BoxFuture;
@@ -34,7 +39,8 @@ use crate::ports::provider::{
     AiProvider, ProviderFactory, ProviderRegistry, UnsupportedProviderFactory,
 };
 use crate::ports::storage::{
-    ConversationRepository, ModelSettingsRepository, ProviderRepository, SecretStore, SettingsStore,
+    AssistantRepository, ConversationRepository, ExportFileStore, ModelSettingsRepository,
+    ProviderRepository, SecretStore, SettingsStore,
 };
 
 const STATS_FETCH_TIMEOUT: Duration = Duration::from_secs(2);
@@ -60,6 +66,71 @@ impl ModelSettingsRepository for NoopModelSettingsRepository {
     }
 }
 
+struct NoopAssistantRepository;
+
+impl AssistantRepository for NoopAssistantRepository {
+    fn list_assistants(&self) -> BoxFuture<'_, Result<Vec<AssistantProfile>, StorageError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn get_assistant<'a>(
+        &'a self,
+        _assistant_id: &'a AssistantId,
+    ) -> BoxFuture<'a, Result<Option<AssistantProfile>, StorageError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn upsert_assistant(
+        &self,
+        _assistant: AssistantProfile,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async {
+            Err(StorageError::Database(
+                "assistant repository is not configured".to_owned(),
+            ))
+        })
+    }
+
+    fn delete_assistant<'a>(
+        &'a self,
+        _assistant_id: &'a AssistantId,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async {
+            Err(StorageError::Database(
+                "assistant repository is not configured".to_owned(),
+            ))
+        })
+    }
+}
+
+struct NoopExportFileStore;
+
+impl ExportFileStore for NoopExportFileStore {
+    fn write_utf8_atomic<'a>(
+        &'a self,
+        _path: &'a Path,
+        _contents: &'a str,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async {
+            Err(StorageError::Io(
+                "export file store is not configured".to_owned(),
+            ))
+        })
+    }
+
+    fn read_utf8_bounded<'a>(
+        &'a self,
+        _path: &'a Path,
+        _max_bytes: usize,
+    ) -> BoxFuture<'a, Result<String, StorageError>> {
+        Box::pin(async {
+            Err(StorageError::Io(
+                "export file store is not configured".to_owned(),
+            ))
+        })
+    }
+}
+
 /// Port dependencies injected into [`AppCore::spawn`] by the composition root.
 #[derive(Clone)]
 pub struct CoreDependencies {
@@ -67,6 +138,8 @@ pub struct CoreDependencies {
     pub conversations: Arc<dyn ConversationRepository>,
     pub providers: Arc<dyn ProviderRepository>,
     pub model_settings: Arc<dyn ModelSettingsRepository>,
+    pub assistants: Arc<dyn AssistantRepository>,
+    pub export_files: Arc<dyn ExportFileStore>,
     pub secrets: Arc<dyn SecretStore>,
     pub provider_factory: Arc<dyn ProviderFactory>,
     pub checkpoint_policy: CheckpointPolicy,
@@ -87,6 +160,8 @@ impl CoreDependencies {
             conversations,
             providers,
             model_settings: Arc::new(NoopModelSettingsRepository),
+            assistants: Arc::new(NoopAssistantRepository),
+            export_files: Arc::new(NoopExportFileStore),
             secrets,
             provider_factory: Arc::new(UnsupportedProviderFactory),
             checkpoint_policy: CheckpointPolicy::default(),
@@ -105,6 +180,20 @@ impl CoreDependencies {
     #[must_use]
     pub fn with_model_settings(mut self, model_settings: Arc<dyn ModelSettingsRepository>) -> Self {
         self.model_settings = model_settings;
+        self
+    }
+
+    /// Replaces the [`AssistantRepository`] used for reusable assistant profiles.
+    #[must_use]
+    pub fn with_assistants(mut self, assistants: Arc<dyn AssistantRepository>) -> Self {
+        self.assistants = assistants;
+        self
+    }
+
+    /// Replaces the [`ExportFileStore`] used for atomic disk exports and bounded backup imports.
+    #[must_use]
+    pub fn with_export_files(mut self, export_files: Arc<dyn ExportFileStore>) -> Self {
+        self.export_files = export_files;
         self
     }
 
@@ -510,6 +599,11 @@ async fn dispatch_command(
                     },
                 )
                 .await;
+                if let Ok(assistants) = ctx.deps.assistants.list_assistants().await
+                    && !assistants.is_empty()
+                {
+                    emit_ignoring_closed(ctx, ControlEvent::AssistantsUpdated(assistants)).await;
+                }
                 for (provider_id, reason) in startup_issues {
                     emit_ignoring_closed(
                         ctx,
@@ -858,6 +952,42 @@ async fn dispatch_command(
         } => {
             ensure_registry_hydrated(ctx, registry_hydrated).await;
             handle_set_hardware_telemetry_visible_cmd(ctx, provider_id, visible, tasks).await;
+        }
+        AppCommand::UpsertAssistant(assistant) => {
+            handle_upsert_assistant_cmd(ctx, assistant).await;
+        }
+        AppCommand::DeleteAssistant { assistant_id } => {
+            handle_delete_assistant_cmd(ctx, assistant_id).await;
+        }
+        AppCommand::CreateConversationWithAssistant {
+            assistant_id,
+            provider_id,
+            model_id,
+        } => {
+            handle_create_conversation_with_assistant_cmd(ctx, assistant_id, provider_id, model_id)
+                .await;
+        }
+        AppCommand::SetConversationAssistant {
+            conversation_id,
+            assistant_id,
+        } => {
+            handle_set_conversation_assistant_cmd(ctx, conversation_id, assistant_id).await;
+        }
+        AppCommand::ExportConversation {
+            conversation_id,
+            format,
+            target_path,
+        } => {
+            handle_export_conversation_cmd(ctx, conversation_id, format, target_path).await;
+        }
+        AppCommand::ExportAllBackup { target_path } => {
+            handle_export_all_backup_cmd(ctx, target_path).await;
+        }
+        AppCommand::ImportBackupFromPath { path } => {
+            handle_import_backup_from_path_cmd(ctx, path).await;
+        }
+        AppCommand::ImportBackupJson { json } => {
+            handle_import_backup_json_cmd(ctx, json).await;
         }
         AppCommand::Shutdown => {}
     }
@@ -3681,18 +3811,33 @@ async fn run_persisted_chat_turn_inner(
 
     let (caps, per_model_sampling) =
         resolve_effective_model_context(ctx, provider_id, model_id).await;
+    let bound_assistant = if let Some(ref aid) = conversation.assistant_id {
+        ctx.deps
+            .assistants
+            .get_assistant(&AssistantId::new(aid.clone()))
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
     let params = resolve_sampling_params(
         &conversation.params,
-        None,
+        bound_assistant.as_ref().map(|a| &a.params),
         per_model_sampling.as_ref(),
         &settings.default_sampling,
         caps,
     );
 
-    let effective_system = if conversation.system_prompt.trim().is_empty() {
-        settings.default_system_prompt.as_str()
-    } else {
+    let effective_system = if !conversation.system_prompt.trim().is_empty() {
         conversation.system_prompt.as_str()
+    } else if let Some(a) = bound_assistant
+        .as_ref()
+        .filter(|a| !a.system_prompt.trim().is_empty())
+    {
+        a.system_prompt.as_str()
+    } else {
+        settings.default_system_prompt.as_str()
     };
     let messages = build_chat_messages(effective_system, prompt_branch);
 
@@ -5022,6 +5167,504 @@ async fn handle_set_hardware_telemetry_visible_cmd(
             }
         }
     });
+}
+
+async fn emit_assistants_list(ctx: &RuntimeCtx) {
+    match ctx.deps.assistants.list_assistants().await {
+        Ok(list) => emit_ignoring_closed(ctx, ControlEvent::AssistantsUpdated(list)).await,
+        Err(err) => {
+            tracing::error!(error = %err, "failed to list assistants");
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        }
+    }
+}
+
+async fn handle_upsert_assistant_cmd(ctx: &RuntimeCtx, mut assistant: AssistantProfile) {
+    let now = unix_timestamp_secs();
+    if assistant.id.as_str().trim().is_empty() {
+        assistant.id = AssistantId::new_ulid();
+    }
+    assistant.name = assistant.name.trim().to_owned();
+    assistant.description = assistant.description.trim().to_owned();
+    if assistant.created_at <= 0 {
+        assistant.created_at = now;
+    }
+    assistant.updated_at = now;
+
+    if let Err(err) = assistant.validate() {
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        return;
+    }
+
+    if let Err(err) = ctx.deps.assistants.upsert_assistant(assistant).await {
+        tracing::error!(error = %err, "failed to upsert assistant");
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        return;
+    }
+
+    emit_assistants_list(ctx).await;
+}
+
+async fn handle_delete_assistant_cmd(ctx: &RuntimeCtx, assistant_id: AssistantId) {
+    if let Err(err) = ctx.deps.assistants.delete_assistant(&assistant_id).await {
+        tracing::error!(error = %err, assistant_id = %assistant_id, "failed to delete assistant");
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        return;
+    }
+
+    emit_assistants_list(ctx).await;
+}
+
+async fn handle_create_conversation_with_assistant_cmd(
+    ctx: &RuntimeCtx,
+    assistant_id: Option<AssistantId>,
+    provider_id: Option<ProviderId>,
+    model_id: Option<ModelId>,
+) {
+    let assistant = if let Some(ref aid) = assistant_id {
+        match ctx.deps.assistants.get_assistant(aid).await {
+            Ok(Some(a)) => Some(a),
+            Ok(None) => {
+                emit_ignoring_closed(
+                    ctx,
+                    ControlEvent::ErrorBanner(format!("assistant '{aid}' not found")),
+                )
+                .await;
+                return;
+            }
+            Err(err) => {
+                emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
+    let settings = ctx
+        .deps
+        .settings
+        .load()
+        .await
+        .unwrap_or_else(|_| AppSettings::default());
+    let now = unix_timestamp_secs();
+
+    let (eff_provider, eff_model) = match (provider_id, model_id, assistant.as_ref()) {
+        (Some(p), Some(m), _) => (Some(p), Some(m)),
+        (p, m, Some(a)) => (
+            p.or_else(|| a.default_provider_id.clone()),
+            m.or_else(|| a.default_model_id.clone()),
+        ),
+        (p, m, None) => (p, m),
+    };
+
+    let conv = ConversationRecord {
+        id: ConversationId::new_ulid(),
+        title: DEFAULT_CONVERSATION_TITLE.to_owned(),
+        provider_id: eff_provider,
+        model_id: eff_model,
+        assistant_id: assistant.as_ref().map(|a| a.id.as_str().to_owned()),
+        active_leaf_message_id: None,
+        // Keep system_prompt empty when bound to an assistant so assistant updates apply
+        // dynamically unless the user sets a per-conversation override.
+        system_prompt: if assistant.is_some() {
+            String::new()
+        } else {
+            settings.default_system_prompt
+        },
+        params: SamplingParams::default(),
+        archived: false,
+        created_at: now,
+        updated_at: now,
+    };
+
+    if let Err(err) = ctx
+        .deps
+        .conversations
+        .create_conversation(conv.clone())
+        .await
+    {
+        tracing::error!(error = %err, "failed to create conversation with assistant");
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        return;
+    }
+
+    emit_conversations_list(ctx).await;
+    let conv_id = conv.id.clone();
+    emit_ignoring_closed(
+        ctx,
+        ControlEvent::ConversationLoaded {
+            conversation: conv,
+            messages: Vec::new(),
+        },
+    )
+    .await;
+    emit_ignoring_closed(
+        ctx,
+        ControlEvent::ConversationBranchInfo {
+            conversation_id: conv_id,
+            branch_siblings: std::collections::BTreeMap::new(),
+        },
+    )
+    .await;
+}
+
+async fn handle_set_conversation_assistant_cmd(
+    ctx: &RuntimeCtx,
+    conversation_id: ConversationId,
+    assistant_id: Option<AssistantId>,
+) {
+    let is_streaming = ctx
+        .active_streams
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains_key(&conversation_id);
+    if is_streaming {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner(
+                "stop the active generation before changing the assistant".to_owned(),
+            ),
+        )
+        .await;
+        return;
+    }
+
+    let assistant = if let Some(ref aid) = assistant_id {
+        match ctx.deps.assistants.get_assistant(aid).await {
+            Ok(Some(a)) => Some(a),
+            Ok(None) => {
+                emit_ignoring_closed(
+                    ctx,
+                    ControlEvent::ErrorBanner(format!("assistant '{aid}' not found")),
+                )
+                .await;
+                return;
+            }
+            Err(err) => {
+                emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut conv = match ctx
+        .deps
+        .conversations
+        .get_conversation(&conversation_id)
+        .await
+    {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::ErrorBanner(format!("conversation '{conversation_id}' not found")),
+            )
+            .await;
+            return;
+        }
+        Err(err) => {
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+            return;
+        }
+    };
+
+    conv.assistant_id = assistant.as_ref().map(|a| a.id.as_str().to_owned());
+    if let Some(a) = assistant.as_ref()
+        && conv.model_id.is_none()
+        && a.default_provider_id.is_some()
+        && a.default_model_id.is_some()
+    {
+        conv.provider_id = a.default_provider_id.clone();
+        conv.model_id = a.default_model_id.clone();
+    }
+    conv.updated_at = unix_timestamp_secs();
+
+    if let Err(err) = ctx
+        .deps
+        .conversations
+        .update_conversation(conv.clone())
+        .await
+    {
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        return;
+    }
+
+    let messages = ctx
+        .deps
+        .conversations
+        .list_active_branch(&conversation_id)
+        .await
+        .unwrap_or_default();
+    let branch_siblings = ctx
+        .deps
+        .conversations
+        .list_branch_siblings(&conversation_id, &messages)
+        .await
+        .unwrap_or_default();
+    emit_conversations_list(ctx).await;
+    emit_ignoring_closed(
+        ctx,
+        ControlEvent::ConversationLoaded {
+            conversation: conv,
+            messages,
+        },
+    )
+    .await;
+    emit_ignoring_closed(
+        ctx,
+        ControlEvent::ConversationBranchInfo {
+            conversation_id,
+            branch_siblings,
+        },
+    )
+    .await;
+}
+
+async fn handle_export_conversation_cmd(
+    ctx: &RuntimeCtx,
+    conversation_id: ConversationId,
+    format: ExportFormat,
+    target_path: Option<PathBuf>,
+) {
+    let conv = match ctx
+        .deps
+        .conversations
+        .get_conversation(&conversation_id)
+        .await
+    {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::ErrorBanner(format!("conversation '{conversation_id}' not found")),
+            )
+            .await;
+            return;
+        }
+        Err(err) => {
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+            return;
+        }
+    };
+
+    let active_branch = match ctx
+        .deps
+        .conversations
+        .list_active_branch(&conversation_id)
+        .await
+    {
+        Ok(b) => b,
+        Err(err) => {
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+            return;
+        }
+    };
+
+    let all_messages = match ctx
+        .deps
+        .conversations
+        .list_all_messages(&conversation_id)
+        .await
+    {
+        Ok(m) => m,
+        Err(err) => {
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+            return;
+        }
+    };
+
+    let assistant = if let Some(ref aid) = conv.assistant_id {
+        ctx.deps
+            .assistants
+            .get_assistant(&AssistantId::new(aid.clone()))
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+
+    let exporter = exporter_for(format);
+    let content = match exporter.export_conversation(
+        &conv,
+        &active_branch,
+        &all_messages,
+        assistant.as_ref(),
+        unix_timestamp_secs(),
+    ) {
+        Ok(c) => c,
+        Err(err) => {
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+            return;
+        }
+    };
+
+    if let Some(ref path) = target_path
+        && let Err(err) = ctx
+            .deps
+            .export_files
+            .write_utf8_atomic(path, &content)
+            .await
+    {
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        return;
+    }
+
+    emit_ignoring_closed(
+        ctx,
+        ControlEvent::ConversationExported {
+            conversation_id,
+            format,
+            content,
+            saved_path: target_path,
+        },
+    )
+    .await;
+}
+
+async fn handle_export_all_backup_cmd(ctx: &RuntimeCtx, target_path: PathBuf) {
+    let assistants = match ctx.deps.assistants.list_assistants().await {
+        Ok(list) => list,
+        Err(err) => {
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+            return;
+        }
+    };
+
+    let summaries = match ctx.deps.conversations.list_conversations().await {
+        Ok(list) => list,
+        Err(err) => {
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+            return;
+        }
+    };
+
+    let mut exported = Vec::with_capacity(summaries.len());
+    let mut messages_count = 0usize;
+    for summary in summaries {
+        let Some(conv) = (match ctx.deps.conversations.get_conversation(&summary.id).await {
+            Ok(c) => c,
+            Err(err) => {
+                emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+                return;
+            }
+        }) else {
+            continue;
+        };
+        let messages = match ctx.deps.conversations.list_all_messages(&summary.id).await {
+            Ok(m) => m,
+            Err(err) => {
+                emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+                return;
+            }
+        };
+        messages_count += messages.len();
+        exported.push(ExportedConversation {
+            conversation: conv,
+            messages,
+        });
+    }
+
+    let assistants_count = assistants.len();
+    let conversations_count = exported.len();
+    let payload = match serialize_backup(assistants, exported, unix_timestamp_secs()) {
+        Ok(json) => json,
+        Err(err) => {
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+            return;
+        }
+    };
+
+    if let Err(err) = ctx
+        .deps
+        .export_files
+        .write_utf8_atomic(&target_path, &payload)
+        .await
+    {
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        return;
+    }
+
+    emit_ignoring_closed(
+        ctx,
+        ControlEvent::BackupExported {
+            path: target_path,
+            assistants_count,
+            conversations_count,
+            messages_count,
+        },
+    )
+    .await;
+}
+
+async fn handle_import_backup_from_path_cmd(ctx: &RuntimeCtx, path: PathBuf) {
+    let raw = match ctx
+        .deps
+        .export_files
+        .read_utf8_bounded(&path, MAX_IMPORT_BYTES)
+        .await
+    {
+        Ok(text) => text,
+        Err(err) => {
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+            return;
+        }
+    };
+    handle_import_backup_json_cmd(ctx, raw).await;
+}
+
+async fn handle_import_backup_json_cmd(ctx: &RuntimeCtx, raw_json: String) {
+    let backup = match parse_and_validate_backup(&raw_json) {
+        Ok(b) => b,
+        Err(err) => {
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+            return;
+        }
+    };
+
+    let existing_assistant_ids: HashSet<String> = ctx
+        .deps
+        .assistants
+        .list_assistants()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|a| a.id.into_inner())
+        .collect();
+    let existing_conversation_ids: HashSet<String> = ctx
+        .deps
+        .conversations
+        .list_conversations()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| c.id.into_inner())
+        .collect();
+
+    let prepared =
+        prepare_backup_for_import(backup, &existing_assistant_ids, &existing_conversation_ids);
+
+    let mut summary = match ctx
+        .deps
+        .conversations
+        .import_bundle(prepared.assistants, prepared.conversations)
+        .await
+    {
+        Ok(s) => s,
+        Err(err) => {
+            tracing::error!(error = %err, "failed to import backup bundle");
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+            return;
+        }
+    };
+    summary.remapped_ids = prepared.remapped_ids;
+
+    emit_assistants_list(ctx).await;
+    emit_conversations_list(ctx).await;
+    emit_ignoring_closed(ctx, ControlEvent::BackupImported { summary }).await;
 }
 
 #[cfg(test)]

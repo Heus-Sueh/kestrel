@@ -17,6 +17,7 @@ use kestrel_core::domain::{ConversationId, MessageId, ModelId, ProviderId, Theme
 use kestrel_core::events::AppCommand;
 use kestrel_core::runtime::CoreHandle;
 
+use crate::assistants_view::render_assistants_view;
 use crate::chat_view::render_chat_view;
 use crate::hardware_view::render_hardware_settings;
 use crate::markdown::MarkdownBlockCache;
@@ -401,6 +402,11 @@ pub fn render_shell_with_cache(
 
     let tokens = ThemeTokens::for_theme(ctx.theme());
 
+    // Flush any pending clipboard export produced by core into the OS clipboard.
+    if let Some((_, content)) = state.pending_export_copy.take() {
+        ctx.copy_text(content);
+    }
+
     handle_global_shortcuts(&ctx, state, on_command);
     {
         let mut vis_cmds = Vec::new();
@@ -412,6 +418,9 @@ pub fn render_shell_with_cache(
 
     if state.error_banner.is_some() {
         render_error_banner(ui, state, &tokens);
+    }
+    if state.export_status_notice.is_some() {
+        render_export_notice_banner(ui, state, &tokens);
     }
 
     if !state.settings.sidebar_collapsed {
@@ -568,6 +577,32 @@ fn render_error_banner(ui: &mut Ui, state: &mut UiViewState, tokens: &ThemeToken
         });
 }
 
+fn render_export_notice_banner(ui: &mut Ui, state: &mut UiViewState, tokens: &ThemeTokens) {
+    let Some(message) = state.export_status_notice.clone() else {
+        return;
+    };
+
+    let frame = Frame::NONE
+        .fill(tokens.bg_canvas)
+        .inner_margin(Margin::symmetric(12, 6));
+
+    Panel::top("kestrel_export_notice_banner")
+        .frame(frame)
+        .show(ui, |ui| {
+            Alert::success(message)
+                .style(&alert_styles::Banner)
+                .show_with_actions(ui, |ui| {
+                    let dismiss = ui.add(FfButton::new("Dismiss").small());
+                    dismiss.widget_info(|| {
+                        WidgetInfo::labeled(Role::Button, true, "Dismiss export notice")
+                    });
+                    if dismiss.clicked() {
+                        state.dismiss_export_notice();
+                    }
+                });
+        });
+}
+
 #[expect(clippy::too_many_arguments)]
 fn render_central_workspace(
     ui: &mut Ui,
@@ -585,9 +620,11 @@ fn render_central_workspace(
                 .fill(tokens.bg_canvas)
                 .inner_margin(Margin::ZERO);
             CentralPanel::default().frame(chat_frame).show(ui, |ui| {
+                let exports_dir = info.data_dir.join("exports");
                 render_chat_view(
                     ui,
                     state,
+                    &exports_dir,
                     tokens,
                     md_cache,
                     ime_composing,
@@ -596,7 +633,10 @@ fn render_central_workspace(
                 );
             });
         }
-        ActiveView::Models | ActiveView::Providers | ActiveView::Settings(_) => {
+        ActiveView::Assistants
+        | ActiveView::Models
+        | ActiveView::Providers
+        | ActiveView::Settings(_) => {
             let pad = if ui.available_width() < 520.0 { 12 } else { 24 };
             let central_frame = Frame::NONE
                 .fill(tokens.bg_canvas)
@@ -648,6 +688,9 @@ fn render_central_workspace(
                                 }
 
                                 match state.active_view {
+                                    ActiveView::Assistants => {
+                                        render_assistants_view(ui, state, tokens, on_command);
+                                    }
                                     ActiveView::Models => {
                                         render_models_view(ui, state, tokens, on_command);
                                     }
@@ -712,7 +755,7 @@ fn render_settings_pane(
     ui.add_space(12.0);
 
     match active_tab {
-        SettingsTab::General => render_settings_general(ui, state, info, tokens),
+        SettingsTab::General => render_settings_general(ui, state, info, tokens, on_command),
         SettingsTab::Appearance => render_settings_appearance(ui, state, tokens, on_command),
         SettingsTab::Inference => render_settings_inference(ui, state, tokens, on_command),
         SettingsTab::Hardware => render_hardware_settings(ui, state, tokens, on_command),
@@ -871,6 +914,7 @@ fn render_settings_general(
     state: &mut UiViewState,
     info: &UiLaunchInfo,
     tokens: &ThemeTokens,
+    on_command: &mut dyn FnMut(AppCommand),
 ) {
     let card_frame = standard_card_frame(tokens);
 
@@ -907,12 +951,141 @@ fn render_settings_general(
         );
         ui.add_space(12.0);
 
-        let open_folder =
-            ui.add(FfButton::new("Open Data Folder").accessibility_label("Open Data Folder"));
-        if open_folder.clicked()
-            && let Err(err) = (info.on_open_folder)(&info.data_dir)
-        {
-            state.error_banner = Some(err);
+        ui.horizontal_wrapped(|ui| {
+            let open_folder =
+                ui.add(FfButton::new("Open Data Folder").accessibility_label("Open Data Folder"));
+            if open_folder.clicked()
+                && let Err(err) = (info.on_open_folder)(&info.data_dir)
+            {
+                state.error_banner = Some(err);
+            }
+
+            let exports_dir = info.data_dir.join("exports");
+            let open_exports = ui.add(FfButton::new("Open Exports Folder"));
+            open_exports
+                .widget_info(|| WidgetInfo::labeled(Role::Button, true, "Open Exports Folder"));
+            if open_exports.clicked()
+                && let Err(err) = (info.on_open_folder)(&exports_dir)
+            {
+                state.error_banner = Some(err);
+            }
+        });
+    });
+
+    ui.add_space(16.0);
+
+    // Backup & Restore (zero-secret JSON export/import).
+    if state.backup_export_path_draft.is_empty() {
+        state.backup_export_path_draft = info
+            .data_dir
+            .join("exports")
+            .join("kestrel-backup.json")
+            .display()
+            .to_string();
+    }
+
+    card_frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(
+            RichText::new("Backup & Restore")
+                .strong()
+                .color(tokens.text_primary),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(
+                "Export all persisted chats (including branches) and assistant profiles as versioned JSON. API keys and temporary chats are never exported.",
+            )
+            .small()
+            .color(tokens.text_secondary),
+        );
+        ui.add_space(10.0);
+
+        ui.label(
+            RichText::new("Backup Export Path")
+                .small()
+                .color(tokens.text_secondary),
+        );
+        ui.horizontal_wrapped(|ui| {
+            let export_path_edit = ui.add(
+                TextEdit::singleline(&mut state.backup_export_path_draft)
+                    .id_salt("kestrel_backup_export_path")
+                    .desired_width(ui.available_width().clamp(160.0, 460.0))
+                    .hint_text("/path/to/kestrel-backup.json"),
+            );
+            export_path_edit
+                .widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Backup export path"));
+
+            let export_btn = ui.add(FfButton::primary("Export All Backup"));
+            export_btn
+                .widget_info(|| WidgetInfo::labeled(Role::Button, true, "Export All Backup"));
+            if export_btn.clicked() {
+                let target = PathBuf::from(state.backup_export_path_draft.trim());
+                if target.as_os_str().is_empty() {
+                    state.error_banner = Some("Enter a backup export file path.".to_owned());
+                } else {
+                    let mut cmds = Vec::new();
+                    state.request_export_all_backup(target, &mut cmds);
+                    for cmd in cmds {
+                        on_command(cmd);
+                    }
+                }
+            }
+        });
+
+        ui.add_space(10.0);
+        ui.label(
+            RichText::new("Import Backup from File")
+                .small()
+                .color(tokens.text_secondary),
+        );
+        ui.horizontal_wrapped(|ui| {
+            let import_path_edit = ui.add(
+                TextEdit::singleline(&mut state.backup_import_path_draft)
+                    .id_salt("kestrel_backup_import_path")
+                    .desired_width(ui.available_width().clamp(160.0, 460.0))
+                    .hint_text("/path/to/kestrel-backup.json"),
+            );
+            import_path_edit
+                .widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Backup import path"));
+
+            let import_file_btn = ui.add(FfButton::new("Import File"));
+            import_file_btn
+                .widget_info(|| WidgetInfo::labeled(Role::Button, true, "Import backup file"));
+            if import_file_btn.clicked() {
+                let mut cmds = Vec::new();
+                state.request_import_backup_path(&mut cmds);
+                for cmd in cmds {
+                    on_command(cmd);
+                }
+            }
+        });
+
+        ui.add_space(10.0);
+        ui.label(
+            RichText::new("Or Paste Backup JSON")
+                .small()
+                .color(tokens.text_secondary),
+        );
+        let import_json_edit = ui.add(
+            TextEdit::multiline(&mut state.backup_import_json_draft)
+                .id_salt("kestrel_backup_import_json")
+                .desired_rows(3)
+                .desired_width(f32::INFINITY)
+                .hint_text("{\"schema_version\": 1, ...}"),
+        );
+        import_json_edit
+            .widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Backup JSON payload"));
+        ui.add_space(6.0);
+        let import_json_btn = ui.add(FfButton::new("Import JSON"));
+        import_json_btn
+            .widget_info(|| WidgetInfo::labeled(Role::Button, true, "Import backup JSON"));
+        if import_json_btn.clicked() {
+            let mut cmds = Vec::new();
+            state.request_import_backup_json(&mut cmds);
+            for cmd in cmds {
+                on_command(cmd);
+            }
         }
     });
 
@@ -1069,6 +1242,13 @@ fn render_confirmation_modal(
             "Cancel Delete Provider",
             "Delete Provider",
             "Confirm Delete Provider",
+        ),
+        PendingConfirmation::DeleteAssistant { name, .. } => (
+            format!("Delete assistant \"{name}\"?"),
+            "This removes the reusable assistant profile. Existing conversations that used it are preserved and detached.".to_owned(),
+            "Cancel Delete Assistant",
+            "Delete Assistant",
+            "Confirm Delete Assistant",
         ),
     };
 

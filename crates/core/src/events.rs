@@ -2,17 +2,19 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 
 use crate::domain::{
-    AppSettings, ChatMessage, ConversationId, ConversationRecord, ConversationSummary,
-    DownloadAction, DownloadInfo, InferenceStats, LoadOptions, Message, MessageBranchInfo,
-    MessageId, ModelId, ModelInfo, ModelListFilter, ModelLoadOptions, ModelLoadState,
-    ModelServerOptions, ModelUserSettings, ProviderConfig, ProviderId, ProviderStatus,
-    PullProgressEvent, PullRequest, SamplingParams, SearchHit, SystemInfo, SystemStats,
+    AppSettings, AssistantId, AssistantProfile, ChatMessage, ConversationId, ConversationRecord,
+    ConversationSummary, DownloadAction, DownloadInfo, ExportFormat, ImportSummary, InferenceStats,
+    LoadOptions, Message, MessageBranchInfo, MessageId, ModelId, ModelInfo, ModelListFilter,
+    ModelLoadOptions, ModelLoadState, ModelServerOptions, ModelUserSettings, ProviderConfig,
+    ProviderId, ProviderStatus, PullProgressEvent, PullRequest, SamplingParams, SearchHit,
+    SystemInfo, SystemStats,
 };
 use crate::error::CoreError;
 
@@ -240,6 +242,33 @@ pub enum AppCommand {
         provider_id: Option<ProviderId>,
         visible: bool,
     },
+    /// Validates and persists a reusable named assistant profile.
+    UpsertAssistant(AssistantProfile),
+    /// Deletes an assistant profile and detaches it from referencing conversations.
+    DeleteAssistant { assistant_id: AssistantId },
+    /// Creates a new persisted conversation optionally bound to a reusable assistant profile.
+    CreateConversationWithAssistant {
+        assistant_id: Option<AssistantId>,
+        provider_id: Option<ProviderId>,
+        model_id: Option<ModelId>,
+    },
+    /// Binds or clears the assistant profile on an existing persisted conversation.
+    SetConversationAssistant {
+        conversation_id: ConversationId,
+        assistant_id: Option<AssistantId>,
+    },
+    /// Exports a single conversation to Markdown or JSON, optionally saving atomically to `target_path`.
+    ExportConversation {
+        conversation_id: ConversationId,
+        format: ExportFormat,
+        target_path: Option<PathBuf>,
+    },
+    /// Exports all persisted assistants and full-tree conversations (zero secrets) to `target_path`.
+    ExportAllBackup { target_path: PathBuf },
+    /// Validates and atomically imports a `KestrelBackupV1` JSON file from disk.
+    ImportBackupFromPath { path: PathBuf },
+    /// Validates and atomically imports a `KestrelBackupV1` JSON payload string.
+    ImportBackupJson { json: String },
     /// Cancels active background work and cleanly shuts down the core runtime.
     Shutdown,
 }
@@ -398,6 +427,24 @@ pub enum ControlEvent {
         provider_id: ProviderId,
         info: Result<SystemInfo, String>,
     },
+    /// Updated list of persisted reusable assistant profiles.
+    AssistantsUpdated(Vec<AssistantProfile>),
+    /// Single conversation export completed (clipboard content and optional saved file path).
+    ConversationExported {
+        conversation_id: ConversationId,
+        format: ExportFormat,
+        content: String,
+        saved_path: Option<PathBuf>,
+    },
+    /// Full zero-secret workspace backup JSON written atomically to disk.
+    BackupExported {
+        path: PathBuf,
+        assistants_count: usize,
+        conversations_count: usize,
+        messages_count: usize,
+    },
+    /// Backup JSON validated and atomically imported into SQLite + FTS5.
+    BackupImported { summary: ImportSummary },
     /// Live hardware telemetry snapshot from visible-only polling.
     SystemStatsUpdated {
         provider_id: ProviderId,

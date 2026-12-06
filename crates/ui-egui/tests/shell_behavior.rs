@@ -700,7 +700,7 @@ fn fastframe_foundation_installs_inter_weights_jetbrains_mono_and_all_svg_icons(
     use fastframe_icons::IconSet;
     use kestrel_ui::icons::{Icon, icon_atom, show_icon};
 
-    assert_eq!(Icon::all().len(), 16, "expected 16 semantic icons");
+    assert_eq!(Icon::all().len(), 18, "expected 18 semantic icons");
     for &icon in Icon::all() {
         assert!(
             icon.uri().starts_with("bytes://kestrel-icon-") && icon.uri().ends_with(".svg"),
@@ -988,8 +988,10 @@ fn compact_viewport_with_large_font_scale_scrolls_vertically_without_idle_repain
         settle_compact_frames(&ctx, &mut state, &info, &mut time_secs, 4)
             .drop_without_applying_deltas();
 
-        scroll_compact_workspace_and_settle(&ctx, &mut state, &info, &mut time_secs)
-            .drop_without_applying_deltas();
+        for _ in 0..3 {
+            scroll_compact_workspace_and_settle(&ctx, &mut state, &info, &mut time_secs)
+                .drop_without_applying_deltas();
+        }
         let settled = scroll_compact_workspace_and_settle(&ctx, &mut state, &info, &mut time_secs);
         assert!(
             has_accesskit_role(&settled, egui::Role::ScrollBar),

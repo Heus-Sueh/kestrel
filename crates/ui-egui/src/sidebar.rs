@@ -169,6 +169,20 @@ fn render_sidebar_contents(
     ui.add_space(2.0);
     render_nav_item(
         ui,
+        Icon::Assistants,
+        icon_sz,
+        "Assistants",
+        None,
+        btn_h,
+        matches!(state.active_view, ActiveView::Assistants),
+        selected_fill,
+        tokens,
+        Some("Manage reusable assistant profiles and system prompts"),
+        || state.open_assistants(),
+    );
+    ui.add_space(2.0);
+    render_nav_item(
+        ui,
         Icon::Models,
         icon_sz,
         "Models",
