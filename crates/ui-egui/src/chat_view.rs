@@ -172,6 +172,9 @@ fn render_active_chat_layout(
                             .stroke(Stroke::new(1.0, tokens.border_subtle))
                             .corner_radius(CornerRadius::same(12)),
                         );
+                        if jump_btn.has_focus() {
+                            draw_focus_ring(ui, jump_btn.rect, 12, tokens);
+                        }
                         jump_btn.widget_info(|| {
                             WidgetInfo::labeled(Role::Button, true, "Jump to latest")
                         });
@@ -256,6 +259,9 @@ fn render_expand_sidebar_button(
                 .corner_radius(CornerRadius::same(8)),
             )
             .on_hover_text("Expand sidebar (Ctrl+B)");
+        if expand_resp.has_focus() {
+            draw_focus_ring(ui, expand_resp.rect, 8, tokens);
+        }
         expand_resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Expand sidebar"));
         if expand_resp.clicked() {
             on_command(state.toggle_sidebar());
@@ -292,17 +298,14 @@ fn render_active_conversation_header_contents(
                     .strong()
                     .color(tokens.text_primary),
             );
+            let accent_fg = ui.visuals().hyperlink_color;
             Frame::NONE
                 .fill(tokens.bg_input)
                 .stroke(Stroke::new(1.0, tokens.border_focus))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::symmetric(8, 2))
                 .show(ui, |ui| {
-                    ui.label(
-                        RichText::new("Not saved to disk")
-                            .small()
-                            .color(tokens.accent_primary),
-                    );
+                    ui.label(RichText::new("Not saved to disk").small().color(accent_fg));
                 });
             let discard_btn = ui
                 .add(
@@ -316,6 +319,9 @@ fn render_active_conversation_header_contents(
                     .corner_radius(CornerRadius::same(8)),
                 )
                 .on_hover_text("Discard temporary chat from memory");
+            if discard_btn.has_focus() {
+                draw_focus_ring(ui, discard_btn.rect, 8, tokens);
+            }
             discard_btn
                 .widget_info(|| WidgetInfo::labeled(Role::Button, true, "Discard temporary chat"));
             if discard_btn.clicked() {
@@ -384,6 +390,9 @@ fn render_active_conversation_header_contents(
                             .frame(false),
                     )
                     .on_hover_text("Rename conversation");
+                if rename_btn.has_focus() {
+                    draw_focus_ring(ui, rename_btn.rect, 6, tokens);
+                }
                 rename_btn.widget_info(|| {
                     WidgetInfo::labeled(Role::Button, true, "Rename active conversation")
                 });
@@ -420,6 +429,9 @@ fn render_active_conversation_header_contents(
                 .corner_radius(CornerRadius::same(8)),
             )
             .on_hover_text("System prompt and sampling parameters");
+        if params_btn.has_focus() {
+            draw_focus_ring(ui, params_btn.rect, 8, tokens);
+        }
         params_btn.widget_info(|| {
             WidgetInfo::selected(
                 Role::Button,
@@ -617,7 +629,7 @@ fn render_message_stream(
                 viewport.min.y,
                 viewport.max.y,
                 TOP_PAD,
-                scroll_to_bottom_now || state.active_chat.sticky_scroll,
+                scroll_to_bottom_now || (state.active_chat.sticky_scroll && !user_scroll_input),
             ) else {
                 md_cache.virtual_list.record_frame_counts(0, msg_count);
                 return;
@@ -852,6 +864,9 @@ fn render_message_stream(
                                 .corner_radius(CornerRadius::same(8)),
                             );
                             let toggle_label = format!("Toggle reasoning for message {msg_id}");
+                            if toggle_btn.has_focus() {
+                                draw_focus_ring(ui, toggle_btn.rect, 8, tokens);
+                            }
                             toggle_btn.widget_info(|| {
                                 WidgetInfo::selected(
                                     Role::Button,
@@ -1099,11 +1114,23 @@ fn render_message_stream(
         .data_mut(|d| d.insert_temp(prev_offset_key, scroll_offset_y));
 
     if !scroll_to_bottom_now {
+        let pointer_in_chat = ui.input(|i| {
+            i.pointer
+                .interact_pos()
+                .or(i.pointer.hover_pos())
+                .is_none_or(|p| scroll_output.inner_rect.contains(p))
+        });
+        let chat_wheel_up = wheel_scrolled_up && pointer_in_chat;
         let dragged_up =
             user_scroll_input && prev_offset_y.is_some_and(|prev| prev - scroll_offset_y > 1.5);
-        if (wheel_scrolled_up || dragged_up) && scroll_offset_y + 8.0 < max_offset_y {
+        if (chat_wheel_up || dragged_up) && scroll_offset_y + 8.0 < max_offset_y {
+            let was_sticky = state.active_chat.sticky_scroll;
             state.active_chat.sticky_scroll = false;
             state.active_chat.jump_to_bottom_visible = true;
+            if was_sticky {
+                // Ensure the newly revealed viewport slice paints immediately on single-step jumps.
+                ui.ctx().request_repaint();
+            }
         } else if !state.active_chat.sticky_scroll
             && max_offset_y > 0.0
             && scroll_offset_y + 4.0 >= max_offset_y
@@ -1173,6 +1200,9 @@ fn render_branch_switcher(
                 .min_size(Vec2::splat(20.0)),
             )
             .on_hover_text("Previous version");
+        if prev_btn.has_focus() {
+            draw_focus_ring(ui, prev_btn.rect, 5, tokens);
+        }
         prev_btn.widget_info(|| {
             WidgetInfo::labeled(
                 Role::Button,
@@ -1214,6 +1244,9 @@ fn render_branch_switcher(
                 .min_size(Vec2::splat(20.0)),
             )
             .on_hover_text("Next version");
+        if next_btn.has_focus() {
+            draw_focus_ring(ui, next_btn.rect, 5, tokens);
+        }
         next_btn.widget_info(|| {
             WidgetInfo::labeled(
                 Role::Button,
@@ -1225,6 +1258,15 @@ fn render_branch_switcher(
             *out_target = Some(branch.sibling_ids[idx + 1].clone());
         }
     });
+}
+
+fn draw_focus_ring(ui: &Ui, rect: egui::Rect, radius: u8, tokens: &ThemeTokens) {
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(radius),
+        Stroke::new(2.0, tokens.focus_ring),
+        egui::StrokeKind::Outside,
+    );
 }
 
 fn ghost_action_button(
@@ -1629,12 +1671,13 @@ fn render_empty_chat_view(
                         on_command,
                     );
                     if state.active_chat.ephemeral {
+                        let accent_fg = ui.visuals().hyperlink_color;
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let badge = ui.label(
                                 RichText::new("Temporary Chat · Not saved to disk")
                                     .small()
                                     .strong()
-                                    .color(tokens.accent_primary),
+                                    .color(accent_fg),
                             );
                             badge.widget_info(|| {
                                 WidgetInfo::labeled(

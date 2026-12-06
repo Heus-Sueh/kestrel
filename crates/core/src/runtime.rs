@@ -3022,14 +3022,26 @@ async fn handle_send_ephemeral_message_cmd(
     if history.is_empty() {
         emit_ignoring_closed(
             ctx,
-            ControlEvent::ErrorBanner("message content must not be empty".to_owned()),
+            ControlEvent::GenerationFailed {
+                conversation_id,
+                message_id: assistant_message_id,
+                error: "message content must not be empty".to_owned(),
+            },
         )
         .await;
         return;
     }
 
     if let Err(err) = params.validate() {
-        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::GenerationFailed {
+                conversation_id,
+                message_id: assistant_message_id,
+                error: err.to_string(),
+            },
+        )
+        .await;
         return;
     }
 
@@ -3037,9 +3049,13 @@ async fn handle_send_ephemeral_message_cmd(
     else {
         emit_ignoring_closed(
             ctx,
-            ControlEvent::ErrorBanner(format!(
-                "generation already in progress for conversation '{conversation_id}'"
-            )),
+            ControlEvent::GenerationFailed {
+                conversation_id: conversation_id.clone(),
+                message_id: assistant_message_id,
+                error: format!(
+                    "generation already in progress for conversation '{conversation_id}'"
+                ),
+            },
         )
         .await;
         return;

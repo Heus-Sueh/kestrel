@@ -9,7 +9,7 @@ use egui::{
 use kestrel_core::domain::ConversationId;
 use kestrel_core::events::AppCommand;
 
-use crate::icons::{Icon, icon_atom};
+use crate::icons::{Icon, icon_atom, paint_icon};
 use crate::state::UiViewState;
 use crate::theme::ThemeTokens;
 
@@ -106,9 +106,12 @@ pub fn render_quick_search_modal(
         state.quick_search.selected_index = entries.len() - 1;
     }
 
-    // Consume keyboard navigation inside the modal before the TextEdit swallows Up/Down/Enter.
+    // Gate Up/Down/Enter interception on the search input holding focus so Tab-focused
+    // buttons (e.g. "Close" or a specific result row) respond naturally to Enter.
+    let search_input_id = Id::unique("kestrel_quick_search_input");
+    let search_input_focused = ctx.memory(|m| m.has_focus(search_input_id));
     let mut execute_selected = false;
-    if !entries.is_empty() {
+    if !entries.is_empty() && search_input_focused {
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
             state.quick_search.selected_index =
                 (state.quick_search.selected_index + 1) % entries.len();
@@ -133,13 +136,13 @@ pub fn render_quick_search_modal(
     let modal_resp = Modal::new(Id::unique("kestrel_quick_search_modal")).show(ctx, |ui| {
         ui.set_width(modal_width);
 
-        // Search input row with vector magnifier icon.
+        // Search input row with non-interactive vector magnifier icon (never a dead Tab stop).
         ui.horizontal(|ui| {
-            let _ =
-                ui.add(Button::new(icon_atom(Icon::Search, 16.0, tokens.text_muted)).frame(false));
+            let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
+            paint_icon(ui.painter(), icon_rect, Icon::Search, tokens.text_muted);
             let edit = ui.add(
                 TextEdit::singleline(&mut state.quick_search.query)
-                    .id_salt("kestrel_quick_search_input")
+                    .id(search_input_id)
                     .frame(Frame::NONE)
                     .desired_width(f32::INFINITY)
                     .hint_text("Search conversations or run a quick action…"),

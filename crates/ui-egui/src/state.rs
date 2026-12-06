@@ -1073,6 +1073,7 @@ impl UiViewState {
                     .reasoning
                     .get_or_insert_with(String::new)
                     .push_str(&delta.reasoning_append);
+                entry.content_revision = entry.content_revision.saturating_add(1);
             }
             applied = true;
         }
@@ -1654,6 +1655,9 @@ impl UiViewState {
                 self.pending_stream_deltas
                     .retain(|(cid, _), _| cid != &conversation_id);
                 self.conversations.retain(|c| c.id != conversation_id);
+                self.quick_search
+                    .hits
+                    .retain(|h| h.conversation_id != conversation_id);
                 if self
                     .active_chat
                     .conversation
@@ -1907,6 +1911,7 @@ impl UiViewState {
                 if let Some(provider) = self.active_provider_mut() {
                     provider.probing = false;
                 }
+                self.quick_search.loading = false;
                 self.error_banner = Some(message);
             }
             ControlEvent::ShutdownComplete => {
@@ -2443,12 +2448,18 @@ impl UiViewState {
     }
 
     /// Starts an ephemeral (memory-only) chat session that never writes to SQLite or `search_fts`.
+    /// Preserves any unsubmitted `composer_text` when toggling from an empty Home screen.
     pub fn begin_temporary_chat(&mut self, commands: &mut Vec<AppCommand>) {
         if self.active_chat.ephemeral
             && let Some(cmd) = self.cancel_active_generation()
         {
             commands.push(cmd);
         }
+        let preserved_draft = if self.active_chat.messages.is_empty() {
+            std::mem::take(&mut self.active_chat.composer_text)
+        } else {
+            String::new()
+        };
         self.active_view = ActiveView::Home;
         self.sidebar_renaming = None;
         let (provider_id, model_id) = match &self.selected_model {
@@ -2471,6 +2482,7 @@ impl UiViewState {
         let mut next = ActiveConversationState {
             conversation: Some(temp_record),
             ephemeral: true,
+            composer_text: preserved_draft,
             system_prompt_draft: String::new(),
             focus_composer_requested: true,
             ..Default::default()
@@ -2482,6 +2494,7 @@ impl UiViewState {
     }
 
     /// Discards the active temporary chat (cancelling any in-flight stream) and returns to Home.
+    /// Preserves unsubmitted `composer_text` if the temporary chat had no messages yet.
     pub fn discard_temporary_chat(&mut self, commands: &mut Vec<AppCommand>) {
         if !self.active_chat.ephemeral {
             return;
@@ -2489,7 +2502,13 @@ impl UiViewState {
         if let Some(cmd) = self.cancel_active_generation() {
             commands.push(cmd);
         }
+        let preserved_draft = if self.active_chat.messages.is_empty() {
+            std::mem::take(&mut self.active_chat.composer_text)
+        } else {
+            String::new()
+        };
         self.active_chat = ActiveConversationState {
+            composer_text: preserved_draft,
             system_prompt_draft: self.settings.default_system_prompt.clone(),
             focus_composer_requested: true,
             ..Default::default()
@@ -2497,6 +2516,32 @@ impl UiViewState {
         if let Some((pid, mid)) = &self.selected_model {
             self.active_chat.known_context_length =
                 self.resolved_model_capabilities(pid, mid).context_length;
+        }
+    }
+
+    /// Rolls back optimistic UI streaming state when `AppCommand::SendEphemeralMessage` fails to enqueue.
+    pub fn rollback_ephemeral_dispatch(
+        &mut self,
+        conversation_id: &ConversationId,
+        assistant_message_id: &MessageId,
+        error: String,
+    ) {
+        self.streaming_conversations.remove(conversation_id);
+        self.ephemeral_stream_ids.remove(conversation_id);
+        if self
+            .active_chat
+            .conversation
+            .as_ref()
+            .is_some_and(|c| &c.id == conversation_id)
+            && let Some(entry) = self
+                .active_chat
+                .messages
+                .iter_mut()
+                .find(|m| &m.message.id == assistant_message_id)
+        {
+            entry.message.status = MessageStatus::Error;
+            entry.message.error_message = Some(error);
+            entry.content_revision = entry.content_revision.saturating_add(1);
         }
     }
 
@@ -2528,7 +2573,9 @@ impl UiViewState {
         if content.is_empty() {
             return;
         }
-        self.last_submitted_prompt = Some(content.clone());
+        if !self.active_chat.ephemeral {
+            self.last_submitted_prompt = Some(content.clone());
+        }
         self.active_chat.composer_text.clear();
         self.active_chat.sticky_scroll = true;
         self.active_chat.pending_scroll_to_bottom = true;

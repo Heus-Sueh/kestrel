@@ -43,474 +43,503 @@ pub fn render_sidebar(
         .size_range(min_w..=360.0)
         .frame(sidebar_frame)
         .show(ui, |ui| {
-            let font_scale = state.settings.font_scale.clamp(0.85, 1.60);
-            let btn_h = (ui.text_style_height(&egui::TextStyle::Button) + 11.0).max(30.0);
-            let row_h = (ui.text_style_height(&egui::TextStyle::Body) + 10.0).max(28.0);
-            let icon_sz = (15.0 * font_scale).clamp(13.0, 20.0);
-            let show_shortcuts = ui.available_width() >= 185.0;
-
-            // Top bar: clean Kestrel wordmark + borderless vector sidebar toggle.
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Kestrel")
-                        .size(15.5 * font_scale)
-                        .strong()
-                        .color(tokens.text_primary),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let toggle_resp = ui
-                        .add(
-                            Button::new(icon_atom(
-                                Icon::SidebarToggle,
-                                icon_sz,
-                                tokens.text_secondary,
-                            ))
-                            .frame(false)
-                            .min_size(Vec2::splat(26.0)),
-                        )
-                        .on_hover_text(format!("Collapse sidebar ({MOD_LABEL}+B)"));
-                    if toggle_resp.has_focus() {
-                        draw_focus_ring(ui, toggle_resp.rect, 6, tokens);
-                    }
-                    toggle_resp.widget_info(|| {
-                        WidgetInfo::labeled(Role::Button, true, "Collapse sidebar")
+            // On very short compact viewports (e.g. 320x240 @ 1.50x), wrap the full sidebar
+            // in an outer vertical scroll area so the bottom provider pill never clips off-screen.
+            if ui.available_height() < 340.0 {
+                egui::ScrollArea::vertical()
+                    .id_salt("kestrel_sidebar_compact_outer")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        render_sidebar_contents(ui, state, tokens, selected_fill, true, on_command);
                     });
-                    if toggle_resp.clicked() {
-                        on_command(state.toggle_sidebar());
-                    }
-                });
-            });
+            } else {
+                render_sidebar_contents(ui, state, tokens, selected_fill, false, on_command);
+            }
+        });
+}
 
-            ui.add_space(10.0);
+fn render_sidebar_contents(
+    ui: &mut Ui,
+    state: &mut UiViewState,
+    tokens: &ThemeTokens,
+    selected_fill: Color32,
+    compact_outer_scroll: bool,
+    on_command: &mut dyn FnMut(AppCommand),
+) {
+    let font_scale = state.settings.font_scale.clamp(0.85, 1.60);
+    let btn_h = (ui.text_style_height(&egui::TextStyle::Button) + 11.0).max(30.0);
+    let row_h = (ui.text_style_height(&egui::TextStyle::Body) + 10.0).max(28.0);
+    let icon_sz = (15.0 * font_scale).clamp(13.0, 20.0);
+    let show_shortcuts = ui.available_width() >= 185.0;
 
-            let new_chat_shortcut = show_shortcuts.then(|| format!("{MOD_LABEL}+N"));
-            let temp_chat_shortcut = show_shortcuts.then(|| format!("{MOD_LABEL}+Shift+N"));
-            let search_shortcut = show_shortcuts.then(|| format!("{MOD_LABEL}+K"));
-            let settings_shortcut = show_shortcuts.then(|| format!("{MOD_LABEL}+,"));
+    // Top bar: clean Kestrel wordmark + borderless vector sidebar toggle.
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Kestrel")
+                .size(15.5 * font_scale)
+                .strong()
+                .color(tokens.text_primary),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let toggle_resp = ui
+                .add(
+                    Button::new(icon_atom(
+                        Icon::SidebarToggle,
+                        icon_sz,
+                        tokens.text_secondary,
+                    ))
+                    .frame(false)
+                    .min_size(Vec2::splat(26.0)),
+                )
+                .on_hover_text(format!("Collapse sidebar ({MOD_LABEL}+B)"));
+            if toggle_resp.has_focus() {
+                draw_focus_ring(ui, toggle_resp.rect, 6, tokens);
+            }
+            toggle_resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Collapse sidebar"));
+            if toggle_resp.clicked() {
+                on_command(state.toggle_sidebar());
+            }
+        });
+    });
 
-            // Reference-inspired borderless left-aligned navigation with crisp vector icons & shortcut hints.
-            render_nav_item(
-                ui,
-                Icon::NewChat,
-                icon_sz,
-                "New Chat",
-                new_chat_shortcut.as_deref(),
-                btn_h,
-                matches!(state.active_view, ActiveView::Home)
-                    && !state.active_chat.ephemeral
-                    && state.active_chat.conversation.is_none(),
-                selected_fill,
-                tokens,
-                Some(&format!("Start a new conversation ({MOD_LABEL}+N)")),
-                || {
-                    let mut cmds = Vec::new();
-                    state.begin_new_chat(&mut cmds);
-                    for cmd in cmds {
-                        on_command(cmd);
-                    }
-                },
-            );
-            ui.add_space(2.0);
-            render_nav_item(
-                ui,
-                Icon::TemporaryChat,
-                icon_sz,
-                "Temporary Chat",
-                temp_chat_shortcut.as_deref(),
-                btn_h,
-                matches!(state.active_view, ActiveView::Home) && state.active_chat.ephemeral,
-                selected_fill,
-                tokens,
-                Some(&format!(
-                    "Start a memory-only chat not saved to disk ({MOD_LABEL}+Shift+N)"
-                )),
-                || {
-                    let mut cmds = Vec::new();
-                    state.begin_temporary_chat(&mut cmds);
-                    for cmd in cmds {
-                        on_command(cmd);
-                    }
-                },
-            );
-            ui.add_space(2.0);
-            render_nav_item(
-                ui,
-                Icon::Search,
-                icon_sz,
-                "Search",
-                search_shortcut.as_deref(),
-                btn_h,
-                state.quick_search.open,
-                selected_fill,
-                tokens,
-                Some(&format!("Quick search conversations ({MOD_LABEL}+K)")),
-                || state.open_quick_search(),
-            );
-            ui.add_space(2.0);
-            render_nav_item(
-                ui,
-                Icon::Models,
-                icon_sz,
-                "Models",
-                None,
-                btn_h,
-                matches!(state.active_view, ActiveView::Models),
-                selected_fill,
-                tokens,
-                Some("Browse, download, and configure models"),
-                || {
-                    let mut cmds = Vec::new();
-                    state.open_models(&mut cmds);
-                    for cmd in cmds {
-                        on_command(cmd);
-                    }
-                },
-            );
-            ui.add_space(2.0);
-            render_nav_item(
-                ui,
-                Icon::Providers,
-                icon_sz,
-                "Providers",
-                None,
-                btn_h,
-                matches!(state.active_view, ActiveView::Providers),
-                selected_fill,
-                tokens,
-                Some("Configure local Lemonade and remote OpenAI-compatible providers"),
-                || state.open_providers(),
-            );
-            ui.add_space(2.0);
-            render_nav_item(
-                ui,
-                Icon::Settings,
-                icon_sz,
-                "Settings",
-                settings_shortcut.as_deref(),
-                btn_h,
-                matches!(state.active_view, ActiveView::Settings(_)),
-                selected_fill,
-                tokens,
-                Some(&format!("Open Settings ({MOD_LABEL}+,)")),
-                || state.open_last_settings(),
-            );
+    ui.add_space(10.0);
 
-            ui.add_space(14.0);
-            ui.label(RichText::new("Chats").small().color(tokens.text_muted));
-            ui.add_space(6.0);
+    let new_chat_shortcut = show_shortcuts.then(|| format!("{MOD_LABEL}+N"));
+    let temp_chat_shortcut = show_shortcuts.then(|| format!("{MOD_LABEL}+Shift+N"));
+    let search_shortcut = show_shortcuts.then(|| format!("{MOD_LABEL}+K"));
+    let settings_shortcut = show_shortcuts.then(|| format!("{MOD_LABEL}+,"));
 
-            let footer_height = btn_h + 18.0;
-            let list_height = (ui.available_height() - footer_height).max(24.0);
-            let mut deferred_select = None;
-            let mut deferred_start_rename = None;
-            let mut deferred_commit_rename = false;
-            let mut deferred_cancel_rename = false;
-            let mut deferred_delete = None;
+    // Reference-inspired borderless left-aligned navigation with crisp vector icons & shortcut hints.
+    render_nav_item(
+        ui,
+        Icon::NewChat,
+        icon_sz,
+        "New Chat",
+        new_chat_shortcut.as_deref(),
+        btn_h,
+        matches!(state.active_view, ActiveView::Home)
+            && !state.active_chat.ephemeral
+            && state.active_chat.conversation.is_none(),
+        selected_fill,
+        tokens,
+        Some(&format!("Start a new conversation ({MOD_LABEL}+N)")),
+        || {
+            let mut cmds = Vec::new();
+            state.begin_new_chat(&mut cmds);
+            for cmd in cmds {
+                on_command(cmd);
+            }
+        },
+    );
+    ui.add_space(2.0);
+    render_nav_item(
+        ui,
+        Icon::TemporaryChat,
+        icon_sz,
+        "Temporary Chat",
+        temp_chat_shortcut.as_deref(),
+        btn_h,
+        matches!(state.active_view, ActiveView::Home) && state.active_chat.ephemeral,
+        selected_fill,
+        tokens,
+        Some(&format!(
+            "Start a memory-only chat not saved to disk ({MOD_LABEL}+Shift+N)"
+        )),
+        || {
+            let mut cmds = Vec::new();
+            state.begin_temporary_chat(&mut cmds);
+            for cmd in cmds {
+                on_command(cmd);
+            }
+        },
+    );
+    ui.add_space(2.0);
+    render_nav_item(
+        ui,
+        Icon::Search,
+        icon_sz,
+        "Search",
+        search_shortcut.as_deref(),
+        btn_h,
+        state.quick_search.open,
+        selected_fill,
+        tokens,
+        Some(&format!("Quick search conversations ({MOD_LABEL}+K)")),
+        || state.open_quick_search(),
+    );
+    ui.add_space(2.0);
+    render_nav_item(
+        ui,
+        Icon::Models,
+        icon_sz,
+        "Models",
+        None,
+        btn_h,
+        matches!(state.active_view, ActiveView::Models),
+        selected_fill,
+        tokens,
+        Some("Browse, download, and configure models"),
+        || {
+            let mut cmds = Vec::new();
+            state.open_models(&mut cmds);
+            for cmd in cmds {
+                on_command(cmd);
+            }
+        },
+    );
+    ui.add_space(2.0);
+    render_nav_item(
+        ui,
+        Icon::Providers,
+        icon_sz,
+        "Providers",
+        None,
+        btn_h,
+        matches!(state.active_view, ActiveView::Providers),
+        selected_fill,
+        tokens,
+        Some("Configure local Lemonade and remote OpenAI-compatible providers"),
+        || state.open_providers(),
+    );
+    ui.add_space(2.0);
+    render_nav_item(
+        ui,
+        Icon::Settings,
+        icon_sz,
+        "Settings",
+        settings_shortcut.as_deref(),
+        btn_h,
+        matches!(state.active_view, ActiveView::Settings(_)),
+        selected_fill,
+        tokens,
+        Some(&format!("Open Settings ({MOD_LABEL}+,)")),
+        || state.open_last_settings(),
+    );
 
-            egui::ScrollArea::vertical()
-                .id_salt("kestrel_sidebar_conversations")
-                .max_height(list_height)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    if state.conversations.is_empty() {
-                        ui.label(
-                            RichText::new("No chats yet.")
-                                .small()
-                                .color(tokens.text_muted),
-                        );
+    ui.add_space(14.0);
+    ui.label(RichText::new("Chats").small().color(tokens.text_muted));
+    ui.add_space(6.0);
+
+    let footer_height = btn_h + 18.0;
+    let list_height = if compact_outer_scroll {
+        120.0
+    } else {
+        (ui.available_height() - footer_height).max(24.0)
+    };
+    let mut deferred_select = None;
+    let mut deferred_start_rename = None;
+    let mut deferred_commit_rename = false;
+    let mut deferred_cancel_rename = false;
+    let mut deferred_delete = None;
+
+    egui::ScrollArea::vertical()
+        .id_salt("kestrel_sidebar_conversations")
+        .max_height(list_height)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            if state.conversations.is_empty() {
+                ui.label(
+                    RichText::new("No chats yet.")
+                        .small()
+                        .color(tokens.text_muted),
+                );
+                return;
+            }
+
+            let active_conv_id = (!state.active_chat.ephemeral)
+                .then(|| state.active_chat.conversation.as_ref().map(|c| &c.id))
+                .flatten();
+            let renaming_id = state.sidebar_renaming.as_ref().map(|(id, _)| id.clone());
+
+            for summary in &state.conversations {
+                let is_selected = active_conv_id == Some(&summary.id);
+                let is_streaming = state.streaming_conversations.contains_key(&summary.id);
+                let is_renaming = renaming_id.as_ref() == Some(&summary.id);
+
+                ui.push_id(summary.id.as_str(), |ui| {
+                    if is_renaming {
+                        if let Some((_, ref mut draft)) = state.sidebar_renaming {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                let edit_w = (ui.available_width() - 88.0).clamp(50.0, 220.0);
+                                let edit = ui.add(
+                                    TextEdit::singleline(draft)
+                                        .id_salt("sidebar_rename_input")
+                                        .desired_width(edit_w),
+                                );
+                                edit.widget_info(|| {
+                                    WidgetInfo::labeled(
+                                        Role::TextInput,
+                                        true,
+                                        "Rename conversation title",
+                                    )
+                                });
+                                if state.focus_sidebar_rename_requested {
+                                    edit.request_focus();
+                                    state.focus_sidebar_rename_requested = false;
+                                }
+                                if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                                    deferred_commit_rename = true;
+                                }
+                                let save_btn = ui.small_button("Save");
+                                save_btn.widget_info(|| {
+                                    WidgetInfo::labeled(
+                                        Role::Button,
+                                        true,
+                                        "Save conversation rename",
+                                    )
+                                });
+                                if save_btn.clicked() {
+                                    deferred_commit_rename = true;
+                                }
+                                let cancel_btn = ui.small_button("Cancel");
+                                cancel_btn.widget_info(|| {
+                                    WidgetInfo::labeled(
+                                        Role::Button,
+                                        true,
+                                        "Cancel conversation rename",
+                                    )
+                                });
+                                if cancel_btn.clicked() {
+                                    deferred_cancel_rename = true;
+                                }
+                            });
+                        }
+                        ui.add_space(2.0);
                         return;
                     }
 
-                    let active_conv_id = (!state.active_chat.ephemeral)
-                        .then(|| state.active_chat.conversation.as_ref().map(|c| &c.id))
-                        .flatten();
-                    let renaming_id = state.sidebar_renaming.as_ref().map(|(id, _)| id.clone());
+                    // Keep conversation rows serene like the reference; reveal compact
+                    // rename/delete vector actions on hover, active selection, or focus.
+                    let full_w = ui.available_width();
+                    let row_rect = rect_from_cursor(ui, full_w, row_h);
+                    let pointer_on_row = ui.rect_contains_pointer(row_rect);
+                    let focus_mem_id = ui.scope_id().with("row_actions_focused");
+                    let prev_focused =
+                        ui.data(|d| d.get_temp::<bool>(focus_mem_id).unwrap_or(false));
+                    let show_actions = is_selected || pointer_on_row || prev_focused;
 
-                    for summary in &state.conversations {
-                        let is_selected = active_conv_id == Some(&summary.id);
-                        let is_streaming = state.streaming_conversations.contains_key(&summary.id);
-                        let is_renaming = renaming_id.as_ref() == Some(&summary.id);
+                    let action_icon_sz = (13.0 * font_scale).clamp(12.0, 16.0);
+                    let action_btn_w = (22.0 * font_scale).clamp(20.0, 28.0);
+                    let actions_reserve = if show_actions {
+                        action_btn_w * 2.0 + 8.0
+                    } else {
+                        0.0
+                    };
 
-                        ui.push_id(summary.id.as_str(), |ui| {
-                            if is_renaming {
-                                if let Some((_, ref mut draft)) = state.sidebar_renaming {
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 4.0;
-                                        let edit_w =
-                                            (ui.available_width() - 88.0).clamp(50.0, 220.0);
-                                        let edit = ui.add(
-                                            TextEdit::singleline(draft)
-                                                .id_salt("sidebar_rename_input")
-                                                .desired_width(edit_w),
-                                        );
-                                        edit.widget_info(|| {
-                                            WidgetInfo::labeled(
-                                                Role::TextInput,
-                                                true,
-                                                "Rename conversation title",
-                                            )
-                                        });
-                                        if state.focus_sidebar_rename_requested {
-                                            edit.request_focus();
-                                            state.focus_sidebar_rename_requested = false;
-                                        }
-                                        if edit.lost_focus()
-                                            && ui.input(|i| i.key_pressed(Key::Enter))
-                                        {
-                                            deferred_commit_rename = true;
-                                        }
-                                        let save_btn = ui.small_button("Save");
-                                        save_btn.widget_info(|| {
-                                            WidgetInfo::labeled(
-                                                Role::Button,
-                                                true,
-                                                "Save conversation rename",
-                                            )
-                                        });
-                                        if save_btn.clicked() {
-                                            deferred_commit_rename = true;
-                                        }
-                                        let cancel_btn = ui.small_button("Cancel");
-                                        cancel_btn.widget_info(|| {
-                                            WidgetInfo::labeled(
-                                                Role::Button,
-                                                true,
-                                                "Cancel conversation rename",
-                                            )
-                                        });
-                                        if cancel_btn.clicked() {
-                                            deferred_cancel_rename = true;
-                                        }
-                                    });
-                                }
-                                ui.add_space(2.0);
-                                return;
-                            }
-
-                            // Keep conversation rows serene like the reference; reveal compact
-                            // rename/delete vector actions on hover, active selection, or focus.
-                            let full_w = ui.available_width();
-                            let row_rect = rect_from_cursor(ui, full_w, row_h);
-                            let pointer_on_row = ui.rect_contains_pointer(row_rect);
-                            let focus_mem_id = ui.scope_id().with("row_actions_focused");
-                            let prev_focused =
-                                ui.data(|d| d.get_temp::<bool>(focus_mem_id).unwrap_or(false));
-                            let show_actions = is_selected || pointer_on_row || prev_focused;
-
-                            let action_icon_sz = (13.0 * font_scale).clamp(12.0, 16.0);
-                            let action_btn_w = (22.0 * font_scale).clamp(20.0, 28.0);
-                            let actions_reserve = if show_actions {
-                                action_btn_w * 2.0 + 8.0
-                            } else {
-                                0.0
-                            };
-
-                            let mut row_or_action_focused = false;
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 2.0;
-                                let row_width = (full_w - actions_reserve).max(48.0);
-                                let display_title = if is_streaming {
-                                    format!("… {}", summary.title)
+                    let mut row_or_action_focused = false;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        let row_width = (full_w - actions_reserve).max(48.0);
+                        let display_title = if is_streaming {
+                            format!("… {}", summary.title)
+                        } else {
+                            summary.title.clone()
+                        };
+                        let fill = if is_selected {
+                            selected_fill
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        let label = if is_selected {
+                            RichText::new(display_title)
+                                .strong()
+                                .color(tokens.text_primary)
+                        } else {
+                            RichText::new(display_title).color(tokens.text_secondary)
+                        };
+                        let row_btn = ui
+                            .add_sized(
+                                [row_width, row_h],
+                                Button::new((label, Atom::grow()))
+                                    .fill(fill)
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(8))
+                                    .truncate(),
+                            )
+                            .on_hover_text(&summary.title);
+                        if row_btn.has_focus() {
+                            row_or_action_focused = true;
+                            draw_focus_ring(ui, row_btn.rect, 8, tokens);
+                        }
+                        row_btn.widget_info(|| {
+                            WidgetInfo::selected(
+                                Role::Button,
+                                true,
+                                is_selected,
+                                if is_streaming {
+                                    format!("Conversation {} (Streaming)", summary.title)
                                 } else {
-                                    summary.title.clone()
-                                };
-                                let fill = if is_selected {
-                                    selected_fill
-                                } else {
-                                    Color32::TRANSPARENT
-                                };
-                                let label = if is_selected {
-                                    RichText::new(display_title)
-                                        .strong()
-                                        .color(tokens.text_primary)
-                                } else {
-                                    RichText::new(display_title).color(tokens.text_secondary)
-                                };
-                                let row_btn = ui
-                                    .add_sized(
-                                        [row_width, row_h],
-                                        Button::new((label, Atom::grow()))
-                                            .fill(fill)
-                                            .stroke(Stroke::NONE)
-                                            .corner_radius(CornerRadius::same(8))
-                                            .truncate(),
-                                    )
-                                    .on_hover_text(&summary.title);
-                                if row_btn.has_focus() {
-                                    row_or_action_focused = true;
-                                    draw_focus_ring(ui, row_btn.rect, 8, tokens);
-                                }
-                                row_btn.widget_info(|| {
-                                    WidgetInfo::selected(
-                                        Role::Button,
-                                        true,
-                                        is_selected,
-                                        if is_streaming {
-                                            format!("Conversation {} (Streaming)", summary.title)
-                                        } else {
-                                            format!("Conversation {}", summary.title)
-                                        },
-                                    )
-                                });
-                                if row_btn.clicked() {
-                                    deferred_select = Some(summary.id.clone());
-                                }
-
-                                if show_actions {
-                                    let rename_btn = ui
-                                        .add_sized(
-                                            [action_btn_w, row_h],
-                                            Button::new(icon_atom(
-                                                Icon::Edit,
-                                                action_icon_sz,
-                                                tokens.text_muted,
-                                            ))
-                                            .frame(false),
-                                        )
-                                        .on_hover_text("Rename conversation");
-                                    if rename_btn.has_focus() {
-                                        row_or_action_focused = true;
-                                        draw_focus_ring(ui, rename_btn.rect, 5, tokens);
-                                    }
-                                    rename_btn.widget_info(|| {
-                                        WidgetInfo::labeled(
-                                            Role::Button,
-                                            true,
-                                            format!("Rename {}", summary.title),
-                                        )
-                                    });
-                                    if rename_btn.clicked() {
-                                        deferred_start_rename =
-                                            Some((summary.id.clone(), summary.title.clone()));
-                                    }
-
-                                    let del_btn = ui
-                                        .add_enabled(
-                                            !is_streaming,
-                                            Button::new(icon_atom(
-                                                Icon::Trash,
-                                                action_icon_sz,
-                                                if is_streaming {
-                                                    tokens.border_subtle
-                                                } else {
-                                                    tokens.text_muted
-                                                },
-                                            ))
-                                            .frame(false)
-                                            .min_size(Vec2::new(action_btn_w, row_h)),
-                                        )
-                                        .on_hover_text("Delete conversation")
-                                        .on_disabled_hover_text(
-                                            "Stop active stream before deleting",
-                                        );
-                                    if del_btn.has_focus() {
-                                        row_or_action_focused = true;
-                                        draw_focus_ring(ui, del_btn.rect, 5, tokens);
-                                    }
-                                    del_btn.widget_info(|| {
-                                        WidgetInfo::labeled(
-                                            Role::Button,
-                                            !is_streaming,
-                                            format!("Delete {}", summary.title),
-                                        )
-                                    });
-                                    if del_btn.clicked() {
-                                        deferred_delete =
-                                            Some((summary.id.clone(), summary.title.clone()));
-                                    }
-                                }
-                            });
-                            if row_or_action_focused != prev_focused {
-                                ui.data_mut(|d| {
-                                    d.insert_temp(focus_mem_id, row_or_action_focused);
-                                });
-                            }
-                            ui.add_space(2.0);
+                                    format!("Conversation {}", summary.title)
+                                },
+                            )
                         });
-                    }
-                });
+                        if row_btn.clicked() {
+                            deferred_select = Some(summary.id.clone());
+                        }
 
-            if deferred_commit_rename && let Some((id, draft)) = state.sidebar_renaming.take() {
-                let trimmed = draft.trim();
-                if !trimmed.is_empty() {
-                    on_command(AppCommand::RenameConversation {
-                        conversation_id: id,
-                        title: trimmed.to_owned(),
+                        if show_actions {
+                            let rename_btn = ui
+                                .add_sized(
+                                    [action_btn_w, row_h],
+                                    Button::new(icon_atom(
+                                        Icon::Edit,
+                                        action_icon_sz,
+                                        tokens.text_muted,
+                                    ))
+                                    .frame(false),
+                                )
+                                .on_hover_text("Rename conversation");
+                            if rename_btn.has_focus() {
+                                row_or_action_focused = true;
+                                draw_focus_ring(ui, rename_btn.rect, 5, tokens);
+                            }
+                            rename_btn.widget_info(|| {
+                                WidgetInfo::labeled(
+                                    Role::Button,
+                                    true,
+                                    format!("Rename {}", summary.title),
+                                )
+                            });
+                            if rename_btn.clicked() {
+                                deferred_start_rename =
+                                    Some((summary.id.clone(), summary.title.clone()));
+                            }
+
+                            let del_btn = ui
+                                .add_enabled(
+                                    !is_streaming,
+                                    Button::new(icon_atom(
+                                        Icon::Trash,
+                                        action_icon_sz,
+                                        if is_streaming {
+                                            tokens.border_subtle
+                                        } else {
+                                            tokens.text_muted
+                                        },
+                                    ))
+                                    .frame(false)
+                                    .min_size(Vec2::new(action_btn_w, row_h)),
+                                )
+                                .on_hover_text("Delete conversation")
+                                .on_disabled_hover_text("Stop active stream before deleting");
+                            if del_btn.has_focus() {
+                                row_or_action_focused = true;
+                                draw_focus_ring(ui, del_btn.rect, 5, tokens);
+                            }
+                            del_btn.widget_info(|| {
+                                WidgetInfo::labeled(
+                                    Role::Button,
+                                    !is_streaming,
+                                    format!("Delete {}", summary.title),
+                                )
+                            });
+                            if del_btn.clicked() {
+                                deferred_delete = Some((summary.id.clone(), summary.title.clone()));
+                            }
+                        }
                     });
-                }
-            } else if deferred_cancel_rename {
-                state.sidebar_renaming = None;
-            }
-            if let Some(conv_id) = deferred_select {
-                let mut cmds = Vec::new();
-                state.select_conversation(conv_id, &mut cmds);
-                for cmd in cmds {
-                    on_command(cmd);
-                }
-            }
-            if let Some(rename_pair) = deferred_start_rename {
-                state.sidebar_renaming = Some(rename_pair);
-                state.focus_sidebar_rename_requested = true;
-            }
-            if let Some((conv_id, title)) = deferred_delete {
-                state.request_delete_conversation(conv_id, title);
-            }
-
-            let (footer_status_color, mut footer_status_text) = match state
-                .providers
-                .values()
-                .find(|p| p.config.kind == kestrel_core::domain::ProviderKind::Lemonade)
-                .or_else(|| state.active_provider())
-            {
-                Some(provider) => (
-                    provider_status_color(provider, tokens),
-                    provider.sidebar_status_text(),
-                ),
-                None => (tokens.text_muted, "Lemonade: Not probed".to_owned()),
-            };
-            let remote_count = state.remote_enabled_provider_count();
-            if remote_count > 0 {
-                footer_status_text.push_str(&format!(" · +{remote_count} remote"));
-            }
-
-            ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                ui.add_space(2.0);
-                let dot = Atom::paint(Vec2::splat(8.0), move |ui, args| {
-                    ui.painter()
-                        .circle_filled(args.rect.center(), 3.5, footer_status_color);
+                    if row_or_action_focused != prev_focused {
+                        ui.data_mut(|d| {
+                            d.insert_temp(focus_mem_id, row_or_action_focused);
+                        });
+                        ui.ctx().request_repaint();
+                    }
+                    ui.add_space(2.0);
                 });
-                let footer_btn = ui
-                    .add_sized(
-                        [ui.available_width(), btn_h],
-                        Button::new((
-                            dot,
-                            RichText::new(footer_status_text.clone())
-                                .small()
-                                .color(tokens.text_secondary),
-                            Atom::grow(),
-                        ))
-                        .fill(tokens.bg_elevated)
-                        .stroke(Stroke::new(1.0, tokens.border_subtle))
-                        .corner_radius(CornerRadius::same(10))
-                        .truncate(),
-                    )
-                    .on_hover_text("Open Providers");
-                if footer_btn.has_focus() {
-                    draw_focus_ring(ui, footer_btn.rect, 10, tokens);
-                }
-                footer_btn.widget_info(|| {
-                    WidgetInfo::labeled(
-                        Role::Button,
-                        true,
-                        format!("Provider status: {footer_status_text}"),
-                    )
-                });
-                if footer_btn.clicked() {
-                    state.open_providers();
-                }
-                ui.add_space(6.0);
-            });
+            }
         });
+
+    if deferred_commit_rename && let Some((id, draft)) = state.sidebar_renaming.take() {
+        let trimmed = draft.trim();
+        if !trimmed.is_empty() {
+            on_command(AppCommand::RenameConversation {
+                conversation_id: id,
+                title: trimmed.to_owned(),
+            });
+        }
+    } else if deferred_cancel_rename {
+        state.sidebar_renaming = None;
+    }
+    if let Some(conv_id) = deferred_select {
+        let mut cmds = Vec::new();
+        state.select_conversation(conv_id, &mut cmds);
+        for cmd in cmds {
+            on_command(cmd);
+        }
+    }
+    if let Some(rename_pair) = deferred_start_rename {
+        state.sidebar_renaming = Some(rename_pair);
+        state.focus_sidebar_rename_requested = true;
+    }
+    if let Some((conv_id, title)) = deferred_delete {
+        state.request_delete_conversation(conv_id, title);
+    }
+
+    let (footer_status_color, mut footer_status_text) = match state
+        .providers
+        .values()
+        .find(|p| p.config.kind == kestrel_core::domain::ProviderKind::Lemonade)
+        .or_else(|| state.active_provider())
+    {
+        Some(provider) => (
+            provider_status_color(provider, tokens),
+            provider.sidebar_status_text(),
+        ),
+        None => (tokens.text_muted, "Lemonade: Not probed".to_owned()),
+    };
+    let remote_count = state.remote_enabled_provider_count();
+    if remote_count > 0 {
+        footer_status_text.push_str(&format!(" · +{remote_count} remote"));
+    }
+
+    let mut render_footer = |ui: &mut Ui| {
+        let dot = Atom::paint(Vec2::splat(8.0), move |ui, args| {
+            ui.painter()
+                .circle_filled(args.rect.center(), 3.5, footer_status_color);
+        });
+        let footer_btn = ui
+            .add_sized(
+                [ui.available_width(), btn_h],
+                Button::new((
+                    dot,
+                    RichText::new(footer_status_text.clone())
+                        .small()
+                        .color(tokens.text_secondary),
+                    Atom::grow(),
+                ))
+                .fill(tokens.bg_elevated)
+                .stroke(Stroke::new(1.0, tokens.border_subtle))
+                .corner_radius(CornerRadius::same(10))
+                .truncate(),
+            )
+            .on_hover_text("Open Providers");
+        if footer_btn.has_focus() {
+            draw_focus_ring(ui, footer_btn.rect, 10, tokens);
+        }
+        footer_btn.widget_info(|| {
+            WidgetInfo::labeled(
+                Role::Button,
+                true,
+                format!("Provider status: {footer_status_text}"),
+            )
+        });
+        if footer_btn.clicked() {
+            state.open_providers();
+        }
+    };
+
+    if compact_outer_scroll {
+        ui.add_space(8.0);
+        render_footer(ui);
+        ui.add_space(4.0);
+    } else {
+        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+            ui.add_space(2.0);
+            render_footer(ui);
+            ui.add_space(6.0);
+        });
+    }
 }
 
 fn rect_from_cursor(ui: &Ui, width: f32, height: f32) -> egui::Rect {

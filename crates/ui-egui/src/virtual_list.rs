@@ -49,9 +49,12 @@ impl VirtualLayoutKey {
 pub struct MessageHeightSig {
     pub content_revision: u64,
     pub reasoning_expanded: bool,
+    pub has_reasoning: bool,
     pub editing: bool,
     pub has_branch_bar: bool,
     pub is_error: bool,
+    pub is_stopped: bool,
+    pub has_usage: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -108,9 +111,14 @@ impl VirtualLayoutPlan {
         let mut end = (last_exclusive - 1 + OVERSCAN_ITEMS).min(count - 1);
 
         if pin_bottom && end + 1 < count {
-            // Ensure trailing window is laid out when jumping/sticking to bottom on initial load.
-            let tail_start = count.saturating_sub(10);
-            start = tail_start;
+            // Dynamically expand backward until the trailing slice covers the full viewport height + overscan.
+            let viewport_h = (viewport_max_y - viewport_min_y).max(1.0);
+            let total_h = self.offsets[count];
+            let mut tail_start = count - 1;
+            while tail_start > 0 && (total_h - self.offsets[tail_start]) < viewport_h {
+                tail_start -= 1;
+            }
+            start = tail_start.saturating_sub(OVERSCAN_ITEMS);
             end = count - 1;
         }
 
@@ -172,9 +180,16 @@ impl VirtualMessageListCache {
             let sig = MessageHeightSig {
                 content_revision: entry.content_revision,
                 reasoning_expanded: entry.reasoning_expanded,
+                has_reasoning: entry
+                    .message
+                    .reasoning
+                    .as_ref()
+                    .is_some_and(|r| !r.is_empty()),
                 editing: editing_id == Some(&entry.message.id),
                 has_branch_bar: branch_siblings.contains_key(&entry.message.id),
                 is_error: entry.message.status == MessageStatus::Error,
+                is_stopped: entry.message.status == MessageStatus::Stopped,
+                has_usage: entry.message.usage.is_some(),
             };
             let h = match self.measured.get(&entry.message.id) {
                 Some(row) if row.sig == sig => row.height,

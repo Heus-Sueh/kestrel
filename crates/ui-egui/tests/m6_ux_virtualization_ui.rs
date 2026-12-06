@@ -893,3 +893,113 @@ fn zoom_shortcuts_arrow_up_prompt_recall_shortcuts_tab_and_compact_150_percent_s
         ctx.repaint_causes()
     );
 }
+
+#[test]
+fn m6_review_fixes_ephemeral_rollback_draft_preservation_and_search_a11y() {
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let info = launch_info();
+    let mut cache = MarkdownBlockCache::new();
+    let mut ime = false;
+    let mut state = UiViewState::default();
+    let (cfg, model) = provider_with_model();
+    state.apply_control_event(ControlEvent::InitialStateLoaded {
+        settings: Default::default(),
+        conversations: Vec::new(),
+        providers: vec![cfg],
+    });
+    state.apply_control_event(ControlEvent::ModelsListed {
+        provider_id: ProviderId::new("lemonade-local"),
+        models: vec![model],
+    });
+    state.select_model(
+        ProviderId::new("lemonade-local"),
+        ModelId::new("Gemma-4-E4B"),
+    );
+
+    // 1. Toggling Temporary on an empty draft preserves composer_text.
+    state.active_chat.composer_text = "Draft before toggle".into();
+    let mut cmds = Vec::new();
+    state.begin_temporary_chat(&mut cmds);
+    assert!(state.active_chat.ephemeral);
+    assert_eq!(state.active_chat.composer_text, "Draft before toggle");
+    state.discard_temporary_chat(&mut cmds);
+    assert!(!state.active_chat.ephemeral);
+    assert_eq!(state.active_chat.composer_text, "Draft before toggle");
+
+    // 2. Ephemeral prompts never populate last_submitted_prompt, and dispatch rollback unlocks Send.
+    state.begin_temporary_chat(&mut cmds);
+    cmds.clear();
+    state.submit_composer(&mut cmds);
+    assert!(
+        state.last_submitted_prompt.is_none(),
+        "ephemeral prompts must never leak into persisted ArrowUp recall history"
+    );
+    let (cid, mid) = match cmds.as_slice() {
+        [
+            AppCommand::SendEphemeralMessage {
+                conversation_id,
+                assistant_message_id,
+                ..
+            },
+        ] => (conversation_id.clone(), assistant_message_id.clone()),
+        other => panic!("expected SendEphemeralMessage, got {other:?}"),
+    };
+    assert!(state.active_conversation_streaming());
+    state.rollback_ephemeral_dispatch(&cid, &mid, "channel full".into());
+    assert!(
+        !state.active_conversation_streaming(),
+        "rollback must unlock Send/Regenerate"
+    );
+    assert_eq!(
+        state.active_chat.messages[1].message.status,
+        MessageStatus::Error
+    );
+
+    // 3. ConversationDeleted prunes quick_search.hits and ErrorBanner clears quick_search.loading.
+    let del_cid = ConversationId::new("conv-to-delete");
+    state.quick_search.loading = true;
+    state.quick_search.hits.push(SearchHit {
+        conversation_id: del_cid.clone(),
+        message_id: None,
+        title: "Deleted Thread".into(),
+        snippet: "snippet".into(),
+    });
+    state.apply_control_event(ControlEvent::ConversationDeleted {
+        conversation_id: del_cid,
+    });
+    assert!(state.quick_search.hits.is_empty());
+    state.apply_control_event(ControlEvent::ErrorBanner("fts error".into()));
+    assert!(!state.quick_search.loading);
+
+    // 4. Quick Search modal has zero unlabeled Role::Button nodes (no dead icon Button).
+    state.open_quick_search();
+    let (out, _) = run_frame(
+        &ctx,
+        &mut state,
+        &info,
+        &mut cache,
+        &mut ime,
+        Vec2::new(1100.0, 760.0),
+        1.0,
+        Vec::new(),
+    );
+    let unlabeled_buttons: usize = out
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .map(|u| {
+            u.nodes
+                .iter()
+                .filter(|(_, n)| {
+                    n.role() == egui::accesskit::Role::Button
+                        && n.label().is_none_or(|l| l.trim().is_empty())
+                })
+                .count()
+        })
+        .unwrap_or(0);
+    assert_eq!(
+        unlabeled_buttons, 0,
+        "Quick Search modal must have zero unlabeled buttons"
+    );
+}

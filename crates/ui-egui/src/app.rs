@@ -8,7 +8,7 @@ use egui::{
     Button, CentralPanel, Color32, CornerRadius, Frame, Id, Key, KeyboardShortcut, Margin, Modal,
     Modifiers, Panel, Popup, RichText, Role, Slider, Stroke, TextEdit, Ui, WidgetInfo,
 };
-use kestrel_core::domain::{ModelId, ProviderId, ThemePreference};
+use kestrel_core::domain::{ConversationId, MessageId, ModelId, ProviderId, ThemePreference};
 use kestrel_core::events::AppCommand;
 use kestrel_core::runtime::CoreHandle;
 
@@ -199,6 +199,14 @@ impl KestrelApp {
             AppCommand::SendMessage { content, .. } => {
                 Some(RollbackAction::Composer(content.clone()))
             }
+            AppCommand::SendEphemeralMessage {
+                conversation_id,
+                assistant_message_id,
+                ..
+            } => Some(RollbackAction::EphemeralStream(
+                conversation_id.clone(),
+                assistant_message_id.clone(),
+            )),
             AppCommand::SendQuickPrompt { prompt, .. } => {
                 Some(RollbackAction::Composer(prompt.clone()))
             }
@@ -234,6 +242,13 @@ impl KestrelApp {
                 {
                     self.state.active_chat.composer_text = text;
                 }
+                Some(RollbackAction::EphemeralStream(cid, mid)) => {
+                    self.state.rollback_ephemeral_dispatch(
+                        &cid,
+                        &mid,
+                        format!("Could not dispatch action ({err}). Please retry in a moment."),
+                    );
+                }
                 Some(RollbackAction::Probing(pid)) => {
                     if let Some(p) = self.state.providers.get_mut(&pid) {
                         p.probing = false;
@@ -261,6 +276,7 @@ impl KestrelApp {
 
 enum RollbackAction {
     Composer(String),
+    EphemeralStream(ConversationId, MessageId),
     Probing(ProviderId),
     DrawerSaving(ProviderId, ModelId),
     ActivePull(ProviderId, ModelId),
@@ -783,7 +799,7 @@ fn render_settings_shortcuts(ui: &mut Ui, tokens: &ThemeTokens) {
             );
             ui.add_space(8.0);
             for (action, keys) in *rows {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(*action).color(tokens.text_secondary));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         Frame::NONE
