@@ -1,6 +1,7 @@
 //! Event-driven repaint wakeup signal bridging `kestrel-core` to `egui`.
 
 use std::fmt;
+use std::time::Duration;
 
 use kestrel_core::events::RepaintSignal;
 
@@ -21,6 +22,10 @@ impl EguiRepaintSignal {
 impl RepaintSignal for EguiRepaintSignal {
     fn request_repaint(&self) {
         self.ctx.request_repaint();
+    }
+
+    fn request_repaint_after(&self, delay: Duration) {
+        self.ctx.request_repaint_after(delay);
     }
 }
 

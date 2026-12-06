@@ -17,7 +17,7 @@ fn launch_info() -> UiLaunchInfo {
         measure_startup_origin: None,
         measure_frames: true,
         lemonade_binary_detected: true,
-        on_open_folder: Box::new(|_| {}),
+        on_open_folder: Box::new(|_| Ok(())),
     }
 }
 
@@ -777,9 +777,7 @@ fn composer_ime_disabled_recovers_and_same_frame_commit_enter_does_not_send() {
     assert!(cmds_preedit.is_empty());
     assert!(ime);
 
-    // Frame 3: IME cancelled via Disabled without Commit -> ime must reset to false!
-    #[expect(deprecated)]
-    let disabled_event = Event::Ime(ImeEvent::Disabled);
+    // Frame 3: Window focus loss during IME composition clears ime_composing cleanly.
     let _ = run_frame(
         &ctx,
         &mut state,
@@ -787,11 +785,11 @@ fn composer_ime_disabled_recovers_and_same_frame_commit_enter_does_not_send() {
         &mut cache,
         &mut ime,
         Vec2::new(900.0, 640.0),
-        vec![disabled_event],
+        vec![Event::WindowFocused(false)],
     );
-    assert!(!ime, "ImeEvent::Disabled must clear ime_composing");
+    assert!(!ime, "WindowFocused(false) must clear ime_composing");
 
-    // Frame 4: Preedit followed by same-frame Commit + plain Enter must NOT send!
+    // Frame 4: Preedit followed by same-frame Commit + plain Enter must NOT send OR append a stray newline!
     let _ = run_frame(
         &ctx,
         &mut state,
@@ -826,6 +824,10 @@ fn composer_ime_disabled_recovers_and_same_frame_commit_enter_does_not_send() {
     assert!(
         cmds_commit_enter.is_empty(),
         "same-frame Commit + Enter must not prematurely submit message"
+    );
+    assert!(
+        !state.active_chat.composer_text.contains('\n'),
+        "same-frame Commit + Enter must not insert a stray newline into composer"
     );
     assert!(!ime);
 
@@ -1237,4 +1239,100 @@ fn regenerate_and_continue_clear_jump_pill_and_models_listed_preserves_streaming
         state.selected_model,
         Some((ProviderId::new("lemonade-local"), ModelId::new("gemma-4")))
     );
+}
+
+#[test]
+fn escape_closes_inline_rename_and_params_drawer_before_cancelling_stream() {
+    let ctx = Context::default();
+    let info = launch_info();
+    let mut cache = MarkdownBlockCache::new();
+    let mut ime = false;
+    let mut state = UiViewState::default();
+    state.apply_control_event(ControlEvent::InitialStateLoaded {
+        settings: Default::default(),
+        conversations: Vec::new(),
+        providers: vec![provider_config()],
+    });
+    state.apply_control_event(ControlEvent::ModelsListed {
+        provider_id: ProviderId::new("lemonade-local"),
+        models: vec![model_info("gemma-4", ModelCapabilities::default())],
+    });
+    state.apply_control_event(ControlEvent::ConversationLoaded {
+        conversation: sample_conversation("c-esc", "gemma-4"),
+        messages: vec![make_msg(
+            "a1",
+            "c-esc",
+            None,
+            MessageRole::Assistant,
+            "Streaming…",
+            None,
+            MessageStatus::Streaming,
+        )],
+    });
+    state.apply_control_event(ControlEvent::GenerationStarted {
+        conversation_id: ConversationId::new("c-esc"),
+        message_id: MessageId::new("a1"),
+        provider_id: ProviderId::new("lemonade-local"),
+        model_id: ModelId::new("gemma-4"),
+    });
+    state.active_chat.renaming_title = Some("Draft Title".into());
+    state.active_chat.params_drawer_open = true;
+
+    let esc_event = || {
+        vec![Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }]
+    };
+
+    // 1st Escape closes inline title rename without cancelling stream or closing drawer.
+    let (_, cmds1) = run_frame(
+        &ctx,
+        &mut state,
+        &info,
+        &mut cache,
+        &mut ime,
+        Vec2::new(900.0, 640.0),
+        esc_event(),
+    );
+    assert!(
+        cmds1.is_empty(),
+        "1st Esc must not cancel stream: {cmds1:?}"
+    );
+    assert!(state.active_chat.renaming_title.is_none());
+    assert!(state.active_chat.params_drawer_open);
+
+    // 2nd Escape closes Params drawer without cancelling stream.
+    let (_, cmds2) = run_frame(
+        &ctx,
+        &mut state,
+        &info,
+        &mut cache,
+        &mut ime,
+        Vec2::new(900.0, 640.0),
+        esc_event(),
+    );
+    assert!(
+        cmds2.is_empty(),
+        "2nd Esc must not cancel stream: {cmds2:?}"
+    );
+    assert!(!state.active_chat.params_drawer_open);
+
+    // 3rd Escape now cancels the active stream.
+    let (_, cmds3) = run_frame(
+        &ctx,
+        &mut state,
+        &info,
+        &mut cache,
+        &mut ime,
+        Vec2::new(900.0, 640.0),
+        esc_event(),
+    );
+    assert!(matches!(
+        cmds3.as_slice(),
+        [AppCommand::CancelGeneration { conversation_id }] if conversation_id.as_str() == "c-esc"
+    ));
 }

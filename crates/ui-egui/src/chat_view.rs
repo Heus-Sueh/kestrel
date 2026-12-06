@@ -37,7 +37,8 @@ pub fn render_chat_view(
     state: &mut UiViewState,
     tokens: &ThemeTokens,
     md_cache: &mut MarkdownBlockCache,
-    ime_composing: bool,
+    ime_composing: &mut bool,
+    ime_active_this_frame: bool,
     on_command: &mut dyn FnMut(AppCommand),
 ) {
     // Evict cached Markdown entries for messages no longer present in the active thread.
@@ -53,9 +54,24 @@ pub fn render_chat_view(
         state.active_chat.conversation.is_some() || !state.active_chat.messages.is_empty();
 
     if has_persisted_chat {
-        render_active_chat_layout(ui, state, tokens, md_cache, ime_composing, on_command);
+        render_active_chat_layout(
+            ui,
+            state,
+            tokens,
+            md_cache,
+            ime_composing,
+            ime_active_this_frame,
+            on_command,
+        );
     } else {
-        render_empty_chat_view(ui, state, tokens, ime_composing, on_command);
+        render_empty_chat_view(
+            ui,
+            state,
+            tokens,
+            ime_composing,
+            ime_active_this_frame,
+            on_command,
+        );
     }
 }
 
@@ -64,14 +80,20 @@ fn render_active_chat_layout(
     state: &mut UiViewState,
     tokens: &ThemeTokens,
     md_cache: &mut MarkdownBlockCache,
-    ime_composing: bool,
+    ime_composing: &mut bool,
+    ime_active_this_frame: bool,
     on_command: &mut dyn FnMut(AppCommand),
 ) {
     let is_compact = ui.available_height() < COMPACT_HEIGHT_THRESHOLD;
+    let conv_scroll_key = state
+        .active_chat
+        .conversation
+        .as_ref()
+        .map(|c| c.id.as_str().to_owned());
     if is_compact {
         // Ultra-compact viewport fallback (e.g., 320x240 @ 1.40x): keep everything scrollable.
         egui::ScrollArea::vertical()
-            .id_salt("kestrel_compact_chat_scroll")
+            .id_salt(("kestrel_compact_chat_scroll", conv_scroll_key))
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 Frame::NONE.inner_margin(Margin::same(12)).show(ui, |ui| {
@@ -83,7 +105,15 @@ fn render_active_chat_layout(
                     ui.add_space(8.0);
                     render_message_stream(ui, state, tokens, md_cache, Some(140.0), on_command);
                     ui.add_space(8.0);
-                    render_floating_composer(ui, state, tokens, ime_composing, false, on_command);
+                    render_floating_composer(
+                        ui,
+                        state,
+                        tokens,
+                        ime_composing,
+                        ime_active_this_frame,
+                        false,
+                        on_command,
+                    );
                 });
             });
         return;
@@ -144,12 +174,21 @@ fn render_active_chat_layout(
                         });
                         if jump_btn.clicked() {
                             state.active_chat.sticky_scroll = true;
+                            state.active_chat.pending_scroll_to_bottom = true;
                             state.active_chat.jump_to_bottom_visible = false;
                         }
                     });
                     ui.add_space(6.0);
                 }
-                render_floating_composer(ui, state, tokens, ime_composing, false, on_command);
+                render_floating_composer(
+                    ui,
+                    state,
+                    tokens,
+                    ime_composing,
+                    ime_active_this_frame,
+                    false,
+                    on_command,
+                );
             });
         });
 
@@ -164,9 +203,14 @@ fn render_centered_column(
     add_contents: impl FnOnce(&mut Ui),
 ) {
     let available_w = ui.available_width();
-    let col_w = (available_w - 2.0 * horizontal_pad)
+    let pad = if available_w < 360.0 {
+        horizontal_pad.min(8.0)
+    } else {
+        horizontal_pad
+    };
+    let col_w = (available_w - 2.0 * pad)
         .min(max_width)
-        .max(160.0)
+        .max(available_w.min(120.0))
         .min(available_w);
     let side_pad = ((available_w - col_w) * 0.5).max(0.0);
 
@@ -239,19 +283,35 @@ fn render_active_conversation_header_contents(
         render_expand_sidebar_button(ui, state, tokens, on_command);
 
         if let Some(ref mut draft) = state.active_chat.renaming_title {
+            let edit_w = ui.available_width().clamp(80.0, 220.0);
             let edit = ui.add(
                 TextEdit::singleline(draft)
-                    .desired_width(220.0)
+                    .id_salt((
+                        "kestrel_chat_title_rename",
+                        conv_id.as_ref().map(|c| c.as_str()),
+                    ))
+                    .desired_width(edit_w)
                     .hint_text("Conversation title"),
             );
             edit.widget_info(|| {
                 WidgetInfo::labeled(Role::TextInput, true, "Edit conversation title")
             });
+            if state.active_chat.focus_rename_requested {
+                edit.request_focus();
+                state.active_chat.focus_rename_requested = false;
+            }
             let mut commit = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            if ui.small_button("Save").clicked() {
+            let cancel_btn = ui.small_button("Cancel");
+            cancel_btn.widget_info(|| {
+                WidgetInfo::labeled(Role::Button, true, "Cancel conversation rename")
+            });
+            let cancel = cancel_btn.clicked();
+            let save_btn = ui.small_button("Save");
+            save_btn
+                .widget_info(|| WidgetInfo::labeled(Role::Button, true, "Save conversation title"));
+            if save_btn.clicked() {
                 commit = true;
             }
-            let cancel = ui.small_button("Cancel").clicked();
             if commit {
                 if let (Some(id), Some(title_draft)) =
                     (conv_id.clone(), state.active_chat.renaming_title.take())
@@ -270,7 +330,7 @@ fn render_active_conversation_header_contents(
         } else {
             ui.label(
                 RichText::new(&current_title)
-                    .size(15.0 * state.settings.font_scale.clamp(0.85, 1.40))
+                    .size(15.0 * state.settings.font_scale.clamp(0.85, 1.60))
                     .strong()
                     .color(tokens.text_primary),
             );
@@ -286,6 +346,7 @@ fn render_active_conversation_header_contents(
                 });
                 if rename_btn.clicked() {
                     state.active_chat.renaming_title = Some(current_title);
+                    state.active_chat.focus_rename_requested = true;
                 }
             }
         }
@@ -336,78 +397,93 @@ fn render_params_drawer(
     tokens: &ThemeTokens,
     on_command: &mut dyn FnMut(AppCommand),
 ) {
+    let conv_scope = state
+        .active_chat
+        .conversation
+        .as_ref()
+        .map(|c| c.id.as_str().to_owned());
     card_frame(tokens).show(ui, |ui| {
-        ui.label(
-            RichText::new("Conversation System Prompt & Sampling")
-                .strong()
-                .color(tokens.text_primary),
-        );
-        ui.add_space(6.0);
-
-        let sys_edit = ui.add(
-            TextEdit::multiline(&mut state.active_chat.system_prompt_draft)
-                .desired_rows(2)
-                .desired_width(f32::INFINITY)
-                .hint_text("System prompt override for this conversation (empty uses app default)"),
-        );
-        sys_edit.widget_info(|| {
-            WidgetInfo::labeled(Role::TextInput, true, "Conversation system prompt")
-        });
-
-        ui.add_space(8.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Temp").small().color(tokens.text_secondary));
-            let t = ui.add(
-                TextEdit::singleline(&mut state.active_chat.temperature_draft)
-                    .desired_width(58.0)
-                    .hint_text("default"),
-            );
-            t.widget_info(|| {
-                WidgetInfo::labeled(Role::TextInput, true, "Conversation temperature")
-            });
-
-            ui.label(RichText::new("Top-P").small().color(tokens.text_secondary));
-            let p = ui.add(
-                TextEdit::singleline(&mut state.active_chat.top_p_draft)
-                    .desired_width(58.0)
-                    .hint_text("default"),
-            );
-            p.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Conversation top_p"));
-
+        ui.push_id(("kestrel_params_drawer", conv_scope), |ui| {
             ui.label(
-                RichText::new("Max Tokens")
-                    .small()
-                    .color(tokens.text_secondary),
+                RichText::new("Conversation System Prompt & Sampling")
+                    .strong()
+                    .color(tokens.text_primary),
             );
-            let m = ui.add(
-                TextEdit::singleline(&mut state.active_chat.max_tokens_draft)
-                    .desired_width(70.0)
-                    .hint_text("default"),
-            );
-            m.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Conversation max tokens"));
+            ui.add_space(6.0);
 
-            let save_btn = ui.add(
-                Button::new(RichText::new("Save").strong().color(tokens.accent_text))
-                    .fill(tokens.accent_primary)
-                    .stroke(Stroke::NONE)
-                    .corner_radius(CornerRadius::same(8)),
+            let sys_edit = ui.add(
+                TextEdit::multiline(&mut state.active_chat.system_prompt_draft)
+                    .id_salt("params_system_prompt")
+                    .desired_rows(2)
+                    .desired_width(f32::INFINITY)
+                    .hint_text(
+                        "System prompt override for this conversation (empty uses app default)",
+                    ),
             );
-            save_btn.widget_info(|| {
-                WidgetInfo::labeled(Role::Button, true, "Save conversation parameters")
+            sys_edit.widget_info(|| {
+                WidgetInfo::labeled(Role::TextInput, true, "Conversation system prompt")
             });
-            if save_btn.clicked() {
-                let mut cmds = Vec::new();
-                state.save_conversation_config(&mut cmds);
-                for cmd in cmds {
-                    on_command(cmd);
+
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Temp").small().color(tokens.text_secondary));
+                let t = ui.add(
+                    TextEdit::singleline(&mut state.active_chat.temperature_draft)
+                        .id_salt("params_temperature")
+                        .desired_width(58.0)
+                        .hint_text("default"),
+                );
+                t.widget_info(|| {
+                    WidgetInfo::labeled(Role::TextInput, true, "Conversation temperature")
+                });
+
+                ui.label(RichText::new("Top-P").small().color(tokens.text_secondary));
+                let p = ui.add(
+                    TextEdit::singleline(&mut state.active_chat.top_p_draft)
+                        .id_salt("params_top_p")
+                        .desired_width(58.0)
+                        .hint_text("default"),
+                );
+                p.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Conversation top_p"));
+
+                ui.label(
+                    RichText::new("Max Tokens")
+                        .small()
+                        .color(tokens.text_secondary),
+                );
+                let m = ui.add(
+                    TextEdit::singleline(&mut state.active_chat.max_tokens_draft)
+                        .id_salt("params_max_tokens")
+                        .desired_width(70.0)
+                        .hint_text("default"),
+                );
+                m.widget_info(|| {
+                    WidgetInfo::labeled(Role::TextInput, true, "Conversation max tokens")
+                });
+
+                let save_btn = ui.add(
+                    Button::new(RichText::new("Save").strong().color(tokens.accent_text))
+                        .fill(tokens.accent_primary)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(8)),
+                );
+                save_btn.widget_info(|| {
+                    WidgetInfo::labeled(Role::Button, true, "Save conversation parameters")
+                });
+                if save_btn.clicked() {
+                    let mut cmds = Vec::new();
+                    state.save_conversation_config(&mut cmds);
+                    for cmd in cmds {
+                        on_command(cmd);
+                    }
                 }
+            });
+
+            if let Some(err) = &state.active_chat.params_validation_error {
+                ui.add_space(4.0);
+                ui.label(RichText::new(err).small().color(tokens.status_error));
             }
         });
-
-        if let Some(err) = &state.active_chat.params_validation_error {
-            ui.add_space(4.0);
-            ui.label(RichText::new(err).small().color(tokens.status_error));
-        }
     });
 }
 
@@ -437,8 +513,11 @@ fn render_message_stream(
     let mut request_regen: Option<MessageId> = None;
     let mut request_continue: Option<MessageId> = None;
 
+    let scroll_to_bottom_now = state.active_chat.pending_scroll_to_bottom;
+    state.active_chat.pending_scroll_to_bottom = false;
+    let conv_scroll_id = conv_id.as_ref().map(|c| c.as_str().to_owned());
     let mut scroll_area = egui::ScrollArea::vertical()
-        .id_salt("kestrel_chat_messages_scroll")
+        .id_salt(("kestrel_chat_messages_scroll", conv_scroll_id.clone()))
         .auto_shrink([false, false])
         .stick_to_bottom(state.active_chat.sticky_scroll);
     if let Some(max_h) = explicit_max_height {
@@ -468,6 +547,7 @@ fn render_message_stream(
                 let status = state.active_chat.messages[idx].message.status;
                 let content = state.active_chat.messages[idx].message.content.clone();
                 let reasoning = state.active_chat.messages[idx].message.reasoning.clone();
+                ui.push_id(msg_id.as_str(), |ui| {
                 let model_label = state.active_chat.messages[idx]
                     .message
                     .model_id
@@ -597,7 +677,7 @@ fn render_message_stream(
                     }
 
                     ui.add_space(16.0);
-                    continue;
+                    return;
                 }
 
                 // Assistant / System / Tool: full-width calm editorial prose directly on canvas.
@@ -862,34 +942,41 @@ fn render_message_stream(
                         }
                     });
                 ui.add_space(18.0);
+                });
             }
         });
         ui.add_space(10.0);
+        if scroll_to_bottom_now {
+            ui.scroll_to_cursor(Some(Align::BOTTOM));
+        }
     });
 
     // Detect upward wheel scroll OR manual scrollbar drag upward to detach sticky auto-scroll.
     let max_offset_y = (scroll_output.content_size.y - scroll_output.inner_rect.height()).max(0.0);
     let scroll_offset_y = scroll_output.state.clamped_offset().y;
-    let prev_offset_key = Id::unique("kestrel_chat_prev_scroll_y");
+    let prev_offset_key = Id::unique(("kestrel_chat_prev_scroll_y", conv_scroll_id));
     let prev_offset_y = ui.ctx().data(|d| d.get_temp::<f32>(prev_offset_key));
     ui.ctx()
         .data_mut(|d| d.insert_temp(prev_offset_key, scroll_offset_y));
 
-    let wheel_scrolled_up = ui.input(|i| i.smooth_scroll_delta.y > 0.5);
-    let dragged_up = prev_offset_y.is_some_and(|prev| prev - scroll_offset_y > 1.5);
-    if (wheel_scrolled_up || dragged_up) && scroll_offset_y + 8.0 < max_offset_y {
-        state.active_chat.sticky_scroll = false;
-        state.active_chat.jump_to_bottom_visible = true;
-    } else if !state.active_chat.sticky_scroll
-        && max_offset_y > 0.0
-        && scroll_offset_y + 4.0 >= max_offset_y
-    {
-        state.active_chat.sticky_scroll = true;
-        state.active_chat.jump_to_bottom_visible = false;
+    if !scroll_to_bottom_now {
+        let wheel_scrolled_up = ui.input(|i| i.smooth_scroll_delta.y > 0.5);
+        let dragged_up = prev_offset_y.is_some_and(|prev| prev - scroll_offset_y > 1.5);
+        if (wheel_scrolled_up || dragged_up) && scroll_offset_y + 8.0 < max_offset_y {
+            state.active_chat.sticky_scroll = false;
+            state.active_chat.jump_to_bottom_visible = true;
+        } else if !state.active_chat.sticky_scroll
+            && max_offset_y > 0.0
+            && scroll_offset_y + 4.0 >= max_offset_y
+        {
+            state.active_chat.sticky_scroll = true;
+            state.active_chat.jump_to_bottom_visible = false;
+        }
     }
 
     if let Some(edit) = start_edit {
         state.active_chat.editing_message = Some(edit);
+        state.active_chat.focus_edit_requested = true;
     }
     if commit_edit {
         state.submit_message_edit(&mut pending_cmds);
@@ -922,10 +1009,20 @@ fn ghost_action_button(
     } else {
         tokens.border_subtle
     };
-    let resp = ui.add_enabled(
-        enabled,
-        Button::new(RichText::new(label).small().color(color)).frame(false),
-    );
+    let resp = ui
+        .add_enabled(
+            enabled,
+            Button::new(RichText::new(label).small().color(color)).frame(false),
+        )
+        .on_disabled_hover_text("Unavailable while generation is in progress");
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            resp.rect,
+            CornerRadius::same(4),
+            Stroke::new(2.0, tokens.focus_ring),
+            egui::StrokeKind::Outside,
+        );
+    }
     resp.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, access_label.clone()));
     resp
 }
@@ -938,9 +1035,11 @@ fn render_inline_message_editor(
     commit_edit: &mut bool,
     cancel_edit: &mut bool,
 ) {
+    let mut can_save = false;
     if let Some((_, ref mut draft)) = state.active_chat.editing_message {
         let edit = ui.add(
             TextEdit::multiline(draft)
+                .id_salt("inline_message_editor")
                 .desired_rows(3)
                 .desired_width(f32::INFINITY),
         );
@@ -951,29 +1050,36 @@ fn render_inline_message_editor(
                 format!("Edit content for message {msg_id}"),
             )
         });
+        if state.active_chat.focus_edit_requested {
+            edit.request_focus();
+            state.active_chat.focus_edit_requested = false;
+        }
+        can_save = !draft.trim().is_empty();
     }
     ui.add_space(6.0);
     ui.horizontal(|ui| {
+        let cancel_btn = ui.small_button("Cancel");
+        cancel_btn.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Cancel message edit"));
+        if cancel_btn.clicked() {
+            *cancel_edit = true;
+        }
         let save_text = if role == MessageRole::User {
             "Save & Re-run"
         } else {
             "Save Edit"
         };
-        let save_btn = ui.small_button(save_text);
+        let save_btn = ui
+            .add_enabled(can_save, Button::new(save_text).small())
+            .on_disabled_hover_text("Message cannot be empty");
         save_btn.widget_info(|| {
             WidgetInfo::labeled(
                 Role::Button,
-                true,
+                can_save,
                 format!("Save edit for message {msg_id}"),
             )
         });
         if save_btn.clicked() {
             *commit_edit = true;
-        }
-        let cancel_btn = ui.small_button("Cancel");
-        cancel_btn.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Cancel message edit"));
-        if cancel_btn.clicked() {
-            *cancel_edit = true;
         }
     });
 }
@@ -982,7 +1088,8 @@ fn render_floating_composer(
     ui: &mut Ui,
     state: &mut UiViewState,
     tokens: &ThemeTokens,
-    ime_composing: bool,
+    ime_composing: &mut bool,
+    ime_active_this_frame: bool,
     include_inline_model_picker: bool,
     on_command: &mut dyn FnMut(AppCommand),
 ) {
@@ -990,18 +1097,22 @@ fn render_floating_composer(
     let has_model = state.selected_model.is_some();
     let can_send = has_model && !is_streaming && !state.active_chat.composer_text.trim().is_empty();
 
+    let prompt_id = ui.make_persistent_id("kestrel_chat_composer_input");
+    let composer_focused = ui.memory(|m| m.has_focus(prompt_id));
+    let composer_stroke = if composer_focused {
+        Stroke::new(2.0, tokens.border_focus)
+    } else {
+        Stroke::new(1.0, tokens.border_subtle)
+    };
     let composer_frame = Frame::NONE
         .fill(tokens.bg_elevated)
-        .stroke(Stroke::new(1.0, tokens.border_subtle))
+        .stroke(composer_stroke)
         .corner_radius(CornerRadius::same(16))
         .inner_margin(Margin::symmetric(14, 12));
 
     composer_frame.show(ui, |ui| {
-        let prompt_id = ui.make_persistent_id("kestrel_chat_composer_input");
-        let composer_focused = ui.memory(|m| m.has_focus(prompt_id));
-        let enter_should_send = composer_focused
-            && !ime_composing
-            && can_send
+        let plain_enter_consumed = composer_focused
+            && (can_send || ime_active_this_frame)
             && ui.input_mut(|i| {
                 let plain_enter = i.events.iter().any(|ev| {
                     matches!(
@@ -1020,6 +1131,7 @@ fn render_floating_composer(
                     false
                 }
             });
+        let enter_should_send = plain_enter_consumed && !ime_active_this_frame && can_send;
 
         let composer_resp = ui.add(
             TextEdit::multiline(&mut state.active_chat.composer_text)
@@ -1030,6 +1142,9 @@ fn render_floating_composer(
                 .hint_text("Message Kestrel… (Enter sends, Shift+Enter inserts newline)"),
         );
         composer_resp.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Prompt input"));
+        if composer_resp.lost_focus() {
+            *ime_composing = false;
+        }
         if state.active_chat.focus_composer_requested {
             composer_resp.request_focus();
             state.active_chat.focus_composer_requested = false;
@@ -1068,13 +1183,30 @@ fn render_floating_composer(
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let send_btn = ui.add_enabled(
-                    can_send,
-                    Button::new(RichText::new("Send").strong().color(tokens.accent_text))
-                        .fill(tokens.accent_primary)
-                        .stroke(Stroke::NONE)
-                        .corner_radius(CornerRadius::same(10)),
-                );
+                let disabled_reason = if is_streaming {
+                    "Stop active generation before sending"
+                } else if !has_model {
+                    "Select an installed model first"
+                } else {
+                    "Enter a message to send"
+                };
+                let send_btn = ui
+                    .add_enabled(
+                        can_send,
+                        Button::new(RichText::new("Send").strong().color(tokens.accent_text))
+                            .fill(tokens.accent_primary)
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::same(10)),
+                    )
+                    .on_disabled_hover_text(disabled_reason);
+                if send_btn.has_focus() {
+                    ui.painter().rect_stroke(
+                        send_btn.rect,
+                        CornerRadius::same(10),
+                        Stroke::new(2.0, tokens.focus_ring),
+                        egui::StrokeKind::Outside,
+                    );
+                }
                 send_btn.widget_info(|| WidgetInfo::labeled(Role::Button, can_send, "Send prompt"));
                 if send_btn.clicked() {
                     submit_now = true;
@@ -1114,11 +1246,12 @@ fn render_empty_chat_view(
     ui: &mut Ui,
     state: &mut UiViewState,
     tokens: &ThemeTokens,
-    ime_composing: bool,
+    ime_composing: &mut bool,
+    ime_active_this_frame: bool,
     on_command: &mut dyn FnMut(AppCommand),
 ) {
     let available_h = ui.available_height();
-    let font_scale = state.settings.font_scale.clamp(0.85, 1.40);
+    let font_scale = state.settings.font_scale.clamp(0.85, 1.60);
 
     egui::ScrollArea::vertical()
         .id_salt("kestrel_empty_chat_scroll")
@@ -1157,10 +1290,18 @@ fn render_empty_chat_view(
                     ui.add_space(20.0);
 
                     // Unified Claude/ChatGPT-style floating composer with integrated model picker.
-                    render_floating_composer(ui, state, tokens, ime_composing, true, on_command);
+                    render_floating_composer(
+                        ui,
+                        state,
+                        tokens,
+                        ime_composing,
+                        ime_active_this_frame,
+                        true,
+                        on_command,
+                    );
 
-                    let installed = collect_picker_entries(state);
-                    if installed.is_empty() {
+                    let has_installed_models = state.has_any_installed_model();
+                    if !has_installed_models {
                         ui.add_space(10.0);
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
@@ -1189,25 +1330,27 @@ fn render_empty_chat_view(
 
                     ui.add_space(16.0);
                     ui.horizontal_wrapped(|ui| {
-                        let providers_btn = ui.add(
-                            Button::new(
-                                RichText::new("Providers")
-                                    .small()
-                                    .color(tokens.text_secondary),
-                            )
-                            .fill(Color32::TRANSPARENT)
-                            .stroke(Stroke::new(1.0, tokens.border_subtle))
-                            .corner_radius(CornerRadius::same(8)),
-                        );
-                        providers_btn.widget_info(|| {
-                            WidgetInfo::labeled(
-                                Role::Button,
-                                true,
-                                "Open Providers shortcut from Home",
-                            )
-                        });
-                        if providers_btn.clicked() {
-                            state.open_providers();
+                        if has_installed_models {
+                            let providers_btn = ui.add(
+                                Button::new(
+                                    RichText::new("Providers")
+                                        .small()
+                                        .color(tokens.text_secondary),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::new(1.0, tokens.border_subtle))
+                                .corner_radius(CornerRadius::same(8)),
+                            );
+                            providers_btn.widget_info(|| {
+                                WidgetInfo::labeled(
+                                    Role::Button,
+                                    true,
+                                    "Open Providers shortcut from Home",
+                                )
+                            });
+                            if providers_btn.clicked() {
+                                state.open_providers();
+                            }
                         }
                         let settings_btn = ui.add(
                             Button::new(
@@ -1298,19 +1441,15 @@ fn render_model_picker_combo(
     salt: &str,
     on_command: &mut dyn FnMut(AppCommand),
 ) {
-    let installed = collect_picker_entries(state);
     let show_provider_prefix = state.providers.len() > 1;
-    let selected_text = format_selected_model_label(
-        state.selected_model.as_ref(),
-        &installed,
-        show_provider_prefix,
-    );
+    let selected_text = resolve_selected_model_label(state, show_provider_prefix);
 
     let mut newly_selected: Option<(ProviderId, ModelId)> = None;
     let combo_resp = ComboBox::from_id_salt(salt)
         .width(ui.available_width().min(300.0))
         .selected_text(selected_text)
         .show_ui(ui, |ui| {
+            let installed = collect_picker_entries(state);
             if installed.is_empty() {
                 ui.label(
                     RichText::new("No installed models. Open Providers to refresh.")
@@ -1390,18 +1529,34 @@ fn format_picker_entry_label(entry: &PickerEntry, include_provider: bool) -> Str
     }
 }
 
-fn format_selected_model_label(
-    selected: Option<&(ProviderId, ModelId)>,
-    entries: &[PickerEntry],
-    include_provider: bool,
-) -> String {
-    match selected {
-        Some((pid, mid)) => entries
-            .iter()
-            .find(|e| &e.provider_id == pid && &e.model_id == mid)
-            .map(|e| format_picker_entry_label(e, include_provider))
-            .unwrap_or_else(|| mid.to_string()),
-        None => "Select a model…".to_owned(),
+fn resolve_selected_model_label(state: &UiViewState, include_provider: bool) -> String {
+    let Some((pid, mid)) = state.selected_model.as_ref() else {
+        return "Select a model…".to_owned();
+    };
+    let Some(provider) = state.providers.get(pid) else {
+        return mid.to_string();
+    };
+    let Some(model) = provider
+        .models
+        .iter()
+        .find(|m| &m.id == mid && (m.downloaded || provider.is_model_loaded(&m.id)))
+    else {
+        return mid.to_string();
+    };
+    let display = if model.display_name.trim().is_empty() {
+        model.id.as_str()
+    } else {
+        model.display_name.as_str()
+    };
+    let base = if include_provider {
+        format!("{} / {display}", provider.config.display_name)
+    } else {
+        display.to_owned()
+    };
+    if model.loaded || provider.is_model_loaded(&model.id) {
+        format!("{base} [Loaded]")
+    } else {
+        base
     }
 }
 

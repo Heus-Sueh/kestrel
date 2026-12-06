@@ -5,7 +5,7 @@
 //! blocks and re-parse only the mutable trailing block on incoming deltas.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, CornerRadius, FontFamily, FontId, Frame, Margin, Stroke, Ui};
@@ -90,13 +90,13 @@ pub struct MarkdownRenderResponse {
 enum CachedBlock {
     Heading {
         level: u8,
-        job: LayoutJob,
+        job: Arc<LayoutJob>,
     },
-    Paragraph(LayoutJob),
+    Paragraph(Arc<LayoutJob>),
     CodeBlock {
         language: String,
         code: String,
-        job: LayoutJob,
+        job: Arc<LayoutJob>,
     },
     BlockQuote(Vec<CachedBlock>),
     List {
@@ -104,8 +104,8 @@ enum CachedBlock {
         items: Vec<Vec<CachedBlock>>,
     },
     Table {
-        headers: Vec<LayoutJob>,
-        rows: Vec<Vec<LayoutJob>>,
+        headers: Vec<Arc<LayoutJob>>,
+        rows: Vec<Vec<Arc<LayoutJob>>>,
     },
     ThematicBreak,
 }
@@ -423,8 +423,9 @@ impl InlineStyleState {
             None => 14.0,
         } * scale;
 
+        let link_color = tokens.visuals(tokens.bg_canvas.r() < 128).hyperlink_color;
         let color = if self.link > 0 {
-            tokens.border_focus
+            link_color
         } else {
             tokens.text_primary
         };
@@ -441,7 +442,7 @@ impl InlineStyleState {
             color,
             italics: self.emphasis > 0,
             underline: if self.link > 0 {
-                Stroke::new(1.0, tokens.border_focus)
+                Stroke::new(1.0, link_color)
             } else {
                 Stroke::NONE
             },
@@ -456,8 +457,8 @@ impl InlineStyleState {
         if monospace {
             fmt.background = tokens.bg_elevated;
         }
-        if self.strong > 0 || self.heading_level.is_some() {
-            // Distinct crisp emphasis using primary ink + subtle weight visual cue.
+        if (self.strong > 0 || self.heading_level.is_some()) && self.link == 0 {
+            // Preserve link contrast when bold/heading links appear; use primary ink otherwise.
             fmt.color = tokens.text_primary;
         }
         fmt
@@ -508,9 +509,9 @@ fn parse_markdown_blocks(
 
     let mut in_table = false;
     let mut in_table_head = false;
-    let mut table_headers: Vec<LayoutJob> = Vec::new();
-    let mut table_rows: Vec<Vec<LayoutJob>> = Vec::new();
-    let mut current_row: Vec<LayoutJob> = Vec::new();
+    let mut table_headers: Vec<Arc<LayoutJob>> = Vec::new();
+    let mut table_rows: Vec<Vec<Arc<LayoutJob>>> = Vec::new();
+    let mut current_row: Vec<Arc<LayoutJob>> = Vec::new();
 
     let wrap_width = style.effective_wrap_width();
 
@@ -524,7 +525,7 @@ fn parse_markdown_blocks(
             && !job.is_empty()
             && let Some(container) = containers.last_mut()
         {
-            container.push_block(CachedBlock::Paragraph(job));
+            container.push_block(CachedBlock::Paragraph(Arc::new(job)));
         }
     };
 
@@ -550,10 +551,12 @@ fn parse_markdown_blocks(
                 if let Some(job) = active_job.take()
                     && !job.is_empty()
                 {
-                    containers
-                        .last_mut()
-                        .expect("root container")
-                        .push_block(CachedBlock::Heading { level: lvl, job });
+                    containers.last_mut().expect("root container").push_block(
+                        CachedBlock::Heading {
+                            level: lvl,
+                            job: Arc::new(job),
+                        },
+                    );
                 }
             }
             Event::Start(Tag::CodeBlock(kind)) => {
@@ -576,7 +579,7 @@ fn parse_markdown_blocks(
                             code.pop();
                         }
                     }
-                    let job = highlight_code_job(&language, &code, tokens, style);
+                    let job = Arc::new(highlight_code_job(&language, &code, tokens, style));
                     containers.last_mut().expect("root container").push_block(
                         CachedBlock::CodeBlock {
                             language,
@@ -669,7 +672,7 @@ fn parse_markdown_blocks(
             }
             Event::End(TagEnd::TableCell) => {
                 let cell = active_job.take().unwrap_or_default();
-                current_row.push(cell);
+                current_row.push(Arc::new(cell));
             }
             Event::Start(Tag::Strong) => inline_state.strong += 1,
             Event::End(TagEnd::Strong) => {
@@ -746,7 +749,7 @@ fn parse_markdown_blocks(
                 code.pop();
             }
         }
-        let job = highlight_code_job(&language, &code, tokens, style);
+        let job = Arc::new(highlight_code_job(&language, &code, tokens, style));
         containers
             .last_mut()
             .expect("root container")
@@ -761,7 +764,7 @@ fn parse_markdown_blocks(
         containers
             .last_mut()
             .expect("root container")
-            .push_block(CachedBlock::Paragraph(job));
+            .push_block(CachedBlock::Paragraph(Arc::new(job)));
     }
 
     while containers.len() > 1 {
@@ -912,11 +915,11 @@ fn render_block(
         CachedBlock::Heading { level, job } => {
             let top_pad = if *level <= 2 { 8.0 } else { 4.0 };
             ui.add_space(top_pad);
-            ui.add(egui::Label::new(job.clone()).selectable(true));
+            ui.add(egui::Label::new(Arc::clone(job)).selectable(true));
             ui.add_space(4.0);
         }
         CachedBlock::Paragraph(job) => {
-            ui.add(egui::Label::new(job.clone()).selectable(true));
+            ui.add(egui::Label::new(Arc::clone(job)).selectable(true));
             ui.add_space(6.0);
         }
         CachedBlock::CodeBlock {
@@ -954,6 +957,14 @@ fn render_block(
                                 )
                                 .frame(false),
                             );
+                            if btn.has_focus() {
+                                ui.painter().rect_stroke(
+                                    btn.rect,
+                                    CornerRadius::same(4),
+                                    Stroke::new(2.0, tokens.focus_ring),
+                                    egui::StrokeKind::Outside,
+                                );
+                            }
                             let access_label = format!(
                                 "Copy {lang_label} code block {idx} in message {message_id}"
                             );
@@ -974,7 +985,7 @@ fn render_block(
                     egui::ScrollArea::horizontal()
                         .id_salt(("code_block", message_id.as_str(), idx))
                         .show(ui, |ui| {
-                            ui.add(egui::Label::new(job.clone()).selectable(true));
+                            ui.add(egui::Label::new(Arc::clone(job)).selectable(true));
                         });
                 });
             ui.add_space(6.0);
@@ -1034,13 +1045,17 @@ fn render_block(
                                 .show(ui, |ui| {
                                     if !headers.is_empty() {
                                         for h in headers {
-                                            ui.add(egui::Label::new(h.clone()).selectable(true));
+                                            ui.add(
+                                                egui::Label::new(Arc::clone(h)).selectable(true),
+                                            );
                                         }
                                         ui.end_row();
                                     }
                                     for row in rows {
                                         for cell in row {
-                                            ui.add(egui::Label::new(cell.clone()).selectable(true));
+                                            ui.add(
+                                                egui::Label::new(Arc::clone(cell)).selectable(true),
+                                            );
                                         }
                                         ui.end_row();
                                     }

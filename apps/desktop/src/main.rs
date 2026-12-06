@@ -288,13 +288,17 @@ fn enqueue_startup_provider_probes(
         if !provider.enabled || provider.kind != ProviderKind::Lemonade {
             continue;
         }
-        let _ = command_tx.try_send(AppCommand::ProbeProvider {
+        if let Err(err) = command_tx.try_send(AppCommand::ProbeProvider {
             provider_id: provider.id.clone(),
-        });
-        let _ = command_tx.try_send(AppCommand::RefreshModels {
+        }) {
+            tracing::warn!(provider_id = %provider.id, error = %err, "failed to enqueue startup ProbeProvider");
+        }
+        if let Err(err) = command_tx.try_send(AppCommand::RefreshModels {
             provider_id: provider.id.clone(),
             filter: ModelListFilter::InstalledOnly,
-        });
+        }) {
+            tracing::warn!(provider_id = %provider.id, error = %err, "failed to enqueue startup RefreshModels");
+        }
     }
 }
 
@@ -402,22 +406,27 @@ const fn folder_opener_program() -> &'static str {
     }
 }
 
-fn open_folder_in_os(path: &Path) {
+fn open_folder_in_os(path: &Path) -> Result<(), String> {
     let program = folder_opener_program();
-    if let Err(err) = std::process::Command::new(program)
+    std::process::Command::new(program)
         .arg(path)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
-    {
-        tracing::warn!(
-            program,
-            path = %path.display(),
-            error = %err,
-            "failed to launch OS folder opener"
-        );
-    }
+        .map(|_| ())
+        .map_err(|err| {
+            tracing::warn!(
+                program,
+                path = %path.display(),
+                error = %err,
+                "failed to launch OS folder opener"
+            );
+            format!(
+                "Could not open folder '{}' with '{program}': {err}. Open the path manually in your file manager.",
+                path.display()
+            )
+        })
 }
 
 fn run(startup_origin: Instant) -> Result<(), AppExit> {

@@ -26,6 +26,7 @@ fn test_launch_info_with_lemonade(
         lemonade_binary_detected,
         on_open_folder: Box::new(move |path| {
             opened_clone.lock().unwrap().push(path.to_path_buf());
+            Ok(())
         }),
     };
     (info, opened)
@@ -283,7 +284,7 @@ fn ui_actions_emit_commands_without_direct_io() {
 
     // Trigger Open Data Folder callback through UiLaunchInfo without spawning any OS process.
     let (info, opened) = test_launch_info();
-    (info.on_open_folder)(&info.data_dir);
+    (info.on_open_folder)(&info.data_dir).unwrap();
     assert_eq!(opened.lock().unwrap().as_slice(), &[info.data_dir]);
 }
 
@@ -558,8 +559,16 @@ fn viewport_resize_records_pending_window_size_for_exit_persistence() {
 
 #[test]
 fn theme_tokens_meet_wcag_aa_contrast_and_apply_idempotently() {
-    for tokens in [ThemeTokens::dark(), ThemeTokens::light()] {
-        for bg in [tokens.bg_canvas, tokens.bg_sidebar, tokens.bg_elevated] {
+    for (dark_mode, tokens) in [(true, ThemeTokens::dark()), (false, ThemeTokens::light())] {
+        let bubble_bg = ThemeTokens::user_bubble_fill(dark_mode);
+        let visuals = tokens.visuals(dark_mode);
+
+        for bg in [
+            tokens.bg_canvas,
+            tokens.bg_sidebar,
+            tokens.bg_elevated,
+            bubble_bg,
+        ] {
             let primary_ratio = contrast_ratio(tokens.text_primary, bg);
             assert!(
                 primary_ratio >= 4.5,
@@ -570,6 +579,16 @@ fn theme_tokens_meet_wcag_aa_contrast_and_apply_idempotently() {
                 secondary_ratio >= 4.5,
                 "text_secondary contrast {secondary_ratio:.2} < 4.5 against {bg:?}"
             );
+            let muted_ratio = contrast_ratio(tokens.text_muted, bg);
+            assert!(
+                muted_ratio >= 4.5,
+                "text_muted contrast {muted_ratio:.2} < 4.5 against {bg:?}"
+            );
+            let link_ratio = contrast_ratio(visuals.hyperlink_color, bg);
+            assert!(
+                link_ratio >= 4.5,
+                "hyperlink contrast {link_ratio:.2} < 4.5 against {bg:?}"
+            );
         }
 
         let accent_btn_ratio = contrast_ratio(tokens.accent_text, tokens.accent_primary);
@@ -577,18 +596,43 @@ fn theme_tokens_meet_wcag_aa_contrast_and_apply_idempotently() {
             accent_btn_ratio >= 4.5,
             "accent button text contrast {accent_btn_ratio:.2} < 4.5"
         );
-        let ok_ratio = contrast_ratio(tokens.status_ok, tokens.bg_elevated);
-        assert!(ok_ratio >= 4.5, "status_ok contrast {ok_ratio:.2} < 4.5");
-        let warn_ratio = contrast_ratio(tokens.status_warn, tokens.bg_elevated);
+        let selection_text_ratio =
+            contrast_ratio(visuals.selection.stroke.color, visuals.selection.bg_fill);
         assert!(
-            warn_ratio >= 4.5,
-            "status_warn contrast {warn_ratio:.2} < 4.5"
+            selection_text_ratio >= 4.5,
+            "selection text contrast {selection_text_ratio:.2} < 4.5"
         );
-        let err_ratio = contrast_ratio(tokens.status_error, tokens.bg_elevated);
+        let control_border_ratio = contrast_ratio(tokens.border_control, tokens.bg_elevated);
         assert!(
-            err_ratio >= 4.5,
-            "status_error contrast {err_ratio:.2} < 4.5"
+            control_border_ratio >= 3.0,
+            "border_control contrast {control_border_ratio:.2} < 3.0 on bg_elevated"
         );
+        let focus_on_accent = contrast_ratio(tokens.focus_ring, tokens.accent_primary);
+        assert!(
+            focus_on_accent >= 3.0,
+            "focus_ring contrast {focus_on_accent:.2} < 3.0 on accent_primary"
+        );
+        assert_ne!(
+            tokens.bg_input, tokens.bg_elevated,
+            "bg_input must differ from bg_elevated so slider rails and inputs stay visible"
+        );
+        for bg in [tokens.bg_elevated, tokens.bg_sidebar, tokens.bg_canvas] {
+            let ok_ratio = contrast_ratio(tokens.status_ok, bg);
+            assert!(
+                ok_ratio >= 4.5,
+                "status_ok contrast {ok_ratio:.2} < 4.5 on {bg:?}"
+            );
+            let warn_ratio = contrast_ratio(tokens.status_warn, bg);
+            assert!(
+                warn_ratio >= 4.5,
+                "status_warn contrast {warn_ratio:.2} < 4.5 on {bg:?}"
+            );
+            let err_ratio = contrast_ratio(tokens.status_error, bg);
+            assert!(
+                err_ratio >= 4.5,
+                "status_error contrast {err_ratio:.2} < 4.5 on {bg:?}"
+            );
+        }
     }
 
     let ctx = egui::Context::default();
@@ -1053,7 +1097,8 @@ fn providers_view_renders_offline_lemond_guidance_and_dispatches_probe_and_load(
     assert!(
         labels_missing
             .iter()
-            .any(|l| l.contains("https://lemonade-server.ai/docs/") && l.contains("lemond")),
+            .any(|l| l.contains("https://lemonade-server.ai/docs/"))
+            && labels_missing.iter().any(|l| l.contains("lemond")),
         "expected install docs link + lemond note in {labels_missing:?}"
     );
 
@@ -2156,7 +2201,13 @@ fn sidebar_renders_newest_first_conversations_rename_delete_modal_and_new_chat_b
     if let Some((_, ref mut draft)) = state.sidebar_renaming {
         *draft = "Renamed Via Sidebar".into();
     }
-    let rename_cmds = click_accesskit_button(&ctx, &mut state, &info, &mut time_secs, "OK");
+    let rename_cmds = click_accesskit_button(
+        &ctx,
+        &mut state,
+        &info,
+        &mut time_secs,
+        "Save conversation rename",
+    );
     assert!(matches!(
         rename_cmds.as_slice(),
         [AppCommand::RenameConversation { conversation_id, title }]
@@ -2202,5 +2253,61 @@ fn inference_settings_tab_persists_default_sampling_and_system_prompt() {
             assert_eq!(settings.default_sampling.max_tokens, Some(1024));
         }
         other => panic!("expected UpdateSettings, got {other:?}"),
+    }
+}
+
+#[test]
+fn compact_320x240_with_open_sidebar_settles_without_idle_repaints() {
+    let ctx = egui::Context::default();
+    let (info, _opened) = test_launch_info();
+    let mut state = UiViewState::default();
+    state.settings.sidebar_collapsed = false;
+    state.settings.font_scale = 1.40;
+    state.apply_control_event(ControlEvent::InitialStateLoaded {
+        settings: state.settings.clone(),
+        conversations: vec![ConversationSummary {
+            id: ConversationId::new("c-compact"),
+            title: "Compact Thread Title".into(),
+            provider_id: Some(ProviderId::new("lemonade-local")),
+            model_id: Some(ModelId::new("gemma-4")),
+            active_leaf_message_id: None,
+            archived: false,
+            created_at: 10,
+            updated_at: 20,
+        }],
+        providers: vec![sample_lemonade_provider_config()],
+    });
+
+    let compact_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(320.0, 240.0));
+    let mut time_secs = 0.0_f64;
+
+    for view in [
+        ActiveView::Home,
+        ActiveView::Models,
+        ActiveView::Providers,
+        ActiveView::Settings(SettingsTab::Appearance),
+    ] {
+        state.active_view = view;
+        for _ in 0..6 {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(compact_rect),
+                time: Some(time_secs),
+                ..Default::default()
+            };
+            raw.viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .inner_rect = Some(compact_rect);
+            time_secs += 0.5;
+            let mut out = ctx.run_ui(raw, |ui| {
+                render_shell(ui, &mut state, &info, &mut |_| {});
+            });
+            out.textures_delta.clear();
+        }
+        assert!(
+            !ctx.has_requested_repaint(),
+            "compact 320x240 view {view:?} with open sidebar requested idle repaint: {:?}",
+            ctx.repaint_causes()
+        );
     }
 }

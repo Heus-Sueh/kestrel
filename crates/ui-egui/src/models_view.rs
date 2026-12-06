@@ -89,7 +89,12 @@ pub fn render_models_view(
         ui.add_space(8.0);
         let search = ui.add(
             TextEdit::singleline(&mut state.models_search_query)
-                .desired_width(ui.available_width().clamp(180.0, 420.0))
+                .id_salt("kestrel_models_search")
+                .desired_width(
+                    ui.available_width()
+                        .clamp(120.0, 420.0)
+                        .min(ui.available_width()),
+                )
                 .hint_text("Search models, recipes, labels…"),
         );
         search.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Search models"));
@@ -165,6 +170,8 @@ pub fn render_models_view(
         .unwrap_or_default();
 
     if rows.is_empty() {
+        let has_active_filter = state.models_filter != ModelsFilterTab::All
+            || !state.models_search_query.trim().is_empty();
         Frame::NONE
             .fill(tokens.bg_elevated)
             .stroke(Stroke::new(1.0, tokens.border_subtle))
@@ -173,11 +180,24 @@ pub fn render_models_view(
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(
-                    RichText::new(
-                        "No models match the current filter. Click Refresh Catalog to fetch available models.",
-                    )
+                    RichText::new(if has_active_filter {
+                        "No models match the current search or filter."
+                    } else {
+                        "No models listed yet. Click Refresh Catalog to fetch available models."
+                    })
                     .color(tokens.text_secondary),
                 );
+                if has_active_filter {
+                    ui.add_space(8.0);
+                    let clear_btn = ui.small_button("Clear filters");
+                    clear_btn.widget_info(|| {
+                        WidgetInfo::labeled(Role::Button, true, "Clear model search and filters")
+                    });
+                    if clear_btn.clicked() {
+                        state.models_filter = ModelsFilterTab::All;
+                        state.models_search_query.clear();
+                    }
+                }
             });
         return;
     }
@@ -273,7 +293,9 @@ fn render_catalog_row(
                 let progress_text = format_pull_progress_text(pull);
                 ui.add(
                     ProgressBar::new(frac)
-                        .text(progress_text)
+                        .fill(tokens.accent_primary)
+                        .animate(pull.percent.is_none() && !pull.paused)
+                        .text(RichText::new(progress_text).color(tokens.text_primary))
                         .desired_width(ui.available_width().min(420.0)),
                 );
                 ui.add_space(4.0);
@@ -367,18 +389,28 @@ fn render_catalog_row(
                 } else {
                     if row.is_loaded {
                         if row.reload_required {
-                            let reload_btn = ui.add_enabled(
-                                !row.is_busy,
-                                Button::new(
-                                    RichText::new("Reload Now")
-                                        .small()
-                                        .strong()
-                                        .color(tokens.accent_text),
+                            let reload_btn = ui
+                                .add_enabled(
+                                    !row.is_busy,
+                                    Button::new(
+                                        RichText::new("Reload Now")
+                                            .small()
+                                            .strong()
+                                            .color(tokens.accent_text),
+                                    )
+                                    .fill(tokens.accent_primary)
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(8)),
                                 )
-                                .fill(tokens.accent_primary)
-                                .stroke(Stroke::NONE)
-                                .corner_radius(CornerRadius::same(8)),
-                            );
+                                .on_disabled_hover_text("Model lifecycle operation in progress");
+                            if reload_btn.has_focus() {
+                                ui.painter().rect_stroke(
+                                    reload_btn.rect,
+                                    CornerRadius::same(8),
+                                    Stroke::new(2.0, tokens.focus_ring),
+                                    egui::StrokeKind::Outside,
+                                );
+                            }
                             reload_btn.widget_info(|| {
                                 WidgetInfo::labeled(
                                     Role::Button,
@@ -395,8 +427,13 @@ fn render_catalog_row(
                             }
                         }
 
-                        let unload_btn =
-                            ui.add_enabled(!row.is_busy, Button::new("Unload").small());
+                        let unload_text = match row.load_state {
+                            Some(ModelLoadState::Unloading) => "Unloading…",
+                            _ => "Unload",
+                        };
+                        let unload_btn = ui
+                            .add_enabled(!row.is_busy, Button::new(unload_text).small())
+                            .on_disabled_hover_text("Model lifecycle operation in progress");
                         unload_btn.widget_info(|| {
                             WidgetInfo::labeled(
                                 Role::Button,
@@ -415,18 +452,28 @@ fn render_catalog_row(
                             Some(ModelLoadState::Loading) => "Loading…",
                             _ => "Load",
                         };
-                        let load_btn = ui.add_enabled(
-                            !row.is_busy,
-                            Button::new(
-                                RichText::new(load_text)
-                                    .small()
-                                    .strong()
-                                    .color(tokens.accent_text),
+                        let load_btn = ui
+                            .add_enabled(
+                                !row.is_busy,
+                                Button::new(
+                                    RichText::new(load_text)
+                                        .small()
+                                        .strong()
+                                        .color(tokens.accent_text),
+                                )
+                                .fill(tokens.accent_primary)
+                                .stroke(Stroke::NONE)
+                                .corner_radius(CornerRadius::same(8)),
                             )
-                            .fill(tokens.accent_primary)
-                            .stroke(Stroke::NONE)
-                            .corner_radius(CornerRadius::same(8)),
-                        );
+                            .on_disabled_hover_text("Model lifecycle operation in progress");
+                        if load_btn.has_focus() {
+                            ui.painter().rect_stroke(
+                                load_btn.rect,
+                                CornerRadius::same(8),
+                                Stroke::new(2.0, tokens.focus_ring),
+                                egui::StrokeKind::Outside,
+                            );
+                        }
                         load_btn.widget_info(|| {
                             WidgetInfo::labeled(
                                 Role::Button,
@@ -459,11 +506,23 @@ fn render_catalog_row(
                         }
                     }
 
-                    let del_btn = ui.add_enabled(
-                        !row.is_busy,
-                        Button::new(RichText::new("Delete").small().color(tokens.status_error))
-                            .frame(false),
-                    );
+                    let del_btn = ui
+                        .add_enabled(
+                            !row.is_busy,
+                            Button::new(RichText::new("Delete").small().color(tokens.status_error))
+                                .frame(false),
+                        )
+                        .on_disabled_hover_text(
+                            "Wait for model operation to finish before deleting",
+                        );
+                    if del_btn.has_focus() {
+                        ui.painter().rect_stroke(
+                            del_btn.rect,
+                            CornerRadius::same(6),
+                            Stroke::new(2.0, tokens.focus_ring),
+                            egui::StrokeKind::Outside,
+                        );
+                    }
                     del_btn.widget_info(|| {
                         WidgetInfo::labeled(
                             Role::Button,
@@ -485,19 +544,26 @@ fn render_model_options_drawer(
     tokens: &ThemeTokens,
     on_command: &mut dyn FnMut(AppCommand),
 ) {
-    let Some(drawer_snapshot) = state.model_options_drawer.clone() else {
-        return;
+    let (drawer_provider_id, drawer_model_id, drawer_recipe_from_server) = {
+        let Some(drawer) = state.model_options_drawer.as_ref() else {
+            return;
+        };
+        (
+            drawer.provider_id.clone(),
+            drawer.model_id.clone(),
+            drawer
+                .server_options
+                .as_ref()
+                .and_then(|o| o.recipe.as_ref())
+                .map(|r| r.as_str().to_owned()),
+        )
     };
-    let recipe_name = drawer_snapshot
-        .server_options
-        .as_ref()
-        .and_then(|o| o.recipe.as_ref())
-        .map(|r| r.as_str().to_owned())
+    let recipe_name = drawer_recipe_from_server
         .or_else(|| {
             state
                 .providers
-                .get(&drawer_snapshot.provider_id)
-                .and_then(|p| p.models.iter().find(|m| m.id == drawer_snapshot.model_id))
+                .get(&drawer_provider_id)
+                .and_then(|p| p.models.iter().find(|m| m.id == drawer_model_id))
                 .and_then(|m| m.recipe.as_ref())
                 .map(|r| r.as_str().to_owned())
         })
@@ -644,6 +710,7 @@ fn render_model_options_drawer(
                     );
                     let ctx_edit = ui.add(
                         TextEdit::singleline(&mut drawer.ctx_size_draft)
+                            .id_salt("model_opts_ctx_size")
                             .desired_width(90.0)
                             .hint_text(ctx_hint),
                     );
@@ -655,6 +722,7 @@ fn render_model_options_drawer(
                     ui.label(RichText::new("Device").small().color(tokens.text_secondary));
                     let dev_edit = ui.add(
                         TextEdit::singleline(&mut drawer.device_draft)
+                            .id_salt("model_opts_device")
                             .desired_width(120.0)
                             .hint_text("e.g. Vulkan0"),
                     );
@@ -672,6 +740,7 @@ fn render_model_options_drawer(
                 );
                 let args_edit = ui.add(
                     TextEdit::singleline(&mut drawer.extra_args_draft)
+                        .id_salt("model_opts_extra_args")
                         .desired_width(f32::INFINITY)
                         .hint_text("--temp 1.0 --parallel 1"),
                 );
@@ -689,6 +758,7 @@ fn render_model_options_drawer(
                     ui.label(RichText::new("Temp").small().color(tokens.text_secondary));
                     let t = ui.add(
                         TextEdit::singleline(&mut drawer.temperature_draft)
+                            .id_salt("model_opts_temp")
                             .desired_width(60.0)
                             .hint_text("default"),
                     );
@@ -699,6 +769,7 @@ fn render_model_options_drawer(
                     ui.label(RichText::new("Top-P").small().color(tokens.text_secondary));
                     let p = ui.add(
                         TextEdit::singleline(&mut drawer.top_p_draft)
+                            .id_salt("model_opts_top_p")
                             .desired_width(60.0)
                             .hint_text("default"),
                     );
@@ -711,6 +782,7 @@ fn render_model_options_drawer(
                     );
                     let m = ui.add(
                         TextEdit::singleline(&mut drawer.max_tokens_draft)
+                            .id_salt("model_opts_max_tokens")
                             .desired_width(72.0)
                             .hint_text("default"),
                     );
@@ -729,21 +801,31 @@ fn render_model_options_drawer(
                 }
 
                 ui.add_space(10.0);
-                let save_btn = ui.add_enabled(
-                    !drawer.saving,
-                    Button::new(
-                        RichText::new(if drawer.saving {
-                            "Saving…"
-                        } else {
-                            "Save Options"
-                        })
-                        .strong()
-                        .color(tokens.accent_text),
+                let save_btn = ui
+                    .add_enabled(
+                        !drawer.saving,
+                        Button::new(
+                            RichText::new(if drawer.saving {
+                                "Saving…"
+                            } else {
+                                "Save Options"
+                            })
+                            .strong()
+                            .color(tokens.accent_text),
+                        )
+                        .fill(tokens.accent_primary)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(8)),
                     )
-                    .fill(tokens.accent_primary)
-                    .stroke(Stroke::NONE)
-                    .corner_radius(CornerRadius::same(8)),
-                );
+                    .on_disabled_hover_text("Saving model options…");
+                if save_btn.has_focus() {
+                    ui.painter().rect_stroke(
+                        save_btn.rect,
+                        CornerRadius::same(8),
+                        Stroke::new(2.0, tokens.focus_ring),
+                        egui::StrokeKind::Outside,
+                    );
+                }
                 save_btn.widget_info(|| {
                     WidgetInfo::labeled(Role::Button, !drawer.saving, "Save model options")
                 });
@@ -776,17 +858,28 @@ fn badge_pill(ui: &mut Ui, text: &str, color: Color32, tokens: &ThemeTokens) {
     chip.widget_info(|| WidgetInfo::labeled(Role::Label, true, text.to_owned()));
 }
 
-fn model_matches_query(model: &ModelInfo, query: &str) -> bool {
-    model.id.as_str().to_ascii_lowercase().contains(query)
-        || model.display_name.to_ascii_lowercase().contains(query)
+fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(n.len())
+        .any(|w| w.iter().zip(n).all(|(a, b)| a.to_ascii_lowercase() == *b))
+}
+
+fn model_matches_query(model: &ModelInfo, query_lower: &str) -> bool {
+    contains_ascii_case_insensitive(model.id.as_str(), query_lower)
+        || contains_ascii_case_insensitive(&model.display_name, query_lower)
         || model
             .recipe
             .as_ref()
-            .is_some_and(|r| r.as_str().to_ascii_lowercase().contains(query))
+            .is_some_and(|r| contains_ascii_case_insensitive(r.as_str(), query_lower))
         || model
             .labels
             .iter()
-            .any(|l| l.to_ascii_lowercase().contains(query))
+            .any(|l| contains_ascii_case_insensitive(l, query_lower))
 }
 
 fn format_pull_progress_text(pull: &ModelPullUiState) -> String {

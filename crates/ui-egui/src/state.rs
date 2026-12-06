@@ -626,10 +626,13 @@ pub struct ActiveConversationState {
     pub params_drawer_open: bool,
     pub model_picker_open: bool,
     pub sticky_scroll: bool,
+    pub pending_scroll_to_bottom: bool,
     pub jump_to_bottom_visible: bool,
     pub last_turn_tokens: Option<u32>,
     pub known_context_length: Option<u32>,
     pub focus_composer_requested: bool,
+    pub focus_rename_requested: bool,
+    pub focus_edit_requested: bool,
 }
 
 impl Default for ActiveConversationState {
@@ -649,10 +652,13 @@ impl Default for ActiveConversationState {
             params_drawer_open: false,
             model_picker_open: false,
             sticky_scroll: true,
+            pending_scroll_to_bottom: false,
             jump_to_bottom_visible: false,
             last_turn_tokens: None,
             known_context_length: None,
             focus_composer_requested: false,
+            focus_rename_requested: false,
+            focus_edit_requested: false,
         }
     }
 }
@@ -709,6 +715,7 @@ pub struct UiViewState {
     pub quick_stream: QuickStreamState,
     pub streaming_conversations: HashMap<ConversationId, MessageId>,
     pub sidebar_renaming: Option<(ConversationId, String)>,
+    pub focus_sidebar_rename_requested: bool,
     pub inference_system_prompt_draft: String,
     pub inference_temperature_draft: String,
     pub inference_top_p_draft: String,
@@ -749,6 +756,7 @@ impl Default for UiViewState {
             quick_stream: QuickStreamState::default(),
             streaming_conversations: HashMap::new(),
             sidebar_renaming: None,
+            focus_sidebar_rename_requested: false,
             inference_system_prompt_draft: String::new(),
             inference_temperature_draft: String::new(),
             inference_top_p_draft: String::new(),
@@ -1278,7 +1286,16 @@ impl UiViewState {
                     self.active_chat.editing_message = None;
                     self.active_chat.renaming_title = None;
                     self.active_chat.sticky_scroll = true;
+                    self.active_chat.pending_scroll_to_bottom = true;
                     self.active_chat.jump_to_bottom_visible = false;
+                } else if let Some((edit_id, _)) = &self.active_chat.editing_message
+                    && !self
+                        .active_chat
+                        .messages
+                        .iter()
+                        .any(|m| &m.message.id == edit_id)
+                {
+                    self.active_chat.editing_message = None;
                 }
                 self.active_chat.refresh_last_turn_tokens();
             }
@@ -1450,10 +1467,10 @@ impl UiViewState {
                 server_options,
                 user_settings,
             } => {
-                let drawer = self.model_options_drawer.get_or_insert_with(|| {
-                    ModelOptionsDrawerState::loading(provider_id.clone(), model_id.clone())
-                });
-                if drawer.provider_id == provider_id && drawer.model_id == model_id {
+                if let Some(drawer) = self.model_options_drawer.as_mut()
+                    && drawer.provider_id == provider_id
+                    && drawer.model_id == model_id
+                {
                     drawer.apply_loaded(server_options, user_settings);
                 }
             }
@@ -1771,6 +1788,18 @@ impl UiViewState {
         out
     }
 
+    /// Allocation-free check for whether any enabled provider has at least one installed/loaded model.
+    #[must_use]
+    pub fn has_any_installed_model(&self) -> bool {
+        self.providers.values().any(|provider| {
+            provider.config.enabled
+                && provider
+                    .models
+                    .iter()
+                    .any(|model| model.downloaded || provider.is_model_loaded(&model.id))
+        })
+    }
+
     /// Selects a target model for quick inference without triggering an implicit load.
     pub fn select_model(&mut self, provider_id: ProviderId, model_id: ModelId) {
         self.selected_model = Some((provider_id, model_id));
@@ -1922,6 +1951,7 @@ impl UiViewState {
     /// Starts a fresh chat view, clears active thread selection, and requests composer focus.
     pub fn begin_new_chat(&mut self, commands: &mut Vec<AppCommand>) {
         self.active_view = ActiveView::Home;
+        self.sidebar_renaming = None;
         self.active_chat = ActiveConversationState {
             system_prompt_draft: self.settings.default_system_prompt.clone(),
             focus_composer_requested: true,
@@ -1948,6 +1978,7 @@ impl UiViewState {
         commands: &mut Vec<AppCommand>,
     ) {
         self.active_view = ActiveView::Home;
+        self.sidebar_renaming = None;
         commands.push(AppCommand::LoadConversation { conversation_id });
     }
 
@@ -1966,6 +1997,7 @@ impl UiViewState {
         let conversation_id = self.active_chat.conversation.as_ref().map(|c| c.id.clone());
         self.active_chat.composer_text.clear();
         self.active_chat.sticky_scroll = true;
+        self.active_chat.pending_scroll_to_bottom = true;
         self.active_chat.jump_to_bottom_visible = false;
         commands.push(AppCommand::SendMessage {
             conversation_id,
@@ -2009,6 +2041,7 @@ impl UiViewState {
             return;
         };
         self.active_chat.sticky_scroll = true;
+        self.active_chat.pending_scroll_to_bottom = true;
         self.active_chat.jump_to_bottom_visible = false;
         commands.push(AppCommand::RegenerateMessage {
             conversation_id,
@@ -2026,6 +2059,7 @@ impl UiViewState {
             return;
         };
         self.active_chat.sticky_scroll = true;
+        self.active_chat.pending_scroll_to_bottom = true;
         self.active_chat.jump_to_bottom_visible = false;
         commands.push(AppCommand::ContinueMessage {
             conversation_id,

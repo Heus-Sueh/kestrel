@@ -5,9 +5,8 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use egui::{
-    Align, Button, CentralPanel, Color32, CornerRadius, Frame, Id, Key, KeyboardShortcut, Layout,
-    Margin, Modal, Modifiers, Panel, Popup, RichText, Role, Slider, Stroke, TextEdit, Ui,
-    WidgetInfo,
+    Button, CentralPanel, Color32, CornerRadius, Frame, Id, Key, KeyboardShortcut, Margin, Modal,
+    Modifiers, Panel, Popup, RichText, Role, Slider, Stroke, TextEdit, Ui, WidgetInfo,
 };
 use kestrel_core::domain::{ModelId, ModelLoadState, ProviderId, ThemePreference};
 use kestrel_core::events::AppCommand;
@@ -104,6 +103,9 @@ impl FrameTimeRing {
     }
 }
 
+/// Callback invoked by "Open Data Folder" returning an actionable user error on OS launch failure.
+pub type OpenFolderCallback = Box<dyn Fn(&Path) -> Result<(), String> + Send>;
+
 /// Host-provided filesystem paths, startup timing origin, runtime probes, and OS folder opener.
 pub struct UiLaunchInfo {
     pub data_dir: PathBuf,
@@ -111,7 +113,7 @@ pub struct UiLaunchInfo {
     pub measure_startup_origin: Option<Instant>,
     pub measure_frames: bool,
     pub lemonade_binary_detected: bool,
-    pub on_open_folder: Box<dyn Fn(&Path) + Send>,
+    pub on_open_folder: OpenFolderCallback,
 }
 
 impl fmt::Debug for UiLaunchInfo {
@@ -152,10 +154,13 @@ impl KestrelApp {
     /// Creates the `eframe` application shell, installs initial theme tokens, and loads state.
     #[must_use]
     pub fn new(cc: &eframe::CreationContext<'_>, core: CoreHandle, info: UiLaunchInfo) -> Self {
-        let state = UiViewState::default();
+        let mut state = UiViewState::default();
         apply_theme(&cc.egui_ctx, &state.settings);
         if let Err(err) = core.send_command(AppCommand::LoadInitialState) {
             tracing::warn!(error = %err, "failed to enqueue initial LoadInitialState command");
+            state.error_banner = Some(format!(
+                "Failed to load initial application state: {err}. Try restarting Kestrel."
+            ));
         }
         Self {
             core,
@@ -175,11 +180,73 @@ impl KestrelApp {
         self.frame_ring.stats()
     }
 
-    fn dispatch_command(&self, cmd: AppCommand) {
+    fn dispatch_command(&mut self, cmd: AppCommand) {
+        let rollback = match &cmd {
+            AppCommand::SendMessage { content, .. } => {
+                Some(RollbackAction::Composer(content.clone()))
+            }
+            AppCommand::SendQuickPrompt { prompt, .. } => {
+                Some(RollbackAction::Composer(prompt.clone()))
+            }
+            AppCommand::ProbeProvider { provider_id } => {
+                Some(RollbackAction::Probing(provider_id.clone()))
+            }
+            AppCommand::SaveModelOptions {
+                provider_id,
+                model_id,
+                ..
+            } => Some(RollbackAction::DrawerSaving(
+                provider_id.clone(),
+                model_id.clone(),
+            )),
+            AppCommand::PullModel {
+                provider_id,
+                request,
+            } => Some(RollbackAction::ActivePull(
+                provider_id.clone(),
+                request.model_id.clone(),
+            )),
+            _ => None,
+        };
+
         if let Err(err) = self.core.send_command(cmd) {
             tracing::warn!(error = %err, "failed to enqueue AppCommand from UI");
+            match rollback {
+                Some(RollbackAction::Composer(text))
+                    if self.state.active_chat.composer_text.is_empty() =>
+                {
+                    self.state.active_chat.composer_text = text;
+                }
+                Some(RollbackAction::Probing(pid)) => {
+                    if let Some(p) = self.state.providers.get_mut(&pid) {
+                        p.probing = false;
+                    }
+                }
+                Some(RollbackAction::DrawerSaving(pid, mid)) => {
+                    if let Some(drawer) = self.state.model_options_drawer.as_mut()
+                        && drawer.provider_id == pid
+                        && drawer.model_id == mid
+                    {
+                        drawer.saving = false;
+                    }
+                }
+                Some(RollbackAction::ActivePull(pid, mid)) => {
+                    self.state.active_pulls.remove(&(pid, mid));
+                }
+                _ => {}
+            }
+            self.state.error_banner = Some(format!(
+                "Could not dispatch action ({err}). Please retry in a moment."
+            ));
         }
     }
+}
+
+enum RollbackAction {
+    Composer(String),
+    Probing(ProviderId),
+    DrawerSaving(ProviderId, ModelId),
+    ActivePull(ProviderId, ModelId),
 }
 
 impl eframe::App for KestrelApp {
@@ -283,8 +350,7 @@ pub fn render_shell_with_cache(
                     // Suppress Enter-to-send in the same frame as Commit so IME candidate confirmation never submits.
                     ime_active_this_frame = true;
                 }
-                #[expect(deprecated)]
-                egui::Event::Ime(egui::ImeEvent::Disabled) => {
+                egui::Event::WindowFocused(false) => {
                     *ime_composing = false;
                 }
                 _ => {}
@@ -317,6 +383,7 @@ pub fn render_shell_with_cache(
         info,
         &tokens,
         md_cache,
+        ime_composing,
         ime_active_this_frame,
         on_command,
     );
@@ -354,12 +421,27 @@ fn handle_global_shortcuts(
         return;
     }
 
-    if (state.active_conversation_streaming() || state.is_streaming())
-        && !Popup::is_any_open(ctx)
-        && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
-        && let Some(cmd) = state.cancel_active_generation()
-    {
-        on_command(cmd);
+    if !Popup::is_any_open(ctx) {
+        if state.sidebar_renaming.is_some()
+            || state.active_chat.renaming_title.is_some()
+            || state.active_chat.editing_message.is_some()
+        {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                state.sidebar_renaming = None;
+                state.active_chat.renaming_title = None;
+                state.active_chat.editing_message = None;
+            }
+        } else if state.active_chat.params_drawer_open || state.model_options_drawer.is_some() {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                state.active_chat.params_drawer_open = false;
+                state.model_options_drawer = None;
+            }
+        } else if (state.active_conversation_streaming() || state.is_streaming())
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+            && let Some(cmd) = state.cancel_active_generation()
+        {
+            on_command(cmd);
+        }
     }
 
     if ctx.input_mut(|i| i.consume_shortcut(&SHORTCUT_NEW_CHAT)) {
@@ -390,29 +472,29 @@ fn render_error_banner(ui: &mut Ui, state: &mut UiViewState, tokens: &ThemeToken
     Panel::top("kestrel_error_banner")
         .frame(frame)
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Error:").strong().color(tokens.status_error));
-                ui.label(RichText::new(message).color(tokens.text_primary));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let dismiss = ui.button("Dismiss");
-                    dismiss.widget_info(|| {
-                        WidgetInfo::labeled(Role::Button, true, "Dismiss error banner")
-                    });
-                    if dismiss.clicked() {
-                        state.dismiss_error_banner();
-                    }
+                let dismiss = ui.button("Dismiss");
+                dismiss.widget_info(|| {
+                    WidgetInfo::labeled(Role::Button, true, "Dismiss error banner")
                 });
+                if dismiss.clicked() {
+                    state.dismiss_error_banner();
+                }
+                ui.label(RichText::new(message).color(tokens.text_primary));
             });
         });
 }
 
+#[expect(clippy::too_many_arguments)]
 fn render_central_workspace(
     ui: &mut Ui,
     state: &mut UiViewState,
     info: &UiLaunchInfo,
     tokens: &ThemeTokens,
     md_cache: &mut MarkdownBlockCache,
-    ime_composing: bool,
+    ime_composing: &mut bool,
+    ime_active_this_frame: bool,
     on_command: &mut dyn FnMut(AppCommand),
 ) {
     match state.active_view {
@@ -421,21 +503,37 @@ fn render_central_workspace(
                 .fill(tokens.bg_canvas)
                 .inner_margin(Margin::ZERO);
             CentralPanel::default().frame(chat_frame).show(ui, |ui| {
-                render_chat_view(ui, state, tokens, md_cache, ime_composing, on_command);
+                render_chat_view(
+                    ui,
+                    state,
+                    tokens,
+                    md_cache,
+                    ime_composing,
+                    ime_active_this_frame,
+                    on_command,
+                );
             });
         }
         ActiveView::Models | ActiveView::Providers | ActiveView::Settings(_) => {
+            let pad = if ui.available_width() < 520.0 { 12 } else { 24 };
             let central_frame = Frame::NONE
                 .fill(tokens.bg_canvas)
-                .inner_margin(Margin::same(24));
+                .inner_margin(Margin::same(pad));
             let max_width = if matches!(state.active_view, ActiveView::Models) {
                 MODELS_MAX_WIDTH
             } else {
                 READABLE_MAX_WIDTH
             };
+            let scroll_provider_key = matches!(state.active_view, ActiveView::Providers)
+                .then(|| state.active_provider_id_or_default());
 
             CentralPanel::default().frame(central_frame).show(ui, |ui| {
                 egui::ScrollArea::vertical()
+                    .id_salt((
+                        "kestrel_workspace_scroll",
+                        state.active_view,
+                        scroll_provider_key,
+                    ))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         let available_w = ui.available_width();
@@ -578,99 +676,103 @@ fn render_providers_pane(
     };
 
     standard_card_frame(tokens).show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
+        ui.push_id(provider_id.as_str(), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(provider_title)
+                        .strong()
+                        .color(tokens.text_primary),
+                );
+                let (dot_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                ui.painter()
+                    .circle_filled(dot_rect.center(), 4.5, badge_color);
+                ui.label(RichText::new(badge_text).strong().color(badge_color));
+            });
+
+            ui.add_space(10.0);
             ui.label(
-                RichText::new(provider_title)
-                    .strong()
-                    .color(tokens.text_primary),
+                RichText::new("Base URL")
+                    .small()
+                    .color(tokens.text_secondary),
             );
-            let (dot_rect, _) =
-                ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-            ui.painter()
-                .circle_filled(dot_rect.center(), 4.5, badge_color);
-            ui.label(RichText::new(badge_text).strong().color(badge_color));
-        });
+            let (base_url_ref, api_prefix_ref, validation_error) =
+                if let Some(provider) = state.active_provider_mut() {
+                    (
+                        &mut provider.draft_base_url,
+                        &mut provider.draft_api_prefix,
+                        &mut provider.validation_error,
+                    )
+                } else {
+                    (
+                        &mut state.unconfigured_base_url,
+                        &mut state.unconfigured_api_prefix,
+                        &mut state.unconfigured_validation_error,
+                    )
+                };
 
-        ui.add_space(10.0);
-        ui.label(
-            RichText::new("Base URL")
-                .small()
-                .color(tokens.text_secondary),
-        );
-        let (base_url_ref, api_prefix_ref, validation_error) =
-            if let Some(provider) = state.active_provider_mut() {
-                (
-                    &mut provider.draft_base_url,
-                    &mut provider.draft_api_prefix,
-                    &mut provider.validation_error,
-                )
-            } else {
-                (
-                    &mut state.unconfigured_base_url,
-                    &mut state.unconfigured_api_prefix,
-                    &mut state.unconfigured_validation_error,
-                )
-            };
-
-        let base_url_resp = ui.add(
-            TextEdit::singleline(base_url_ref)
-                .desired_width(f32::INFINITY)
-                .hint_text("http://127.0.0.1:13305"),
-        );
-        base_url_resp
-            .widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Provider Base URL"));
-        if base_url_resp.changed() {
-            *validation_error = None;
-        }
-
-        ui.add_space(8.0);
-        ui.label(
-            RichText::new("API Prefix")
-                .small()
-                .color(tokens.text_secondary),
-        );
-        let prefix_resp = ui.add(
-            TextEdit::singleline(api_prefix_ref)
-                .desired_width(f32::INFINITY)
-                .hint_text("/v1"),
-        );
-        prefix_resp
-            .widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Provider API Prefix"));
-        if prefix_resp.changed() {
-            *validation_error = None;
-        }
-
-        if let Some(err) = validation_error.as_deref() {
-            ui.add_space(6.0);
-            ui.label(RichText::new(err).color(tokens.status_error));
-        }
-        if let Some(err) = non_unreachable_error.as_deref() {
-            ui.add_space(6.0);
-            ui.label(RichText::new(err).color(tokens.status_error));
-        }
-
-        ui.add_space(12.0);
-        ui.horizontal_wrapped(|ui| {
-            let save_btn = ui.add(
-                Button::new(RichText::new("Save & Test").color(tokens.accent_text))
-                    .fill(tokens.accent_primary),
+            let base_url_resp = ui.add(
+                TextEdit::singleline(base_url_ref)
+                    .id_salt("provider_base_url")
+                    .desired_width(f32::INFINITY)
+                    .hint_text("http://127.0.0.1:13305"),
             );
-            save_btn.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Save & Test"));
-            if save_btn.clicked()
-                && let Some(cmd) = state.save_active_provider_config()
-            {
-                on_command(cmd);
+            base_url_resp
+                .widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Provider Base URL"));
+            if base_url_resp.changed() {
+                *validation_error = None;
             }
 
-            let refresh_btn = ui.button("Refresh");
-            refresh_btn.widget_info(|| {
-                WidgetInfo::labeled(Role::Button, true, "Refresh provider and models")
-            });
-            if refresh_btn.clicked() {
-                for cmd in state.refresh_active_provider() {
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("API Prefix")
+                    .small()
+                    .color(tokens.text_secondary),
+            );
+            let prefix_resp = ui.add(
+                TextEdit::singleline(api_prefix_ref)
+                    .id_salt("provider_api_prefix")
+                    .desired_width(f32::INFINITY)
+                    .hint_text("/v1"),
+            );
+            prefix_resp
+                .widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Provider API Prefix"));
+            if prefix_resp.changed() {
+                *validation_error = None;
+            }
+
+            if let Some(err) = validation_error.as_deref() {
+                ui.add_space(6.0);
+                ui.label(RichText::new(err).color(tokens.status_error));
+            }
+            if let Some(err) = non_unreachable_error.as_deref() {
+                ui.add_space(6.0);
+                ui.label(RichText::new(err).color(tokens.status_error));
+            }
+
+            ui.add_space(12.0);
+            ui.horizontal_wrapped(|ui| {
+                let save_btn = ui.add(
+                    Button::new(RichText::new("Save & Test").color(tokens.accent_text))
+                        .fill(tokens.accent_primary),
+                );
+                save_btn.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Save & Test"));
+                if save_btn.clicked()
+                    && let Some(cmd) = state.save_active_provider_config()
+                {
                     on_command(cmd);
                 }
-            }
+
+                let refresh_btn = ui.button("Refresh");
+                refresh_btn.widget_info(|| {
+                    WidgetInfo::labeled(Role::Button, true, "Refresh provider and models")
+                });
+                if refresh_btn.clicked() {
+                    for cmd in state.refresh_active_provider() {
+                        on_command(cmd);
+                    }
+                }
+            });
         });
     });
 
@@ -753,7 +855,9 @@ fn render_providers_pane(
                         "Loading…"
                     };
                     let access_prefix = if is_unloading { "Unloading" } else { "Loading" };
-                    let busy_btn = ui.add_enabled(false, Button::new(text));
+                    let busy_btn = ui
+                        .add_enabled(false, Button::new(text))
+                        .on_disabled_hover_text("Model lifecycle operation in progress");
                     busy_btn.widget_info(|| {
                         WidgetInfo::labeled(
                             Role::Button,
@@ -808,12 +912,30 @@ fn render_offline_guidance_card(
         ui.label(RichText::new(unreachable_hint).color(tokens.text_primary));
         ui.add_space(6.0);
 
-        let instructions = if info.lemonade_binary_detected {
-            "Start local Lemonade Server with `lemond` (or `lemonade-server serve`), verify with `lemonade status`, and stop later with `lemonade stop`."
+        if info.lemonade_binary_detected {
+            ui.label(
+                RichText::new(
+                    "Start local Lemonade Server with `lemond` (or `lemonade-server serve`), verify with `lemonade status`, and stop later with `lemonade stop`.",
+                )
+                .color(tokens.text_secondary),
+            );
         } else {
-            "Install Lemonade Server from https://lemonade-server.ai/docs/ and run `lemond` (or verify with `lemonade status`), or set a reachable Base URL above."
-        };
-        ui.label(RichText::new(instructions).color(tokens.text_secondary));
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("Install Lemonade Server from").color(tokens.text_secondary),
+                );
+                ui.hyperlink_to(
+                    "https://lemonade-server.ai/docs/",
+                    "https://lemonade-server.ai/docs/",
+                );
+                ui.label(
+                    RichText::new(
+                        "and run `lemond` (or verify with `lemonade status`), or set a reachable Base URL above.",
+                    )
+                    .color(tokens.text_secondary),
+                );
+            });
+        }
 
         ui.add_space(10.0);
         let retry_btn = ui.button("Retry");
@@ -925,6 +1047,7 @@ fn render_settings_inference(
         );
         let sys_edit = ui.add(
             TextEdit::multiline(&mut state.inference_system_prompt_draft)
+                .id_salt("settings_inference_sys_prompt")
                 .desired_rows(3)
                 .desired_width(f32::INFINITY)
                 .hint_text("Optional default system prompt for new conversations"),
@@ -937,6 +1060,7 @@ fn render_settings_inference(
             ui.label(RichText::new("Temperature").color(tokens.text_secondary));
             let t_edit = ui.add(
                 TextEdit::singleline(&mut state.inference_temperature_draft)
+                    .id_salt("settings_inference_temp")
                     .desired_width(68.0)
                     .hint_text("0.7"),
             );
@@ -947,6 +1071,7 @@ fn render_settings_inference(
             ui.label(RichText::new("Top-P").color(tokens.text_secondary));
             let p_edit = ui.add(
                 TextEdit::singleline(&mut state.inference_top_p_draft)
+                    .id_salt("settings_inference_top_p")
                     .desired_width(68.0)
                     .hint_text("0.9"),
             );
@@ -956,6 +1081,7 @@ fn render_settings_inference(
             ui.label(RichText::new("Max Tokens").color(tokens.text_secondary));
             let m_edit = ui.add(
                 TextEdit::singleline(&mut state.inference_max_tokens_draft)
+                    .id_salt("settings_inference_max_tokens")
                     .desired_width(80.0)
                     .hint_text("auto"),
             );
@@ -1026,8 +1152,10 @@ fn render_settings_general(
 
         let open_folder = ui.button("Open Data Folder");
         open_folder.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Open Data Folder"));
-        if open_folder.clicked() {
-            (info.on_open_folder)(&info.data_dir);
+        if open_folder.clicked()
+            && let Err(err) = (info.on_open_folder)(&info.data_dir)
+        {
+            state.error_banner = Some(err);
         }
     });
 
@@ -1118,7 +1246,9 @@ fn render_settings_appearance(
             }
 
             let is_default_scale = (state.settings.font_scale - 1.0).abs() <= 1e-3;
-            let reset_scale = ui.add_enabled(!is_default_scale, Button::new("1.00×"));
+            let reset_scale = ui
+                .add_enabled(!is_default_scale, Button::new("Reset (1.00×)"))
+                .on_disabled_hover_text("Already at 1.00× default scale");
             reset_scale.widget_info(|| {
                 WidgetInfo::labeled(Role::Button, !is_default_scale, "Reset Font Scale")
             });
@@ -1183,36 +1313,54 @@ fn render_confirmation_modal(
         .backdrop_color(Color32::from_black_alpha(140))
         .frame(modal_frame)
         .show(ctx, |ui| {
-            ui.set_max_width(420.0);
-            ui.heading(RichText::new(heading).color(tokens.text_primary));
-            ui.add_space(8.0);
-            ui.label(RichText::new(body).color(tokens.text_secondary));
-            ui.add_space(16.0);
+            let viewport_rect = ctx.input(|i| i.viewport_rect());
+            let max_w = (viewport_rect.width() - 48.0).clamp(200.0, 420.0);
+            let max_h = (viewport_rect.height() - 48.0).clamp(120.0, 420.0);
+            ui.set_max_width(max_w);
+            egui::ScrollArea::vertical()
+                .id_salt("kestrel_confirm_modal_scroll")
+                .max_height(max_h)
+                .show(ui, |ui| {
+                    ui.heading(RichText::new(heading).color(tokens.text_primary));
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(body).color(tokens.text_secondary));
+                    ui.add_space(16.0);
 
-            ui.horizontal(|ui| {
-                let cancel_btn = ui.button("Cancel");
-                cancel_btn.widget_info(|| WidgetInfo::labeled(Role::Button, true, cancel_label));
-                if needs_initial_focus {
-                    cancel_btn.request_focus();
-                    ctx.data_mut(|d| d.insert_temp(focus_key, true));
-                }
-                if cancel_btn.clicked() {
-                    state.cancel_pending_confirmation();
-                }
+                    ui.horizontal_wrapped(|ui| {
+                        let cancel_btn = ui.button("Cancel");
+                        cancel_btn
+                            .widget_info(|| WidgetInfo::labeled(Role::Button, true, cancel_label));
+                        if needs_initial_focus {
+                            cancel_btn.request_focus();
+                            ctx.data_mut(|d| d.insert_temp(focus_key, true));
+                        }
+                        if cancel_btn.clicked() {
+                            state.cancel_pending_confirmation();
+                        }
 
-                let confirm_btn = ui.add(
-                    Button::new(RichText::new(confirm_text).color(tokens.accent_text))
-                        .fill(tokens.accent_primary),
-                );
-                confirm_btn.widget_info(|| WidgetInfo::labeled(Role::Button, true, confirm_label));
-                if confirm_btn.clicked() {
-                    let mut cmds = Vec::new();
-                    state.confirm_pending_action(&mut cmds);
-                    for cmd in cmds {
-                        on_command(cmd);
-                    }
-                }
-            });
+                        let confirm_btn = ui.add(
+                            Button::new(RichText::new(confirm_text).color(tokens.accent_text))
+                                .fill(tokens.accent_primary),
+                        );
+                        if confirm_btn.has_focus() {
+                            ui.painter().rect_stroke(
+                                confirm_btn.rect,
+                                CornerRadius::same(8),
+                                Stroke::new(2.0, tokens.focus_ring),
+                                egui::StrokeKind::Outside,
+                            );
+                        }
+                        confirm_btn
+                            .widget_info(|| WidgetInfo::labeled(Role::Button, true, confirm_label));
+                        if confirm_btn.clicked() {
+                            let mut cmds = Vec::new();
+                            state.confirm_pending_action(&mut cmds);
+                            for cmd in cmds {
+                                on_command(cmd);
+                            }
+                        }
+                    });
+                });
         });
 
     if modal_resp.backdrop_response.clicked() {

@@ -149,7 +149,9 @@ pub fn render_hardware_settings(
                 };
                 meter_row(ui, "RAM", frac, text, tokens);
             }
-        } else {
+        } else if state.hardware.system_info_error.is_none()
+            && state.hardware.system_stats_error.is_none()
+        {
             ui.label(
                 RichText::new("Waiting for live hardware telemetry…")
                     .small()
@@ -275,9 +277,11 @@ fn card_frame(tokens: &ThemeTokens, border: egui::Color32) -> Frame {
 
 fn meter_row(ui: &mut Ui, label: &str, frac: f32, text: String, tokens: &ThemeTokens) {
     let clamped = frac.clamp(0.0, 1.0);
+    let label_h = ui.text_style_height(&egui::TextStyle::Small).max(16.0);
+    let label_w = (label_h * 3.4).max(48.0);
     ui.horizontal_wrapped(|ui| {
         ui.add_sized(
-            [48.0, 18.0],
+            [label_w, label_h],
             egui::Label::new(
                 RichText::new(label)
                     .small()
@@ -286,7 +290,9 @@ fn meter_row(ui: &mut Ui, label: &str, frac: f32, text: String, tokens: &ThemeTo
             ),
         );
 
-        let bar_w = (ui.available_width() - 165.0).clamp(100.0, 360.0);
+        let bar_w = (ui.available_width() - 165.0)
+            .clamp(80.0, 360.0)
+            .min(ui.available_width().max(40.0));
         let (bar_rect, bar_resp) = ui.allocate_exact_size(egui::vec2(bar_w, 10.0), Sense::hover());
         bar_resp.widget_info(|| {
             WidgetInfo::labeled(Role::ProgressIndicator, true, format!("{label}: {text}"))
@@ -295,8 +301,8 @@ fn meter_row(ui: &mut Ui, label: &str, frac: f32, text: String, tokens: &ThemeTo
         painter.rect(
             bar_rect,
             CornerRadius::same(5),
-            tokens.bg_sidebar,
-            Stroke::new(1.0, tokens.border_subtle),
+            tokens.bg_input,
+            Stroke::new(1.0, tokens.border_control),
             egui::StrokeKind::Inside,
         );
         if clamped > 0.005 {

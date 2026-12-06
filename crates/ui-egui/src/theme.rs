@@ -7,8 +7,8 @@ use kestrel_core::domain::{AppSettings, ThemePreference};
 /// Minimum supported UI scale factor in Appearance settings.
 pub const MIN_FONT_SCALE: f32 = 0.85;
 
-/// Maximum supported UI scale factor in Appearance settings.
-pub const MAX_FONT_SCALE: f32 = 1.40;
+/// Maximum supported UI scale factor in Appearance settings (supports >=150% accessibility zoom).
+pub const MAX_FONT_SCALE: f32 = 1.60;
 
 const VISUALS_INSTALLED_KEY: &str = "kestrel_theme_visuals_installed";
 const LAST_FONT_SCALE_KEY: &str = "kestrel_last_applied_font_scale";
@@ -29,7 +29,9 @@ pub struct ThemeTokens {
     pub status_warn: Color32,
     pub status_error: Color32,
     pub border_subtle: Color32,
+    pub border_control: Color32,
     pub border_focus: Color32,
+    pub focus_ring: Color32,
 }
 
 impl ThemeTokens {
@@ -40,17 +42,19 @@ impl ThemeTokens {
             bg_canvas: Color32::from_rgb(33, 33, 32),
             bg_sidebar: Color32::from_rgb(24, 24, 23),
             bg_elevated: Color32::from_rgb(45, 45, 43),
-            bg_input: Color32::from_rgb(45, 45, 43),
+            bg_input: Color32::from_rgb(28, 28, 26),
             text_primary: Color32::from_rgb(238, 237, 233),
-            text_secondary: Color32::from_rgb(174, 172, 165),
-            text_muted: Color32::from_rgb(142, 140, 133),
+            text_secondary: Color32::from_rgb(184, 182, 174),
+            text_muted: Color32::from_rgb(160, 158, 150),
             accent_primary: Color32::from_rgb(217, 119, 87),
             accent_text: Color32::from_rgb(24, 24, 23),
             status_ok: Color32::from_rgb(110, 214, 150),
             status_warn: Color32::from_rgb(245, 194, 107),
             status_error: Color32::from_rgb(242, 129, 129),
-            border_subtle: Color32::from_rgb(60, 60, 56),
+            border_subtle: Color32::from_rgb(82, 82, 76),
+            border_control: Color32::from_rgb(122, 120, 112),
             border_focus: Color32::from_rgb(217, 119, 87),
+            focus_ring: Color32::from_rgb(255, 255, 255),
         }
     }
 
@@ -61,17 +65,19 @@ impl ThemeTokens {
             bg_canvas: Color32::from_rgb(250, 249, 245),
             bg_sidebar: Color32::from_rgb(243, 242, 236),
             bg_elevated: Color32::from_rgb(255, 255, 255),
-            bg_input: Color32::from_rgb(255, 255, 255),
+            bg_input: Color32::from_rgb(238, 236, 228),
             text_primary: Color32::from_rgb(31, 30, 28),
-            text_secondary: Color32::from_rgb(92, 89, 82),
-            text_muted: Color32::from_rgb(114, 110, 102),
+            text_secondary: Color32::from_rgb(88, 85, 78),
+            text_muted: Color32::from_rgb(108, 104, 96),
             accent_primary: Color32::from_rgb(184, 83, 48),
             accent_text: Color32::from_rgb(255, 255, 255),
-            status_ok: Color32::from_rgb(26, 127, 75),
-            status_warn: Color32::from_rgb(161, 79, 14),
+            status_ok: Color32::from_rgb(21, 115, 66),
+            status_warn: Color32::from_rgb(154, 74, 12),
             status_error: Color32::from_rgb(185, 45, 45),
-            border_subtle: Color32::from_rgb(227, 224, 215),
+            border_subtle: Color32::from_rgb(210, 206, 196),
+            border_control: Color32::from_rgb(142, 138, 128),
             border_focus: Color32::from_rgb(184, 83, 48),
+            focus_ring: Color32::from_rgb(31, 30, 28),
         }
     }
 
@@ -89,9 +95,9 @@ impl ThemeTokens {
     #[must_use]
     pub const fn surface_selected(dark_mode: bool) -> Color32 {
         if dark_mode {
-            Color32::from_rgb(52, 52, 49)
+            Color32::from_rgb(56, 56, 52)
         } else {
-            Color32::from_rgb(233, 231, 223)
+            Color32::from_rgb(224, 221, 211)
         }
     }
 
@@ -119,15 +125,15 @@ impl ThemeTokens {
                 Color32::from_rgb(66, 66, 61),
                 Color32::from_rgb(50, 50, 47),
                 Color32::from_rgb(92, 54, 41),
-                Color32::from_rgb(232, 149, 118),
+                Color32::from_rgb(238, 158, 128),
             )
         } else {
             (
-                Color32::from_rgb(236, 234, 226),
-                Color32::from_rgb(226, 223, 213),
-                Color32::from_rgb(240, 238, 231),
+                Color32::from_rgb(232, 230, 222),
+                Color32::from_rgb(222, 219, 209),
+                Color32::from_rgb(238, 236, 228),
                 Color32::from_rgb(245, 224, 214),
-                Color32::from_rgb(184, 83, 48),
+                Color32::from_rgb(164, 68, 35),
             )
         };
 
@@ -150,7 +156,7 @@ impl ThemeTokens {
 
         visuals.selection = Selection {
             bg_fill: selection_bg,
-            stroke: Stroke::new(1.5, self.border_focus),
+            stroke: Stroke::new(1.5, self.text_primary),
         };
         visuals.text_cursor = TextCursorStyle {
             stroke: Stroke::new(2.0, self.border_focus),
@@ -167,9 +173,9 @@ impl ThemeTokens {
                 expansion: 0.0,
             },
             inactive: WidgetVisuals {
-                weak_bg_fill: self.bg_elevated,
-                bg_fill: self.bg_elevated,
-                bg_stroke: Stroke::new(1.0, self.border_subtle),
+                weak_bg_fill: self.bg_input,
+                bg_fill: self.bg_input,
+                bg_stroke: Stroke::new(1.0, self.border_control),
                 fg_stroke: Stroke::new(1.0, self.text_primary),
                 corner_radius: CornerRadius::same(8),
                 expansion: 0.0,
@@ -177,7 +183,7 @@ impl ThemeTokens {
             hovered: WidgetVisuals {
                 weak_bg_fill: hover_bg,
                 bg_fill: hover_bg,
-                bg_stroke: Stroke::new(1.0, self.border_subtle),
+                bg_stroke: Stroke::new(1.0, self.border_control),
                 fg_stroke: Stroke::new(1.0, self.text_primary),
                 corner_radius: CornerRadius::same(8),
                 expansion: 0.0,
@@ -185,7 +191,7 @@ impl ThemeTokens {
             active: WidgetVisuals {
                 weak_bg_fill: active_bg,
                 bg_fill: active_bg,
-                bg_stroke: Stroke::new(1.0, self.border_focus),
+                bg_stroke: Stroke::new(2.0, self.focus_ring),
                 fg_stroke: Stroke::new(1.0, self.text_primary),
                 corner_radius: CornerRadius::same(8),
                 expansion: 0.0,
@@ -193,7 +199,7 @@ impl ThemeTokens {
             open: WidgetVisuals {
                 weak_bg_fill: open_bg,
                 bg_fill: open_bg,
-                bg_stroke: Stroke::new(1.0, self.border_subtle),
+                bg_stroke: Stroke::new(1.0, self.border_control),
                 fg_stroke: Stroke::new(1.0, self.text_primary),
                 corner_radius: CornerRadius::same(8),
                 expansion: 0.0,

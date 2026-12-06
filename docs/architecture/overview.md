@@ -98,7 +98,7 @@ workspace = true
 
 | Need | Selected Crate(s) | Version Track | Rationale & Trade-offs |
 |---|---|---|---|
-| **Desktop GUI & Accessibility** | `egui`, `eframe` (with AccessKit enabled) | `0.37.x` (MSRV 1.95) | Native GPU-accelerated immediate-mode GUI with built-in AccessKit screen-reader/accessibility bridge across Linux, Windows, macOS. |
+| **Desktop GUI & Accessibility** | `egui`, `eframe` (with AccessKit & `clipboard` enabled) | `0.37.x` (MSRV 1.95) | Native GPU-accelerated immediate-mode GUI with built-in AccessKit accessibility bridge and OS clipboard integration (`smithay-clipboard`/`arboard`) across Linux/Wayland, Windows, macOS. |
 | **Async Runtime** | `tokio`, `tokio-util` | `1.54.x` / `0.7.x` | Selective features only (`rt-multi-thread`, `macros`, `time`, `sync`—not `full`), `CancellationToken`, `TaskTracker`. |
 | **HTTP & SSE** | `reqwest` (`rustls`, `stream`, `json`), `eventsource-stream`, `futures-core` | `0.13.x` / `0.2.x` | Pure-Rust TLS (`rustls`) avoids Linux OpenSSL version mismatches; `eventsource-stream` streams SSE incrementally without buffering full responses. |
 | **Serialization** | `serde`, `serde_json`, `toml` | `1.x` / `0.8.x` | Standard serialization for provider payloads and versioned TOML settings. |

@@ -598,7 +598,7 @@ async fn e2e_synthetic_m3_load_and_streaming_frame_metrics() {
             measure_startup_origin: None,
             measure_frames: true,
             lemonade_binary_detected: true,
-            on_open_folder: Box::new(|_| {}),
+            on_open_folder: Box::new(|_| Ok(())),
         };
         state.apply_control_event(ControlEvent::ConversationLoaded {
             conversation: conv,

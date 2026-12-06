@@ -29,6 +29,9 @@ pub const DEFAULT_REPAINT_INTERVAL: Duration = Duration::from_millis(16);
 pub trait RepaintSignal: Send + Sync {
     /// Requests the host UI to run a frame on its next event-loop tick.
     fn request_repaint(&self);
+
+    /// Requests a delayed wakeup after `delay` (e.g. when a streaming delta is throttled).
+    fn request_repaint_after(&self, _delay: Duration) {}
 }
 
 /// Commands dispatched from the UI thread or application lifecycle host to `AppCore`.
@@ -363,6 +366,7 @@ struct CoalescerState {
     pending: HashMap<ConversationId, HashMap<MessageId, StreamDelta>>,
     order: Vec<(ConversationId, MessageId)>,
     last_repaint_at: Option<Instant>,
+    delayed_repaint_scheduled: bool,
 }
 
 /// Per-stream ordered accumulator coalescing high-frequency chunks with a 16 ms repaint window.
@@ -391,6 +395,7 @@ impl StreamDeltaCoalescer {
                 pending: HashMap::new(),
                 order: Vec::new(),
                 last_repaint_at: None,
+                delayed_repaint_scheduled: false,
             })),
             repaint,
             repaint_interval,
@@ -421,6 +426,7 @@ impl StreamDeltaCoalescer {
                 .is_some_and(|delta| !delta.is_empty());
             if has_pending {
                 state.last_repaint_at = Some(Instant::now());
+                state.delayed_repaint_scheduled = false;
             }
             has_pending
         };
@@ -435,6 +441,7 @@ impl StreamDeltaCoalescer {
     pub fn drain_ready(&self) -> Vec<StreamDelta> {
         let (order, mut pending) = {
             let mut state = self.lock_state();
+            state.delayed_repaint_scheduled = false;
             if state.order.is_empty() {
                 return Vec::new();
             }
@@ -467,7 +474,13 @@ impl StreamDeltaCoalescer {
             return;
         }
 
-        let should_repaint = {
+        enum RepaintAction {
+            Immediate,
+            After(Duration),
+            None,
+        }
+
+        let action = {
             let mut state = self.lock_state();
             let inserted_new = Self::append_to_buffer(&mut state, conv_id, msg_id, chunk, channel);
             if inserted_new {
@@ -475,18 +488,32 @@ impl StreamDeltaCoalescer {
             }
 
             let now = Instant::now();
-            let ready = match state.last_repaint_at {
-                None => true,
-                Some(prev) => now.saturating_duration_since(prev) >= self.repaint_interval,
-            };
-            if ready {
-                state.last_repaint_at = Some(now);
+            match state.last_repaint_at {
+                None => {
+                    state.last_repaint_at = Some(now);
+                    state.delayed_repaint_scheduled = false;
+                    RepaintAction::Immediate
+                }
+                Some(prev) => {
+                    let elapsed = now.saturating_duration_since(prev);
+                    if elapsed >= self.repaint_interval {
+                        state.last_repaint_at = Some(now);
+                        state.delayed_repaint_scheduled = false;
+                        RepaintAction::Immediate
+                    } else if !state.delayed_repaint_scheduled {
+                        state.delayed_repaint_scheduled = true;
+                        RepaintAction::After(self.repaint_interval.saturating_sub(elapsed))
+                    } else {
+                        RepaintAction::None
+                    }
+                }
             }
-            ready
         };
 
-        if should_repaint {
-            self.repaint.request_repaint();
+        match action {
+            RepaintAction::Immediate => self.repaint.request_repaint(),
+            RepaintAction::After(delay) => self.repaint.request_repaint_after(delay),
+            RepaintAction::None => {}
         }
     }
 

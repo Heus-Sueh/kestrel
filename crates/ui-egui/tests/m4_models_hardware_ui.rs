@@ -21,7 +21,7 @@ fn launch_info() -> UiLaunchInfo {
         measure_startup_origin: None,
         measure_frames: false,
         lemonade_binary_detected: true,
-        on_open_folder: Box::new(|_| {}),
+        on_open_folder: Box::new(|_| Ok(())),
     }
 }
 
@@ -652,5 +652,52 @@ fn compact_viewport_models_and_hardware_scroll_without_idle_repaints() {
         !ctx.has_requested_repaint(),
         "compact Hardware tab requested continuous repaint: {:?}",
         ctx.repaint_causes()
+    );
+}
+
+#[test]
+fn model_options_loaded_does_not_resurrect_closed_drawer() {
+    let mut state = UiViewState::default();
+    let provider_id = ProviderId::new("lemonade-local");
+    let model_id = ModelId::new("Gemma-4-E4B-it-GGUF");
+
+    // Drawer is closed (None) when a late ModelOptionsLoaded event arrives.
+    assert!(state.model_options_drawer.is_none());
+    state.apply_control_event(ControlEvent::ModelOptionsLoaded {
+        provider_id: provider_id.clone(),
+        model_id: model_id.clone(),
+        server_options: Some(ModelServerOptions {
+            model_id: model_id.clone(),
+            recipe: Some(RecipeId::new("llamacpp")),
+            ctx_size: Some(8192),
+            resolved_ctx_size: Some(8192),
+            backend: Some(BackendId::new("vulkan")),
+            device: None,
+            extra_args: None,
+            merge_args: None,
+            saved: Default::default(),
+            defaults: Default::default(),
+        }),
+        user_settings: None,
+    });
+    assert!(
+        state.model_options_drawer.is_none(),
+        "late ModelOptionsLoaded must not reopen a closed options drawer"
+    );
+
+    // Also verify a mismatched model response does not clobber a different open drawer.
+    let mut cmds = Vec::new();
+    state.open_model_options(provider_id.clone(), ModelId::new("Other-Model"), &mut cmds);
+    state.apply_control_event(ControlEvent::ModelOptionsLoaded {
+        provider_id,
+        model_id,
+        server_options: None,
+        user_settings: None,
+    });
+    let drawer = state.model_options_drawer.as_ref().expect("drawer open");
+    assert_eq!(drawer.model_id.as_str(), "Other-Model");
+    assert!(
+        drawer.loading,
+        "stale ModelOptionsLoaded for another model must not clear loading on active drawer"
     );
 }

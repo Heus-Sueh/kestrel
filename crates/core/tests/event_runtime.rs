@@ -409,6 +409,49 @@ async fn coalescer_throttles_within_window_resets_after_16ms_and_isolates_stream
 }
 
 #[tokio::test]
+async fn coalescer_schedules_single_delayed_wakeup_when_throttled() {
+    #[derive(Default)]
+    struct DelayedRepaintSignal {
+        immediate: AtomicUsize,
+        delayed: Mutex<Vec<Duration>>,
+    }
+    impl RepaintSignal for DelayedRepaintSignal {
+        fn request_repaint(&self) {
+            self.immediate.fetch_add(1, Ordering::SeqCst);
+        }
+        fn request_repaint_after(&self, delay: Duration) {
+            self.delayed.lock().unwrap().push(delay);
+        }
+    }
+
+    let repaint = Arc::new(DelayedRepaintSignal::default());
+    let coalescer =
+        StreamDeltaCoalescer::with_repaint_interval(repaint.clone(), Duration::from_millis(50));
+    let conv = ConversationId::new_ulid();
+    let msg = MessageId::new_ulid();
+
+    // First delta triggers immediate repaint; throttled burst schedules exactly ONE delayed wakeup.
+    coalescer.push_content(&conv, &msg, "a");
+    coalescer.push_content(&conv, &msg, "b");
+    coalescer.push_content(&conv, &msg, "c");
+
+    assert_eq!(repaint.immediate.load(Ordering::SeqCst), 1);
+    let delays = repaint.delayed.lock().unwrap().clone();
+    assert_eq!(
+        delays.len(),
+        1,
+        "throttled deltas must schedule one delayed wakeup so trailing chunks are never stranded"
+    );
+    assert!(delays[0] <= Duration::from_millis(50));
+
+    // Draining clears the scheduled flag so a subsequent throttled chunk can schedule again.
+    let drained = coalescer.drain_ready();
+    assert_eq!(drained[0].content_append, "abc");
+    coalescer.push_content(&conv, &msg, "d");
+    assert_eq!(repaint.delayed.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn control_channel_never_drops_events_under_backpressure() {
     assert_eq!(CONTROL_CHANNEL_CAPACITY, 256);
 
