@@ -578,8 +578,15 @@ fn render_nav_item(
     } else {
         tokens.text_secondary
     };
+    let body_size = ui
+        .style()
+        .text_styles
+        .get(&egui::TextStyle::Body)
+        .map_or(15.0, |f| f.size);
     let text = if selected {
-        RichText::new(label).strong().color(fg)
+        RichText::new(label)
+            .font(fastframe_fonts::Weight::SemiBold.font_id(body_size))
+            .color(fg)
     } else {
         RichText::new(label).color(fg)
     };

@@ -2,8 +2,7 @@
 //! discovered GPUs, and server-advertised open recipes & backends.
 
 use egui::{
-    Align, Button, CornerRadius, Frame, Layout, Margin, RichText, Role, Sense, Stroke, Ui,
-    WidgetInfo,
+    Align, CornerRadius, Frame, Layout, Margin, RichText, Role, Sense, Stroke, Ui, WidgetInfo,
 };
 use kestrel_core::events::AppCommand;
 
@@ -252,11 +251,13 @@ pub fn render_hardware_settings(
                             )
                         };
                         let chip = ui.add(
-                            Button::new(RichText::new(&text).small().color(color))
-                                .fill(tokens.bg_sidebar)
-                                .stroke(Stroke::new(1.0, tokens.border_subtle))
-                                .corner_radius(CornerRadius::same(6))
-                                .sense(Sense::hover()),
+                            fastframe_ui::Tag::custom(
+                                &text,
+                                tokens.bg_sidebar,
+                                color,
+                                tokens.border_subtle,
+                            )
+                            .small(),
                         );
                         chip.widget_info(|| WidgetInfo::labeled(Role::Label, true, text.clone()));
                     }
@@ -293,24 +294,15 @@ fn meter_row(ui: &mut Ui, label: &str, frac: f32, text: String, tokens: &ThemeTo
         let bar_w = (ui.available_width() - 165.0)
             .clamp(80.0, 360.0)
             .min(ui.available_width().max(40.0));
-        let (bar_rect, bar_resp) = ui.allocate_exact_size(egui::vec2(bar_w, 10.0), Sense::hover());
+        let (bar_rect, bar_resp) = ui.allocate_exact_size(egui::vec2(bar_w, 8.0), Sense::hover());
         bar_resp.widget_info(|| {
             WidgetInfo::labeled(Role::ProgressIndicator, true, format!("{label}: {text}"))
         });
-        let painter = ui.painter();
-        painter.rect(
-            bar_rect,
-            CornerRadius::same(5),
-            tokens.bg_input,
-            Stroke::new(1.0, tokens.border_control),
-            egui::StrokeKind::Inside,
-        );
-        if clamped > 0.005 {
-            let fill_w = (bar_rect.width() * clamped).max(6.0).min(bar_rect.width());
-            let fill_rect =
-                egui::Rect::from_min_size(bar_rect.min, egui::vec2(fill_w, bar_rect.height()));
-            painter.rect_filled(fill_rect, CornerRadius::same(5), tokens.accent_primary);
-        }
+        fastframe_ui::Progress::new()
+            .value(clamped * 100.0)
+            .color(tokens.accent_primary)
+            .style(&fastframe_ui::progress_styles::Linear)
+            .paint_at(ui, bar_rect);
 
         ui.add_space(8.0);
         let val_lbl = ui.label(

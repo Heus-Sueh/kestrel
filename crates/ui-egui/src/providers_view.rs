@@ -57,21 +57,8 @@ pub fn render_providers_view(
         ui.heading(RichText::new("Providers").color(tokens.text_primary));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let add_btn = ui
-                .add_enabled(
-                    !is_adding_new,
-                    Button::new(
-                        RichText::new("+ Add Provider")
-                            .strong()
-                            .color(tokens.accent_text),
-                    )
-                    .fill(tokens.accent_primary)
-                    .stroke(Stroke::NONE)
-                    .corner_radius(CornerRadius::same(8)),
-                )
+                .add(fastframe_ui::Button::primary("+ Add Provider").disabled(is_adding_new))
                 .on_disabled_hover_text("Finish or cancel the current new provider form first");
-            if add_btn.has_focus() {
-                draw_focus_ring(ui, add_btn.rect, 8, tokens);
-            }
             add_btn
                 .widget_info(|| WidgetInfo::labeled(Role::Button, !is_adding_new, "Add Provider"));
             if add_btn.clicked() {
@@ -291,14 +278,8 @@ pub fn render_providers_view(
             ui.add_space(12.0);
             ui.horizontal_wrapped(|ui| {
                 let save_btn = ui.add(
-                    Button::new(RichText::new("Save & Test").color(tokens.accent_text))
-                        .fill(tokens.accent_primary)
-                        .corner_radius(CornerRadius::same(8)),
+                    fastframe_ui::Button::primary("Save & Test").accessibility_label("Save & Test"),
                 );
-                if save_btn.has_focus() {
-                    draw_focus_ring(ui, save_btn.rect, 8, tokens);
-                }
-                save_btn.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Save & Test"));
                 if save_btn.clicked()
                     && let Some(cmd) = state.save_active_provider_config()
                 {
@@ -306,7 +287,7 @@ pub fn render_providers_view(
                 }
 
                 let refresh_btn = ui
-                    .add_enabled(provider_enabled, Button::new("Refresh"))
+                    .add(fastframe_ui::Button::new("Refresh").disabled(!provider_enabled))
                     .on_disabled_hover_text("Enable this provider before refreshing models");
                 refresh_btn.widget_info(|| {
                     WidgetInfo::labeled(
@@ -323,14 +304,9 @@ pub fn render_providers_view(
 
                 if !is_builtin_lemonade {
                     let del_btn = ui.add(
-                        Button::new(RichText::new("Delete Provider").color(tokens.status_error))
-                            .frame(false),
+                        fastframe_ui::Button::destructive("Delete Provider")
+                            .accessibility_label("Delete Provider"),
                     );
-                    if del_btn.has_focus() {
-                        draw_focus_ring(ui, del_btn.rect, 6, tokens);
-                    }
-                    del_btn
-                        .widget_info(|| WidgetInfo::labeled(Role::Button, true, "Delete Provider"));
                     if del_btn.clicked() {
                         request_delete = true;
                     }
@@ -427,19 +403,14 @@ fn render_new_provider_card(
                 ui.add_space(12.0);
                 ui.horizontal_wrapped(|ui| {
                     let save_btn = ui.add(
-                        Button::new(RichText::new("Save & Test").color(tokens.accent_text))
-                            .fill(tokens.accent_primary)
-                            .corner_radius(CornerRadius::same(8)),
+                        fastframe_ui::Button::primary("Save & Test")
+                            .accessibility_label("Save & Test"),
                     );
-                    if save_btn.has_focus() {
-                        draw_focus_ring(ui, save_btn.rect, 8, tokens);
-                    }
-                    save_btn.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Save & Test"));
                     if save_btn.clicked() {
                         trigger_save = true;
                     }
 
-                    let cancel_btn = ui.button("Cancel");
+                    let cancel_btn = ui.add(fastframe_ui::Button::new("Cancel"));
                     cancel_btn.widget_info(|| {
                         WidgetInfo::labeled(Role::Button, true, "Cancel adding provider")
                     });

@@ -20,6 +20,7 @@ fastframe-fonts = { git = "https://github.com/crmne/fastframe", tag = "v0.19.0" 
 fastframe-icons = { git = "https://github.com/crmne/fastframe", tag = "v0.19.0" }
 fastframe-scroll = { git = "https://github.com/crmne/fastframe", tag = "v0.19.0" }
 fastframe-text = { git = "https://github.com/crmne/fastframe", tag = "v0.19.0" }
+fastframe-ui = { git = "https://github.com/crmne/fastframe", tag = "v0.19.0" }
 eventsource-stream = "0.2"
 futures-core = "0.3"
 futures-util = "0.3"

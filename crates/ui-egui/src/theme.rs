@@ -6,6 +6,7 @@ use std::sync::Arc;
 use egui::style::{Selection, Spacing, TextCursorStyle, WidgetVisuals, Widgets};
 use egui::{Color32, CornerRadius, FontData, FontFamily, FontId, Id, Stroke, TextStyle, Visuals};
 use fastframe_fonts::{FontSetup, Monospace, Primary, Weight};
+use fastframe_ui::{BaseColors, Colors, Look, Theme as FastframeTheme, TypeScale};
 use kestrel_core::domain::{AppSettings, ThemePreference};
 
 /// Default desktop body font size (logical points at `font_scale = 1.0`).
@@ -235,6 +236,80 @@ pub fn light_visuals() -> Visuals {
     ThemeTokens::light().visuals(false)
 }
 
+/// Builds a [`fastframe_ui::Theme`] matching Kestrel's WCAG AA Cool Slate & Cyan-Teal
+/// Light and Dark palettes so all `fastframe-ui` components match Kestrel's design system.
+#[must_use]
+pub fn kestrel_fastframe_theme() -> FastframeTheme {
+    let dark_tokens = ThemeTokens::dark();
+    let light_tokens = ThemeTokens::light();
+
+    let mut dark = Colors::from_base(
+        "Kestrel Dark",
+        true,
+        &BaseColors {
+            window: dark_tokens.bg_canvas,
+            panel: dark_tokens.bg_sidebar,
+            surface: dark_tokens.bg_input,
+            surface_hover: Color32::from_rgb(38, 46, 56),
+            surface_active: Color32::from_rgb(48, 58, 70),
+            outline: dark_tokens.border_control,
+            text: dark_tokens.text_primary,
+            secondary: dark_tokens.text_secondary,
+            accent: dark_tokens.accent_primary,
+            accent_hover: Color32::from_rgb(13, 146, 179),
+            on_accent: dark_tokens.accent_text,
+            danger: Color32::from_rgb(196, 54, 60),
+            warning: dark_tokens.status_warn,
+            popover: dark_tokens.bg_elevated,
+            scrim: Color32::from_black_alpha(150),
+        },
+    );
+    dark.border = dark_tokens.border_subtle;
+    dark.ring = dark_tokens.focus_ring;
+
+    let mut light = Colors::from_base(
+        "Kestrel Light",
+        false,
+        &BaseColors {
+            window: light_tokens.bg_canvas,
+            panel: light_tokens.bg_sidebar,
+            surface: light_tokens.bg_input,
+            surface_hover: Color32::from_rgb(222, 239, 247),
+            surface_active: Color32::from_rgb(208, 231, 242),
+            outline: light_tokens.border_control,
+            text: light_tokens.text_primary,
+            secondary: light_tokens.text_secondary,
+            accent: light_tokens.accent_primary,
+            accent_hover: Color32::from_rgb(6, 108, 134),
+            on_accent: light_tokens.accent_text,
+            danger: light_tokens.status_error,
+            warning: light_tokens.status_warn,
+            popover: light_tokens.bg_elevated,
+            scrim: Color32::from_black_alpha(110),
+        },
+    );
+    light.border = light_tokens.border_subtle;
+    light.ring = light_tokens.focus_ring;
+
+    FastframeTheme::new("Kestrel", light, dark)
+}
+
+/// Builds Kestrel's [`fastframe_ui::Look`] scaled to `font_scale`, keeping Kestrel's own
+/// `egui::Visuals` (with `fastframe-text` coverage/hinting) intact.
+#[must_use]
+pub fn kestrel_fastframe_look(scale: f32) -> Look {
+    let clamped = clamp_font_scale(scale);
+    Look::fastframe()
+        .named("Kestrel")
+        .with_theme(kestrel_fastframe_theme())
+        .with_shape(|shape| {
+            shape.radius = 8.0;
+            shape.radius_lg = 14.0;
+            shape.type_scale = TypeScale::for_base_size(BASE_BODY_FONT_SIZE * clamped);
+        })
+        .egui_visuals(false)
+}
+
 /// Clamps a user-configured font scale to the supported UI bounds (`0.85..=1.60`).
 #[must_use]
 pub fn clamp_font_scale(scale: f32) -> f32 {
@@ -342,9 +417,13 @@ pub fn apply_theme(ctx: &egui::Context, settings: &AppSettings) {
     let last_applied = ctx.data(|d| d.get_temp::<f32>(scale_key));
     if last_applied.is_none_or(|prev| (prev - target_scale).abs() > 1e-4) {
         ctx.data_mut(|d| d.insert_temp(scale_key, target_scale));
+        fastframe_ui::set_look(ctx, kestrel_fastframe_look(target_scale));
         ctx.all_styles_mut(|style| {
             style.text_styles = scaled_text_styles(target_scale);
             style.spacing = scaled_spacing(target_scale);
+            // Enforce Kestrel's event-driven zero-idle-animation policy across both egui
+            // areas and fastframe-ui transitions (see fastframe_ui::motion).
+            style.animation_time = 0.0;
         });
     }
 }

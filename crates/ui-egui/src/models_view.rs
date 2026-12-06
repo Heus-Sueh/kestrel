@@ -4,7 +4,7 @@
 
 use egui::{
     Align, Button, Color32, ComboBox, CornerRadius, Frame, Layout, Margin, ProgressBar, RichText,
-    Role, Sense, Stroke, TextEdit, Ui, WidgetInfo,
+    Role, Stroke, TextEdit, Ui, WidgetInfo,
 };
 use kestrel_core::domain::{
     CapabilitySupport, DownloadAction, LoadOptions, ModelInfo, ModelListFilter, ModelLoadState,
@@ -420,7 +420,7 @@ fn render_catalog_row(
                         } else {
                             (DownloadAction::Pause, "Pause")
                         };
-                        let pause_btn = ui.small_button(action_text);
+                        let pause_btn = ui.add(fastframe_ui::Button::new(action_text).small());
                         pause_btn.widget_info(|| {
                             WidgetInfo::labeled(
                                 Role::Button,
@@ -437,12 +437,7 @@ fn render_catalog_row(
                         }
                     }
 
-                    let cancel_btn = ui.add(
-                        Button::new(RichText::new("Cancel").small().color(tokens.status_error))
-                            .fill(tokens.bg_sidebar)
-                            .stroke(Stroke::new(1.0, tokens.status_error))
-                            .corner_radius(CornerRadius::same(8)),
-                    );
+                    let cancel_btn = ui.add(fastframe_ui::Button::destructive("Cancel").small());
                     cancel_btn.widget_info(|| {
                         WidgetInfo::labeled(
                             Role::Button,
@@ -1038,30 +1033,15 @@ fn render_model_options_drawer(
 
                 ui.add_space(10.0);
                 let save_btn = ui
-                    .add_enabled(
-                        !drawer.saving,
-                        Button::new(
-                            RichText::new(if drawer.saving {
-                                "Saving…"
-                            } else {
-                                "Save Options"
-                            })
-                            .strong()
-                            .color(tokens.accent_text),
-                        )
-                        .fill(tokens.accent_primary)
-                        .stroke(Stroke::NONE)
-                        .corner_radius(CornerRadius::same(8)),
+                    .add(
+                        fastframe_ui::Button::primary(if drawer.saving {
+                            "Saving…"
+                        } else {
+                            "Save Options"
+                        })
+                        .disabled(drawer.saving),
                     )
                     .on_disabled_hover_text("Saving model options…");
-                if save_btn.has_focus() {
-                    ui.painter().rect_stroke(
-                        save_btn.rect,
-                        CornerRadius::same(8),
-                        Stroke::new(2.0, tokens.focus_ring),
-                        egui::StrokeKind::Outside,
-                    );
-                }
                 save_btn.widget_info(|| {
                     WidgetInfo::labeled(Role::Button, !drawer.saving, "Save model options")
                 });
@@ -1112,11 +1092,7 @@ fn render_capability_override_combo(
 
 fn badge_pill(ui: &mut Ui, text: &str, color: Color32, tokens: &ThemeTokens) {
     let chip = ui.add(
-        Button::new(RichText::new(text).small().color(color))
-            .fill(tokens.bg_sidebar)
-            .stroke(Stroke::new(1.0, tokens.border_subtle))
-            .corner_radius(CornerRadius::same(6))
-            .sense(Sense::hover()),
+        fastframe_ui::Tag::custom(text, tokens.bg_sidebar, color, tokens.border_subtle).small(),
     );
     chip.widget_info(|| WidgetInfo::labeled(Role::Label, true, text.to_owned()));
 }

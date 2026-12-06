@@ -567,15 +567,9 @@ fn hardware_tab_toggles_visible_telemetry_and_renders_open_backends() {
     assert!(hw_labels.iter().any(|l| l.contains("AMD Radeon RX 7600")));
     assert!(hw_labels.iter().any(|l| l.contains("rocm-preview")));
 
-    // Leaving Hardware tab by clicking "General settings tab" must immediately emit SetHardwareTelemetryVisible { visible: false }.
+    // Leaving Hardware tab by clicking the ARIA "General" tab must immediately emit SetHardwareTelemetryVisible { visible: false }.
     let leave_cmds = click_button(
-        &ctx,
-        &mut state,
-        &info,
-        &mut cache,
-        &mut ime,
-        screen,
-        "General settings tab",
+        &ctx, &mut state, &info, &mut cache, &mut ime, screen, "General",
     );
     assert!(
         leave_cmds.iter().any(|c| matches!(

@@ -301,29 +301,21 @@ fn render_active_conversation_header_contents(
                     .color(tokens.text_primary),
             );
             let accent_fg = ui.visuals().hyperlink_color;
-            Frame::NONE
-                .fill(tokens.bg_input)
-                .stroke(Stroke::new(1.0, tokens.border_focus))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::symmetric(8, 2))
-                .show(ui, |ui| {
-                    ui.label(RichText::new("Not saved to disk").small().color(accent_fg));
-                });
-            let discard_btn = ui
-                .add(
-                    Button::new(
-                        RichText::new("Discard")
-                            .small()
-                            .color(tokens.text_secondary),
-                    )
-                    .fill(Color32::TRANSPARENT)
-                    .stroke(Stroke::new(1.0, tokens.border_subtle))
-                    .corner_radius(CornerRadius::same(8)),
+            ui.add(
+                fastframe_ui::Tag::custom(
+                    "Not saved to disk",
+                    tokens.bg_input,
+                    accent_fg,
+                    tokens.border_focus,
                 )
-                .on_hover_text("Discard temporary chat from memory");
-            if discard_btn.has_focus() {
-                draw_focus_ring(ui, discard_btn.rect, 8, tokens);
-            }
+                .small()
+                .rounded_full(),
+            );
+            let discard_btn = ui.add(
+                fastframe_ui::Button::new("Discard")
+                    .small()
+                    .tooltip("Discard temporary chat from memory"),
+            );
             discard_btn
                 .widget_info(|| WidgetInfo::labeled(Role::Button, true, "Discard temporary chat"));
             if discard_btn.clicked() {

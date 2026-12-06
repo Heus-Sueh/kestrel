@@ -1,12 +1,17 @@
 //! Minimal event-driven `eframe` application shell with AccessKit semantic labels.
 
+use std::cell::Cell;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use egui::{
-    Button, CentralPanel, Color32, CornerRadius, Frame, Id, Key, KeyboardShortcut, Margin, Modal,
-    Modifiers, Panel, Popup, RichText, Role, Slider, Stroke, TextEdit, Ui, WidgetInfo,
+    Button, CentralPanel, CornerRadius, Frame, Id, Key, KeyboardShortcut, Margin, Modifiers, Panel,
+    Popup, RichText, Role, Slider, Stroke, TextEdit, Ui, WidgetInfo,
+};
+use fastframe_ui::{
+    Alert, Button as FfButton, ButtonRole, Dialog, DialogEntrance, Kbd, TabBar, alert_styles,
+    tab_bar_styles,
 };
 use kestrel_core::domain::{ConversationId, MessageId, ModelId, ProviderId, ThemePreference};
 use kestrel_core::events::AppCommand;
@@ -542,24 +547,24 @@ fn render_error_banner(ui: &mut Ui, state: &mut UiViewState, tokens: &ThemeToken
     };
 
     let frame = Frame::NONE
-        .fill(tokens.bg_elevated)
-        .stroke(Stroke::new(1.0, tokens.status_error))
-        .inner_margin(Margin::symmetric(16, 8));
+        .fill(tokens.bg_canvas)
+        .inner_margin(Margin::symmetric(12, 8));
 
     Panel::top("kestrel_error_banner")
         .frame(frame)
         .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Error:").strong().color(tokens.status_error));
-                let dismiss = ui.button("Dismiss");
-                dismiss.widget_info(|| {
-                    WidgetInfo::labeled(Role::Button, true, "Dismiss error banner")
+            Alert::error(message)
+                .title("Error")
+                .style(&alert_styles::Banner)
+                .show_with_actions(ui, |ui| {
+                    let dismiss = ui.add(FfButton::new("Dismiss").small());
+                    dismiss.widget_info(|| {
+                        WidgetInfo::labeled(Role::Button, true, "Dismiss error banner")
+                    });
+                    if dismiss.clicked() {
+                        state.dismiss_error_banner();
+                    }
                 });
-                if dismiss.clicked() {
-                    state.dismiss_error_banner();
-                }
-                ui.label(RichText::new(message).color(tokens.text_primary));
-            });
         });
 }
 
@@ -683,70 +688,27 @@ fn render_settings_pane(
     ui.heading(RichText::new("Settings").color(tokens.text_primary));
     ui.add_space(10.0);
 
-    ui.horizontal_wrapped(|ui| {
-        let general_selected = active_tab == SettingsTab::General;
-        let general_tab = ui.add(Button::selectable(general_selected, "General"));
-        general_tab.widget_info(|| {
-            WidgetInfo::selected(Role::Tab, true, general_selected, "General settings tab")
-        });
-        if general_tab.clicked() {
-            state.open_settings(SettingsTab::General);
-        }
+    const SETTINGS_TABS: [(SettingsTab, &str); 5] = [
+        (SettingsTab::General, "General"),
+        (SettingsTab::Appearance, "Appearance"),
+        (SettingsTab::Inference, "Inference"),
+        (SettingsTab::Hardware, "Hardware"),
+        (SettingsTab::Shortcuts, "Shortcuts"),
+    ];
+    let mut selected_idx = SETTINGS_TABS
+        .iter()
+        .position(|(t, _)| *t == active_tab)
+        .unwrap_or(0);
+    let tab_resp = TabBar::new("kestrel_settings_tabs", &mut selected_idx)
+        .tabs(SETTINGS_TABS.iter().map(|(_, label)| *label))
+        .style(&tab_bar_styles::Underline)
+        .show(ui);
+    if tab_resp.changed
+        && let Some((next_tab, _)) = SETTINGS_TABS.get(selected_idx)
+    {
+        state.open_settings(*next_tab);
+    }
 
-        let appearance_selected = active_tab == SettingsTab::Appearance;
-        let appearance_tab = ui.add(Button::selectable(appearance_selected, "Appearance"));
-        appearance_tab.widget_info(|| {
-            WidgetInfo::selected(
-                Role::Tab,
-                true,
-                appearance_selected,
-                "Appearance settings tab",
-            )
-        });
-        if appearance_tab.clicked() {
-            state.open_settings(SettingsTab::Appearance);
-        }
-
-        let inference_selected = active_tab == SettingsTab::Inference;
-        let inference_tab = ui.add(Button::selectable(inference_selected, "Inference"));
-        inference_tab.widget_info(|| {
-            WidgetInfo::selected(
-                Role::Tab,
-                true,
-                inference_selected,
-                "Inference settings tab",
-            )
-        });
-        if inference_tab.clicked() {
-            state.open_settings(SettingsTab::Inference);
-        }
-
-        let hardware_selected = active_tab == SettingsTab::Hardware;
-        let hardware_tab = ui.add(Button::selectable(hardware_selected, "Hardware"));
-        hardware_tab.widget_info(|| {
-            WidgetInfo::selected(Role::Tab, true, hardware_selected, "Hardware settings tab")
-        });
-        if hardware_tab.clicked() {
-            state.open_settings(SettingsTab::Hardware);
-        }
-
-        let shortcuts_selected = active_tab == SettingsTab::Shortcuts;
-        let shortcuts_tab = ui.add(Button::selectable(shortcuts_selected, "Shortcuts"));
-        shortcuts_tab.widget_info(|| {
-            WidgetInfo::selected(
-                Role::Tab,
-                true,
-                shortcuts_selected,
-                "Shortcuts settings tab",
-            )
-        });
-        if shortcuts_tab.clicked() {
-            state.open_settings(SettingsTab::Shortcuts);
-        }
-    });
-
-    ui.add_space(8.0);
-    ui.separator();
     ui.add_space(12.0);
 
     match active_tab {
@@ -805,19 +767,7 @@ fn render_settings_shortcuts(ui: &mut Ui, tokens: &ThemeTokens) {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(*action).color(tokens.text_secondary));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        Frame::NONE
-                            .fill(tokens.bg_input)
-                            .stroke(Stroke::new(1.0, tokens.border_subtle))
-                            .corner_radius(CornerRadius::same(6))
-                            .inner_margin(Margin::symmetric(8, 3))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(keys)
-                                        .monospace()
-                                        .small()
-                                        .color(tokens.text_primary),
-                                );
-                            });
+                        ui.add(Kbd::new(keys).outline());
                     });
                 });
                 ui.add_space(4.0);
@@ -903,10 +853,9 @@ fn render_settings_inference(
 
         ui.add_space(12.0);
         let save_btn = ui.add(
-            Button::new(RichText::new("Save Inference Defaults").color(tokens.accent_text))
-                .fill(tokens.accent_primary),
+            FfButton::primary("Save Inference Defaults")
+                .accessibility_label("Save Inference Defaults"),
         );
-        save_btn.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Save Inference Defaults"));
         if save_btn.clicked() {
             let mut cmds = Vec::new();
             state.save_inference_defaults(&mut cmds);
@@ -958,8 +907,8 @@ fn render_settings_general(
         );
         ui.add_space(12.0);
 
-        let open_folder = ui.button("Open Data Folder");
-        open_folder.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Open Data Folder"));
+        let open_folder =
+            ui.add(FfButton::new("Open Data Folder").accessibility_label("Open Data Folder"));
         if open_folder.clicked()
             && let Err(err) = (info.on_open_folder)(&info.data_dir)
         {
@@ -985,7 +934,7 @@ fn render_settings_general(
         );
         ui.add_space(10.0);
 
-        let reset_btn = ui.button("Reset Settings…");
+        let reset_btn = ui.add(FfButton::destructive("Reset Settings…"));
         reset_btn.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Reset Settings"));
         if reset_btn.clicked() {
             state.request_reset_settings();
@@ -1055,7 +1004,7 @@ fn render_settings_appearance(
 
             let is_default_scale = (state.settings.font_scale - 1.0).abs() <= 1e-3;
             let reset_scale = ui
-                .add_enabled(!is_default_scale, Button::new("Reset (1.00×)"))
+                .add(FfButton::new("Reset (1.00×)").disabled(is_default_scale))
                 .on_disabled_hover_text("Already at 1.00× default scale");
             reset_scale.widget_info(|| {
                 WidgetInfo::labeled(Role::Button, !is_default_scale, "Reset Font Scale")
@@ -1072,17 +1021,11 @@ fn render_settings_appearance(
 fn render_confirmation_modal(
     ctx: &egui::Context,
     state: &mut UiViewState,
-    tokens: &ThemeTokens,
+    _tokens: &ThemeTokens,
     focus_key: Id,
     modal: &PendingConfirmation,
     on_command: &mut dyn FnMut(AppCommand),
 ) {
-    let modal_frame = Frame::NONE
-        .fill(tokens.bg_elevated)
-        .stroke(Stroke::new(1.0, tokens.border_subtle))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::same(20));
-
     let (heading, body, cancel_label, confirm_text, confirm_label) = match modal {
         PendingConfirmation::ResetSettings => (
             "Reset settings to defaults?".to_owned(),
@@ -1121,64 +1064,53 @@ fn render_confirmation_modal(
         ),
     };
 
-    let modal_id = Id::unique("kestrel_confirm_modal");
     let needs_initial_focus = !ctx.data(|d| d.get_temp::<bool>(focus_key).unwrap_or(false));
-    let modal_resp = Modal::new(modal_id)
-        .area(Modal::default_area(modal_id).fade_in(false))
-        .backdrop_color(Color32::from_black_alpha(140))
-        .frame(modal_frame)
-        .show(ctx, |ui| {
-            let viewport_rect = ctx.input(|i| i.viewport_rect());
-            let max_w = (viewport_rect.width() - 48.0).clamp(200.0, 420.0);
-            let max_h = (viewport_rect.height() - 48.0).clamp(120.0, 420.0);
-            ui.set_max_width(max_w);
-            egui::ScrollArea::vertical()
-                .id_salt("kestrel_confirm_modal_scroll")
-                .max_height(max_h)
-                .show(ui, |ui| {
-                    ui.heading(RichText::new(heading).color(tokens.text_primary));
-                    ui.add_space(8.0);
-                    ui.label(RichText::new(body).color(tokens.text_secondary));
-                    ui.add_space(16.0);
+    let decision: Cell<Option<bool>> = Cell::new(None);
+    let decision_ref = &decision;
+    let mut open = true;
 
-                    ui.horizontal_wrapped(|ui| {
-                        let cancel_btn = ui.button("Cancel");
-                        cancel_btn
-                            .widget_info(|| WidgetInfo::labeled(Role::Button, true, cancel_label));
-                        if needs_initial_focus {
-                            cancel_btn.request_focus();
-                            ctx.data_mut(|d| d.insert_temp(focus_key, true));
-                        }
-                        if cancel_btn.clicked() {
-                            state.cancel_pending_confirmation();
-                        }
+    let dialog_resp = Dialog::new("kestrel_confirm_modal")
+        .title(heading)
+        .description(body)
+        .width(440.0)
+        .centered()
+        .close_button(false)
+        .overlay_closable(true)
+        .entrance(DialogEntrance::None)
+        .footer(move |ui| {
+            // Dialog footer lays out right-to-left: add confirming action first, then Cancel.
+            let confirm_btn = ui.add(FfButton::destructive(confirm_text));
+            confirm_btn.widget_info(|| WidgetInfo::labeled(Role::Button, true, confirm_label));
+            if confirm_btn.clicked() {
+                decision_ref.set(Some(true));
+            }
 
-                        let confirm_btn = ui.add(
-                            Button::new(RichText::new(confirm_text).color(tokens.accent_text))
-                                .fill(tokens.accent_primary),
-                        );
-                        if confirm_btn.has_focus() {
-                            ui.painter().rect_stroke(
-                                confirm_btn.rect,
-                                CornerRadius::same(8),
-                                Stroke::new(2.0, tokens.focus_ring),
-                                egui::StrokeKind::Outside,
-                            );
-                        }
-                        confirm_btn
-                            .widget_info(|| WidgetInfo::labeled(Role::Button, true, confirm_label));
-                        if confirm_btn.clicked() {
-                            let mut cmds = Vec::new();
-                            state.confirm_pending_action(&mut cmds);
-                            for cmd in cmds {
-                                on_command(cmd);
-                            }
-                        }
-                    });
-                });
-        });
+            let cancel_btn = ui.add(FfButton::new("Cancel").role(ButtonRole::Cancel));
+            cancel_btn.widget_info(|| WidgetInfo::labeled(Role::Button, true, cancel_label));
+            if needs_initial_focus {
+                cancel_btn.request_focus();
+                ui.ctx().data_mut(|d| d.insert_temp(focus_key, true));
+            }
+            if cancel_btn.clicked() {
+                decision_ref.set(Some(false));
+            }
+        })
+        .show(ctx, &mut open, |_| {});
 
-    if modal_resp.backdrop_response.clicked() {
-        state.cancel_pending_confirmation();
+    match decision.get() {
+        Some(true) => {
+            let mut cmds = Vec::new();
+            state.confirm_pending_action(&mut cmds);
+            for cmd in cmds {
+                on_command(cmd);
+            }
+        }
+        Some(false) => {
+            state.cancel_pending_confirmation();
+        }
+        None if dialog_resp.closed || !open => {
+            state.cancel_pending_confirmation();
+        }
+        None => {}
     }
 }

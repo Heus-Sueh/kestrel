@@ -6,6 +6,7 @@ use egui::{
     Align, Atom, Button, Color32, Context, CornerRadius, Frame, Id, Key, Layout, Modal, Modifiers,
     RichText, Role, ScrollArea, Stroke, TextEdit, Ui, Vec2, WidgetInfo,
 };
+use fastframe_ui::{Button as FfButton, Kbd};
 use kestrel_core::domain::ConversationId;
 use kestrel_core::events::AppCommand;
 
@@ -236,13 +237,14 @@ pub fn render_quick_search_modal(
         ui.separator();
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Up/Down Navigate · Enter Open · Esc Close")
-                    .small()
-                    .color(tokens.text_muted),
-            );
+            ui.add(Kbd::new("↑↓").outline());
+            ui.label(RichText::new("Navigate").small().color(tokens.text_muted));
+            ui.add(Kbd::new("Enter").outline());
+            ui.label(RichText::new("Open").small().color(tokens.text_muted));
+            ui.add(Kbd::new("Esc").outline());
+            ui.label(RichText::new("Close").small().color(tokens.text_muted));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let close_btn = ui.small_button("Close");
+                let close_btn = ui.add(FfButton::ghost("Close").small());
                 close_btn
                     .widget_info(|| WidgetInfo::labeled(Role::Button, true, "Close quick search"));
                 if close_btn.clicked() {

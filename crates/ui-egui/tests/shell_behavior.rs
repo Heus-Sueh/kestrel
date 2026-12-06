@@ -763,6 +763,30 @@ fn fastframe_foundation_installs_inter_weights_jetbrains_mono_and_all_svg_icons(
         .expect("Heading text style present")
         .clone();
     assert_eq!(heading.family, Weight::SemiBold.family());
+
+    // fastframe-ui Look/Theme bridge stays synced with Kestrel's Cool Slate & Cyan-Teal
+    // Dark and Light palettes and preserves WCAG AA contrast on primary/destructive controls.
+    let ff_theme = kestrel_ui::theme::kestrel_fastframe_theme();
+    for (dark, tokens) in [(true, ThemeTokens::dark()), (false, ThemeTokens::light())] {
+        let colors = ff_theme.colors(dark);
+        assert_eq!(colors.background, tokens.bg_canvas);
+        assert_eq!(colors.sidebar.background, tokens.bg_sidebar);
+        assert_eq!(colors.primary.background, tokens.accent_primary);
+        assert!(
+            contrast_ratio(colors.foreground, colors.background) >= 4.5,
+            "fastframe-ui foreground contrast < 4.5 (dark={dark})"
+        );
+        assert!(
+            contrast_ratio(colors.primary.foreground, colors.primary.background) >= 4.5,
+            "fastframe-ui primary button contrast < 4.5 (dark={dark})"
+        );
+        assert!(
+            contrast_ratio(colors.danger.foreground, colors.danger.background) >= 4.5,
+            "fastframe-ui destructive button contrast < 4.5 (dark={dark})"
+        );
+    }
+    assert_eq!(fastframe_ui::look(&ctx).name(), "Kestrel");
+    assert_eq!(fastframe_ui::look(&ctx).theme().name, "Kestrel");
 }
 
 #[test]
