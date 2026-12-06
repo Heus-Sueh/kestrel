@@ -1545,6 +1545,9 @@ fn resolve_selected_model_label(state: &UiViewState, include_provider: bool) -> 
     let Some(provider) = state.providers.get(pid) else {
         return mid.to_string();
     };
+    if !provider.config.enabled {
+        return "Select a model…".to_owned();
+    }
     let Some(model) = provider
         .models
         .iter()
@@ -1562,7 +1565,9 @@ fn resolve_selected_model_label(state: &UiViewState, include_provider: bool) -> 
     } else {
         display.to_owned()
     };
-    if model.loaded || provider.is_model_loaded(&model.id) {
+    if provider.config.kind == kestrel_core::domain::ProviderKind::Lemonade
+        && (model.loaded || provider.is_model_loaded(&model.id))
+    {
         format!("{base} [Loaded]")
     } else {
         base

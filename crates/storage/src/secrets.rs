@@ -9,6 +9,19 @@ use kestrel_core::error::StorageError;
 use kestrel_core::ports::BoxFuture;
 use kestrel_core::ports::storage::SecretStore;
 
+/// Normalizes a resolved credential string, treating whitespace-only values as missing (`None`).
+#[must_use]
+pub fn normalize_resolved_secret(raw: String) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else if trimmed.len() == raw.len() {
+        Some(raw)
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
 /// Zero-disk secret store resolving `keyring:<id>`, `env:<VAR>`, and session memory.
 ///
 /// Plaintext credentials are never written to disk; when an OS keyring daemon is absent,
@@ -54,7 +67,7 @@ impl SecretStore for StrictSecretStore {
                     tokio::task::spawn_blocking(move || {
                         let entry = keyring::Entry::new(&service, &key).map_err(map_keyring_err)?;
                         match entry.get_password() {
-                            Ok(secret) => Ok(Some(secret)),
+                            Ok(secret) => Ok(normalize_resolved_secret(secret)),
                             Err(keyring::Error::NoEntry) => Ok(None),
                             Err(err) => Err(map_keyring_err(err)),
                         }
@@ -65,8 +78,8 @@ impl SecretStore for StrictSecretStore {
                 SecretRef::EnvVar(var_name) => {
                     validate_env_var(var_name)?;
                     match std::env::var(var_name) {
-                        Ok(val) if !val.is_empty() => Ok(Some(val)),
-                        Ok(_) | Err(std::env::VarError::NotPresent) => Ok(None),
+                        Ok(val) => Ok(normalize_resolved_secret(val)),
+                        Err(std::env::VarError::NotPresent) => Ok(None),
                         Err(err) => Err(StorageError::InvalidSecretRef(format!(
                             "environment variable '{var_name}' is not valid UTF-8: {err}"
                         ))),
@@ -77,7 +90,10 @@ impl SecretStore for StrictSecretStore {
                         .session_secrets
                         .read()
                         .unwrap_or_else(PoisonError::into_inner);
-                    Ok(guard.get(provider_id).cloned())
+                    Ok(guard
+                        .get(provider_id)
+                        .cloned()
+                        .and_then(normalize_resolved_secret))
                 }
             }
         })

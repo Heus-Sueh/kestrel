@@ -54,11 +54,11 @@ pub(crate) struct OpenAiModelEntryDto {
     #[serde(default)]
     pub(crate) name: Option<String>,
     #[serde(default)]
-    pub(crate) context_length: Option<u32>,
+    pub(crate) context_length: Option<i64>,
     #[serde(default)]
-    pub(crate) max_context_length: Option<u32>,
+    pub(crate) max_context_length: Option<i64>,
     #[serde(default)]
-    pub(crate) max_model_len: Option<u32>,
+    pub(crate) max_model_len: Option<i64>,
 }
 
 impl OpenAiModelEntryDto {
@@ -67,6 +67,7 @@ impl OpenAiModelEntryDto {
             .or(self.max_context_length)
             .or(self.max_model_len)
             .filter(|v| *v > 0)
+            .and_then(|v| u32::try_from(v).ok())
     }
 }
 

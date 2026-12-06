@@ -938,7 +938,15 @@ async fn hydrate_registry_from_configs(
             }
             Some(secret_ref @ SecretRef::SessionOnly) => {
                 match ctx.deps.secrets.resolve(&cfg.id, secret_ref).await {
-                    Ok(secret) => secret,
+                    Ok(Some(secret)) => Some(secret),
+                    Ok(None) => {
+                        issues.push((
+                            cfg.id.clone(),
+                            "Session-only API key is not loaded for this session. Re-enter the API key or switch to OS Keyring / env:VAR_NAME."
+                                .to_owned(),
+                        ));
+                        continue;
+                    }
                     Err(err) => {
                         issues.push((cfg.id.clone(), err.to_string()));
                         continue;
@@ -1131,7 +1139,19 @@ async fn handle_save_provider(
                 }
                 Some(secret_ref @ SecretRef::SessionOnly) => {
                     match ctx.deps.secrets.resolve(&config.id, secret_ref).await {
-                        Ok(secret) => secret,
+                        Ok(Some(secret)) => Some(secret),
+                        Ok(None) if config.enabled => {
+                            emit_ignoring_closed(
+                                ctx,
+                                ControlEvent::ErrorBanner(
+                                    "Session-only API key is not loaded for this session. Enter the API key again or switch to OS Keyring / env:VAR_NAME."
+                                        .to_owned(),
+                                ),
+                            )
+                            .await;
+                            return;
+                        }
+                        Ok(None) => None,
                         Err(err) => {
                             emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string()))
                                 .await;

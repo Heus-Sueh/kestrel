@@ -706,3 +706,170 @@ fn chat_picker_lists_multi_provider_models_and_320x240_settles_with_zero_idle_re
         );
     }
 }
+
+#[test]
+fn m5_review_fixes_clear_password_undoer_disabled_selection_and_redact_debug() {
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let info = launch_info();
+    let mut cache = MarkdownBlockCache::new();
+    let mut ime = false;
+    let screen = Vec2::new(1100.0, 960.0);
+    let mut t = 0.0;
+
+    let mut state = UiViewState::default();
+    let mut remote_cfg = openai_config("openai-1", "OpenAI", "https://api.openai.com", false);
+    remote_cfg
+        .custom_headers
+        .insert("X-Title".into(), "private-header-val-42".into());
+    state.apply_control_event(ControlEvent::InitialStateLoaded {
+        settings: Default::default(),
+        conversations: Vec::new(),
+        providers: vec![lemonade_config(), remote_cfg.clone()],
+    });
+    state.apply_control_event(ControlEvent::ModelsListed {
+        provider_id: ProviderId::new("openai-1"),
+        models: vec![remote_model("openai-1", "gpt-4o-mini")],
+    });
+
+    // 1. ProviderUiState / UiViewState Debug MUST redact draft_secret_input and draft_custom_headers values.
+    {
+        let p = state
+            .providers
+            .get_mut(&ProviderId::new("openai-1"))
+            .unwrap();
+        p.draft_secret_mode = ProviderSecretMode::SessionOnly;
+        p.draft_secret_input = "sk-ui-debug-secret-777".into();
+    }
+    let state_dbg = format!("{state:?}");
+    assert!(
+        !state_dbg.contains("sk-ui-debug-secret-777"),
+        "draft_secret_input leaked in UiViewState Debug"
+    );
+    assert!(
+        !state_dbg.contains("private-header-val-42"),
+        "draft_custom_headers value leaked in UiViewState Debug"
+    );
+
+    // 2. Typing into password TextEdit, saving, and pressing Ctrl+Z must NOT restore cleared secret!
+    state.open_providers();
+    state.active_provider_id = Some(ProviderId::new("openai-1"));
+    t += 0.1;
+    let (out_pwd, _) = run_frame(
+        &ctx,
+        &mut state,
+        &info,
+        &mut cache,
+        &mut ime,
+        screen,
+        t,
+        Vec::new(),
+    );
+    let pwd_pos = find_label_center(&out_pwd, "Session-only API key")
+        .expect("Session-only API key input present");
+    // Focus password input and type a character so egui TextEditState runs its undoer path.
+    for events in [
+        vec![
+            egui::Event::PointerMoved(pwd_pos),
+            egui::Event::PointerButton {
+                pos: pwd_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: pwd_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+        vec![egui::Event::Text("X".into())],
+    ] {
+        t += 0.05;
+        let _ = run_frame(
+            &ctx, &mut state, &info, &mut cache, &mut ime, screen, t, events,
+        );
+    }
+    // Save clears draft_secret_input.
+    let save_cmds = click_button(
+        &ctx,
+        &mut state,
+        &info,
+        &mut cache,
+        &mut ime,
+        screen,
+        &mut t,
+        "Save & Test",
+    );
+    assert_eq!(save_cmds.len(), 1);
+    assert!(
+        state
+            .providers
+            .get(&ProviderId::new("openai-1"))
+            .unwrap()
+            .draft_secret_input
+            .is_empty()
+    );
+    // Focus password input again and press Ctrl+Z -> draft_secret_input MUST remain empty!
+    for events in [
+        vec![
+            egui::Event::PointerMoved(pwd_pos),
+            egui::Event::PointerButton {
+                pos: pwd_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: pwd_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+        vec![egui::Event::Key {
+            key: egui::Key::Z,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        }],
+    ] {
+        t += 0.05;
+        let _ = run_frame(
+            &ctx, &mut state, &info, &mut cache, &mut ime, screen, t, events,
+        );
+    }
+    assert!(
+        state
+            .providers
+            .get(&ProviderId::new("openai-1"))
+            .unwrap()
+            .draft_secret_input
+            .is_empty(),
+        "Ctrl+Z in password field must never restore previously cleared API key"
+    );
+
+    // 3. Disabling a provider via ProviderConfigSaved clears stale selected_model and model_options_drawer.
+    state.select_model(ProviderId::new("openai-1"), ModelId::new("gpt-4o-mini"));
+    state.open_model_options(
+        ProviderId::new("openai-1"),
+        ModelId::new("gpt-4o-mini"),
+        &mut Vec::new(),
+    );
+    state.models_selected_provider_id = Some(ProviderId::new("openai-1"));
+
+    let mut disabled = remote_cfg;
+    disabled.enabled = false;
+    state.apply_control_event(ControlEvent::ProviderConfigSaved(disabled));
+    assert_eq!(
+        state.selected_model, None,
+        "disabling a provider must clear stale selected_model"
+    );
+    assert!(
+        state.model_options_drawer.is_none(),
+        "disabling a provider must close stale model_options_drawer"
+    );
+    assert_eq!(state.models_selected_provider_id, None);
+}

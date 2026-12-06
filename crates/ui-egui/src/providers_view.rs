@@ -25,6 +25,13 @@ fn standard_card_frame(tokens: &ThemeTokens) -> Frame {
         .inner_margin(Margin::same(16))
 }
 
+fn clear_password_text_edit_undoer(ui: &Ui, id: egui::Id) {
+    if let Some(mut text_state) = TextEdit::load_state(ui.ctx(), id) {
+        text_state.clear_undoer();
+        text_state.store(ui.ctx(), id);
+    }
+}
+
 fn draw_focus_ring(ui: &Ui, rect: egui::Rect, radius: u8, tokens: &ThemeTokens) {
     ui.painter().rect_stroke(
         rect,
@@ -369,69 +376,78 @@ fn render_new_provider_card(
     let mut trigger_save = false;
     let mut trigger_cancel = false;
 
+    let draft_scope_id = state
+        .new_provider_draft
+        .as_ref()
+        .map(|d| d.config.id.as_str().to_owned())
+        .unwrap_or_else(|| "kestrel_new_provider_draft".to_owned());
+
     standard_card_frame(tokens).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.push_id("kestrel_new_provider_draft", |ui| {
-            ui.label(
-                RichText::new("New OpenAI-Compatible Provider")
-                    .strong()
-                    .color(tokens.text_primary),
-            );
-            ui.add_space(4.0);
-            ui.label(
+        ui.push_id(
+            ("kestrel_new_provider_draft", draft_scope_id.as_str()),
+            |ui| {
+                ui.label(
+                    RichText::new("New OpenAI-Compatible Provider")
+                        .strong()
+                        .color(tokens.text_primary),
+                );
+                ui.add_space(4.0);
+                ui.label(
                 RichText::new(
                     "Quick presets prefill endpoint fields only — you can edit any value below.",
                 )
                 .small()
                 .color(tokens.text_secondary),
             );
-            ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                for (preset, label) in [
-                    (ProviderPreset::Custom, "Custom"),
-                    (ProviderPreset::OpenAi, "OpenAI"),
-                    (ProviderPreset::OpenRouter, "OpenRouter"),
-                    (ProviderPreset::Groq, "Groq"),
-                    (ProviderPreset::OllamaLocal, "Ollama Local"),
-                ] {
-                    let btn = ui.small_button(label);
-                    btn.widget_info(|| {
-                        WidgetInfo::labeled(Role::Button, true, format!("Preset {label}"))
-                    });
-                    if btn.clicked() {
-                        chosen_preset = Some(preset);
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    for (preset, label) in [
+                        (ProviderPreset::Custom, "Custom"),
+                        (ProviderPreset::OpenAi, "OpenAI"),
+                        (ProviderPreset::OpenRouter, "OpenRouter"),
+                        (ProviderPreset::Groq, "Groq"),
+                        (ProviderPreset::OllamaLocal, "Ollama Local"),
+                    ] {
+                        let btn = ui.small_button(label);
+                        btn.widget_info(|| {
+                            WidgetInfo::labeled(Role::Button, true, format!("Preset {label}"))
+                        });
+                        if btn.clicked() {
+                            chosen_preset = Some(preset);
+                        }
                     }
-                }
-            });
-
-            if let Some(draft) = state.new_provider_draft.as_mut() {
-                render_provider_form_fields(ui, draft, tokens);
-            }
-
-            ui.add_space(12.0);
-            ui.horizontal_wrapped(|ui| {
-                let save_btn = ui.add(
-                    Button::new(RichText::new("Save & Test").color(tokens.accent_text))
-                        .fill(tokens.accent_primary)
-                        .corner_radius(CornerRadius::same(8)),
-                );
-                if save_btn.has_focus() {
-                    draw_focus_ring(ui, save_btn.rect, 8, tokens);
-                }
-                save_btn.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Save & Test"));
-                if save_btn.clicked() {
-                    trigger_save = true;
-                }
-
-                let cancel_btn = ui.button("Cancel");
-                cancel_btn.widget_info(|| {
-                    WidgetInfo::labeled(Role::Button, true, "Cancel adding provider")
                 });
-                if cancel_btn.clicked() {
-                    trigger_cancel = true;
+
+                if let Some(draft) = state.new_provider_draft.as_mut() {
+                    render_provider_form_fields(ui, draft, tokens);
                 }
-            });
-        });
+
+                ui.add_space(12.0);
+                ui.horizontal_wrapped(|ui| {
+                    let save_btn = ui.add(
+                        Button::new(RichText::new("Save & Test").color(tokens.accent_text))
+                            .fill(tokens.accent_primary)
+                            .corner_radius(CornerRadius::same(8)),
+                    );
+                    if save_btn.has_focus() {
+                        draw_focus_ring(ui, save_btn.rect, 8, tokens);
+                    }
+                    save_btn.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Save & Test"));
+                    if save_btn.clicked() {
+                        trigger_save = true;
+                    }
+
+                    let cancel_btn = ui.button("Cancel");
+                    cancel_btn.widget_info(|| {
+                        WidgetInfo::labeled(Role::Button, true, "Cancel adding provider")
+                    });
+                    if cancel_btn.clicked() {
+                        trigger_cancel = true;
+                    }
+                });
+            },
+        );
     });
 
     if let Some(preset) = chosen_preset {
@@ -671,6 +687,7 @@ fn render_provider_form_fields(ui: &mut Ui, provider: &mut ProviderUiState, toke
                         .desired_width(f32::INFINITY)
                         .hint_text(hint),
                 );
+                clear_password_text_edit_undoer(ui, key_resp.id);
                 key_resp.widget_info(|| {
                     WidgetInfo::labeled(Role::TextInput, true, "OS keyring API key")
                 });
@@ -716,6 +733,7 @@ fn render_provider_form_fields(ui: &mut Ui, provider: &mut ProviderUiState, toke
                         .desired_width(f32::INFINITY)
                         .hint_text(hint),
                 );
+                clear_password_text_edit_undoer(ui, sess_resp.id);
                 sess_resp.widget_info(|| {
                     WidgetInfo::labeled(Role::TextInput, true, "Session-only API key")
                 });

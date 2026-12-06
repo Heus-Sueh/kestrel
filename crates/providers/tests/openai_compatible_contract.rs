@@ -391,3 +391,61 @@ async fn openai_compatible_maps_auth_rate_limit_context_limit_and_timeout_errors
         Err(ProviderError::Timeout { .. })
     ));
 }
+
+#[tokio::test]
+async fn openai_compatible_models_tolerates_negative_and_overflow_context_lengths() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "object": "list",
+            "data": [
+                { "id": "neg-ctx-model", "context_length": -1 },
+                { "id": "huge-ctx-model", "max_model_len": 5000000000_i64 },
+                { "id": "good-ctx-model", "max_context_length": 32768 }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    let provider =
+        OpenAiCompatibleProvider::new(sample_openai_config(&server.uri()), None).expect("build");
+    let health = provider
+        .health_check(CancellationToken::new())
+        .await
+        .expect("health_check tolerates -1 and overflow context lengths");
+    assert!(health.healthy);
+
+    let models = provider
+        .list_models(ModelListFilter::InstalledOnly, CancellationToken::new())
+        .await
+        .expect("list_models tolerates -1 and overflow context lengths");
+    assert_eq!(models.len(), 3);
+    assert_eq!(
+        models
+            .iter()
+            .find(|m| m.id.as_str() == "neg-ctx-model")
+            .unwrap()
+            .capabilities
+            .context_length,
+        None
+    );
+    assert_eq!(
+        models
+            .iter()
+            .find(|m| m.id.as_str() == "huge-ctx-model")
+            .unwrap()
+            .capabilities
+            .context_length,
+        None
+    );
+    assert_eq!(
+        models
+            .iter()
+            .find(|m| m.id.as_str() == "good-ctx-model")
+            .unwrap()
+            .capabilities
+            .context_length,
+        Some(32768)
+    );
+}

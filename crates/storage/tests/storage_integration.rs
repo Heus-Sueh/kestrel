@@ -1323,3 +1323,24 @@ async fn sqlite_remote_provider_stores_zero_secrets_and_cascades_model_settings(
     );
     reopened.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn strict_secret_store_treats_whitespace_only_env_var_as_missing() {
+    let store = StrictSecretStore::new("kestrel-whitespace-env-test");
+    let pid = ProviderId::new("openai-ws");
+    // Ensure a whitespace-only value is never treated as a valid resolved credential.
+    let var_name = "KESTREL_TEST_WHITESPACE_ONLY_KEY";
+    assert_eq!(
+        store
+            .resolve(&pid, &SecretRef::EnvVar(var_name.into()))
+            .await
+            .unwrap(),
+        None
+    );
+    // Directly exercise the trimming helper via an env var only if absent; test whitespace via helper.
+    assert!(kestrel_storage::secrets::normalize_resolved_secret("   \t\n ".to_owned()).is_none());
+    assert_eq!(
+        kestrel_storage::secrets::normalize_resolved_secret("  sk-real  ".to_owned()).as_deref(),
+        Some("sk-real")
+    );
+}

@@ -1059,3 +1059,58 @@ async fn remote_model_user_settings_overrides_apply_to_chat_sampling_and_continu
     handle.send_command(AppCommand::Shutdown).unwrap();
     task.await.unwrap();
 }
+
+#[tokio::test]
+async fn session_only_missing_secret_is_not_registered_unauthenticated() {
+    let mut sess_cfg = remote_config("openai-sess-missing", "https://api.openai.com");
+    sess_cfg.api_key_ref = Some(SecretRef::SessionOnly);
+    let repo = Arc::new(MemProviderRepo::with_providers(vec![sess_cfg.clone()]));
+    let secrets = Arc::new(FakeSecretStore::default());
+    let factory = Arc::new(FakeFactory::default());
+
+    let deps = CoreDependencies::new(
+        Arc::new(MemSettingsStore::default()),
+        Arc::new(MemConvRepo::default()),
+        repo,
+        secrets,
+    )
+    .with_provider_factory(factory.clone());
+    let (mut handle, task) = AppCore::spawn(deps, Arc::new(NoopRepaint));
+
+    // Startup hydration with SessionOnly and empty in-memory store must emit health error and NOT build unauthenticated.
+    handle.send_command(AppCommand::LoadInitialState).unwrap();
+    let evs = recv_until(&mut handle, |e| {
+        matches!(
+            e,
+            ControlEvent::ProviderHealthUpdated { provider_id, status: Err(_), .. }
+                if provider_id.as_str() == "openai-sess-missing"
+        )
+    })
+    .await;
+    assert!(evs.iter().any(|e| matches!(
+        e,
+        ControlEvent::ProviderHealthUpdated { provider_id, status: Err(msg), .. }
+            if provider_id.as_str() == "openai-sess-missing"
+                && msg.to_ascii_lowercase().contains("session")
+    )));
+    assert!(
+        factory.built_secrets.lock().unwrap().is_empty(),
+        "SessionOnly provider without loaded session secret must never be built unauthenticated"
+    );
+
+    // Re-saving with Unchanged while session secret is missing must reject with ErrorBanner.
+    handle
+        .send_command(AppCommand::SaveProvider {
+            config: sess_cfg,
+            secret_update: ProviderSecretUpdate::Unchanged,
+        })
+        .unwrap();
+    let err_evs = recv_until(&mut handle, |e| matches!(e, ControlEvent::ErrorBanner(_))).await;
+    assert!(err_evs.iter().any(|e| matches!(
+        e,
+        ControlEvent::ErrorBanner(msg) if msg.to_ascii_lowercase().contains("session")
+    )));
+
+    handle.send_command(AppCommand::Shutdown).unwrap();
+    task.await.unwrap();
+}

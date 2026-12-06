@@ -255,7 +255,7 @@ pub enum ProviderHealthState {
 }
 
 /// Cached UI state for a single configured AI provider and its installed models.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ProviderUiState {
     pub config: ProviderConfig,
     pub draft_display_name: String,
@@ -276,6 +276,41 @@ pub struct ProviderUiState {
     pub models: Vec<ModelInfo>,
     pub model_load_states: BTreeMap<ModelId, ModelLoadState>,
     pub unloading_all: bool,
+}
+
+impl std::fmt::Debug for ProviderUiState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_headers: Vec<(&str, &str)> = self
+            .draft_custom_headers
+            .iter()
+            .map(|(k, _)| (k.as_str(), "<redacted>"))
+            .collect();
+        let secret_marker = if self.draft_secret_input.is_empty() {
+            "<empty>"
+        } else {
+            "<redacted>"
+        };
+        f.debug_struct("ProviderUiState")
+            .field("config", &self.config)
+            .field("draft_display_name", &self.draft_display_name)
+            .field("draft_enabled", &self.draft_enabled)
+            .field("draft_base_url", &self.draft_base_url)
+            .field("draft_api_prefix", &self.draft_api_prefix)
+            .field("draft_allow_insecure_http", &self.draft_allow_insecure_http)
+            .field("draft_timeout_secs", &self.draft_timeout_secs)
+            .field("draft_secret_mode", &self.draft_secret_mode)
+            .field("draft_secret_input", &secret_marker)
+            .field("draft_env_var", &self.draft_env_var)
+            .field("draft_custom_headers", &redacted_headers)
+            .field("draft_custom_models", &self.draft_custom_models)
+            .field("has_session_secret", &self.has_session_secret)
+            .field("validation_error", &self.validation_error)
+            .field("health", &self.health)
+            .field("probing", &self.probing)
+            .field("models_count", &self.models.len())
+            .field("unloading_all", &self.unloading_all)
+            .finish()
+    }
 }
 
 impl ProviderUiState {
@@ -1158,6 +1193,7 @@ impl UiViewState {
             }
             ControlEvent::ProviderConfigSaved(config) => {
                 let id = config.id.clone();
+                let disabled = !config.enabled;
                 if self
                     .new_provider_draft
                     .as_ref()
@@ -1170,12 +1206,31 @@ impl UiViewState {
                     existing.config = config;
                     existing.sync_drafts_from_config();
                     existing.validation_error = None;
-                    if !existing.config.enabled {
+                    if disabled {
                         existing.probing = false;
                     }
                 } else {
                     self.providers
                         .insert(id.clone(), ProviderUiState::from_config(config));
+                }
+                if disabled {
+                    if self
+                        .selected_model
+                        .as_ref()
+                        .is_some_and(|(pid, _)| pid == &id)
+                    {
+                        self.selected_model = None;
+                    }
+                    if self
+                        .model_options_drawer
+                        .as_ref()
+                        .is_some_and(|d| d.provider_id == id)
+                    {
+                        self.model_options_drawer = None;
+                    }
+                    if self.models_selected_provider_id.as_ref() == Some(&id) {
+                        self.models_selected_provider_id = None;
+                    }
                 }
                 if self.active_provider_id.is_none() {
                     self.active_provider_id = Some(id);
