@@ -1971,18 +1971,17 @@ fn compact_viewport_providers_and_streaming_home_scroll_without_idle_repaints() 
         .drop_without_applying_deltas();
     let home_scrolled =
         scroll_compact_workspace_and_settle(&ctx, &mut state, &info, &mut time_secs);
-    for bottom_needle in ["28.4 tok/s"] {
-        let bounds = find_accesskit_bounds_containing(&home_scrolled, bottom_needle)
-            .unwrap_or_else(|| panic!("missing scrolled bounds for '{bottom_needle}'"));
-        assert!(
-            bounds.y0 >= 0.0 && bounds.y1 <= 240.0,
-            "expected '{bottom_needle}' to scroll into [0, 240], got {bounds:?}"
-        );
-        assert!(
-            bounds.x0 >= 0.0 && bounds.x1 <= 320.0,
-            "expected '{bottom_needle}' to fit inside 320px width after scroll, got {bounds:?}"
-        );
-    }
+    let bottom_needle = "28.4 tok/s";
+    let bounds = find_accesskit_bounds_containing(&home_scrolled, bottom_needle)
+        .unwrap_or_else(|| panic!("missing scrolled bounds for '{bottom_needle}'"));
+    assert!(
+        bounds.y0 >= 0.0 && bounds.y1 <= 240.0,
+        "expected '{bottom_needle}' to scroll into [0, 240], got {bounds:?}"
+    );
+    assert!(
+        bounds.x0 >= 0.0 && bounds.x1 <= 320.0,
+        "expected '{bottom_needle}' to fit inside 320px width after scroll, got {bounds:?}"
+    );
     home_scrolled.drop_without_applying_deltas();
     assert!(
         !ctx.has_requested_repaint(),

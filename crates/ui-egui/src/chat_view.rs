@@ -20,6 +20,7 @@ use crate::icons::{Icon, icon_atom};
 use crate::markdown::{MarkdownBlockCache, MarkdownRenderStyle};
 use crate::state::{QuickStreamStatus, UiViewState};
 use crate::theme::ThemeTokens;
+use crate::virtual_list::VirtualLayoutKey;
 
 const MAX_CHAT_WIDTH: f32 = 760.0;
 const COMPACT_HEIGHT_THRESHOLD: f32 = 360.0;
@@ -284,7 +285,47 @@ fn render_active_conversation_header_contents(
     ui.horizontal_wrapped(|ui| {
         render_expand_sidebar_button(ui, state, tokens, on_command);
 
-        if let Some(ref mut draft) = state.active_chat.renaming_title {
+        if state.active_chat.ephemeral {
+            ui.label(
+                RichText::new("Temporary Chat")
+                    .size(15.0 * state.settings.font_scale.clamp(0.85, 1.60))
+                    .strong()
+                    .color(tokens.text_primary),
+            );
+            Frame::NONE
+                .fill(tokens.bg_input)
+                .stroke(Stroke::new(1.0, tokens.border_focus))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(8, 2))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new("Not saved to disk")
+                            .small()
+                            .color(tokens.accent_primary),
+                    );
+                });
+            let discard_btn = ui
+                .add(
+                    Button::new(
+                        RichText::new("Discard")
+                            .small()
+                            .color(tokens.text_secondary),
+                    )
+                    .fill(Color32::TRANSPARENT)
+                    .stroke(Stroke::new(1.0, tokens.border_subtle))
+                    .corner_radius(CornerRadius::same(8)),
+                )
+                .on_hover_text("Discard temporary chat from memory");
+            discard_btn
+                .widget_info(|| WidgetInfo::labeled(Role::Button, true, "Discard temporary chat"));
+            if discard_btn.clicked() {
+                let mut cmds = Vec::new();
+                state.discard_temporary_chat(&mut cmds);
+                for cmd in cmds {
+                    on_command(cmd);
+                }
+            }
+        } else if let Some(ref mut draft) = state.active_chat.renaming_title {
             let edit_w = ui.available_width().clamp(80.0, 220.0);
             let edit = ui.add(
                 TextEdit::singleline(draft)
@@ -514,6 +555,8 @@ fn render_message_stream(
     let mut request_delete: Option<(kestrel_core::domain::ConversationId, MessageId)> = None;
     let mut request_regen: Option<MessageId> = None;
     let mut request_continue: Option<MessageId> = None;
+    let mut request_branch_switch: Option<MessageId> = None;
+    let is_ephemeral = state.active_chat.ephemeral;
 
     let scroll_to_bottom_now = state.active_chat.pending_scroll_to_bottom;
     state.active_chat.pending_scroll_to_bottom = false;
@@ -526,10 +569,22 @@ fn render_message_stream(
         scroll_area = scroll_area.max_height(max_h);
     }
 
-    let scroll_output = scroll_area.show(ui, |ui| {
-        ui.add_space(14.0);
+    const TOP_PAD: f32 = 14.0;
+    let wheel_scrolled_up = ui.input(|i| {
+        i.smooth_scroll_delta.y > 0.5
+            || i.events
+                .iter()
+                .any(|ev| matches!(ev, egui::Event::MouseWheel { delta, .. } if delta.y > 0.5))
+    });
+    let user_scroll_input = wheel_scrolled_up
+        || ui.input(|i| {
+            i.pointer.any_down() || i.key_pressed(Key::PageUp) || i.key_pressed(Key::Home)
+        });
+    let scroll_output = scroll_area.show_viewport(ui, |ui, viewport| {
+        ui.add_space(TOP_PAD);
         render_centered_column(ui, MAX_CHAT_WIDTH, 20.0, |ui| {
             if state.active_chat.messages.is_empty() {
+                md_cache.virtual_list.record_frame_counts(0, 0);
                 ui.add_space(32.0);
                 ui.vertical_centered(|ui| {
                     ui.label(
@@ -542,9 +597,48 @@ fn render_message_stream(
 
             let col_width = ui.available_width();
             let msg_count = state.active_chat.messages.len();
+            let editing_id = state
+                .active_chat
+                .editing_message
+                .as_ref()
+                .map(|(id, _)| id.clone());
+            let layout_key =
+                VirtualLayoutKey::new(conv_id.clone(), col_width, font_scale, dark_mode);
+            let plan = md_cache.virtual_list.prepare(
+                layout_key,
+                &state.active_chat.messages,
+                editing_id.as_ref(),
+                &state.active_chat.branch_siblings,
+                col_width,
+                font_scale,
+            );
 
-            for idx in 0..msg_count {
+            let Some(visible_range) = plan.visible_range(
+                viewport.min.y,
+                viewport.max.y,
+                TOP_PAD,
+                scroll_to_bottom_now || state.active_chat.sticky_scroll,
+            ) else {
+                md_cache.virtual_list.record_frame_counts(0, msg_count);
+                return;
+            };
+            let first_idx = *visible_range.start();
+            let last_idx = *visible_range.end();
+            let top_spacer = plan.top_spacer(first_idx);
+            if top_spacer > 0.0 {
+                ui.add_space(top_spacer);
+            }
+
+            let mut rendered_count = 0usize;
+            for idx in first_idx..=last_idx {
+                rendered_count += 1;
+                let y0 = ui.cursor().top();
                 let msg_id = state.active_chat.messages[idx].message.id.clone();
+                let branch_info = if is_ephemeral {
+                    None
+                } else {
+                    state.active_chat.branch_siblings.get(&msg_id).cloned()
+                };
                 let role = state.active_chat.messages[idx].message.role;
                 let status = state.active_chat.messages[idx].message.status;
                 let content = state.active_chat.messages[idx].message.content.clone();
@@ -579,7 +673,8 @@ fn render_message_stream(
                     .or_else(|| selected_model.as_ref().map(|(_, m)| m.clone()))
                     .or_else(|| state.active_chat.messages[idx].message.model_id.clone());
                 let is_leaf = idx + 1 == msg_count;
-                let can_continue = is_leaf
+                let can_continue = !is_ephemeral
+                    && is_leaf
                     && role == MessageRole::Assistant
                     && status == MessageStatus::Stopped
                     && !is_streaming
@@ -643,7 +738,7 @@ fn render_message_stream(
                         ui.add_space(3.0);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
-                            if let Some(ref cid) = conv_id {
+                            if !is_ephemeral && let Some(ref cid) = conv_id {
                                 let del_btn = ghost_action_button(
                                     ui,
                                     "Delete",
@@ -655,15 +750,17 @@ fn render_message_stream(
                                     request_delete = Some((cid.clone(), msg_id.clone()));
                                 }
                             }
-                            let edit_btn = ghost_action_button(
-                                ui,
-                                "Edit",
-                                !is_streaming,
-                                tokens,
-                                format!("Edit message {msg_id}"),
-                            );
-                            if edit_btn.clicked() {
-                                start_edit = Some((msg_id.clone(), content.clone()));
+                            if !is_ephemeral {
+                                let edit_btn = ghost_action_button(
+                                    ui,
+                                    "Edit",
+                                    !is_streaming,
+                                    tokens,
+                                    format!("Edit message {msg_id}"),
+                                );
+                                if edit_btn.clicked() {
+                                    start_edit = Some((msg_id.clone(), content.clone()));
+                                }
                             }
                             let copy_btn = ghost_action_button(
                                 ui,
@@ -674,6 +771,16 @@ fn render_message_stream(
                             );
                             if copy_btn.clicked() {
                                 ui.ctx().copy_text(content.clone());
+                            }
+                            if let Some(ref branch) = branch_info {
+                                render_branch_switcher(
+                                    ui,
+                                    &msg_id,
+                                    branch,
+                                    !is_streaming,
+                                    tokens,
+                                    &mut request_branch_switch,
+                                );
                             }
                         });
                     }
@@ -872,15 +979,17 @@ fn render_message_stream(
                                     ui.ctx().copy_text(content.clone());
                                 }
 
-                                let edit_btn = ghost_action_button(
-                                    ui,
-                                    "Edit",
-                                    !is_streaming,
-                                    tokens,
-                                    format!("Edit message {msg_id}"),
-                                );
-                                if edit_btn.clicked() {
-                                    start_edit = Some((msg_id.clone(), content.clone()));
+                                if !is_ephemeral {
+                                    let edit_btn = ghost_action_button(
+                                        ui,
+                                        "Edit",
+                                        !is_streaming,
+                                        tokens,
+                                        format!("Edit message {msg_id}"),
+                                    );
+                                    if edit_btn.clicked() {
+                                        start_edit = Some((msg_id.clone(), content.clone()));
+                                    }
                                 }
 
                                 if role == MessageRole::Assistant {
@@ -919,7 +1028,7 @@ fn render_message_stream(
                                     }
                                 }
 
-                                if let Some(ref cid) = conv_id {
+                                if !is_ephemeral && let Some(ref cid) = conv_id {
                                     let del_btn = ghost_action_button(
                                         ui,
                                         "Delete",
@@ -930,6 +1039,17 @@ fn render_message_stream(
                                     if del_btn.clicked() {
                                         request_delete = Some((cid.clone(), msg_id.clone()));
                                     }
+                                }
+
+                                if let Some(ref branch) = branch_info {
+                                    render_branch_switcher(
+                                        ui,
+                                        &msg_id,
+                                        branch,
+                                        !is_streaming,
+                                        tokens,
+                                        &mut request_branch_switch,
+                                    );
                                 }
 
                                 if let Some(usage_summary) = usage.and_then(format_usage_footer) {
@@ -945,15 +1065,32 @@ fn render_message_stream(
                     });
                 ui.add_space(18.0);
                 });
+                let y1 = ui.cursor().top();
+                md_cache
+                    .virtual_list
+                    .record_measured(msg_id, plan.sig(idx), y1 - y0);
             }
+
+            let bottom_spacer = plan.bottom_spacer(last_idx);
+            if bottom_spacer > 0.0 {
+                ui.add_space(bottom_spacer);
+            }
+            md_cache
+                .virtual_list
+                .record_frame_counts(rendered_count, msg_count);
         });
         ui.add_space(10.0);
         if scroll_to_bottom_now {
-            ui.scroll_to_cursor(Some(Align::BOTTOM));
+            ui.scroll_to_rect_animation(
+                egui::Rect::from_min_size(ui.cursor().min, Vec2::splat(1.0)),
+                Some(Align::BOTTOM),
+                egui::style::ScrollAnimation::none(),
+            );
         }
     });
 
-    // Detect upward wheel scroll OR manual scrollbar drag upward to detach sticky auto-scroll.
+    // Detect upward wheel scroll OR manual user drag/key upward to detach sticky auto-scroll.
+    // Gated on user input so virtual height re-estimates above the viewport never falsely detach.
     let max_offset_y = (scroll_output.content_size.y - scroll_output.inner_rect.height()).max(0.0);
     let scroll_offset_y = scroll_output.state.clamped_offset().y;
     let prev_offset_key = Id::unique(("kestrel_chat_prev_scroll_y", conv_scroll_id));
@@ -962,8 +1099,8 @@ fn render_message_stream(
         .data_mut(|d| d.insert_temp(prev_offset_key, scroll_offset_y));
 
     if !scroll_to_bottom_now {
-        let wheel_scrolled_up = ui.input(|i| i.smooth_scroll_delta.y > 0.5);
-        let dragged_up = prev_offset_y.is_some_and(|prev| prev - scroll_offset_y > 1.5);
+        let dragged_up =
+            user_scroll_input && prev_offset_y.is_some_and(|prev| prev - scroll_offset_y > 1.5);
         if (wheel_scrolled_up || dragged_up) && scroll_offset_y + 8.0 < max_offset_y {
             state.active_chat.sticky_scroll = false;
             state.active_chat.jump_to_bottom_visible = true;
@@ -994,9 +1131,100 @@ fn render_message_stream(
     if let Some((cid, mid)) = request_delete {
         state.request_delete_message(cid, mid);
     }
+    if let Some(target_id) = request_branch_switch {
+        state.request_switch_branch(target_id, &mut pending_cmds);
+    }
     for cmd in pending_cmds {
         on_command(cmd);
     }
+}
+
+fn render_branch_switcher(
+    ui: &mut Ui,
+    msg_id: &MessageId,
+    branch: &kestrel_core::domain::MessageBranchInfo,
+    enabled: bool,
+    tokens: &ThemeTokens,
+    out_target: &mut Option<MessageId>,
+) {
+    let total = branch.sibling_ids.len();
+    if total <= 1 {
+        return;
+    }
+    let idx = branch.active_index.min(total - 1);
+    let can_prev = enabled && idx > 0;
+    let can_next = enabled && idx + 1 < total;
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        let prev_btn = ui
+            .add_enabled(
+                can_prev,
+                Button::new(icon_atom(
+                    Icon::ChevronLeft,
+                    12.0,
+                    if can_prev {
+                        tokens.text_secondary
+                    } else {
+                        tokens.border_subtle
+                    },
+                ))
+                .frame(false)
+                .min_size(Vec2::splat(20.0)),
+            )
+            .on_hover_text("Previous version");
+        prev_btn.widget_info(|| {
+            WidgetInfo::labeled(
+                Role::Button,
+                can_prev,
+                format!("Previous version for message {msg_id}"),
+            )
+        });
+        if prev_btn.clicked() && idx > 0 {
+            *out_target = Some(branch.sibling_ids[idx - 1].clone());
+        }
+
+        let counter_text = format!("{} / {}", idx + 1, total);
+        let counter_lbl = ui.label(
+            RichText::new(counter_text.clone())
+                .small()
+                .color(tokens.text_muted),
+        );
+        counter_lbl.widget_info(|| {
+            WidgetInfo::labeled(
+                Role::Label,
+                true,
+                format!("Version {counter_text} for message {msg_id}"),
+            )
+        });
+
+        let next_btn = ui
+            .add_enabled(
+                can_next,
+                Button::new(icon_atom(
+                    Icon::ChevronRight,
+                    12.0,
+                    if can_next {
+                        tokens.text_secondary
+                    } else {
+                        tokens.border_subtle
+                    },
+                ))
+                .frame(false)
+                .min_size(Vec2::splat(20.0)),
+            )
+            .on_hover_text("Next version");
+        next_btn.widget_info(|| {
+            WidgetInfo::labeled(
+                Role::Button,
+                can_next,
+                format!("Next version for message {msg_id}"),
+            )
+        });
+        if next_btn.clicked() && idx + 1 < total {
+            *out_target = Some(branch.sibling_ids[idx + 1].clone());
+        }
+    });
 }
 
 fn ghost_action_button(

@@ -8,9 +8,11 @@ pub mod markdown;
 pub mod models_view;
 pub mod providers_view;
 pub mod repaint;
+pub mod search_modal;
 pub mod sidebar;
 pub mod state;
 pub mod theme;
+pub mod virtual_list;
 
 pub use app::{FrameTimeStats, KestrelApp, UiLaunchInfo};
 pub use markdown::{
@@ -20,7 +22,8 @@ pub use repaint::EguiRepaintSignal;
 pub use state::{
     ActiveConversationState, ActiveView, HardwareUiState, MessageUiEntry, ModelOptionsDrawerState,
     ModelPullUiState, ModelsFilterTab, PendingConfirmation, ProviderHealthState, ProviderPreset,
-    ProviderSecretMode, ProviderUiState, QuickStreamState, QuickStreamStatus, SettingsTab,
-    UiViewState,
+    ProviderSecretMode, ProviderUiState, QuickSearchState, QuickStreamState, QuickStreamStatus,
+    SettingsTab, UiViewState,
 };
 pub use theme::{ThemeTokens, apply_theme, dark_visuals, light_visuals};
+pub use virtual_list::VirtualMessageListCache;

@@ -17,6 +17,7 @@ use crate::hardware_view::render_hardware_settings;
 use crate::markdown::MarkdownBlockCache;
 use crate::models_view::render_models_view;
 use crate::providers_view::render_providers_view;
+use crate::search_modal::render_quick_search_modal;
 use crate::sidebar::render_sidebar;
 use crate::state::{ActiveView, PendingConfirmation, SettingsTab, UiViewState};
 use crate::theme::{
@@ -410,6 +411,10 @@ pub fn render_shell_with_cache(
         for cmd in vis_cmds {
             on_command(cmd);
         }
+    }
+
+    if state.quick_search.open {
+        render_quick_search_modal(&ctx, state, &tokens, on_command);
     }
 
     let modal_focus_key = Id::unique("kestrel_confirm_modal_focused");

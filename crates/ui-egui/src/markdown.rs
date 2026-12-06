@@ -17,6 +17,7 @@ use syntect::parsing::SyntaxSet;
 use syntect::util::LinesWithEndings;
 
 use crate::theme::ThemeTokens;
+use crate::virtual_list::VirtualMessageListCache;
 
 const WRAP_WIDTH_BUCKET_PX: f32 = 24.0;
 
@@ -121,10 +122,11 @@ struct MessageMarkdownEntry {
     last_reparsed_bytes: usize,
 }
 
-/// Per-message incremental Markdown block cache.
+/// Per-message incremental Markdown block cache paired with variable-height virtualization state.
 #[derive(Default)]
 pub struct MarkdownBlockCache {
     entries: HashMap<MessageId, MessageMarkdownEntry>,
+    pub virtual_list: VirtualMessageListCache,
 }
 
 impl MarkdownBlockCache {
@@ -188,6 +190,7 @@ impl MarkdownBlockCache {
     /// Evicts cache entries whose message IDs are no longer in the active conversation.
     pub fn retain_messages(&mut self, active_ids: &HashSet<MessageId>) {
         self.entries.retain(|id, _| active_ids.contains(id));
+        self.virtual_list.retain_messages(active_ids);
     }
 
     /// Clears all cached message blocks.

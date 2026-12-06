@@ -1,0 +1,411 @@
+//! Keyboard-first Quick Search (`Ctrl+K`) modal backed by SQLite FTS5 and quick navigation actions.
+
+use std::time::Duration;
+
+use egui::{
+    Align, Atom, Button, Color32, Context, CornerRadius, Frame, Id, Key, Layout, Modal, Modifiers,
+    RichText, Role, ScrollArea, Stroke, TextEdit, Ui, Vec2, WidgetInfo,
+};
+use kestrel_core::domain::ConversationId;
+use kestrel_core::events::AppCommand;
+
+use crate::icons::{Icon, icon_atom};
+use crate::state::UiViewState;
+use crate::theme::ThemeTokens;
+
+const SEARCH_DEBOUNCE_MS: u64 = 120;
+
+#[derive(Debug, Clone)]
+enum QuickSearchEntry {
+    Action {
+        icon: Icon,
+        label: &'static str,
+        subtitle: &'static str,
+        kind: QuickActionKind,
+    },
+    Conversation {
+        id: ConversationId,
+        title: String,
+        snippet: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuickActionKind {
+    NewChat,
+    TemporaryChat,
+    OpenModels,
+    OpenProviders,
+    OpenSettings,
+}
+
+const ALL_QUICK_ACTIONS: [(Icon, &str, &str, QuickActionKind); 5] = [
+    (
+        Icon::NewChat,
+        "New Chat",
+        "Start a fresh persisted conversation",
+        QuickActionKind::NewChat,
+    ),
+    (
+        Icon::TemporaryChat,
+        "New Temporary Chat",
+        "Memory-only chat, never saved to SQLite or search",
+        QuickActionKind::TemporaryChat,
+    ),
+    (
+        Icon::Models,
+        "Open Models",
+        "Browse, download, and configure models",
+        QuickActionKind::OpenModels,
+    ),
+    (
+        Icon::Providers,
+        "Open Providers",
+        "Configure Lemonade and OpenAI-compatible endpoints",
+        QuickActionKind::OpenProviders,
+    ),
+    (
+        Icon::Settings,
+        "Open Settings",
+        "Appearance, inference defaults, hardware, and shortcuts",
+        QuickActionKind::OpenSettings,
+    ),
+];
+
+/// Renders the `Ctrl+K` Quick Search modal when `state.quick_search.open` is true.
+pub fn render_quick_search_modal(
+    ctx: &Context,
+    state: &mut UiViewState,
+    tokens: &ThemeTokens,
+    on_command: &mut dyn FnMut(AppCommand),
+) {
+    if !state.quick_search.open {
+        return;
+    }
+
+    let now_ms = (ctx.input(|i| i.time) * 1000.0).max(0.0) as u64;
+
+    // Fire pending debounced search cleanly without causing continuous repaints once dispatched.
+    if let Some(due_ms) = state.quick_search.pending_debounce_until_ms {
+        if now_ms >= due_ms {
+            let mut cmds = Vec::new();
+            state.dispatch_quick_search(&mut cmds);
+            for cmd in cmds {
+                on_command(cmd);
+            }
+        } else {
+            let remaining = (due_ms - now_ms).min(SEARCH_DEBOUNCE_MS);
+            ctx.request_repaint_after(Duration::from_millis(remaining.max(1)));
+        }
+    }
+
+    let entries = build_entries(state);
+    if entries.is_empty() {
+        state.quick_search.selected_index = 0;
+    } else if state.quick_search.selected_index >= entries.len() {
+        state.quick_search.selected_index = entries.len() - 1;
+    }
+
+    // Consume keyboard navigation inside the modal before the TextEdit swallows Up/Down/Enter.
+    let mut execute_selected = false;
+    if !entries.is_empty() {
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
+            state.quick_search.selected_index =
+                (state.quick_search.selected_index + 1) % entries.len();
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
+            state.quick_search.selected_index = if state.quick_search.selected_index == 0 {
+                entries.len() - 1
+            } else {
+                state.quick_search.selected_index - 1
+            };
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+            execute_selected = true;
+        }
+    }
+
+    let dark_mode = ctx.theme() == egui::Theme::Dark;
+    let selected_fill = ThemeTokens::surface_selected(dark_mode);
+    let modal_width = (ctx.content_rect().width() - 32.0).clamp(260.0, 560.0);
+    let mut clicked_entry: Option<QuickSearchEntry> = None;
+
+    let modal_resp = Modal::new(Id::unique("kestrel_quick_search_modal")).show(ctx, |ui| {
+        ui.set_width(modal_width);
+
+        // Search input row with vector magnifier icon.
+        ui.horizontal(|ui| {
+            let _ =
+                ui.add(Button::new(icon_atom(Icon::Search, 16.0, tokens.text_muted)).frame(false));
+            let edit = ui.add(
+                TextEdit::singleline(&mut state.quick_search.query)
+                    .id_salt("kestrel_quick_search_input")
+                    .frame(Frame::NONE)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("Search conversations or run a quick action…"),
+            );
+            edit.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Quick search query"));
+            if state.quick_search.focus_input_requested {
+                edit.request_focus();
+                state.quick_search.focus_input_requested = false;
+            }
+            if edit.changed() {
+                state.quick_search.selected_index = 0;
+                if state.quick_search.query.trim().is_empty() {
+                    let mut cmds = Vec::new();
+                    state.dispatch_quick_search(&mut cmds);
+                    for cmd in cmds {
+                        on_command(cmd);
+                    }
+                } else {
+                    state.quick_search.pending_debounce_until_ms =
+                        Some(now_ms + SEARCH_DEBOUNCE_MS);
+                    ctx.request_repaint_after(Duration::from_millis(SEARCH_DEBOUNCE_MS));
+                }
+            }
+        });
+
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(6.0);
+
+        let max_list_h = (ctx.content_rect().height() * 0.55).clamp(120.0, 340.0);
+        ScrollArea::vertical()
+            .id_salt("kestrel_quick_search_results")
+            .max_height(max_list_h)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                if state.quick_search.loading && state.quick_search.hits.is_empty() {
+                    ui.label(
+                        RichText::new("Searching conversations…")
+                            .small()
+                            .color(tokens.text_muted),
+                    );
+                    ui.add_space(4.0);
+                }
+
+                if entries.is_empty() {
+                    ui.label(
+                        RichText::new("No matching conversations or actions.")
+                            .color(tokens.text_secondary),
+                    );
+                    return;
+                }
+
+                let mut shown_conv_header = false;
+                let mut shown_action_header = false;
+
+                for (idx, entry) in entries.iter().enumerate() {
+                    match entry {
+                        QuickSearchEntry::Action { .. } if !shown_action_header => {
+                            shown_action_header = true;
+                            ui.label(
+                                RichText::new("Quick Actions")
+                                    .small()
+                                    .color(tokens.text_muted),
+                            );
+                            ui.add_space(4.0);
+                        }
+                        QuickSearchEntry::Conversation { .. } if !shown_conv_header => {
+                            shown_conv_header = true;
+                            if shown_action_header {
+                                ui.add_space(8.0);
+                            }
+                            let section = if state.quick_search.query.trim().is_empty() {
+                                "Recent Chats"
+                            } else {
+                                "Matching Chats (FTS5)"
+                            };
+                            ui.label(RichText::new(section).small().color(tokens.text_muted));
+                            ui.add_space(4.0);
+                        }
+                        _ => {}
+                    }
+
+                    let is_selected = idx == state.quick_search.selected_index;
+                    if render_search_row(ui, entry, is_selected, selected_fill, tokens) {
+                        clicked_entry = Some(entry.clone());
+                    }
+                    ui.add_space(2.0);
+                }
+            });
+
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Up/Down Navigate · Enter Open · Esc Close")
+                    .small()
+                    .color(tokens.text_muted),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let close_btn = ui.small_button("Close");
+                close_btn
+                    .widget_info(|| WidgetInfo::labeled(Role::Button, true, "Close quick search"));
+                if close_btn.clicked() {
+                    state.close_quick_search();
+                }
+            });
+        });
+    });
+
+    if modal_resp.should_close() {
+        state.close_quick_search();
+        return;
+    }
+
+    let chosen = clicked_entry.or_else(|| {
+        if execute_selected {
+            entries.get(state.quick_search.selected_index).cloned()
+        } else {
+            None
+        }
+    });
+
+    if let Some(entry) = chosen {
+        execute_entry(entry, state, on_command);
+    }
+}
+
+fn build_entries(state: &UiViewState) -> Vec<QuickSearchEntry> {
+    let q = state.quick_search.query.trim().to_ascii_lowercase();
+    let mut entries = Vec::new();
+
+    if q.is_empty() {
+        for (icon, label, subtitle, kind) in ALL_QUICK_ACTIONS {
+            entries.push(QuickSearchEntry::Action {
+                icon,
+                label,
+                subtitle,
+                kind,
+            });
+        }
+        for summary in state.conversations.iter().take(6) {
+            entries.push(QuickSearchEntry::Conversation {
+                id: summary.id.clone(),
+                title: summary.title.clone(),
+                snippet: String::new(),
+            });
+        }
+        return entries;
+    }
+
+    // Deduplicate FTS5 hits by conversation_id so each matching thread appears once with its best snippet.
+    let mut seen = std::collections::HashSet::new();
+    for hit in &state.quick_search.hits {
+        if seen.insert(hit.conversation_id.clone()) {
+            entries.push(QuickSearchEntry::Conversation {
+                id: hit.conversation_id.clone(),
+                title: hit.title.clone(),
+                snippet: hit.snippet.clone(),
+            });
+        }
+    }
+
+    for (icon, label, subtitle, kind) in ALL_QUICK_ACTIONS {
+        if label.to_ascii_lowercase().contains(&q) || subtitle.to_ascii_lowercase().contains(&q) {
+            entries.push(QuickSearchEntry::Action {
+                icon,
+                label,
+                subtitle,
+                kind,
+            });
+        }
+    }
+
+    entries
+}
+
+fn render_search_row(
+    ui: &mut Ui,
+    entry: &QuickSearchEntry,
+    selected: bool,
+    selected_fill: Color32,
+    tokens: &ThemeTokens,
+) -> bool {
+    let fill = if selected {
+        selected_fill
+    } else {
+        Color32::TRANSPARENT
+    };
+    let fg = if selected {
+        tokens.text_primary
+    } else {
+        tokens.text_secondary
+    };
+
+    let (icon, title, subtitle, a11y_label) = match entry {
+        QuickSearchEntry::Action {
+            icon,
+            label,
+            subtitle,
+            ..
+        } => (
+            *icon,
+            (*label).to_owned(),
+            (*subtitle).to_owned(),
+            format!("Quick action: {label}"),
+        ),
+        QuickSearchEntry::Conversation { title, snippet, .. } => (
+            Icon::NewChat,
+            title.clone(),
+            snippet.clone(),
+            format!("Open conversation: {title}"),
+        ),
+    };
+
+    let display = if subtitle.is_empty() {
+        title
+    } else {
+        format!("{title}  ·  {subtitle}")
+    };
+    let text = if selected {
+        RichText::new(display).strong().color(fg)
+    } else {
+        RichText::new(display).color(fg)
+    };
+    let resp = ui.add_sized(
+        [ui.available_width(), 32.0],
+        Button::new((icon_atom(icon, 14.0, fg), text, Atom::grow()))
+            .fill(fill)
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(8))
+            .min_size(Vec2::new(0.0, 32.0))
+            .truncate(),
+    );
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            resp.rect,
+            CornerRadius::same(8),
+            Stroke::new(2.0, tokens.focus_ring),
+            egui::StrokeKind::Outside,
+        );
+    }
+    resp.widget_info(|| WidgetInfo::selected(Role::Button, true, selected, a11y_label.clone()));
+    resp.clicked()
+}
+
+fn execute_entry(
+    entry: QuickSearchEntry,
+    state: &mut UiViewState,
+    on_command: &mut dyn FnMut(AppCommand),
+) {
+    state.close_quick_search();
+    let mut cmds = Vec::new();
+    match entry {
+        QuickSearchEntry::Action { kind, .. } => match kind {
+            QuickActionKind::NewChat => state.begin_new_chat(&mut cmds),
+            QuickActionKind::TemporaryChat => state.begin_temporary_chat(&mut cmds),
+            QuickActionKind::OpenModels => state.open_models(&mut cmds),
+            QuickActionKind::OpenProviders => state.open_providers(),
+            QuickActionKind::OpenSettings => state.open_last_settings(),
+        },
+        QuickSearchEntry::Conversation { id, .. } => {
+            state.select_conversation(id, &mut cmds);
+        }
+    }
+    for cmd in cmds {
+        on_command(cmd);
+    }
+}
