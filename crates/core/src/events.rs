@@ -1,6 +1,6 @@
 //! Split command, reliable control-event, and ordered stream-delta coalescing contracts.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -8,11 +8,11 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use crate::domain::{
-    AppSettings, ConversationId, ConversationRecord, ConversationSummary, DownloadAction,
-    DownloadInfo, InferenceStats, LoadOptions, Message, MessageId, ModelId, ModelInfo,
-    ModelListFilter, ModelLoadOptions, ModelLoadState, ModelServerOptions, ModelUserSettings,
-    ProviderConfig, ProviderId, ProviderStatus, PullProgressEvent, PullRequest, SamplingParams,
-    SystemInfo, SystemStats,
+    AppSettings, ChatMessage, ConversationId, ConversationRecord, ConversationSummary,
+    DownloadAction, DownloadInfo, InferenceStats, LoadOptions, Message, MessageBranchInfo,
+    MessageId, ModelId, ModelInfo, ModelListFilter, ModelLoadOptions, ModelLoadState,
+    ModelServerOptions, ModelUserSettings, ProviderConfig, ProviderId, ProviderStatus,
+    PullProgressEvent, PullRequest, SamplingParams, SearchHit, SystemInfo, SystemStats,
 };
 use crate::error::CoreError;
 
@@ -166,6 +166,27 @@ pub enum AppCommand {
         conversation_id: ConversationId,
         message_id: MessageId,
     },
+    /// Switches the active branch of a persisted conversation to the latest leaf under `target_message_id`.
+    SwitchMessageBranch {
+        conversation_id: ConversationId,
+        target_message_id: MessageId,
+    },
+    /// Executes an FTS5 search over persisted conversations and messages for Quick Search (`Ctrl+K`).
+    SearchConversations {
+        request_id: u64,
+        query: String,
+        limit: usize,
+    },
+    /// Streams an ephemeral (memory-only) chat turn without writing to SQLite or `search_fts`.
+    SendEphemeralMessage {
+        conversation_id: ConversationId,
+        assistant_message_id: MessageId,
+        provider_id: ProviderId,
+        model_id: ModelId,
+        history: Vec<ChatMessage>,
+        system_prompt: String,
+        params: SamplingParams,
+    },
     /// Cancels an active generation stream for `conversation_id`.
     CancelGeneration { conversation_id: ConversationId },
     /// Validates, persists, and rebuilds an updated provider configuration (preserving secrets).
@@ -240,6 +261,17 @@ pub enum ControlEvent {
     ConversationLoaded {
         conversation: ConversationRecord,
         messages: Vec<Message>,
+    },
+    /// Sibling-version metadata (`< 1 / N >`) for messages on the active branch of `conversation_id`.
+    ConversationBranchInfo {
+        conversation_id: ConversationId,
+        branch_siblings: BTreeMap<MessageId, MessageBranchInfo>,
+    },
+    /// Results returned for an asynchronous `AppCommand::SearchConversations` query.
+    SearchResults {
+        request_id: u64,
+        query: String,
+        hits: Vec<SearchHit>,
     },
     /// Confirmation that a conversation was deleted from SQLite.
     ConversationDeleted { conversation_id: ConversationId },

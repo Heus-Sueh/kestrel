@@ -1344,3 +1344,145 @@ async fn strict_secret_store_treats_whitespace_only_env_var_as_missing() {
         Some("sk-real")
     );
 }
+
+#[tokio::test]
+async fn sqlite_list_branch_siblings_and_switch_active_branch_selects_latest_leaf() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("branching.db");
+    let store = SqliteStore::open(db_path).unwrap();
+
+    let conv = make_conversation("conv-branch", "Branching", 1_700_000_000);
+    let cid = conv.id.clone();
+    store.create_conversation(conv).await.unwrap();
+
+    // Two root user edits (parent_id IS NULL): u1 -> a1 -> u1b -> a1b (deeper older)
+    //                                           and a1 -> u1c (newer shallower leaf under u1!)
+    //                                           and u2 -> a2_v1, a2_v2
+    let u1 = make_message(
+        "u1",
+        &cid,
+        None,
+        MessageRole::User,
+        "Root v1",
+        MessageStatus::Completed,
+        1_700_000_010,
+    );
+    let a1 = make_message(
+        "a1",
+        &cid,
+        Some(&u1.id),
+        MessageRole::Assistant,
+        "Reply 1",
+        MessageStatus::Completed,
+        1_700_000_020,
+    );
+    let u1b = make_message(
+        "u1b",
+        &cid,
+        Some(&a1.id),
+        MessageRole::User,
+        "Followup deep old",
+        MessageStatus::Completed,
+        1_700_000_030,
+    );
+    let a1b = make_message(
+        "a1b",
+        &cid,
+        Some(&u1b.id),
+        MessageRole::Assistant,
+        "Deep old leaf",
+        MessageStatus::Completed,
+        1_700_000_040,
+    );
+    let u1c = make_message(
+        "u1c",
+        &cid,
+        Some(&a1.id),
+        MessageRole::User,
+        "Newer shallower leaf",
+        MessageStatus::Completed,
+        1_700_000_090,
+    );
+    let u2 = make_message(
+        "u2",
+        &cid,
+        None,
+        MessageRole::User,
+        "Root v2",
+        MessageStatus::Completed,
+        1_700_000_100,
+    );
+    let a2_v1 = make_message(
+        "a2_v1",
+        &cid,
+        Some(&u2.id),
+        MessageRole::Assistant,
+        "Reply 2 v1",
+        MessageStatus::Completed,
+        1_700_000_110,
+    );
+    let a2_v2 = make_message(
+        "a2_v2",
+        &cid,
+        Some(&u2.id),
+        MessageRole::Assistant,
+        "Reply 2 v2",
+        MessageStatus::Completed,
+        1_700_000_120,
+    );
+
+    for msg in [&u1, &a1, &u1b, &a1b, &u1c, &u2, &a2_v1, &a2_v2] {
+        store.append_message(msg.clone()).await.unwrap();
+    }
+
+    // Active branch is currently u2 -> a2_v2.
+    let branch_v2 = store.list_active_branch(&cid).await.unwrap();
+    let ids_v2: Vec<&str> = branch_v2.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids_v2, vec!["u2", "a2_v2"]);
+
+    let siblings_v2 = store.list_branch_siblings(&cid, &branch_v2).await.unwrap();
+    let root_info = siblings_v2.get(&u2.id).expect("root u2 must have siblings");
+    assert_eq!(
+        root_info.sibling_ids,
+        vec![MessageId::new("u1"), MessageId::new("u2")]
+    );
+    assert_eq!(root_info.active_index, 1);
+
+    let asst_info = siblings_v2
+        .get(&a2_v2.id)
+        .expect("a2_v2 must have sibling a2_v1");
+    assert_eq!(
+        asst_info.sibling_ids,
+        vec![MessageId::new("a2_v1"), MessageId::new("a2_v2")]
+    );
+    assert_eq!(asst_info.active_index, 1);
+
+    // Switch back to u1: must select newest leaf `u1c` (created_at 90), NOT deeper older `a1b` (created_at 40).
+    let leaf = store.switch_active_branch(&cid, &u1.id).await.unwrap();
+    assert_eq!(leaf, u1c.id);
+
+    let branch_v1 = store.list_active_branch(&cid).await.unwrap();
+    let ids_v1: Vec<&str> = branch_v1.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids_v1, vec!["u1", "a1", "u1c"]);
+
+    let siblings_v1 = store.list_branch_siblings(&cid, &branch_v1).await.unwrap();
+    assert_eq!(siblings_v1.get(&u1.id).unwrap().active_index, 0);
+    assert!(
+        !siblings_v1.contains_key(&a1.id),
+        "single-child nodes must not appear in sibling map"
+    );
+    assert_eq!(
+        siblings_v1.get(&u1c.id).unwrap().sibling_ids,
+        vec![MessageId::new("u1b"), MessageId::new("u1c")]
+    );
+
+    // Switching to an unknown message fails with NotFound.
+    assert!(
+        store
+            .switch_active_branch(&cid, &MessageId::new("missing"))
+            .await
+            .is_err()
+    );
+
+    store.shutdown().await.unwrap();
+}

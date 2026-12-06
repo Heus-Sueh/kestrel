@@ -1,8 +1,11 @@
 //! Persistence and secret-management port traits implemented by `kestrel-storage`.
 
+use std::collections::BTreeMap;
+
 use crate::domain::{
-    AppSettings, ConversationId, ConversationRecord, ConversationSummary, Message, MessageFinalize,
-    MessageId, ModelId, ModelUserSettings, ProviderConfig, ProviderId, SearchHit, SecretRef,
+    AppSettings, ConversationId, ConversationRecord, ConversationSummary, Message,
+    MessageBranchInfo, MessageFinalize, MessageId, ModelId, ModelUserSettings, ProviderConfig,
+    ProviderId, SearchHit, SecretRef,
 };
 use crate::error::StorageError;
 use crate::ports::BoxFuture;
@@ -79,6 +82,30 @@ pub trait ConversationRepository: Send + Sync {
         query: &'a str,
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<SearchHit>, StorageError>>;
+
+    /// Computes sibling-version metadata for every message on `branch` that has more than one
+    /// sibling sharing the same `parent_id` (including root `parent_id IS NULL` messages).
+    fn list_branch_siblings<'a>(
+        &'a self,
+        _conversation_id: &'a ConversationId,
+        _branch: &'a [Message],
+    ) -> BoxFuture<'a, Result<BTreeMap<MessageId, MessageBranchInfo>, StorageError>> {
+        Box::pin(async { Ok(BTreeMap::new()) })
+    }
+
+    /// Switches `conversations.active_leaf_message_id` to the latest descendant leaf under
+    /// `target_message_id` (or `target_message_id` itself when it is a leaf) and returns the new leaf ID.
+    fn switch_active_branch<'a>(
+        &'a self,
+        _conversation_id: &'a ConversationId,
+        _target_message_id: &'a MessageId,
+    ) -> BoxFuture<'a, Result<MessageId, StorageError>> {
+        Box::pin(async {
+            Err(StorageError::Database(
+                "switch_active_branch is not supported by this repository".to_owned(),
+            ))
+        })
+    }
 }
 
 /// Repository port for configured AI providers.

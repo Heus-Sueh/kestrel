@@ -766,6 +766,15 @@ pub struct MessageFinalize {
     pub completed_at: i64,
 }
 
+/// Sibling-version metadata for a single message on an active conversation branch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageBranchInfo {
+    /// Deterministic oldest-to-newest list of sibling message IDs sharing the same `parent_id`.
+    pub sibling_ids: Vec<MessageId>,
+    /// Zero-based index of the active message within `sibling_ids`.
+    pub active_index: usize,
+}
+
 /// Full-text search hit returned by `ConversationRepository::search_fts`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchHit {

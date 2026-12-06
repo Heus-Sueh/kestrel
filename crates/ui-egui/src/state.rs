@@ -1590,6 +1590,7 @@ impl UiViewState {
                 }
                 self.active_chat.refresh_last_turn_tokens();
             }
+            ControlEvent::ConversationBranchInfo { .. } | ControlEvent::SearchResults { .. } => {}
             ControlEvent::ConversationDeleted { conversation_id } => {
                 self.streaming_conversations.remove(&conversation_id);
                 self.pending_stream_deltas

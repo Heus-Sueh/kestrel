@@ -1,15 +1,16 @@
 //! Dedicated SQLite worker thread implementing `kestrel-core` repository ports.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::thread::JoinHandle;
 
 use kestrel_core::domain::{
-    ConversationId, ConversationRecord, ConversationSummary, Message, MessageFinalize, MessageId,
-    MessageRole, MessageStatus, ModelCapabilityOverrides, ModelId, ModelUserSettings,
-    ProviderConfig, ProviderId, ProviderKind, SamplingParams, SearchHit, SecretRef, TokenUsage,
+    ConversationId, ConversationRecord, ConversationSummary, Message, MessageBranchInfo,
+    MessageFinalize, MessageId, MessageRole, MessageStatus, ModelCapabilityOverrides, ModelId,
+    ModelUserSettings, ProviderConfig, ProviderId, ProviderKind, SamplingParams, SearchHit,
+    SecretRef, TokenUsage,
 };
 use kestrel_core::error::StorageError;
 use kestrel_core::ports::BoxFuture;
@@ -90,6 +91,16 @@ enum DbRequest {
         query: String,
         limit: usize,
         reply: oneshot::Sender<Result<Vec<SearchHit>, StorageError>>,
+    },
+    ListBranchSiblings {
+        conversation_id: ConversationId,
+        branch_keys: Vec<(MessageId, Option<MessageId>)>,
+        reply: oneshot::Sender<Result<BTreeMap<MessageId, MessageBranchInfo>, StorageError>>,
+    },
+    SwitchActiveBranch {
+        conversation_id: ConversationId,
+        target_message_id: MessageId,
+        reply: oneshot::Sender<Result<MessageId, StorageError>>,
     },
     ListProviders {
         reply: oneshot::Sender<Result<Vec<ProviderConfig>, StorageError>>,
@@ -419,6 +430,46 @@ impl ConversationRepository for SqliteStore {
             .await
         })
     }
+
+    fn list_branch_siblings<'a>(
+        &'a self,
+        conversation_id: &'a ConversationId,
+        branch: &'a [Message],
+    ) -> BoxFuture<'a, Result<BTreeMap<MessageId, MessageBranchInfo>, StorageError>> {
+        Box::pin(async move {
+            if branch.is_empty() {
+                return Ok(BTreeMap::new());
+            }
+            let conversation_id = conversation_id.clone();
+            let branch_keys = branch
+                .iter()
+                .map(|m| (m.id.clone(), m.parent_id.clone()))
+                .collect();
+            self.call(|reply| DbRequest::ListBranchSiblings {
+                conversation_id,
+                branch_keys,
+                reply,
+            })
+            .await
+        })
+    }
+
+    fn switch_active_branch<'a>(
+        &'a self,
+        conversation_id: &'a ConversationId,
+        target_message_id: &'a MessageId,
+    ) -> BoxFuture<'a, Result<MessageId, StorageError>> {
+        Box::pin(async move {
+            let conversation_id = conversation_id.clone();
+            let target_message_id = target_message_id.clone();
+            self.call(|reply| DbRequest::SwitchActiveBranch {
+                conversation_id,
+                target_message_id,
+                reply,
+            })
+            .await
+        })
+    }
 }
 
 impl ProviderRepository for SqliteStore {
@@ -599,6 +650,28 @@ fn worker_main(
                 reply,
             } => {
                 let _ = reply.send(handle_search_fts(&conn, &query, limit));
+            }
+            DbRequest::ListBranchSiblings {
+                conversation_id,
+                branch_keys,
+                reply,
+            } => {
+                let _ = reply.send(handle_list_branch_siblings(
+                    &conn,
+                    &conversation_id,
+                    &branch_keys,
+                ));
+            }
+            DbRequest::SwitchActiveBranch {
+                conversation_id,
+                target_message_id,
+                reply,
+            } => {
+                let _ = reply.send(handle_switch_active_branch(
+                    &mut conn,
+                    &conversation_id,
+                    &target_message_id,
+                ));
             }
             DbRequest::ListProviders { reply } => {
                 let _ = reply.send(handle_list_providers(&conn));
@@ -1495,6 +1568,124 @@ fn select_surviving_active_leaf(
     }
 
     Ok(deleted_parent_id.map(str::to_owned))
+}
+
+fn handle_list_branch_siblings(
+    conn: &Connection,
+    conversation_id: &ConversationId,
+    branch_keys: &[(MessageId, Option<MessageId>)],
+) -> Result<BTreeMap<MessageId, MessageBranchInfo>, StorageError> {
+    if branch_keys.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+
+    // Single batched query per conversation avoids N+1 roundtrips on 1,000+ message threads
+    // and handles `parent_id IS NULL` roots uniformly without SQL NULL equality pitfalls.
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, parent_id
+             FROM messages
+             WHERE conversation_id = ?1
+             ORDER BY created_at ASC, rowid ASC",
+        )
+        .map_err(map_db_err)?;
+
+    let mut by_parent: HashMap<Option<String>, Vec<MessageId>> = HashMap::new();
+    let rows = stmt
+        .query_map([conversation_id.as_str()], |row| {
+            let id: String = row.get(0)?;
+            let parent_id: Option<String> = row.get(1)?;
+            Ok((id, parent_id))
+        })
+        .map_err(map_db_err)?;
+
+    for row in rows {
+        let (id, parent_id) = row.map_err(map_db_err)?;
+        by_parent
+            .entry(parent_id)
+            .or_default()
+            .push(MessageId::new(id));
+    }
+
+    let mut result = BTreeMap::new();
+    for (msg_id, parent_id) in branch_keys {
+        let key = parent_id.as_ref().map(|p| p.as_str().to_owned());
+        if let Some(siblings) = by_parent.get(&key)
+            && siblings.len() > 1
+            && let Some(active_index) = siblings.iter().position(|id| id == msg_id)
+        {
+            result.insert(
+                msg_id.clone(),
+                MessageBranchInfo {
+                    sibling_ids: siblings.clone(),
+                    active_index,
+                },
+            );
+        }
+    }
+
+    Ok(result)
+}
+
+fn handle_switch_active_branch(
+    conn: &mut Connection,
+    conversation_id: &ConversationId,
+    target_message_id: &MessageId,
+) -> Result<MessageId, StorageError> {
+    let tx = conn.transaction().map_err(map_db_err)?;
+
+    let exists: Option<String> = tx
+        .query_row(
+            "SELECT id FROM messages WHERE id = ?1 AND conversation_id = ?2",
+            params![target_message_id.as_str(), conversation_id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(map_db_err)?;
+
+    if exists.is_none() {
+        return Err(StorageError::NotFound(format!(
+            "message '{target_message_id}' not found in conversation '{conversation_id}'"
+        )));
+    }
+
+    let latest_leaf: Option<String> = tx
+        .query_row(
+            "WITH RECURSIVE desc_tree(id, depth, created_at, ord_rowid) AS (
+                SELECT id, 0, created_at, rowid
+                FROM messages
+                WHERE id = ?1 AND conversation_id = ?2
+                UNION ALL
+                SELECT m.id, d.depth + 1, m.created_at, m.rowid
+                FROM messages m
+                INNER JOIN desc_tree d ON m.parent_id = d.id
+                WHERE m.conversation_id = ?2 AND d.depth < 100000
+            )
+            SELECT d.id
+            FROM desc_tree d
+            WHERE NOT EXISTS (
+                SELECT 1
+                FROM messages c
+                WHERE c.conversation_id = ?2 AND c.parent_id = d.id
+            )
+            ORDER BY d.created_at DESC, d.depth DESC, d.ord_rowid DESC
+            LIMIT 1",
+            params![target_message_id.as_str(), conversation_id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(map_db_err)?;
+
+    let leaf_id = latest_leaf.unwrap_or_else(|| target_message_id.as_str().to_owned());
+
+    tx.execute(
+        "UPDATE conversations SET active_leaf_message_id = ?1 WHERE id = ?2",
+        params![leaf_id, conversation_id.as_str()],
+    )
+    .map_err(map_db_err)?;
+
+    tx.commit().map_err(map_db_err)?;
+    Ok(MessageId::new(leaf_id))
 }
 
 fn handle_search_fts(
