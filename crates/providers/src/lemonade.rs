@@ -8,10 +8,10 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use kestrel_core::domain::{
     BackendDescriptor, BackendId, CapabilitySupport, ChatRequest, DownloadAction, DownloadInfo,
-    GpuDeviceInfo, InferenceStats, LoadOptions, LoadedModelInfo, MessageRole, ModelCapabilities,
-    ModelId, ModelInfo, ModelListFilter, ModelLoadOptions, ModelServerOptions,
-    ProviderCapabilities, ProviderConfig, ProviderId, ProviderKind, ProviderStatus,
-    PullProgressEvent, PullRequest, RecipeBackends, RecipeId, StorageInfo, SystemInfo, SystemStats,
+    GpuDeviceInfo, InferenceStats, LoadOptions, LoadedModelInfo, ModelCapabilities, ModelId,
+    ModelInfo, ModelListFilter, ModelLoadOptions, ModelServerOptions, ProviderCapabilities,
+    ProviderConfig, ProviderId, ProviderKind, ProviderStatus, PullProgressEvent, PullRequest,
+    RecipeBackends, RecipeId, StorageInfo, SystemInfo, SystemStats,
 };
 use kestrel_core::error::ProviderError;
 use kestrel_core::ports::BoxFuture;
@@ -25,6 +25,7 @@ use tokio_util::sync::CancellationToken;
 use crate::http::{
     HttpTimeouts, ProviderHttpClient, classify_error_message, percent_encode_path_segment,
 };
+use crate::openai_chat::build_chat_request_dto;
 use crate::security::validate_endpoint;
 
 const DEFAULT_LOOPBACK_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -78,9 +79,10 @@ impl LemonadeProvider {
             .map(Duration::from_secs)
             .map_or(default_connect, |req| default_connect.min(req));
 
-        let http = ProviderHttpClient::new(
+        let http = ProviderHttpClient::new_with_credential_hint(
             endpoint,
             api_key,
+            config.api_key_ref.is_some(),
             config.allow_insecure_http,
             config.custom_headers.clone(),
             connect_timeout,
@@ -831,43 +833,6 @@ struct StatsDto {
     time_to_first_token: Option<f64>,
 }
 
-#[derive(Debug, Serialize)]
-struct ChatCompletionRequestDto<'a> {
-    model: &'a str,
-    messages: Vec<ChatMessageDto<'a>>,
-    stream: bool,
-    stream_options: StreamOptionsDto,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    temperature: Option<f32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    top_p: Option<f32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    max_tokens: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    top_k: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    min_p: Option<f32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    repeat_penalty: Option<f32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    frequency_penalty: Option<f32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    presence_penalty: Option<f32>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    stop: Vec<&'a str>,
-}
-
-#[derive(Debug, Serialize)]
-struct ChatMessageDto<'a> {
-    role: &'static str,
-    content: &'a str,
-}
-
-#[derive(Debug, Serialize)]
-struct StreamOptionsDto {
-    include_usage: bool,
-}
-
 fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     T: Default + Deserialize<'de>,
@@ -1375,44 +1340,4 @@ fn map_inference_stats(dto: StatsDto) -> Option<InferenceStats> {
         tokens_per_second,
         time_to_first_token_ms,
     })
-}
-
-fn build_chat_request_dto(request: &ChatRequest) -> ChatCompletionRequestDto<'_> {
-    let mut messages: Vec<ChatMessageDto<'_>> = request
-        .messages
-        .iter()
-        .map(|msg| ChatMessageDto {
-            role: msg.role.as_str(),
-            content: msg.content.as_str(),
-        })
-        .collect();
-
-    if let Some(prefill) = request
-        .assistant_prefill
-        .as_deref()
-        .filter(|text| !text.is_empty())
-    {
-        messages.push(ChatMessageDto {
-            role: MessageRole::Assistant.as_str(),
-            content: prefill,
-        });
-    }
-
-    ChatCompletionRequestDto {
-        model: request.model.as_str(),
-        messages,
-        stream: true,
-        stream_options: StreamOptionsDto {
-            include_usage: true,
-        },
-        temperature: request.params.temperature,
-        top_p: request.params.top_p,
-        max_tokens: request.params.max_tokens,
-        top_k: request.params.top_k,
-        min_p: request.params.min_p,
-        repeat_penalty: request.params.repeat_penalty,
-        frequency_penalty: request.params.frequency_penalty,
-        presence_penalty: request.params.presence_penalty,
-        stop: request.params.stop.iter().map(String::as_str).collect(),
-    }
 }

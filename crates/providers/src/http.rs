@@ -99,10 +99,32 @@ impl ProviderHttpClient {
         custom_headers: BTreeMap<String, String>,
         connect_timeout: Duration,
     ) -> Result<Self, ProviderError> {
+        Self::new_with_credential_hint(
+            endpoint,
+            api_key,
+            false,
+            allow_insecure_http,
+            custom_headers,
+            connect_timeout,
+        )
+    }
+
+    /// Constructs a new `rustls` HTTP client, additionally enforcing credential transport safety
+    /// whenever `has_configured_credentials` is `true` (e.g. `api_key_ref.is_some()`, even if
+    /// an environment variable or keyring secret is not currently resolved).
+    pub fn new_with_credential_hint(
+        endpoint: ValidatedEndpoint,
+        api_key: Option<String>,
+        has_configured_credentials: bool,
+        allow_insecure_http: bool,
+        custom_headers: BTreeMap<String, String>,
+        connect_timeout: Duration,
+    ) -> Result<Self, ProviderError> {
         let api_key = api_key.filter(|key| !key.trim().is_empty());
         let has_sensitive_custom_header =
             custom_headers.keys().any(|name| is_sensitive_header(name));
-        let has_credentials = api_key.is_some() || has_sensitive_custom_header;
+        let has_credentials =
+            api_key.is_some() || has_configured_credentials || has_sensitive_custom_header;
 
         ensure_credential_transport_safe(&endpoint, has_credentials, allow_insecure_http)?;
 
@@ -654,10 +676,7 @@ fn parse_retry_after(headers: &HeaderMap) -> Option<u64> {
 }
 
 fn is_sensitive_header(name: &str) -> bool {
-    name.eq_ignore_ascii_case("authorization")
-        || name.eq_ignore_ascii_case("x-api-key")
-        || name.eq_ignore_ascii_case("api-key")
-        || name.eq_ignore_ascii_case("proxy-authorization")
+    kestrel_core::domain::is_sensitive_custom_header(name)
 }
 
 fn is_url_loopback(url: &Url) -> bool {
