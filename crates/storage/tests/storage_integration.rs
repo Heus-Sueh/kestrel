@@ -1486,3 +1486,81 @@ async fn sqlite_list_branch_siblings_and_switch_active_branch_selects_latest_lea
 
     store.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn sqlite_fts5_search_latency_on_10000_messages() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("fts-10k.db");
+    let store = SqliteStore::open(db_path.clone()).unwrap();
+    store.shutdown().await.unwrap();
+
+    // Seed 10,000 messages across 20 conversations in a single SQLite transaction.
+    {
+        let mut conn = rusqlite::Connection::open(&db_path).unwrap();
+        let tx = conn.transaction().unwrap();
+        for c in 0..20usize {
+            let cid = format!("conv-fts-{c:02}");
+            let title = format!("Engineering Thread #{c}");
+            tx.execute(
+                "INSERT INTO conversations (id, title, system_prompt, params_json, archived, created_at, updated_at)
+                 VALUES (?1, ?2, '', '{}', 0, 1000, 1000)",
+                rusqlite::params![cid, title],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO search_fts (conversation_id, message_id, title, content)
+                 VALUES (?1, NULL, ?2, '')",
+                rusqlite::params![cid, title],
+            )
+            .unwrap();
+            let mut prev: Option<String> = None;
+            for m in 0..500usize {
+                let idx = c * 500 + m;
+                let mid = format!("msg-fts-{idx:05}");
+                let content = if idx % 250 == 0 {
+                    format!(
+                        "Benchmarking Vulkan RDNA3 llama.cpp inference throughput on entry {idx}"
+                    )
+                } else {
+                    format!(
+                        "Routine conversation turn {idx} discussing SQLite WAL durability and Rust ownership"
+                    )
+                };
+                tx.execute(
+                    "INSERT INTO messages (id, conversation_id, parent_id, role, content, status, metadata_json, created_at, completed_at)
+                     VALUES (?1, ?2, ?3, 'assistant', ?4, 'completed', '{}', ?5, ?5)",
+                    rusqlite::params![mid, cid, prev, content, 1000 + idx as i64],
+                )
+                .unwrap();
+                tx.execute(
+                    "INSERT INTO search_fts (conversation_id, message_id, title, content)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    rusqlite::params![cid, mid, title, content],
+                )
+                .unwrap();
+                prev = Some(mid);
+            }
+            tx.execute(
+                "UPDATE conversations SET active_leaf_message_id = ?1 WHERE id = ?2",
+                rusqlite::params![prev, cid],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+
+    let store = SqliteStore::open(db_path).unwrap();
+    let mut latencies_ms = Vec::with_capacity(20);
+    for _ in 0..20 {
+        let t0 = std::time::Instant::now();
+        let hits = store.search_fts("Vulkan RDNA3", 20).await.unwrap();
+        latencies_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(hits.len(), 20);
+    }
+    latencies_ms.sort_by(f64::total_cmp);
+    let p50 = latencies_ms[latencies_ms.len() / 2];
+    let p95 = latencies_ms[(latencies_ms.len() * 95) / 100];
+    let p99 = latencies_ms[latencies_ms.len() - 1];
+    eprintln!("[M6 FTS5 10k messages] p50_ms={p50:.2} p95_ms={p95:.2} p99_ms={p99:.2}");
+    store.shutdown().await.unwrap();
+}

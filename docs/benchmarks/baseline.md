@@ -69,7 +69,7 @@ Every baseline entry MUST record: commit SHA, build profile (`--release`), displ
 |---|---|---|---|---|---|---|---|---|---|
 | 2026-11-29 | M1 | `ef520bf` | Linux 7.2.15-4-omarchy / Hyprland (Wayland) / `glow` / `x86_64` | `501.14` *(single cold run, first DB creation)* | *Pending 5-run median* | *Pending `pidstat`* | *Pending `VmRSS`* | N/A | N/A |
 | 2026-12-03 | M3 | `feat/m3-functional-chat` *(headless `--release`)* | Linux 7.2.15-4-omarchy / headless `egui` + `SqliteStore` / `x86_64` (`rustc 1.98.1`) | *Pending live Wayland* | *Pending live Wayland* | *Pending `pidstat`* | *Pending `VmRSS`* | `9.17` *(headless synthetic; p50 `5.67`)* | `1.14` *(500 msgs SQLite)* |
-| *TBD* | M6 | — | Linux / Hyprland / TBD / 1.0× | *Not measured* | *Not measured* | *Not measured* | *Not measured* | *Not measured* | *Not measured* |
+| 2026-12-06 | M6 | `feat/m6-ux-virtualization-search-branching` *(headless `--release`)* | Linux 7.3.6-11-omarchy / headless `egui 0.37` + `SqliteStore` / `x86_64` (`rustc 1.98.1`) | *Pending live Wayland* | *Pending live Wayland* | *Pending `pidstat`* | *Pending `VmRSS`* | `0.52` *(virtualized 8/500 rows; 1,000m p99 `0.61`)* | `1.51` *(500m + siblings; 1,000m `3.01`)* |
 
 ### M1 Build & Live Host Observation Notes (`ef520bf`)
 
@@ -157,3 +157,41 @@ cargo run --release -p kestrel-desktop -- --measure-startup --measure-frames
 ```
 
 *Manual M4 Wayland sign-off checklist: browse full catalog (`All` / `Installed` / `Loaded` + search), test pull progress & cancel (or small test model pull + confirmed delete), configure open backend & `ctx_size` in per-model Options Drawer and verify `"Reload to apply"` + `"Reload Now"`, and verify `Settings → Hardware` polls `/v1/system-stats` every 5 s while visible and stops immediately on leaving the tab (0 idle repaints when hidden).*
+
+---
+
+### M6 Headless `--release` Virtualization & FTS5 Baselines (`2026-12-06`, Intel i7-8700K, `rustc 1.98.1`)
+
+Measured via:
+```bash
+cargo test --release -p kestrel-desktop --test m6_end_to_end e2e_m6_virtualized_1000_message_load_and_streaming_benchmark -- --nocapture
+cargo test --release -p kestrel-storage --test storage_integration sqlite_fts5_search_latency_on_10000_messages -- --nocapture
+```
+
+**1. Variable-Height `VirtualMessageList` (`1200×800`, 50% Markdown + Rust fenced code blocks, 30 streamed token deltas):**
+
+| Conversation Size | Rendered Rows / Frame | SQLite Branch + Siblings Load (ms) | Stream Frame p50 (ms) | Stream Frame p95 (ms) | Stream Frame p99 (ms) | vs M3 p99 |
+|---|---:|---:|---:|---:|---:|---:|
+| **100 messages** | `8` | `1.09` | `0.28` | `0.34` | `0.35` | **8.4× faster** (`2.95` → `0.35`) |
+| **500 messages** | `8` | `1.51` | `0.37` | `0.51` | `0.52` | **17.6× faster** (`9.17` → `0.52`) |
+| **1,000 messages** | `8` | `3.01` | `0.45` | `0.60` | `0.61` | **< 16 ms target** (`26×` headroom) |
+
+**2. SQLite FTS5 Search Latency (10,000 seeded messages across 20 conversations, `limit = 20`, 20 measured queries):**
+- `p50 = 0.30 ms`, `p95 = 0.72 ms`, `p99 = 0.72 ms` (well below `< 20 ms` target).
+
+### Commands for Live M6 Host Verification (Wayland + Live Lemonade)
+
+```bash
+# 1. Automated workspace gate
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+
+# 2. Live Lemonade regression gate
+LEMONADE_TEST_URL=http://127.0.0.1:13305 cargo test -p kestrel-providers --test lemonade_live -- --ignored --nocapture
+
+# 3. Live Hyprland/Wayland GUI sign-off (Dark & Light themes)
+cargo run --release -p kestrel-desktop -- --measure-startup --measure-frames
+```
+
+*Manual M6 Wayland sign-off checklist: verify bundled **Inter** + **JetBrains Mono** typography and crisp vector icons across Dark & Light themes (zero `▯` chrome glyphs), redesigned airy sidebar + top-left floating model pill + rounded composer card, `Ctrl+K` Quick Search FTS5 + keyboard navigation (`Up`/`Down`/`Enter`/`Esc`), `< 1 / 2 >` branch switching after Edit/Regenerate, `Ctrl+Shift+N` Temporary Chat zero-disk isolation, `Ctrl++`/`=`/`-`/`0` UI zoom, `ArrowUp` empty-composer prompt recall, `Settings → Shortcuts`, Wayland clipboard copy/paste, IME composition, and fractional scaling.*
