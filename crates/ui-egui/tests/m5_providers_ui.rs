@@ -244,6 +244,28 @@ fn providers_view_add_preset_insecure_http_guard_sensitive_header_and_secret_buf
         !lem_labels.iter().any(|l| l == "Delete Provider"),
         "Lemonade built-in must not expose Delete Provider"
     );
+    assert!(
+        lem_labels
+            .iter()
+            .any(|l| l == "Select provider Lemonade (Local)"),
+        "provider selector strip must expose accessible tab label for Lemonade (Local)"
+    );
+    assert!(
+        !lem_out.shapes.iter().any(|clipped| {
+            let mut stack = vec![&clipped.shape];
+            while let Some(shape) = stack.pop() {
+                match shape {
+                    egui::Shape::Text(text) if text.galley.text().contains('\u{25cf}') => {
+                        return true;
+                    }
+                    egui::Shape::Vec(children) => stack.extend(children.iter()),
+                    _ => {}
+                }
+            }
+            false
+        }),
+        "provider selector pills must paint vector status dots instead of missing-glyph U+25CF bullets"
+    );
 
     // 2. Click + Add Provider and apply OpenAI preset.
     let _ = click_button(

@@ -143,15 +143,17 @@ pub fn render_providers_view(
                     tokens.border_subtle
                 };
 
+                let dot = egui::Atom::paint(egui::Vec2::splat(8.0), move |ui, args| {
+                    ui.painter()
+                        .circle_filled(args.rect.center(), 3.5, dot_color);
+                });
                 let pill_text = if selected {
-                    RichText::new(format!("● {label}"))
-                        .strong()
-                        .color(text_color)
+                    RichText::new(&label).strong().color(text_color)
                 } else {
-                    RichText::new(format!("● {label}")).color(text_color)
+                    RichText::new(&label).color(text_color)
                 };
                 let resp = ui.add(
-                    Button::new(pill_text)
+                    Button::new((dot, pill_text))
                         .fill(fill)
                         .stroke(Stroke::new(1.0, stroke_color))
                         .corner_radius(CornerRadius::same(8)),
@@ -159,7 +161,6 @@ pub fn render_providers_view(
                 if resp.has_focus() {
                     draw_focus_ring(ui, resp.rect, 8, tokens);
                 }
-                let _ = dot_color;
                 resp.widget_info(|| {
                     WidgetInfo::selected(
                         Role::Tab,
