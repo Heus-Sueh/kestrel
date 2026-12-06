@@ -854,8 +854,8 @@ fn compact_viewport_with_large_font_scale_scrolls_vertically_without_idle_repain
         has_accesskit_role(&home_settled, egui::Role::ScrollBar),
         "Home view at 320x240 @ 1.40x should expose a vertical ScrollBar"
     );
-    let home_btn_before = find_accesskit_bounds(&home_settled, "Open Settings from Home")
-        .expect("Open Settings from Home AccessKit bounds should exist");
+    let home_btn_before = find_accesskit_bounds(&home_settled, "Open Providers from Home")
+        .expect("Open Providers from Home AccessKit bounds should exist");
     home_settled.drop_without_applying_deltas();
     assert!(
         !ctx.has_requested_repaint(),
@@ -864,17 +864,17 @@ fn compact_viewport_with_large_font_scale_scrolls_vertically_without_idle_repain
     );
     assert!(
         home_btn_before.y1 > 240.0,
-        "expected Open Settings button to extend past 240px before scrolling, got {home_btn_before:?}"
+        "expected Open Providers button to extend past 240px before scrolling, got {home_btn_before:?}"
     );
 
     let home_scrolled =
         scroll_compact_workspace_and_settle(&ctx, &mut state, &info, &mut time_secs);
-    let home_btn_after = find_accesskit_bounds(&home_scrolled, "Open Settings from Home")
-        .expect("Open Settings from Home AccessKit bounds should exist after scroll");
+    let home_btn_after = find_accesskit_bounds(&home_scrolled, "Open Providers from Home")
+        .expect("Open Providers from Home AccessKit bounds should exist after scroll");
     home_scrolled.drop_without_applying_deltas();
     assert!(
         home_btn_after.y1 <= 240.0 && home_btn_after.y0 >= 0.0,
-        "expected Open Settings button to scroll into [0, 240] viewport, got {home_btn_after:?}"
+        "expected Open Providers button to scroll into [0, 240] viewport, got {home_btn_after:?}"
     );
     assert!(
         !ctx.has_requested_repaint(),
@@ -891,6 +891,8 @@ fn compact_viewport_with_large_font_scale_scrolls_vertically_without_idle_repain
         settle_compact_frames(&ctx, &mut state, &info, &mut time_secs, 4)
             .drop_without_applying_deltas();
 
+        scroll_compact_workspace_and_settle(&ctx, &mut state, &info, &mut time_secs)
+            .drop_without_applying_deltas();
         let settled = scroll_compact_workspace_and_settle(&ctx, &mut state, &info, &mut time_secs);
         assert!(
             has_accesskit_role(&settled, egui::Role::ScrollBar),
@@ -1950,7 +1952,6 @@ fn compact_viewport_providers_and_streaming_home_scroll_without_idle_repaints() 
         "Checking reasoning layout wrapping",
         "Line one of the streamed answer.",
         "28.4 tok/s",
-        "Open Settings from Home",
     ] {
         let bounds = find_accesskit_bounds_containing(&home_top, needle)
             .unwrap_or_else(|| panic!("missing AccessKit bounds containing '{needle}'"));
@@ -1970,7 +1971,7 @@ fn compact_viewport_providers_and_streaming_home_scroll_without_idle_repaints() 
         .drop_without_applying_deltas();
     let home_scrolled =
         scroll_compact_workspace_and_settle(&ctx, &mut state, &info, &mut time_secs);
-    for bottom_needle in ["28.4 tok/s", "Open Settings from Home"] {
+    for bottom_needle in ["28.4 tok/s"] {
         let bounds = find_accesskit_bounds_containing(&home_scrolled, bottom_needle)
             .unwrap_or_else(|| panic!("missing scrolled bounds for '{bottom_needle}'"));
         assert!(
@@ -2217,7 +2218,25 @@ fn sidebar_renders_newest_first_conversations_rename_delete_modal_and_new_chat_b
         [AppCommand::LoadConversation { conversation_id }] if conversation_id == &conv_older
     ));
 
-    // Headless inline rename flow: click Rename button -> update draft -> click OK -> RenameConversation.
+    // Select the newest conversation so its contextual rename/delete actions reveal cleanly.
+    state.apply_control_event(ControlEvent::ConversationLoaded {
+        conversation: kestrel_core::domain::ConversationRecord {
+            id: conv_newest.clone(),
+            title: "Newest Sidebar Thread".into(),
+            provider_id: None,
+            model_id: None,
+            assistant_id: None,
+            active_leaf_message_id: None,
+            system_prompt: String::new(),
+            params: kestrel_core::domain::SamplingParams::default(),
+            archived: false,
+            created_at: 200,
+            updated_at: 300,
+        },
+        messages: Vec::new(),
+    });
+
+    // Headless inline rename flow: click Rename button -> update draft -> click Save -> RenameConversation.
     let _ = click_accesskit_button(
         &ctx,
         &mut state,

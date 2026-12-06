@@ -26,10 +26,24 @@ use crate::theme::{
 const READABLE_MAX_WIDTH: f32 = 760.0;
 const MODELS_MAX_WIDTH: f32 = 920.0;
 
+const SHORTCUT_NEW_TEMP_CHAT: KeyboardShortcut =
+    KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::N);
 const SHORTCUT_NEW_CHAT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::N);
+const SHORTCUT_QUICK_SEARCH: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::K);
 const SHORTCUT_TOGGLE_SIDEBAR: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::B);
 const SHORTCUT_OPEN_SETTINGS: KeyboardShortcut =
     KeyboardShortcut::new(Modifiers::COMMAND, Key::Comma);
+const SHORTCUT_ZOOM_IN_PLUS: KeyboardShortcut =
+    KeyboardShortcut::new(Modifiers::COMMAND, Key::Plus);
+const SHORTCUT_ZOOM_IN_EQUALS: KeyboardShortcut =
+    KeyboardShortcut::new(Modifiers::COMMAND, Key::Equals);
+const SHORTCUT_ZOOM_OUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Minus);
+const SHORTCUT_ZOOM_RESET: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Num0);
+
+#[cfg(target_os = "macos")]
+const MOD_LABEL: &str = "Cmd";
+#[cfg(not(target_os = "macos"))]
+const MOD_LABEL: &str = "Ctrl";
 
 const FRAME_TIME_RING_CAPACITY: usize = 512;
 
@@ -416,6 +430,13 @@ fn handle_global_shortcuts(
     state: &mut UiViewState,
     on_command: &mut dyn FnMut(AppCommand),
 ) {
+    if state.quick_search.open {
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            state.close_quick_search();
+        }
+        return;
+    }
+
     if state.confirm_reset_open || state.pending_confirmation.is_some() {
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             state.cancel_pending_confirmation();
@@ -450,18 +471,44 @@ fn handle_global_shortcuts(
         }
     }
 
-    if ctx.input_mut(|i| i.consume_shortcut(&SHORTCUT_NEW_CHAT)) {
+    // Check Ctrl+Shift+N BEFORE Ctrl+N because egui's matches_logically allows extra Shift.
+    if ctx.input_mut(|i| i.consume_shortcut(&SHORTCUT_NEW_TEMP_CHAT)) {
+        let mut cmds = Vec::new();
+        state.begin_temporary_chat(&mut cmds);
+        for cmd in cmds {
+            on_command(cmd);
+        }
+    } else if ctx.input_mut(|i| i.consume_shortcut(&SHORTCUT_NEW_CHAT)) {
         let mut cmds = Vec::new();
         state.begin_new_chat(&mut cmds);
         for cmd in cmds {
             on_command(cmd);
         }
     }
+    if ctx.input_mut(|i| i.consume_shortcut(&SHORTCUT_QUICK_SEARCH)) {
+        state.open_quick_search();
+    }
     if ctx.input_mut(|i| i.consume_shortcut(&SHORTCUT_TOGGLE_SIDEBAR)) {
         on_command(state.toggle_sidebar());
     }
     if ctx.input_mut(|i| i.consume_shortcut(&SHORTCUT_OPEN_SETTINGS)) {
         state.open_last_settings();
+    }
+    if ctx.input_mut(|i| {
+        i.consume_shortcut(&SHORTCUT_ZOOM_IN_PLUS) || i.consume_shortcut(&SHORTCUT_ZOOM_IN_EQUALS)
+    }) && let Some(cmd) = state.zoom_in()
+    {
+        on_command(cmd);
+    }
+    if ctx.input_mut(|i| i.consume_shortcut(&SHORTCUT_ZOOM_OUT))
+        && let Some(cmd) = state.zoom_out()
+    {
+        on_command(cmd);
+    }
+    if ctx.input_mut(|i| i.consume_shortcut(&SHORTCUT_ZOOM_RESET))
+        && let Some(cmd) = state.zoom_reset()
+    {
+        on_command(cmd);
     }
 }
 
@@ -658,6 +705,20 @@ fn render_settings_pane(
         if hardware_tab.clicked() {
             state.open_settings(SettingsTab::Hardware);
         }
+
+        let shortcuts_selected = active_tab == SettingsTab::Shortcuts;
+        let shortcuts_tab = ui.add(Button::selectable(shortcuts_selected, "Shortcuts"));
+        shortcuts_tab.widget_info(|| {
+            WidgetInfo::selected(
+                Role::Tab,
+                true,
+                shortcuts_selected,
+                "Shortcuts settings tab",
+            )
+        });
+        if shortcuts_tab.clicked() {
+            state.open_settings(SettingsTab::Shortcuts);
+        }
     });
 
     ui.add_space(8.0);
@@ -669,6 +730,75 @@ fn render_settings_pane(
         SettingsTab::Appearance => render_settings_appearance(ui, state, tokens, on_command),
         SettingsTab::Inference => render_settings_inference(ui, state, tokens, on_command),
         SettingsTab::Hardware => render_hardware_settings(ui, state, tokens, on_command),
+        SettingsTab::Shortcuts => render_settings_shortcuts(ui, tokens),
+    }
+}
+
+fn render_settings_shortcuts(ui: &mut Ui, tokens: &ThemeTokens) {
+    let groups: [(&str, &[(&str, String)]); 3] = [
+        (
+            "Navigation",
+            &[
+                ("New Chat", format!("{MOD_LABEL}+N")),
+                ("New Temporary Chat", format!("{MOD_LABEL}+Shift+N")),
+                ("Quick Search", format!("{MOD_LABEL}+K")),
+                ("Toggle Sidebar", format!("{MOD_LABEL}+B")),
+                ("Open Settings", format!("{MOD_LABEL}+,")),
+            ],
+        ),
+        (
+            "Chat & Composer",
+            &[
+                ("Send Message", "Enter".to_owned()),
+                ("Insert Newline", "Shift+Enter".to_owned()),
+                ("Recall Previous Prompt (empty composer)", "Up".to_owned()),
+                ("Close Overlay / Stop Generation", "Esc".to_owned()),
+            ],
+        ),
+        (
+            "View & Zoom",
+            &[
+                ("Zoom In (+10%)", format!("{MOD_LABEL}++ / {MOD_LABEL}+=")),
+                ("Zoom Out (-10%)", format!("{MOD_LABEL}+-")),
+                ("Reset Zoom (1.00×)", format!("{MOD_LABEL}+0")),
+            ],
+        ),
+    ];
+
+    for (idx, (group_title, rows)) in groups.iter().enumerate() {
+        if idx > 0 {
+            ui.add_space(12.0);
+        }
+        standard_card_frame(tokens).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new(*group_title)
+                    .strong()
+                    .color(tokens.text_primary),
+            );
+            ui.add_space(8.0);
+            for (action, keys) in *rows {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(*action).color(tokens.text_secondary));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        Frame::NONE
+                            .fill(tokens.bg_input)
+                            .stroke(Stroke::new(1.0, tokens.border_subtle))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(8, 3))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(keys)
+                                        .monospace()
+                                        .small()
+                                        .color(tokens.text_primary),
+                                );
+                            });
+                    });
+                });
+                ui.add_space(4.0);
+            }
+        });
     }
 }
 

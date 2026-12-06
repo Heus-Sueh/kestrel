@@ -8,7 +8,7 @@ use std::collections::HashSet;
 
 use egui::{
     Align, Button, Color32, ComboBox, CornerRadius, Frame, Id, Key, Label, Layout, Margin,
-    Modifiers, Panel, RichText, Role, Stroke, TextEdit, Ui, WidgetInfo,
+    Modifiers, Panel, RichText, Role, Stroke, TextEdit, Ui, Vec2, WidgetInfo,
 };
 use kestrel_core::domain::{
     CapabilitySupport, InferenceStats, MessageId, MessageRole, MessageStatus, ModelId, ProviderId,
@@ -16,6 +16,7 @@ use kestrel_core::domain::{
 };
 use kestrel_core::events::AppCommand;
 
+use crate::icons::{Icon, icon_atom};
 use crate::markdown::{MarkdownBlockCache, MarkdownRenderStyle};
 use crate::state::{QuickStreamStatus, UiViewState};
 use crate::theme::ThemeTokens;
@@ -50,10 +51,11 @@ pub fn render_chat_view(
         .collect();
     md_cache.retain_messages(&active_ids);
 
-    let has_persisted_chat =
-        state.active_chat.conversation.is_some() || !state.active_chat.messages.is_empty();
+    let show_active_thread = (!state.active_chat.ephemeral
+        && state.active_chat.conversation.is_some())
+        || !state.active_chat.messages.is_empty();
 
-    if has_persisted_chat {
+    if show_active_thread {
         render_active_chat_layout(
             ui,
             state,
@@ -1090,9 +1092,10 @@ fn render_floating_composer(
     tokens: &ThemeTokens,
     ime_composing: &mut bool,
     ime_active_this_frame: bool,
-    include_inline_model_picker: bool,
+    is_empty_home: bool,
     on_command: &mut dyn FnMut(AppCommand),
 ) {
+    let dark_mode = ui.visuals().dark_mode;
     let is_streaming = state.active_conversation_streaming() || state.is_streaming();
     let has_model = state.selected_model.is_some();
     let can_send = has_model && !is_streaming && !state.active_chat.composer_text.trim().is_empty();
@@ -1107,10 +1110,19 @@ fn render_floating_composer(
     let composer_frame = Frame::NONE
         .fill(tokens.bg_elevated)
         .stroke(composer_stroke)
-        .corner_radius(CornerRadius::same(16))
-        .inner_margin(Margin::symmetric(14, 12));
+        .corner_radius(CornerRadius::same(18))
+        .inner_margin(Margin::symmetric(16, 12));
 
     composer_frame.show(ui, |ui| {
+        // ArrowUp on an empty focused composer recalls the last submitted prompt.
+        if composer_focused
+            && state.active_chat.composer_text.is_empty()
+            && !ime_active_this_frame
+            && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp))
+        {
+            let _ = state.recall_previous_prompt();
+        }
+
         let plain_enter_consumed = composer_focused
             && (can_send || ime_active_this_frame)
             && ui.input_mut(|i| {
@@ -1133,13 +1145,18 @@ fn render_floating_composer(
             });
         let enter_should_send = plain_enter_consumed && !ime_active_this_frame && can_send;
 
+        let hint = if state.active_chat.ephemeral {
+            "Ask Kestrel in Temporary Chat… (not saved to disk)"
+        } else {
+            "Ask Kestrel… (Enter sends, Shift+Enter inserts newline)"
+        };
         let composer_resp = ui.add(
             TextEdit::multiline(&mut state.active_chat.composer_text)
                 .id(prompt_id)
                 .frame(Frame::NONE)
                 .desired_rows(2)
                 .desired_width(f32::INFINITY)
-                .hint_text("Message Kestrel… (Enter sends, Shift+Enter inserts newline)"),
+                .hint_text(hint),
         );
         composer_resp.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Prompt input"));
         if composer_resp.lost_focus() {
@@ -1152,17 +1169,105 @@ fn render_floating_composer(
 
         ui.add_space(8.0);
 
-        // Integrated bottom toolbar inside the floating card (Claude/ChatGPT pattern).
+        // Reference-inspired integrated bottom action row: real left controls + circular Send/Stop right.
         let mut submit_now = enter_should_send;
         ui.horizontal_wrapped(|ui| {
-            if include_inline_model_picker {
-                render_model_picker_combo(
-                    ui,
-                    state,
-                    tokens,
-                    "kestrel_empty_model_picker",
-                    on_command,
+            ui.spacing_mut().item_spacing.x = 6.0;
+
+            let params_open = state.active_chat.params_drawer_open;
+            let params_btn = ui
+                .add(
+                    Button::new(icon_atom(
+                        Icon::Sliders,
+                        15.0,
+                        if params_open {
+                            tokens.text_primary
+                        } else {
+                            tokens.text_secondary
+                        },
+                    ))
+                    .fill(if params_open {
+                        ThemeTokens::surface_selected(dark_mode)
+                    } else {
+                        tokens.bg_input
+                    })
+                    .stroke(Stroke::new(1.0, tokens.border_subtle))
+                    .corner_radius(CornerRadius::same(14))
+                    .min_size(Vec2::splat(28.0)),
+                )
+                .on_hover_text("System prompt and sampling parameters");
+            if params_btn.has_focus() {
+                ui.painter().rect_stroke(
+                    params_btn.rect,
+                    CornerRadius::same(14),
+                    Stroke::new(2.0, tokens.focus_ring),
+                    egui::StrokeKind::Outside,
                 );
+            }
+            params_btn.widget_info(|| {
+                WidgetInfo::selected(
+                    Role::Button,
+                    true,
+                    params_open,
+                    "Toggle composer parameters",
+                )
+            });
+            if params_btn.clicked() {
+                state.active_chat.params_drawer_open = !params_open;
+            }
+
+            if is_empty_home {
+                let is_temp = state.active_chat.ephemeral;
+                let temp_fg = if is_temp {
+                    tokens.text_primary
+                } else {
+                    tokens.text_secondary
+                };
+                let temp_btn = ui
+                    .add(
+                        Button::new((
+                            icon_atom(Icon::TemporaryChat, 14.0, temp_fg),
+                            RichText::new("Temporary").small().color(temp_fg),
+                        ))
+                        .fill(if is_temp {
+                            ThemeTokens::surface_selected(dark_mode)
+                        } else {
+                            tokens.bg_input
+                        })
+                        .stroke(Stroke::new(
+                            1.0,
+                            if is_temp {
+                                tokens.border_focus
+                            } else {
+                                tokens.border_subtle
+                            },
+                        ))
+                        .corner_radius(CornerRadius::same(14))
+                        .min_size(Vec2::new(0.0, 28.0)),
+                    )
+                    .on_hover_text("Memory-only chat: never written to SQLite or search");
+                if temp_btn.has_focus() {
+                    ui.painter().rect_stroke(
+                        temp_btn.rect,
+                        CornerRadius::same(14),
+                        Stroke::new(2.0, tokens.focus_ring),
+                        egui::StrokeKind::Outside,
+                    );
+                }
+                temp_btn.widget_info(|| {
+                    WidgetInfo::selected(Role::Button, true, is_temp, "Toggle temporary chat mode")
+                });
+                if temp_btn.clicked() {
+                    let mut cmds = Vec::new();
+                    if is_temp {
+                        state.discard_temporary_chat(&mut cmds);
+                    } else {
+                        state.begin_temporary_chat(&mut cmds);
+                    }
+                    for cmd in cmds {
+                        on_command(cmd);
+                    }
+                }
             } else if let Some(tokens_used) = state.active_chat.last_turn_tokens {
                 let gauge_text = match state.active_chat.known_context_length {
                     Some(window) => format!("Context: {tokens_used} / {window} tokens"),
@@ -1183,44 +1288,24 @@ fn render_floating_composer(
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let disabled_reason = if is_streaming {
-                    "Stop active generation before sending"
-                } else if !has_model {
-                    "Select an installed model first"
-                } else {
-                    "Enter a message to send"
-                };
-                let send_btn = ui
-                    .add_enabled(
-                        can_send,
-                        Button::new(RichText::new("Send").strong().color(tokens.accent_text))
-                            .fill(tokens.accent_primary)
-                            .stroke(Stroke::NONE)
-                            .corner_radius(CornerRadius::same(10)),
-                    )
-                    .on_disabled_hover_text(disabled_reason);
-                if send_btn.has_focus() {
-                    ui.painter().rect_stroke(
-                        send_btn.rect,
-                        CornerRadius::same(10),
-                        Stroke::new(2.0, tokens.focus_ring),
-                        egui::StrokeKind::Outside,
-                    );
-                }
-                send_btn.widget_info(|| WidgetInfo::labeled(Role::Button, can_send, "Send prompt"));
-                if send_btn.clicked() {
-                    submit_now = true;
-                }
-
                 if is_streaming {
                     let stop_btn = ui
                         .add(
-                            Button::new(RichText::new("Stop").strong().color(tokens.status_error))
+                            Button::new(icon_atom(Icon::StopSquare, 14.0, tokens.status_error))
                                 .fill(tokens.bg_sidebar)
                                 .stroke(Stroke::new(1.0, tokens.status_error))
-                                .corner_radius(CornerRadius::same(10)),
+                                .corner_radius(CornerRadius::same(16))
+                                .min_size(Vec2::splat(32.0)),
                         )
                         .on_hover_text("Stop generation (Esc)");
+                    if stop_btn.has_focus() {
+                        ui.painter().rect_stroke(
+                            stop_btn.rect,
+                            CornerRadius::same(16),
+                            Stroke::new(2.0, tokens.focus_ring),
+                            egui::StrokeKind::Outside,
+                        );
+                    }
                     stop_btn
                         .widget_info(|| WidgetInfo::labeled(Role::Button, true, "Stop generation"));
                     if stop_btn.clicked()
@@ -1228,6 +1313,51 @@ fn render_floating_composer(
                     {
                         on_command(cmd);
                     }
+                }
+
+                let disabled_reason = if is_streaming {
+                    "Stop active generation before sending"
+                } else if !has_model {
+                    "Select an installed model first"
+                } else {
+                    "Enter a message to send"
+                };
+                let send_fill = if can_send {
+                    tokens.accent_primary
+                } else {
+                    tokens.bg_input
+                };
+                let send_fg = if can_send {
+                    tokens.accent_text
+                } else {
+                    tokens.text_muted
+                };
+                let send_btn = ui
+                    .add_enabled(
+                        can_send,
+                        Button::new(icon_atom(Icon::SendArrow, 15.0, send_fg))
+                            .fill(send_fill)
+                            .stroke(if can_send {
+                                Stroke::NONE
+                            } else {
+                                Stroke::new(1.0, tokens.border_subtle)
+                            })
+                            .corner_radius(CornerRadius::same(16))
+                            .min_size(Vec2::splat(32.0)),
+                    )
+                    .on_hover_text("Send message (Enter)")
+                    .on_disabled_hover_text(disabled_reason);
+                if send_btn.has_focus() {
+                    ui.painter().rect_stroke(
+                        send_btn.rect,
+                        CornerRadius::same(16),
+                        Stroke::new(2.0, tokens.focus_ring),
+                        egui::StrokeKind::Outside,
+                    );
+                }
+                send_btn.widget_info(|| WidgetInfo::labeled(Role::Button, can_send, "Send prompt"));
+                if send_btn.clicked() {
+                    submit_now = true;
                 }
             });
         });
@@ -1258,38 +1388,72 @@ fn render_empty_chat_view(
         .auto_shrink([false, false])
         .show(ui, |ui| {
             Frame::NONE.inner_margin(Margin::same(16)).show(ui, |ui| {
-                if state.settings.sidebar_collapsed {
-                    ui.horizontal(|ui| {
+                // Reference-inspired quiet top bar: floating model selector pill on the top-left.
+                ui.horizontal_wrapped(|ui| {
+                    if state.settings.sidebar_collapsed {
                         render_expand_sidebar_button(ui, state, tokens, on_command);
-                    });
-                }
+                    }
+                    render_model_picker_combo(
+                        ui,
+                        state,
+                        tokens,
+                        "kestrel_empty_model_picker",
+                        on_command,
+                    );
+                    if state.active_chat.ephemeral {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let badge = ui.label(
+                                RichText::new("Temporary Chat · Not saved to disk")
+                                    .small()
+                                    .strong()
+                                    .color(tokens.accent_primary),
+                            );
+                            badge.widget_info(|| {
+                                WidgetInfo::labeled(
+                                    Role::Label,
+                                    true,
+                                    "Temporary chat memory-only indicator",
+                                )
+                            });
+                        });
+                    }
+                });
 
-                // Harmonious vertical centering on full desktop viewports, compact on small screens.
+                // Generous vertical centering on desktop viewports, compact on small screens.
                 if available_h >= 420.0 {
-                    let top_pad = ((available_h - 320.0) * 0.28).clamp(24.0, 150.0);
+                    let top_pad = ((available_h - 320.0) * 0.30).clamp(24.0, 160.0);
                     ui.add_space(top_pad);
                 } else {
-                    ui.add_space(8.0);
+                    ui.add_space(10.0);
                 }
 
                 render_centered_column(ui, MAX_CHAT_WIDTH, 16.0, |ui| {
                     ui.vertical_centered(|ui| {
+                        let heading = if state.active_chat.ephemeral {
+                            "Temporary Chat"
+                        } else {
+                            "How can I help you today?"
+                        };
                         ui.label(
-                            RichText::new("How can I help you today?")
-                                .size(26.0 * font_scale)
+                            RichText::new(heading)
+                                .size(25.0 * font_scale)
                                 .strong()
                                 .color(tokens.text_primary),
                         );
-                        ui.add_space(6.0);
-                        ui.label(
-                            RichText::new("Local-first AI chat with Lemonade Server.")
+                        if state.active_chat.ephemeral {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(
+                                    "Messages stay in memory only and are never saved to SQLite or search.",
+                                )
+                                .small()
                                 .color(tokens.text_secondary),
-                        );
+                            );
+                        }
                     });
 
-                    ui.add_space(20.0);
+                    ui.add_space(18.0);
 
-                    // Unified Claude/ChatGPT-style floating composer with integrated model picker.
                     render_floating_composer(
                         ui,
                         state,
@@ -1299,6 +1463,11 @@ fn render_empty_chat_view(
                         true,
                         on_command,
                     );
+
+                    if state.active_chat.params_drawer_open {
+                        ui.add_space(10.0);
+                        render_params_drawer(ui, state, tokens, on_command);
+                    }
 
                     let has_installed_models = state.has_any_installed_model();
                     if !has_installed_models {
@@ -1327,48 +1496,6 @@ fn render_empty_chat_view(
                         ui.add_space(14.0);
                         render_legacy_quick_stream_card(ui, state, tokens);
                     }
-
-                    ui.add_space(16.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if has_installed_models {
-                            let providers_btn = ui.add(
-                                Button::new(
-                                    RichText::new("Providers")
-                                        .small()
-                                        .color(tokens.text_secondary),
-                                )
-                                .fill(Color32::TRANSPARENT)
-                                .stroke(Stroke::new(1.0, tokens.border_subtle))
-                                .corner_radius(CornerRadius::same(8)),
-                            );
-                            providers_btn.widget_info(|| {
-                                WidgetInfo::labeled(
-                                    Role::Button,
-                                    true,
-                                    "Open Providers shortcut from Home",
-                                )
-                            });
-                            if providers_btn.clicked() {
-                                state.open_providers();
-                            }
-                        }
-                        let settings_btn = ui.add(
-                            Button::new(
-                                RichText::new("Open Settings")
-                                    .small()
-                                    .color(tokens.text_secondary),
-                            )
-                            .fill(Color32::TRANSPARENT)
-                            .stroke(Stroke::new(1.0, tokens.border_subtle))
-                            .corner_radius(CornerRadius::same(8)),
-                        );
-                        settings_btn.widget_info(|| {
-                            WidgetInfo::labeled(Role::Button, true, "Open Settings from Home")
-                        });
-                        if settings_btn.clicked() {
-                            state.open_last_settings();
-                        }
-                    });
                 });
             });
         });
@@ -1485,20 +1612,22 @@ fn render_model_picker_combo(
         let caps = state.resolved_model_capabilities(&pid, &mid);
         state.active_chat.known_context_length = caps.context_length;
 
-        // Lazily persist model binding on an active non-streaming conversation without loading the model.
+        // Lazily persist model binding on an active non-streaming persisted conversation.
         if !state.active_conversation_streaming()
             && let Some(conv) = state.active_chat.conversation.as_mut()
             && (conv.provider_id.as_ref() != Some(&pid) || conv.model_id.as_ref() != Some(&mid))
         {
             conv.provider_id = Some(pid.clone());
             conv.model_id = Some(mid.clone());
-            on_command(AppCommand::UpdateConversationConfig {
-                conversation_id: conv.id.clone(),
-                provider_id: Some(pid),
-                model_id: Some(mid),
-                system_prompt: conv.system_prompt.clone(),
-                params: conv.params.clone(),
-            });
+            if !state.active_chat.ephemeral {
+                on_command(AppCommand::UpdateConversationConfig {
+                    conversation_id: conv.id.clone(),
+                    provider_id: Some(pid),
+                    model_id: Some(mid),
+                    system_prompt: conv.system_prompt.clone(),
+                    params: conv.params.clone(),
+                });
+            }
         }
     }
 }

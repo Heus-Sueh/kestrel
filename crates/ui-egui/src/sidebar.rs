@@ -1,16 +1,23 @@
-//! Left navigation rail, newest-first conversation list with live streaming badges,
-//! inline rename/delete triggers, and primary provider connection pill.
+//! Airy left navigation rail with vector icons, keyboard shortcut hints,
+//! newest-first conversation list with contextual rename/delete actions, and
+//! primary provider connection status pill.
 
 use egui::{
-    Align, Button, Color32, CornerRadius, Frame, Key, Layout, Margin, Panel, RichText, Role,
-    Stroke, TextEdit, Ui, WidgetInfo,
+    Align, Atom, Button, Color32, CornerRadius, Frame, Key, Layout, Margin, Panel, RichText, Role,
+    Stroke, TextEdit, Ui, Vec2, WidgetInfo,
 };
 use kestrel_core::events::AppCommand;
 
+use crate::icons::{Icon, icon_atom};
 use crate::state::{ActiveView, ProviderHealthState, ProviderUiState, UiViewState};
 use crate::theme::ThemeTokens;
 
-const SIDEBAR_WIDTH: f32 = 256.0;
+const SIDEBAR_WIDTH: f32 = 248.0;
+
+#[cfg(target_os = "macos")]
+const MOD_LABEL: &str = "Cmd";
+#[cfg(not(target_os = "macos"))]
+const MOD_LABEL: &str = "Ctrl";
 
 /// Renders the collapsible left sidebar with navigation, conversation list, and provider status pill.
 pub fn render_sidebar(
@@ -27,8 +34,8 @@ pub fn render_sidebar(
         .inner_margin(Margin::symmetric(12, 12));
 
     let avail_w = ui.available_width();
-    let default_w = SIDEBAR_WIDTH.min((avail_w * 0.55).max(140.0));
-    let min_w = if avail_w < 420.0 { 140.0 } else { 210.0 };
+    let default_w = SIDEBAR_WIDTH.min((avail_w * 0.55).max(148.0));
+    let min_w = if avail_w < 420.0 { 140.0 } else { 206.0 };
 
     Panel::left("kestrel_sidebar")
         .resizable(true)
@@ -36,26 +43,35 @@ pub fn render_sidebar(
         .size_range(min_w..=360.0)
         .frame(sidebar_frame)
         .show(ui, |ui| {
-            let btn_h = (ui.text_style_height(&egui::TextStyle::Button) + 12.0).max(30.0);
-            let row_h = (ui.text_style_height(&egui::TextStyle::Body) + 10.0).max(28.0);
-            let small_h = (ui.text_style_height(&egui::TextStyle::Small) + 8.0).max(24.0);
             let font_scale = state.settings.font_scale.clamp(0.85, 1.60);
+            let btn_h = (ui.text_style_height(&egui::TextStyle::Button) + 11.0).max(30.0);
+            let row_h = (ui.text_style_height(&egui::TextStyle::Body) + 10.0).max(28.0);
+            let icon_sz = (15.0 * font_scale).clamp(13.0, 20.0);
+            let show_shortcuts = ui.available_width() >= 185.0;
 
-            // Top bar: calm brand mark + borderless Hide control.
+            // Top bar: clean Kestrel wordmark + borderless vector sidebar toggle.
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("Kestrel")
-                        .size(16.0 * font_scale)
+                        .size(15.5 * font_scale)
                         .strong()
                         .color(tokens.text_primary),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let toggle_resp = ui
                         .add(
-                            Button::new(RichText::new("Hide").small().color(tokens.text_secondary))
-                                .frame(false),
+                            Button::new(icon_atom(
+                                Icon::SidebarToggle,
+                                icon_sz,
+                                tokens.text_secondary,
+                            ))
+                            .frame(false)
+                            .min_size(Vec2::splat(26.0)),
                         )
-                        .on_hover_text("Collapse sidebar (Ctrl+B)");
+                        .on_hover_text(format!("Collapse sidebar ({MOD_LABEL}+B)"));
+                    if toggle_resp.has_focus() {
+                        draw_focus_ring(ui, toggle_resp.rect, 6, tokens);
+                    }
                     toggle_resp.widget_info(|| {
                         WidgetInfo::labeled(Role::Button, true, "Collapse sidebar")
                     });
@@ -67,59 +83,81 @@ pub fn render_sidebar(
 
             ui.add_space(10.0);
 
-            // Claude/ChatGPT style clean New Chat action row (calm elevated pill, not loud neon).
-            let new_chat_btn = ui
-                .add_sized(
-                    [ui.available_width(), btn_h + 2.0],
-                    Button::new(
-                        RichText::new("+ New Chat")
-                            .strong()
-                            .color(tokens.text_primary),
-                    )
-                    .fill(tokens.bg_elevated)
-                    .stroke(Stroke::new(1.0, tokens.border_subtle))
-                    .corner_radius(CornerRadius::same(10)),
-                )
-                .on_hover_text("Start a new conversation (Ctrl+N)");
-            if new_chat_btn.has_focus() {
-                ui.painter().rect_stroke(
-                    new_chat_btn.rect,
-                    CornerRadius::same(10),
-                    Stroke::new(2.0, tokens.focus_ring),
-                    egui::StrokeKind::Outside,
-                );
-            }
-            new_chat_btn.widget_info(|| WidgetInfo::labeled(Role::Button, true, "New Chat"));
-            if new_chat_btn.clicked() {
-                let mut cmds = Vec::new();
-                state.begin_new_chat(&mut cmds);
-                for cmd in cmds {
-                    on_command(cmd);
-                }
-            }
+            let new_chat_shortcut = show_shortcuts.then(|| format!("{MOD_LABEL}+N"));
+            let temp_chat_shortcut = show_shortcuts.then(|| format!("{MOD_LABEL}+Shift+N"));
+            let search_shortcut = show_shortcuts.then(|| format!("{MOD_LABEL}+K"));
+            let settings_shortcut = show_shortcuts.then(|| format!("{MOD_LABEL}+,"));
 
-            ui.add_space(8.0);
-
-            // Calm borderless rail navigation with subtle rounded pill highlight when active.
+            // Reference-inspired borderless left-aligned navigation with crisp vector icons & shortcut hints.
             render_nav_item(
                 ui,
-                "Home",
+                Icon::NewChat,
+                icon_sz,
+                "New Chat",
+                new_chat_shortcut.as_deref(),
                 btn_h,
-                matches!(state.active_view, ActiveView::Home),
+                matches!(state.active_view, ActiveView::Home)
+                    && !state.active_chat.ephemeral
+                    && state.active_chat.conversation.is_none(),
                 selected_fill,
                 tokens,
-                None,
-                || state.open_home(),
+                Some(&format!("Start a new conversation ({MOD_LABEL}+N)")),
+                || {
+                    let mut cmds = Vec::new();
+                    state.begin_new_chat(&mut cmds);
+                    for cmd in cmds {
+                        on_command(cmd);
+                    }
+                },
             );
             ui.add_space(2.0);
             render_nav_item(
                 ui,
+                Icon::TemporaryChat,
+                icon_sz,
+                "Temporary Chat",
+                temp_chat_shortcut.as_deref(),
+                btn_h,
+                matches!(state.active_view, ActiveView::Home) && state.active_chat.ephemeral,
+                selected_fill,
+                tokens,
+                Some(&format!(
+                    "Start a memory-only chat not saved to disk ({MOD_LABEL}+Shift+N)"
+                )),
+                || {
+                    let mut cmds = Vec::new();
+                    state.begin_temporary_chat(&mut cmds);
+                    for cmd in cmds {
+                        on_command(cmd);
+                    }
+                },
+            );
+            ui.add_space(2.0);
+            render_nav_item(
+                ui,
+                Icon::Search,
+                icon_sz,
+                "Search",
+                search_shortcut.as_deref(),
+                btn_h,
+                state.quick_search.open,
+                selected_fill,
+                tokens,
+                Some(&format!("Quick search conversations ({MOD_LABEL}+K)")),
+                || state.open_quick_search(),
+            );
+            ui.add_space(2.0);
+            render_nav_item(
+                ui,
+                Icon::Models,
+                icon_sz,
                 "Models",
+                None,
                 btn_h,
                 matches!(state.active_view, ActiveView::Models),
                 selected_fill,
                 tokens,
-                None,
+                Some("Browse, download, and configure models"),
                 || {
                     let mut cmds = Vec::new();
                     state.open_models(&mut cmds);
@@ -131,31 +169,37 @@ pub fn render_sidebar(
             ui.add_space(2.0);
             render_nav_item(
                 ui,
+                Icon::Providers,
+                icon_sz,
                 "Providers",
+                None,
                 btn_h,
                 matches!(state.active_view, ActiveView::Providers),
                 selected_fill,
                 tokens,
-                None,
+                Some("Configure local Lemonade and remote OpenAI-compatible providers"),
                 || state.open_providers(),
             );
             ui.add_space(2.0);
             render_nav_item(
                 ui,
+                Icon::Settings,
+                icon_sz,
                 "Settings",
+                settings_shortcut.as_deref(),
                 btn_h,
                 matches!(state.active_view, ActiveView::Settings(_)),
                 selected_fill,
                 tokens,
-                Some("Open Settings (Ctrl+,)"),
+                Some(&format!("Open Settings ({MOD_LABEL}+,)")),
                 || state.open_last_settings(),
             );
 
-            ui.add_space(12.0);
-            ui.label(RichText::new("Recents").small().color(tokens.text_muted));
+            ui.add_space(14.0);
+            ui.label(RichText::new("Chats").small().color(tokens.text_muted));
             ui.add_space(6.0);
 
-            let footer_height = btn_h + 16.0;
+            let footer_height = btn_h + 18.0;
             let list_height = (ui.available_height() - footer_height).max(24.0);
             let mut deferred_select = None;
             let mut deferred_start_rename = None;
@@ -170,14 +214,16 @@ pub fn render_sidebar(
                 .show(ui, |ui| {
                     if state.conversations.is_empty() {
                         ui.label(
-                            RichText::new("No conversations yet.")
+                            RichText::new("No chats yet.")
                                 .small()
                                 .color(tokens.text_muted),
                         );
                         return;
                     }
 
-                    let active_conv_id = state.active_chat.conversation.as_ref().map(|c| &c.id);
+                    let active_conv_id = (!state.active_chat.ephemeral)
+                        .then(|| state.active_chat.conversation.as_ref().map(|c| &c.id))
+                        .flatten();
                     let renaming_id = state.sidebar_renaming.as_ref().map(|(id, _)| id.clone());
 
                     for summary in &state.conversations {
@@ -241,15 +287,30 @@ pub fn render_sidebar(
                                 return;
                             }
 
-                            // Reserve width proportional to font scale so actions never clip.
+                            // Keep conversation rows serene like the reference; reveal compact
+                            // rename/delete vector actions on hover, active selection, or focus.
+                            let full_w = ui.available_width();
+                            let row_rect = rect_from_cursor(ui, full_w, row_h);
+                            let pointer_on_row = ui.rect_contains_pointer(row_rect);
+                            let focus_mem_id = ui.scope_id().with("row_actions_focused");
+                            let prev_focused =
+                                ui.data(|d| d.get_temp::<bool>(focus_mem_id).unwrap_or(false));
+                            let show_actions = is_selected || pointer_on_row || prev_focused;
+
+                            let action_icon_sz = (13.0 * font_scale).clamp(12.0, 16.0);
+                            let action_btn_w = (22.0 * font_scale).clamp(20.0, 28.0);
+                            let actions_reserve = if show_actions {
+                                action_btn_w * 2.0 + 8.0
+                            } else {
+                                0.0
+                            };
+
+                            let mut row_or_action_focused = false;
                             ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
-                                let edit_w = (36.0 * font_scale).ceil();
-                                let del_w = (28.0 * font_scale).ceil();
-                                let actions_width = edit_w + del_w + 10.0;
-                                let row_width = (ui.available_width() - actions_width).max(48.0);
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                let row_width = (full_w - actions_reserve).max(48.0);
                                 let display_title = if is_streaming {
-                                    format!("[...] {}", summary.title)
+                                    format!("… {}", summary.title)
                                 } else {
                                     summary.title.clone()
                                 };
@@ -257,11 +318,6 @@ pub fn render_sidebar(
                                     selected_fill
                                 } else {
                                     Color32::TRANSPARENT
-                                };
-                                let stroke = if is_selected {
-                                    Stroke::new(1.0, tokens.border_subtle)
-                                } else {
-                                    Stroke::NONE
                                 };
                                 let label = if is_selected {
                                     RichText::new(display_title)
@@ -273,20 +329,16 @@ pub fn render_sidebar(
                                 let row_btn = ui
                                     .add_sized(
                                         [row_width, row_h],
-                                        Button::new(label)
+                                        Button::new((label, Atom::grow()))
                                             .fill(fill)
-                                            .stroke(stroke)
+                                            .stroke(Stroke::NONE)
                                             .corner_radius(CornerRadius::same(8))
                                             .truncate(),
                                     )
                                     .on_hover_text(&summary.title);
                                 if row_btn.has_focus() {
-                                    ui.painter().rect_stroke(
-                                        row_btn.rect,
-                                        CornerRadius::same(8),
-                                        Stroke::new(2.0, tokens.focus_ring),
-                                        egui::StrokeKind::Outside,
-                                    );
+                                    row_or_action_focused = true;
+                                    draw_focus_ring(ui, row_btn.rect, 8, tokens);
                                 }
                                 row_btn.widget_info(|| {
                                     WidgetInfo::selected(
@@ -304,66 +356,75 @@ pub fn render_sidebar(
                                     deferred_select = Some(summary.id.clone());
                                 }
 
-                                let rename_btn = ui
-                                    .add_sized(
-                                        [edit_w, small_h],
-                                        Button::new(
-                                            RichText::new("Edit").small().color(tokens.text_muted),
+                                if show_actions {
+                                    let rename_btn = ui
+                                        .add_sized(
+                                            [action_btn_w, row_h],
+                                            Button::new(icon_atom(
+                                                Icon::Edit,
+                                                action_icon_sz,
+                                                tokens.text_muted,
+                                            ))
+                                            .frame(false),
                                         )
-                                        .frame(false),
-                                    )
-                                    .on_hover_text("Rename conversation");
-                                if rename_btn.has_focus() {
-                                    ui.painter().rect_stroke(
-                                        rename_btn.rect,
-                                        CornerRadius::same(4),
-                                        Stroke::new(2.0, tokens.focus_ring),
-                                        egui::StrokeKind::Outside,
-                                    );
-                                }
-                                rename_btn.widget_info(|| {
-                                    WidgetInfo::labeled(
-                                        Role::Button,
-                                        true,
-                                        format!("Rename {}", summary.title),
-                                    )
-                                });
-                                if rename_btn.clicked() {
-                                    deferred_start_rename =
-                                        Some((summary.id.clone(), summary.title.clone()));
-                                }
+                                        .on_hover_text("Rename conversation");
+                                    if rename_btn.has_focus() {
+                                        row_or_action_focused = true;
+                                        draw_focus_ring(ui, rename_btn.rect, 5, tokens);
+                                    }
+                                    rename_btn.widget_info(|| {
+                                        WidgetInfo::labeled(
+                                            Role::Button,
+                                            true,
+                                            format!("Rename {}", summary.title),
+                                        )
+                                    });
+                                    if rename_btn.clicked() {
+                                        deferred_start_rename =
+                                            Some((summary.id.clone(), summary.title.clone()));
+                                    }
 
-                                let del_btn = ui
-                                    .add_enabled(
-                                        !is_streaming,
-                                        Button::new(
-                                            RichText::new("Del").small().color(tokens.text_muted),
+                                    let del_btn = ui
+                                        .add_enabled(
+                                            !is_streaming,
+                                            Button::new(icon_atom(
+                                                Icon::Trash,
+                                                action_icon_sz,
+                                                if is_streaming {
+                                                    tokens.border_subtle
+                                                } else {
+                                                    tokens.text_muted
+                                                },
+                                            ))
+                                            .frame(false)
+                                            .min_size(Vec2::new(action_btn_w, row_h)),
                                         )
-                                        .frame(false)
-                                        .min_size(egui::vec2(del_w, small_h)),
-                                    )
-                                    .on_hover_text("Delete conversation")
-                                    .on_disabled_hover_text("Stop active stream before deleting");
-                                if del_btn.has_focus() {
-                                    ui.painter().rect_stroke(
-                                        del_btn.rect,
-                                        CornerRadius::same(4),
-                                        Stroke::new(2.0, tokens.focus_ring),
-                                        egui::StrokeKind::Outside,
-                                    );
-                                }
-                                del_btn.widget_info(|| {
-                                    WidgetInfo::labeled(
-                                        Role::Button,
-                                        !is_streaming,
-                                        format!("Delete {}", summary.title),
-                                    )
-                                });
-                                if del_btn.clicked() {
-                                    deferred_delete =
-                                        Some((summary.id.clone(), summary.title.clone()));
+                                        .on_hover_text("Delete conversation")
+                                        .on_disabled_hover_text(
+                                            "Stop active stream before deleting",
+                                        );
+                                    if del_btn.has_focus() {
+                                        row_or_action_focused = true;
+                                        draw_focus_ring(ui, del_btn.rect, 5, tokens);
+                                    }
+                                    del_btn.widget_info(|| {
+                                        WidgetInfo::labeled(
+                                            Role::Button,
+                                            !is_streaming,
+                                            format!("Delete {}", summary.title),
+                                        )
+                                    });
+                                    if del_btn.clicked() {
+                                        deferred_delete =
+                                            Some((summary.id.clone(), summary.title.clone()));
+                                    }
                                 }
                             });
+                            if row_or_action_focused != prev_focused {
+                                ui.data_mut(|d| {
+                                    d.insert_temp(focus_mem_id, row_or_action_focused);
+                                });
+                            }
                             ui.add_space(2.0);
                         });
                     }
@@ -414,27 +475,28 @@ pub fn render_sidebar(
 
             ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
                 ui.add_space(2.0);
+                let dot = Atom::paint(Vec2::splat(8.0), move |ui, args| {
+                    ui.painter()
+                        .circle_filled(args.rect.center(), 3.5, footer_status_color);
+                });
                 let footer_btn = ui
                     .add_sized(
                         [ui.available_width(), btn_h],
-                        Button::new(
+                        Button::new((
+                            dot,
                             RichText::new(footer_status_text.clone())
                                 .small()
-                                .color(footer_status_color),
-                        )
+                                .color(tokens.text_secondary),
+                            Atom::grow(),
+                        ))
                         .fill(tokens.bg_elevated)
                         .stroke(Stroke::new(1.0, tokens.border_subtle))
-                        .corner_radius(CornerRadius::same(8))
+                        .corner_radius(CornerRadius::same(10))
                         .truncate(),
                     )
                     .on_hover_text("Open Providers");
                 if footer_btn.has_focus() {
-                    ui.painter().rect_stroke(
-                        footer_btn.rect,
-                        CornerRadius::same(8),
-                        Stroke::new(2.0, tokens.focus_ring),
-                        egui::StrokeKind::Outside,
-                    );
+                    draw_focus_ring(ui, footer_btn.rect, 10, tokens);
                 }
                 footer_btn.widget_info(|| {
                     WidgetInfo::labeled(
@@ -447,15 +509,30 @@ pub fn render_sidebar(
                     state.open_providers();
                 }
                 ui.add_space(6.0);
-                ui.separator();
             });
         });
+}
+
+fn rect_from_cursor(ui: &Ui, width: f32, height: f32) -> egui::Rect {
+    egui::Rect::from_min_size(ui.cursor().min, Vec2::new(width, height))
+}
+
+fn draw_focus_ring(ui: &Ui, rect: egui::Rect, radius: u8, tokens: &ThemeTokens) {
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(radius),
+        Stroke::new(2.0, tokens.focus_ring),
+        egui::StrokeKind::Outside,
+    );
 }
 
 #[expect(clippy::too_many_arguments)]
 fn render_nav_item(
     ui: &mut Ui,
+    icon: Icon,
+    icon_size: f32,
     label: &str,
+    shortcut: Option<&str>,
     height: f32,
     selected: bool,
     selected_fill: Color32,
@@ -468,30 +545,34 @@ fn render_nav_item(
     } else {
         Color32::TRANSPARENT
     };
-    let stroke = if selected {
-        Stroke::new(1.0, tokens.border_subtle)
+    let fg = if selected {
+        tokens.text_primary
     } else {
-        Stroke::NONE
+        tokens.text_secondary
     };
     let text = if selected {
-        RichText::new(label).strong().color(tokens.text_primary)
+        RichText::new(label).strong().color(fg)
     } else {
-        RichText::new(label).color(tokens.text_secondary)
+        RichText::new(label).color(fg)
     };
-    let mut resp = ui.add_sized(
-        [ui.available_width(), height],
-        Button::new(text)
+    let btn = if let Some(sc) = shortcut {
+        Button::new((icon_atom(icon, icon_size, fg), text))
             .fill(fill)
-            .stroke(stroke)
-            .corner_radius(CornerRadius::same(8)),
-    );
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(8))
+            .gap(8.0)
+            .shortcut_text(RichText::new(sc).small().color(tokens.text_muted))
+    } else {
+        Button::new((icon_atom(icon, icon_size, fg), text, Atom::grow()))
+            .fill(fill)
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(8))
+            .gap(8.0)
+    };
+
+    let mut resp = ui.add_sized([ui.available_width(), height], btn);
     if resp.has_focus() {
-        ui.painter().rect_stroke(
-            resp.rect,
-            CornerRadius::same(8),
-            Stroke::new(2.0, tokens.focus_ring),
-            egui::StrokeKind::Outside,
-        );
+        draw_focus_ring(ui, resp.rect, 8, tokens);
     }
     if let Some(hint) = hover_text {
         resp = resp.on_hover_text(hint);

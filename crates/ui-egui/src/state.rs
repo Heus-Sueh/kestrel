@@ -3,12 +3,13 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use kestrel_core::domain::{
-    AppSettings, BackendId, CapabilitySupport, ConversationId, ConversationRecord,
+    AppSettings, BackendId, CapabilitySupport, ChatMessage, ConversationId, ConversationRecord,
     ConversationSummary, DownloadInfo, InferenceStats, LoadOptions, LoadedModelInfo, Message,
-    MessageId, MessageStatus, ModelCapabilities, ModelCapabilityOverrides, ModelId, ModelInfo,
-    ModelListFilter, ModelLoadOptions, ModelLoadState, ModelServerOptions, ModelUserSettings,
-    ProviderConfig, ProviderId, ProviderKind, ProviderStatus, PullProgressEvent, SamplingParams,
-    SecretRef, SystemInfo, SystemStats, ThemePreference, TokenUsage, is_non_loopback_plain_http,
+    MessageBranchInfo, MessageId, MessageRole, MessageStatus, ModelCapabilities,
+    ModelCapabilityOverrides, ModelId, ModelInfo, ModelListFilter, ModelLoadOptions,
+    ModelLoadState, ModelServerOptions, ModelUserSettings, ProviderConfig, ProviderId,
+    ProviderKind, ProviderStatus, PullProgressEvent, SamplingParams, SearchHit, SecretRef,
+    SystemInfo, SystemStats, ThemePreference, TokenUsage, is_non_loopback_plain_http,
     is_sensitive_custom_header,
 };
 use kestrel_core::events::{AppCommand, ControlEvent, ProviderSecretUpdate, StreamDelta};
@@ -32,6 +33,7 @@ pub enum SettingsTab {
     Appearance,
     Inference,
     Hardware,
+    Shortcuts,
 }
 
 /// Top-level workspace destinations available in the shell sidebar.
@@ -835,10 +837,27 @@ impl MessageUiEntry {
     }
 }
 
+/// UI state for the `Ctrl+K` Quick Search & Command modal backed by SQLite FTS5.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QuickSearchState {
+    pub open: bool,
+    pub query: String,
+    pub last_dispatched_query: String,
+    pub pending_debounce_until_ms: Option<u64>,
+    pub next_request_id: u64,
+    pub latest_request_id: u64,
+    pub hits: Vec<SearchHit>,
+    pub selected_index: usize,
+    pub focus_input_requested: bool,
+    pub loading: bool,
+}
+
 /// UI cache for the currently open conversation thread and composer controls.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ActiveConversationState {
     pub conversation: Option<ConversationRecord>,
+    pub ephemeral: bool,
+    pub branch_siblings: BTreeMap<MessageId, MessageBranchInfo>,
     pub messages: Vec<MessageUiEntry>,
     pub composer_text: String,
     pub editing_message: Option<(MessageId, String)>,
@@ -865,6 +884,8 @@ impl Default for ActiveConversationState {
     fn default() -> Self {
         Self {
             conversation: None,
+            ephemeral: false,
+            branch_siblings: BTreeMap::new(),
             messages: Vec::new(),
             composer_text: String::new(),
             editing_message: None,
@@ -955,6 +976,9 @@ pub struct UiViewState {
     pub reload_required_models: HashSet<(ProviderId, ModelId)>,
     pub model_options_drawer: Option<ModelOptionsDrawerState>,
     pub hardware: HardwareUiState,
+    pub quick_search: QuickSearchState,
+    pub last_submitted_prompt: Option<String>,
+    ephemeral_stream_ids: HashSet<ConversationId>,
     hardware_telemetry_active: bool,
     pending_stream_deltas: HashMap<(ConversationId, MessageId), (String, String)>,
     last_viewport_size: Option<[f32; 2]>,
@@ -998,6 +1022,9 @@ impl Default for UiViewState {
             reload_required_models: HashSet::new(),
             model_options_drawer: None,
             hardware: HardwareUiState::default(),
+            quick_search: QuickSearchState::default(),
+            last_submitted_prompt: None,
+            ephemeral_stream_ids: HashSet::new(),
             hardware_telemetry_active: false,
             pending_stream_deltas: HashMap::new(),
             last_viewport_size: None,
@@ -1307,12 +1334,13 @@ impl UiViewState {
                     }
                 }
 
-                let is_persisted_conversation = self
+                let is_persisted_or_ephemeral = self
                     .active_chat
                     .conversation
                     .as_ref()
                     .is_some_and(|c| c.id == conversation_id)
-                    || self.conversations.iter().any(|c| c.id == conversation_id);
+                    || self.conversations.iter().any(|c| c.id == conversation_id)
+                    || self.ephemeral_stream_ids.contains(&conversation_id);
 
                 if self
                     .quick_stream
@@ -1322,7 +1350,7 @@ impl UiViewState {
                     self.quick_stream.provider_id = Some(provider_id);
                     self.quick_stream.model_id = Some(model_id);
                     self.quick_stream.status = QuickStreamStatus::Streaming;
-                } else if self.active_chat.conversation.is_none() && !is_persisted_conversation {
+                } else if self.active_chat.conversation.is_none() && !is_persisted_or_ephemeral {
                     self.quick_stream = QuickStreamState {
                         conversation_id: Some(conversation_id),
                         message_id: Some(message_id),
@@ -1349,6 +1377,7 @@ impl UiViewState {
                 message_id,
             } => {
                 self.streaming_conversations.remove(&conversation_id);
+                self.ephemeral_stream_ids.remove(&conversation_id);
                 self.pending_stream_deltas
                     .retain(|(cid, _), _| cid != &conversation_id);
                 if self
@@ -1377,6 +1406,7 @@ impl UiViewState {
                 message_id,
             } => {
                 self.streaming_conversations.remove(&conversation_id);
+                self.ephemeral_stream_ids.remove(&conversation_id);
                 self.pending_stream_deltas
                     .retain(|(cid, _), _| cid != &conversation_id);
                 if self
@@ -1406,6 +1436,7 @@ impl UiViewState {
                 error,
             } => {
                 self.streaming_conversations.remove(&conversation_id);
+                self.ephemeral_stream_ids.remove(&conversation_id);
                 self.pending_stream_deltas
                     .retain(|(cid, _), _| cid != &conversation_id);
                 if self
@@ -1545,6 +1576,8 @@ impl UiViewState {
                     self.active_chat
                         .sync_drafts_from_conversation(&conversation);
                 }
+                self.active_chat.ephemeral = false;
+                self.active_chat.branch_siblings.clear();
                 self.active_chat.conversation = Some(conversation);
                 self.active_chat.messages = messages
                     .into_iter()
@@ -1590,7 +1623,32 @@ impl UiViewState {
                 }
                 self.active_chat.refresh_last_turn_tokens();
             }
-            ControlEvent::ConversationBranchInfo { .. } | ControlEvent::SearchResults { .. } => {}
+            ControlEvent::ConversationBranchInfo {
+                conversation_id,
+                branch_siblings,
+            } => {
+                if !self.active_chat.ephemeral
+                    && self
+                        .active_chat
+                        .conversation
+                        .as_ref()
+                        .is_some_and(|c| c.id == conversation_id)
+                {
+                    self.active_chat.branch_siblings = branch_siblings;
+                }
+            }
+            ControlEvent::SearchResults {
+                request_id,
+                query: _,
+                hits,
+            } => {
+                if request_id >= self.quick_search.latest_request_id {
+                    self.quick_search.latest_request_id = request_id;
+                    self.quick_search.hits = hits;
+                    self.quick_search.loading = false;
+                    self.quick_search.selected_index = 0;
+                }
+            }
             ControlEvent::ConversationDeleted { conversation_id } => {
                 self.streaming_conversations.remove(&conversation_id);
                 self.pending_stream_deltas
@@ -2223,6 +2281,84 @@ impl UiViewState {
         Some(AppCommand::UpdateSettings(self.settings.clone()))
     }
 
+    /// Increases UI font scale by 10% (`Ctrl++` / `Ctrl+=`).
+    #[must_use]
+    pub fn zoom_in(&mut self) -> Option<AppCommand> {
+        let next = ((self.settings.font_scale + 0.10) * 100.0).round() / 100.0;
+        self.set_font_scale(next)
+    }
+
+    /// Decreases UI font scale by 10% (`Ctrl+-`).
+    #[must_use]
+    pub fn zoom_out(&mut self) -> Option<AppCommand> {
+        let next = ((self.settings.font_scale - 0.10) * 100.0).round() / 100.0;
+        self.set_font_scale(next)
+    }
+
+    /// Resets UI font scale to `1.00x` (`Ctrl+0`).
+    #[must_use]
+    pub fn zoom_reset(&mut self) -> Option<AppCommand> {
+        self.set_font_scale(1.0)
+    }
+
+    /// Opens the `Ctrl+K` Quick Search modal and requests focus on its search box.
+    pub fn open_quick_search(&mut self) {
+        self.quick_search.open = true;
+        self.quick_search.focus_input_requested = true;
+        self.quick_search.selected_index = 0;
+    }
+
+    /// Closes the `Ctrl+K` Quick Search modal and clears pending debounce timers.
+    pub fn close_quick_search(&mut self) {
+        self.quick_search.open = false;
+        self.quick_search.pending_debounce_until_ms = None;
+        self.quick_search.focus_input_requested = false;
+        self.quick_search.loading = false;
+    }
+
+    /// Dispatches an asynchronous FTS5 search command for the current Quick Search query.
+    pub fn dispatch_quick_search(&mut self, commands: &mut Vec<AppCommand>) {
+        self.quick_search.pending_debounce_until_ms = None;
+        let query = self.quick_search.query.clone();
+        self.quick_search.last_dispatched_query = query.clone();
+        self.quick_search.next_request_id = self.quick_search.next_request_id.saturating_add(1);
+        let request_id = self.quick_search.next_request_id;
+        self.quick_search.latest_request_id = request_id;
+        if query.trim().is_empty() {
+            self.quick_search.hits.clear();
+            self.quick_search.loading = false;
+            self.quick_search.selected_index = 0;
+            return;
+        }
+        self.quick_search.loading = true;
+        commands.push(AppCommand::SearchConversations {
+            request_id,
+            query,
+            limit: 12,
+        });
+    }
+
+    /// Recalls the most recent user prompt into an empty composer (`ArrowUp`).
+    pub fn recall_previous_prompt(&mut self) -> bool {
+        if !self.active_chat.composer_text.is_empty() {
+            return false;
+        }
+        let recalled = self
+            .active_chat
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.message.role == MessageRole::User && !m.message.content.trim().is_empty())
+            .map(|m| m.message.content.clone())
+            .or_else(|| self.last_submitted_prompt.clone());
+        if let Some(prompt) = recalled {
+            self.active_chat.composer_text = prompt;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Opens the keyboard-accessible confirmation modal for resetting `settings.toml`.
     pub fn request_reset_settings(&mut self) {
         self.confirm_reset_open = true;
@@ -2280,6 +2416,11 @@ impl UiViewState {
 
     /// Starts a fresh chat view, clears active thread selection, and requests composer focus.
     pub fn begin_new_chat(&mut self, commands: &mut Vec<AppCommand>) {
+        if self.active_chat.ephemeral
+            && let Some(cmd) = self.cancel_active_generation()
+        {
+            commands.push(cmd);
+        }
         self.active_view = ActiveView::Home;
         self.sidebar_renaming = None;
         self.active_chat = ActiveConversationState {
@@ -2301,12 +2442,75 @@ impl UiViewState {
         });
     }
 
+    /// Starts an ephemeral (memory-only) chat session that never writes to SQLite or `search_fts`.
+    pub fn begin_temporary_chat(&mut self, commands: &mut Vec<AppCommand>) {
+        if self.active_chat.ephemeral
+            && let Some(cmd) = self.cancel_active_generation()
+        {
+            commands.push(cmd);
+        }
+        self.active_view = ActiveView::Home;
+        self.sidebar_renaming = None;
+        let (provider_id, model_id) = match &self.selected_model {
+            Some((pid, mid)) => (Some(pid.clone()), Some(mid.clone())),
+            None => (None, None),
+        };
+        let temp_record = ConversationRecord {
+            id: ConversationId::new_ulid(),
+            title: "Temporary Chat".to_owned(),
+            provider_id: provider_id.clone(),
+            model_id: model_id.clone(),
+            assistant_id: None,
+            active_leaf_message_id: None,
+            system_prompt: String::new(),
+            params: SamplingParams::default(),
+            archived: false,
+            created_at: 0,
+            updated_at: 0,
+        };
+        let mut next = ActiveConversationState {
+            conversation: Some(temp_record),
+            ephemeral: true,
+            system_prompt_draft: String::new(),
+            focus_composer_requested: true,
+            ..Default::default()
+        };
+        if let (Some(pid), Some(mid)) = (&provider_id, &model_id) {
+            next.known_context_length = self.resolved_model_capabilities(pid, mid).context_length;
+        }
+        self.active_chat = next;
+    }
+
+    /// Discards the active temporary chat (cancelling any in-flight stream) and returns to Home.
+    pub fn discard_temporary_chat(&mut self, commands: &mut Vec<AppCommand>) {
+        if !self.active_chat.ephemeral {
+            return;
+        }
+        if let Some(cmd) = self.cancel_active_generation() {
+            commands.push(cmd);
+        }
+        self.active_chat = ActiveConversationState {
+            system_prompt_draft: self.settings.default_system_prompt.clone(),
+            focus_composer_requested: true,
+            ..Default::default()
+        };
+        if let Some((pid, mid)) = &self.selected_model {
+            self.active_chat.known_context_length =
+                self.resolved_model_capabilities(pid, mid).context_length;
+        }
+    }
+
     /// Opens an existing conversation thread from the sidebar.
     pub fn select_conversation(
         &mut self,
         conversation_id: ConversationId,
         commands: &mut Vec<AppCommand>,
     ) {
+        if self.active_chat.ephemeral
+            && let Some(cmd) = self.cancel_active_generation()
+        {
+            commands.push(cmd);
+        }
         self.active_view = ActiveView::Home;
         self.sidebar_renaming = None;
         commands.push(AppCommand::LoadConversation { conversation_id });
@@ -2324,11 +2528,97 @@ impl UiViewState {
         if content.is_empty() {
             return;
         }
-        let conversation_id = self.active_chat.conversation.as_ref().map(|c| c.id.clone());
+        self.last_submitted_prompt = Some(content.clone());
         self.active_chat.composer_text.clear();
         self.active_chat.sticky_scroll = true;
         self.active_chat.pending_scroll_to_bottom = true;
         self.active_chat.jump_to_bottom_visible = false;
+
+        if self.active_chat.ephemeral {
+            let conv_id = self
+                .active_chat
+                .conversation
+                .as_ref()
+                .map(|c| c.id.clone())
+                .unwrap_or_else(ConversationId::new_ulid);
+            let parent_id = self
+                .active_chat
+                .messages
+                .last()
+                .map(|m| m.message.id.clone());
+            let user_msg = Message {
+                id: MessageId::new_ulid(),
+                conversation_id: conv_id.clone(),
+                parent_id,
+                role: MessageRole::User,
+                content,
+                reasoning: None,
+                status: MessageStatus::Completed,
+                provider_id: None,
+                model_id: None,
+                error_code: None,
+                error_message: None,
+                usage: None,
+                metadata: Default::default(),
+                created_at: 0,
+                completed_at: Some(0),
+            };
+            let assistant_id = MessageId::new_ulid();
+            let assistant_msg = Message {
+                id: assistant_id.clone(),
+                conversation_id: conv_id.clone(),
+                parent_id: Some(user_msg.id.clone()),
+                role: MessageRole::Assistant,
+                content: String::new(),
+                reasoning: None,
+                status: MessageStatus::Streaming,
+                provider_id: Some(provider_id.clone()),
+                model_id: Some(model_id.clone()),
+                error_code: None,
+                error_message: None,
+                usage: None,
+                metadata: Default::default(),
+                created_at: 0,
+                completed_at: None,
+            };
+            self.active_chat
+                .messages
+                .push(MessageUiEntry::from_message(user_msg));
+            let history: Vec<ChatMessage> = self
+                .active_chat
+                .messages
+                .iter()
+                .filter(|m| !m.message.content.is_empty())
+                .map(|m| ChatMessage {
+                    role: m.message.role,
+                    content: m.message.content.clone(),
+                })
+                .collect();
+            self.active_chat
+                .messages
+                .push(MessageUiEntry::from_message(assistant_msg));
+            let (system_prompt, params) = self
+                .active_chat
+                .conversation
+                .as_ref()
+                .map(|c| (c.system_prompt.clone(), c.params.clone()))
+                .unwrap_or_default();
+            self.ephemeral_stream_ids.insert(conv_id.clone());
+            self.streaming_conversations
+                .insert(conv_id.clone(), assistant_id.clone());
+            commands.push(AppCommand::SendEphemeralMessage {
+                conversation_id: conv_id,
+                assistant_message_id: assistant_id,
+                provider_id,
+                model_id,
+                history,
+                system_prompt,
+                params,
+            });
+            return;
+        }
+
+        let conversation_id = self.active_chat.conversation.as_ref().map(|c| c.id.clone());
         commands.push(AppCommand::SendMessage {
             conversation_id,
             provider_id,
@@ -2339,7 +2629,7 @@ impl UiViewState {
 
     /// Commits an active inline message edit (`EditMessage`).
     pub fn submit_message_edit(&mut self, commands: &mut Vec<AppCommand>) {
-        if self.active_conversation_streaming() {
+        if self.active_conversation_streaming() || self.active_chat.ephemeral {
             return;
         }
         let Some(conversation_id) = self.active_chat.conversation.as_ref().map(|c| c.id.clone())
@@ -2361,7 +2651,7 @@ impl UiViewState {
         });
     }
 
-    /// Dispatches [`AppCommand::RegenerateMessage`] for an assistant message in the active thread.
+    /// Dispatches [`AppCommand::RegenerateMessage`] (or an in-memory ephemeral re-run).
     pub fn request_regenerate(&mut self, message_id: MessageId, commands: &mut Vec<AppCommand>) {
         if self.active_conversation_streaming() {
             return;
@@ -2373,6 +2663,77 @@ impl UiViewState {
         self.active_chat.sticky_scroll = true;
         self.active_chat.pending_scroll_to_bottom = true;
         self.active_chat.jump_to_bottom_visible = false;
+
+        if self.active_chat.ephemeral {
+            let Some((provider_id, model_id)) = self.selected_model.clone() else {
+                return;
+            };
+            let Some(pos) = self.active_chat.messages.iter().position(|m| {
+                m.message.id == message_id && m.message.role == MessageRole::Assistant
+            }) else {
+                return;
+            };
+            self.active_chat.messages.truncate(pos);
+            let history: Vec<ChatMessage> = self
+                .active_chat
+                .messages
+                .iter()
+                .filter(|m| !m.message.content.is_empty())
+                .map(|m| ChatMessage {
+                    role: m.message.role,
+                    content: m.message.content.clone(),
+                })
+                .collect();
+            if history.is_empty() {
+                return;
+            }
+            let parent_id = self
+                .active_chat
+                .messages
+                .last()
+                .map(|m| m.message.id.clone());
+            let assistant_id = MessageId::new_ulid();
+            let assistant_msg = Message {
+                id: assistant_id.clone(),
+                conversation_id: conversation_id.clone(),
+                parent_id,
+                role: MessageRole::Assistant,
+                content: String::new(),
+                reasoning: None,
+                status: MessageStatus::Streaming,
+                provider_id: Some(provider_id.clone()),
+                model_id: Some(model_id.clone()),
+                error_code: None,
+                error_message: None,
+                usage: None,
+                metadata: Default::default(),
+                created_at: 0,
+                completed_at: None,
+            };
+            self.active_chat
+                .messages
+                .push(MessageUiEntry::from_message(assistant_msg));
+            let (system_prompt, params) = self
+                .active_chat
+                .conversation
+                .as_ref()
+                .map(|c| (c.system_prompt.clone(), c.params.clone()))
+                .unwrap_or_default();
+            self.ephemeral_stream_ids.insert(conversation_id.clone());
+            self.streaming_conversations
+                .insert(conversation_id.clone(), assistant_id.clone());
+            commands.push(AppCommand::SendEphemeralMessage {
+                conversation_id,
+                assistant_message_id: assistant_id,
+                provider_id,
+                model_id,
+                history,
+                system_prompt,
+                params,
+            });
+            return;
+        }
+
         commands.push(AppCommand::RegenerateMessage {
             conversation_id,
             message_id,
@@ -2381,7 +2742,7 @@ impl UiViewState {
 
     /// Dispatches capability-gated [`AppCommand::ContinueMessage`] for a stopped assistant message.
     pub fn request_continue(&mut self, message_id: MessageId, commands: &mut Vec<AppCommand>) {
-        if self.active_conversation_streaming() {
+        if self.active_conversation_streaming() || self.active_chat.ephemeral {
             return;
         }
         let Some(conversation_id) = self.active_chat.conversation.as_ref().map(|c| c.id.clone())
@@ -2394,6 +2755,25 @@ impl UiViewState {
         commands.push(AppCommand::ContinueMessage {
             conversation_id,
             message_id,
+        });
+    }
+
+    /// Switches the active conversation branch to `target_message_id` (`< 1 / N >`).
+    pub fn request_switch_branch(
+        &mut self,
+        target_message_id: MessageId,
+        commands: &mut Vec<AppCommand>,
+    ) {
+        if self.active_conversation_streaming() || self.active_chat.ephemeral {
+            return;
+        }
+        let Some(conversation_id) = self.active_chat.conversation.as_ref().map(|c| c.id.clone())
+        else {
+            return;
+        };
+        commands.push(AppCommand::SwitchMessageBranch {
+            conversation_id,
+            target_message_id,
         });
     }
 
@@ -2717,6 +3097,13 @@ impl UiViewState {
                 }
                 self.active_chat.params_validation_error = None;
                 self.active_chat.params_draft = next_params.clone();
+                if self.active_chat.ephemeral {
+                    if let Some(conv) = self.active_chat.conversation.as_mut() {
+                        conv.system_prompt = self.active_chat.system_prompt_draft.clone();
+                        conv.params = next_params;
+                    }
+                    return;
+                }
                 let (provider_id, model_id) = match &self.selected_model {
                     Some((p, m)) => (Some(p.clone()), Some(m.clone())),
                     None => (
