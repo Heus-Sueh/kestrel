@@ -976,6 +976,7 @@ impl UiViewState {
                     self.active_provider_id = Some(id);
                 }
             }
+            ControlEvent::ProviderDeleted { .. } => {}
             ControlEvent::GenerationStarted {
                 conversation_id,
                 message_id,

@@ -359,8 +359,74 @@ impl SecretRef {
     }
 }
 
+/// Returns `true` if `name` is a credential-bearing HTTP header that MUST NOT be persisted in
+/// plaintext inside SQLite `custom_headers`.
+#[must_use]
+pub fn is_sensitive_custom_header(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "authorization"
+            | "proxy-authorization"
+            | "x-api-key"
+            | "api-key"
+            | "x-auth-token"
+            | "x-access-token"
+            | "cookie"
+            | "set-cookie"
+            | "x-secret"
+    ) || lower.ends_with("-api-key")
+        || lower.ends_with("-auth-token")
+        || lower.ends_with("-secret")
+}
+
+/// Returns `true` if `base_url` uses plain `http://` targeting a non-loopback host.
+#[must_use]
+pub fn is_non_loopback_plain_http(base_url: &str) -> bool {
+    let trimmed = base_url.trim();
+    let Some(rest) = trimmed
+        .get(..7)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("http://"))
+        .map(|_| &trimmed[7..])
+    else {
+        return false;
+    };
+
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, hp)| hp)
+        .trim();
+    if host_port.is_empty() {
+        return false;
+    }
+
+    let host = if let Some(after_open) = host_port.strip_prefix('[') {
+        let Some((ipv6_host, _)) = after_open.split_once(']') else {
+            return false;
+        };
+        ipv6_host
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+
+    if host.is_empty() {
+        return false;
+    }
+
+    if host.eq_ignore_ascii_case("localhost") || host.eq_ignore_ascii_case("localhost.") {
+        return false;
+    }
+
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return !ip.is_loopback();
+    }
+
+    true
+}
+
 /// Non-secret configuration for a registered AI provider.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderConfig {
     pub id: ProviderId,
     pub kind: ProviderKind,
@@ -375,6 +441,31 @@ pub struct ProviderConfig {
     pub request_timeout_secs: Option<u64>,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+impl fmt::Debug for ProviderConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_headers: BTreeMap<&str, &str> = self
+            .custom_headers
+            .keys()
+            .map(|k| (k.as_str(), "<redacted>"))
+            .collect();
+        f.debug_struct("ProviderConfig")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .field("display_name", &self.display_name)
+            .field("base_url", &self.base_url)
+            .field("api_prefix", &self.api_prefix)
+            .field("enabled", &self.enabled)
+            .field("api_key_ref", &self.api_key_ref)
+            .field("allow_insecure_http", &self.allow_insecure_http)
+            .field("custom_headers", &redacted_headers)
+            .field("custom_models", &self.custom_models)
+            .field("request_timeout_secs", &self.request_timeout_secs)
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
 }
 
 /// Inference sampling parameters across defaults, models, assistants, and conversations.

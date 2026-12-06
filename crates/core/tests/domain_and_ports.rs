@@ -759,3 +759,127 @@ async fn m4_domain_types_and_port_defaults_roundtrip() {
         Err(ProviderError::Unsupported { .. })
     ));
 }
+
+#[test]
+fn sensitive_custom_header_guard_and_redacted_debug() {
+    use std::collections::BTreeMap;
+
+    use kestrel_core::domain::{is_non_loopback_plain_http, is_sensitive_custom_header};
+    use kestrel_core::events::{AppCommand, ControlEvent, ProviderSecretUpdate};
+
+    for sensitive in [
+        "Authorization",
+        "authorization",
+        "x-api-key",
+        "Api-Key",
+        "Proxy-Authorization",
+        "Cookie",
+        "Set-Cookie",
+        "X-Auth-Token",
+        "X-Access-Token",
+        "X-Custom-Api-Key",
+        "X-Provider-Secret",
+        "X-Secret",
+    ] {
+        assert!(
+            is_sensitive_custom_header(sensitive),
+            "expected '{sensitive}' to be classified as sensitive"
+        );
+    }
+
+    for allowed in [
+        "HTTP-Referer",
+        "X-Title",
+        "OpenAI-Organization",
+        "OpenAI-Project",
+        "Accept",
+        "User-Agent",
+    ] {
+        assert!(
+            !is_sensitive_custom_header(allowed),
+            "expected '{allowed}' to be allowed as non-secret metadata header"
+        );
+    }
+
+    for non_loopback_http in [
+        "http://api.example.com",
+        "http://192.168.1.50:8000/v1",
+        "HTTP://10.0.0.5:11434",
+        " http://remote.lan/api ",
+    ] {
+        assert!(
+            is_non_loopback_plain_http(non_loopback_http),
+            "expected '{non_loopback_http}' to be flagged as non-loopback plain HTTP"
+        );
+    }
+
+    for safe_or_loopback in [
+        "https://api.openai.com",
+        "http://127.0.0.1:13305",
+        "http://127.0.1.1:8080",
+        "http://localhost:11434",
+        "http://LOCALHOST.:8000",
+        "http://[::1]:8080",
+        "",
+        "not-a-url",
+    ] {
+        assert!(
+            !is_non_loopback_plain_http(safe_or_loopback),
+            "expected '{safe_or_loopback}' NOT to be flagged as non-loopback plain HTTP"
+        );
+    }
+
+    let mut headers = BTreeMap::new();
+    headers.insert("X-Title".into(), "super-private-header-val".into());
+    let cfg = ProviderConfig {
+        id: ProviderId::new("openai-1"),
+        kind: ProviderKind::OpenAiCompatible,
+        display_name: "OpenAI".into(),
+        base_url: "https://api.openai.com".into(),
+        api_prefix: "/v1".into(),
+        enabled: true,
+        api_key_ref: Some(SecretRef::Keyring("openai-1".into())),
+        allow_insecure_http: false,
+        custom_headers: headers,
+        custom_models: vec!["gpt-4o-mini".into()],
+        request_timeout_secs: Some(60),
+        created_at: 1,
+        updated_at: 2,
+    };
+    let cfg_dbg = format!("{cfg:?}");
+    assert!(cfg_dbg.contains("X-Title"), "expected header key in {cfg_dbg}");
+    assert!(
+        cfg_dbg.contains("<redacted>"),
+        "expected <redacted> marker in {cfg_dbg}"
+    );
+    assert!(
+        !cfg_dbg.contains("super-private-header-val"),
+        "custom header value leaked in Debug output: {cfg_dbg}"
+    );
+
+    let keyring_update = ProviderSecretUpdate::StoreKeyring {
+        key: "k1".into(),
+        secret: "sk-secret-123".into(),
+    };
+    let keyring_dbg = format!("{keyring_update:?}");
+    assert!(keyring_dbg.contains("k1") && keyring_dbg.contains("<redacted>"));
+    assert!(!keyring_dbg.contains("sk-secret-123"));
+
+    let session_update = ProviderSecretUpdate::SetSessionOnly("sk-session-456".into());
+    let session_dbg = format!("{session_update:?}");
+    assert!(session_dbg.contains("<redacted>"));
+    assert!(!session_dbg.contains("sk-session-456"));
+
+    // Verify SaveProvider, DeleteProvider, and ProviderDeleted command/event shapes compile.
+    let save_cmd = AppCommand::SaveProvider {
+        config: cfg.clone(),
+        secret_update: keyring_update,
+    };
+    assert!(!format!("{save_cmd:?}").contains("sk-secret-123"));
+    let _del_cmd = AppCommand::DeleteProvider {
+        provider_id: cfg.id.clone(),
+    };
+    let _del_evt = ControlEvent::ProviderDeleted {
+        provider_id: cfg.id,
+    };
+}

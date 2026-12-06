@@ -34,6 +34,45 @@ pub trait RepaintSignal: Send + Sync {
     fn request_repaint_after(&self, _delay: Duration) {}
 }
 
+/// Secret mutation accompanying [`AppCommand::SaveProvider`].
+///
+/// Implements a redacted [`fmt::Debug`] so raw credentials never leak into logs.
+#[derive(Clone, PartialEq, Eq)]
+pub enum ProviderSecretUpdate {
+    /// Keep any existing keyring/env/session credential untouched.
+    Unchanged,
+    /// Store `secret` in the OS keyring under `key` and persist `keyring:<key>`.
+    StoreKeyring { key: String, secret: String },
+    /// Reference an environment variable (`env:<VAR_NAME>`) without storing a secret.
+    SetEnvVar(String),
+    /// Hold `secret` strictly in process memory for the current session only.
+    SetSessionOnly(String),
+    /// Remove any configured secret reference and clear keyring/session state.
+    Clear,
+}
+
+impl fmt::Debug for ProviderSecretUpdate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unchanged => f.write_str("ProviderSecretUpdate::Unchanged"),
+            Self::StoreKeyring { key, .. } => f
+                .debug_struct("ProviderSecretUpdate::StoreKeyring")
+                .field("key", key)
+                .field("secret", &"<redacted>")
+                .finish(),
+            Self::SetEnvVar(var) => f
+                .debug_tuple("ProviderSecretUpdate::SetEnvVar")
+                .field(var)
+                .finish(),
+            Self::SetSessionOnly(_) => f
+                .debug_tuple("ProviderSecretUpdate::SetSessionOnly")
+                .field(&"<redacted>")
+                .finish(),
+            Self::Clear => f.write_str("ProviderSecretUpdate::Clear"),
+        }
+    }
+}
+
 /// Commands dispatched from the UI thread or application lifecycle host to `AppCore`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AppCommand {
@@ -129,8 +168,15 @@ pub enum AppCommand {
     },
     /// Cancels an active generation stream for `conversation_id`.
     CancelGeneration { conversation_id: ConversationId },
-    /// Validates, persists, and rebuilds an updated provider configuration.
+    /// Validates, persists, and rebuilds an updated provider configuration (preserving secrets).
     UpdateProviderConfig(ProviderConfig),
+    /// Atomically validates, updates zero-disk secret state, persists, and rebuilds a provider.
+    SaveProvider {
+        config: ProviderConfig,
+        secret_update: ProviderSecretUpdate,
+    },
+    /// Deletes a custom provider, cleans up keyring/session secrets, and cascades model settings.
+    DeleteProvider { provider_id: ProviderId },
     /// Starts a streaming model download via a catalog-capable provider (`POST /pull`).
     PullModel {
         provider_id: ProviderId,
@@ -255,6 +301,8 @@ pub enum ControlEvent {
     },
     /// Provider configuration saved and applied cleanly.
     ProviderConfigSaved(ProviderConfig),
+    /// Custom provider deleted from registry, secrets store, and SQLite.
+    ProviderDeleted { provider_id: ProviderId },
     /// Incremental download progress emitted during `AppCommand::PullModel`.
     ModelPullProgress {
         provider_id: ProviderId,

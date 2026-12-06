@@ -729,6 +729,13 @@ async fn dispatch_command(
             ensure_registry_hydrated(ctx, registry_hydrated).await;
             handle_update_provider_config(ctx, config, tasks).await;
         }
+        AppCommand::SaveProvider { .. } | AppCommand::DeleteProvider { .. } => {
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::ErrorBanner("provider CRUD not yet wired".to_owned()),
+            )
+            .await;
+        }
         AppCommand::PullModel {
             provider_id,
             request,
