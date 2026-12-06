@@ -1064,6 +1064,97 @@ impl AssistantProfile {
     }
 }
 
+/// Curated starter assistant profiles seeded once on first launch when no assistants exist.
+///
+/// All presets leave `default_provider_id`/`default_model_id` unset so they inherit whatever
+/// local Lemonade or remote model the user currently has selected, and remain fully editable
+/// or deletable by the user.
+#[must_use]
+pub fn default_assistant_profiles(now: i64) -> Vec<AssistantProfile> {
+    vec![
+        AssistantProfile {
+            id: AssistantId::new("preset-code-reviewer"),
+            name: "Code Reviewer".to_owned(),
+            description: "Reviews code for bugs, security issues, performance, and clarity."
+                .to_owned(),
+            system_prompt: "You are a senior software engineer conducting a focused code review. Prioritize correctness, edge cases, security/safety, and performance before style. Report findings clearly with concrete, minimal fixes and respond in the user's language.".to_owned(),
+            default_provider_id: None,
+            default_model_id: None,
+            params: SamplingParams {
+                temperature: Some(0.2),
+                top_p: Some(0.9),
+                ..SamplingParams::default()
+            },
+            created_at: now,
+            updated_at: now,
+        },
+        AssistantProfile {
+            id: AssistantId::new("preset-debugger"),
+            name: "Debugger & Architect".to_owned(),
+            description: "Diagnoses root causes step-by-step and weighs architectural trade-offs."
+                .to_owned(),
+            system_prompt: "You are a systems architect and systematic debugger. Separate verified facts from hypotheses, identify root causes before suggesting workarounds, explain trade-offs concisely, and respond in the user's language.".to_owned(),
+            default_provider_id: None,
+            default_model_id: None,
+            params: SamplingParams {
+                temperature: Some(0.25),
+                top_p: Some(0.9),
+                ..SamplingParams::default()
+            },
+            created_at: now,
+            updated_at: now,
+        },
+        AssistantProfile {
+            id: AssistantId::new("preset-technical-writer"),
+            name: "Technical Writer".to_owned(),
+            description: "Turns notes and code into clear docs, READMEs, and structured summaries."
+                .to_owned(),
+            system_prompt: "You are a precise technical writer. Produce clear, scannable documentation, summaries, and specs using clean headings, tables, and concrete examples without filler. Match the user's language.".to_owned(),
+            default_provider_id: None,
+            default_model_id: None,
+            params: SamplingParams {
+                temperature: Some(0.4),
+                top_p: Some(0.9),
+                ..SamplingParams::default()
+            },
+            created_at: now,
+            updated_at: now,
+        },
+        AssistantProfile {
+            id: AssistantId::new("preset-translator"),
+            name: "Translator & Editor".to_owned(),
+            description: "Natural translation and copy-editing while preserving intent and terms."
+                .to_owned(),
+            system_prompt: "You are a skilled translator and editor. Translate or refine text so it reads naturally while preserving exact meaning, technical terminology, code snippets, and formatting. Avoid unnecessary commentary unless requested.".to_owned(),
+            default_provider_id: None,
+            default_model_id: None,
+            params: SamplingParams {
+                temperature: Some(0.3),
+                top_p: Some(0.9),
+                ..SamplingParams::default()
+            },
+            created_at: now,
+            updated_at: now,
+        },
+        AssistantProfile {
+            id: AssistantId::new("preset-brainstorm"),
+            name: "Brainstorm Partner".to_owned(),
+            description: "Explores distinct product ideas, creative angles, and alternatives."
+                .to_owned(),
+            system_prompt: "You are a sharp brainstorming partner. Offer distinct, concrete options with brief pros and cons instead of generic lists, challenge weak assumptions constructively, and respond in the user's language.".to_owned(),
+            default_provider_id: None,
+            default_model_id: None,
+            params: SamplingParams {
+                temperature: Some(0.8),
+                top_p: Some(0.95),
+                ..SamplingParams::default()
+            },
+            created_at: now,
+            updated_at: now,
+        },
+    ]
+}
+
 /// Supported conversation export formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

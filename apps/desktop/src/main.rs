@@ -6,11 +6,14 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use kestrel_core::domain::{AppSettings, ModelListFilter, ProviderConfig, ProviderKind};
+use kestrel_core::chat_service::unix_timestamp_secs;
+use kestrel_core::domain::{
+    AppSettings, ModelListFilter, ProviderConfig, ProviderKind, default_assistant_profiles,
+};
 use kestrel_core::error::{CoreError, ProviderError, StorageError};
 use kestrel_core::events::AppCommand;
 use kestrel_core::ports::provider::{AiProvider, ProviderFactory};
-use kestrel_core::ports::storage::ProviderRepository;
+use kestrel_core::ports::storage::{AssistantRepository, ProviderRepository};
 use kestrel_core::runtime::{AppCore, CoreDependencies, SettingsService};
 use kestrel_providers::{LemonadeProvider, OpenAiCompatibleProvider, default_lemonade_config};
 use kestrel_storage::{LocalExportFileStore, SqliteStore, StrictSecretStore, TomlSettingsStore};
@@ -242,6 +245,10 @@ async fn bootstrap(paths: &AppPaths) -> Result<BootstrapContext, BootstrapError>
         }
     };
 
+    if let Err(err) = seed_default_assistants_if_empty(sqlite.as_ref()).await {
+        tracing::warn!(error = %err, "failed to seed default starter assistants");
+    }
+
     let settings_store = Arc::new(TomlSettingsStore::new(paths.settings_path.clone()));
     let settings_service = SettingsService::new(settings_store.clone());
     let initial_settings = match settings_service.load().await {
@@ -281,6 +288,21 @@ async fn seed_default_providers_if_empty(
         return Ok(vec![default_lemonade]);
     }
     Ok(existing)
+}
+
+async fn seed_default_assistants_if_empty(
+    assistants: &dyn AssistantRepository,
+) -> Result<(), StorageError> {
+    let existing = assistants.list_assistants().await?;
+    if existing.is_empty() {
+        let now = unix_timestamp_secs();
+        let presets = default_assistant_profiles(now);
+        for profile in &presets {
+            assistants.upsert_assistant(profile.clone()).await?;
+        }
+        tracing::info!(count = presets.len(), "seeded default starter assistants");
+    }
+    Ok(())
 }
 
 fn enqueue_startup_provider_probes(
@@ -739,6 +761,11 @@ mod tests {
                     ref conversations,
                     ..
                 } if settings == &AppSettings::default() && conversations.is_empty()
+            ));
+            let assistants_evt = core_handle.recv_control().await.unwrap();
+            assert!(matches!(
+                assistants_evt,
+                ControlEvent::AssistantsUpdated(ref presets) if presets.len() == 5
             ));
 
             let updated = AppSettings {

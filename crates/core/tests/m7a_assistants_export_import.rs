@@ -286,3 +286,17 @@ fn suggested_export_filename_sanitizes_unicode_and_path_separators() {
         "chat-42.json"
     );
 }
+
+#[test]
+fn default_assistant_profiles_are_valid_unique_and_inherit_active_model() {
+    let presets = kestrel_core::domain::default_assistant_profiles(1_700_000_000);
+    assert!(presets.len() >= 5);
+    let mut ids = HashSet::new();
+    for preset in &presets {
+        preset.validate().unwrap();
+        assert!(ids.insert(preset.id.as_str().to_owned()));
+        assert!(preset.default_provider_id.is_none());
+        assert!(preset.default_model_id.is_none());
+        assert!(!preset.system_prompt.trim().is_empty());
+    }
+}
