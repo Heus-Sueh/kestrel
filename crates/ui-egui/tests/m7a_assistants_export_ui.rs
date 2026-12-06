@@ -178,7 +178,8 @@ fn assistants_view_crud_delete_dialog_launch_chat_and_compact_settle() {
         AppCommand::DeleteAssistant { assistant_id } if assistant_id.as_str() == "asst-ui-1"
     )));
 
-    // Starting a chat with an assistant prefills its default model lazily and emits CreateConversationWithAssistant.
+    // Starting a chat with an assistant prefills its default model lazily on the Home screen
+    // without creating an empty SQLite conversation until the first message is sent.
     let launch_cmds = click_labeled(
         &ctx,
         &mut state,
@@ -189,6 +190,18 @@ fn assistants_view_crud_delete_dialog_launch_chat_and_compact_settle() {
         "Start chat with assistant Rust Reviewer",
     );
     assert_eq!(state.active_view, ActiveView::Home);
+    assert!(
+        launch_cmds.is_empty(),
+        "starting with an assistant must stay lazy until first message: {launch_cmds:?}"
+    );
+    assert_eq!(
+        state
+            .active_chat
+            .pending_assistant_id
+            .as_ref()
+            .map(|a| a.as_str()),
+        Some("asst-ui-1")
+    );
     assert_eq!(
         state.selected_model,
         Some((
@@ -196,9 +209,13 @@ fn assistants_view_crud_delete_dialog_launch_chat_and_compact_settle() {
             ModelId::new("Gemma-4-E4B-it-GGUF")
         ))
     );
-    assert!(launch_cmds.iter().any(|c| matches!(
+    state.active_chat.composer_text = "Review this function".into();
+    let mut first_send = Vec::new();
+    state.submit_composer(&mut first_send);
+    assert!(first_send.iter().any(|c| matches!(
         c,
-        AppCommand::CreateConversationWithAssistant {
+        AppCommand::SendMessageWithImages {
+            conversation_id: None,
             assistant_id: Some(aid),
             ..
         } if aid.as_str() == "asst-ui-1"

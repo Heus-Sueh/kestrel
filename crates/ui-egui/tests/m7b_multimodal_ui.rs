@@ -231,14 +231,8 @@ fn vision_gating_staging_drag_drop_and_attachment_badges_with_zero_idle_repaints
         StagedImageSource::FilePath(_)
     ));
     let (out2, _) = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime, Vec::new());
-    assert_eq!(
-        find_accesskit_node(&out2, "Remove staged image diagram.png"),
-        Some(true)
-    );
-    assert_eq!(
-        find_accesskit_node(&out2, "Remove staged file spec.pdf"),
-        Some(true)
-    );
+    assert_eq!(find_accesskit_node(&out2, "Remove diagram.png"), Some(true));
+    assert_eq!(find_accesskit_node(&out2, "Remove spec.pdf"), Some(true));
     let _ = out;
 
     // 5. Submit attachments-only message emits SendMessageWithImages and clears staged list.
@@ -304,14 +298,35 @@ fn vision_gating_staging_drag_drop_and_attachment_badges_with_zero_idle_repaints
         attachments: att_map,
     });
 
-    // Settle layout then verify AccessKit badge and zero idle repaints.
+    // Settle layout then verify fastframe Attachment rendering, removed top bar controls,
+    // and zero idle repaints.
     for _ in 0..3 {
         let _ = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime, Vec::new());
     }
     let (settled, _) = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime, Vec::new());
     assert_eq!(
-        find_accesskit_node(&settled, "Attached image diagram.png · 67 B"),
-        Some(true)
+        find_accesskit_node(&settled, "Toggle conversation parameters drawer"),
+        None,
+        "cluttered top Params button must be removed"
+    );
+    assert_eq!(
+        find_accesskit_node(&settled, "Rename active conversation"),
+        None,
+        "cluttered top Rename button must be removed"
+    );
+    let has_attachment_card = settled
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .is_some_and(|u| {
+            u.nodes.iter().any(|(_, n)| {
+                n.label().is_some_and(|l| l.contains("diagram.png"))
+                    || n.value().is_some_and(|v| v.contains("diagram.png"))
+            })
+        });
+    assert!(
+        has_attachment_card,
+        "expected fastframe Attachment AccessKit node for diagram.png"
     );
     assert!(
         !ctx.has_requested_repaint(),

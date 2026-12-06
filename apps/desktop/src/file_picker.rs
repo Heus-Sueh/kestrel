@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use kestrel_core::domain::{ClipboardAttachment, MAX_IMAGE_ATTACHMENT_BYTES};
 use kestrel_core::error::StorageError;
 use kestrel_core::ports::BoxFuture;
 use kestrel_core::ports::storage::{CancellationToken, FilePicker};
@@ -33,6 +34,18 @@ impl FilePicker for DesktopFilePicker {
             tokio::task::spawn_blocking(move || pick_attachments_sync(allow_images, &cancel))
                 .await
                 .map_err(|err| StorageError::Io(format!("file picker task failed: {err}")))?
+        })
+    }
+
+    fn read_clipboard_attachments(
+        &self,
+        allow_images: bool,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<ClipboardAttachment, StorageError>> {
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || read_clipboard_sync(allow_images, &cancel))
+                .await
+                .map_err(|err| StorageError::Io(format!("clipboard reader task failed: {err}")))?
         })
     }
 }
@@ -226,6 +239,199 @@ fn pick_windows_sync(
     }
 }
 
+fn read_clipboard_sync(
+    allow_images: bool,
+    cancel: &CancellationToken,
+) -> Result<ClipboardAttachment, StorageError> {
+    if cancel.is_cancelled() {
+        return Ok(ClipboardAttachment::Empty);
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        read_linux_clipboard_sync(allow_images, cancel)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = allow_images;
+        Ok(ClipboardAttachment::Empty)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_bounded_bytes(
+    mut cmd: Command,
+    max_bytes: usize,
+    cancel: &CancellationToken,
+) -> Result<Option<Vec<u8>>, std::io::Error> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+
+    let stdout_handle = child.stdout.take().map(|pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe
+                .take((max_bytes.saturating_add(1)) as u64)
+                .read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let status = loop {
+        if cancel.is_cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(h) = stdout_handle {
+                let _ = h.join();
+            }
+            return Ok(None);
+        }
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    };
+
+    let bytes = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    if status.success() && bytes.len() <= max_bytes {
+        Ok(Some(bytes))
+    } else {
+        Ok(None)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_clipboard_sync(
+    allow_images: bool,
+    cancel: &CancellationToken,
+) -> Result<ClipboardAttachment, StorageError> {
+    let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    if is_wayland {
+        let mut list_cmd = Command::new("wl-paste");
+        list_cmd.arg("--list-types");
+        let Ok(Some(types_bytes)) = run_bounded_bytes(list_cmd, 32 * 1024, cancel) else {
+            return Ok(ClipboardAttachment::Empty);
+        };
+        let types_str = String::from_utf8_lossy(&types_bytes);
+        let types: Vec<&str> = types_str.lines().map(str::trim).collect();
+
+        if types.contains(&"text/uri-list") {
+            let mut uri_cmd = Command::new("wl-paste");
+            uri_cmd.args(["--no-newline", "--type", "text/uri-list"]);
+            if let Ok(Some(uri_bytes)) = run_bounded_bytes(uri_cmd, 256 * 1024, cancel) {
+                let paths = parse_file_uri_list(&String::from_utf8_lossy(&uri_bytes));
+                if !paths.is_empty() {
+                    return Ok(ClipboardAttachment::FilePaths(paths));
+                }
+            }
+        }
+
+        if allow_images {
+            for (mime, ext) in [
+                ("image/png", "png"),
+                ("image/jpeg", "jpg"),
+                ("image/webp", "webp"),
+                ("image/gif", "gif"),
+            ] {
+                if types.contains(&mime) {
+                    let mut img_cmd = Command::new("wl-paste");
+                    img_cmd.args(["--type", mime]);
+                    if let Ok(Some(img_bytes)) =
+                        run_bounded_bytes(img_cmd, MAX_IMAGE_ATTACHMENT_BYTES, cancel)
+                        && !img_bytes.is_empty()
+                    {
+                        return Ok(ClipboardAttachment::Image {
+                            filename: format!("pasted-image.{ext}"),
+                            bytes: img_bytes,
+                        });
+                    }
+                }
+            }
+        }
+        return Ok(ClipboardAttachment::Empty);
+    }
+
+    // X11 fallback via xclip.
+    let mut list_cmd = Command::new("xclip");
+    list_cmd.args(["-selection", "clipboard", "-t", "TARGETS", "-o"]);
+    let Ok(Some(types_bytes)) = run_bounded_bytes(list_cmd, 32 * 1024, cancel) else {
+        return Ok(ClipboardAttachment::Empty);
+    };
+    let types_str = String::from_utf8_lossy(&types_bytes);
+    let types: Vec<&str> = types_str.lines().map(str::trim).collect();
+    if types.contains(&"text/uri-list") {
+        let mut uri_cmd = Command::new("xclip");
+        uri_cmd.args(["-selection", "clipboard", "-t", "text/uri-list", "-o"]);
+        if let Ok(Some(uri_bytes)) = run_bounded_bytes(uri_cmd, 256 * 1024, cancel) {
+            let paths = parse_file_uri_list(&String::from_utf8_lossy(&uri_bytes));
+            if !paths.is_empty() {
+                return Ok(ClipboardAttachment::FilePaths(paths));
+            }
+        }
+    }
+    if allow_images && types.contains(&"image/png") {
+        let mut img_cmd = Command::new("xclip");
+        img_cmd.args(["-selection", "clipboard", "-t", "image/png", "-o"]);
+        if let Ok(Some(img_bytes)) = run_bounded_bytes(img_cmd, MAX_IMAGE_ATTACHMENT_BYTES, cancel)
+            && !img_bytes.is_empty()
+        {
+            return Ok(ClipboardAttachment::Image {
+                filename: "pasted-image.png".to_owned(),
+                bytes: img_bytes,
+            });
+        }
+    }
+    Ok(ClipboardAttachment::Empty)
+}
+
+fn parse_file_uri_list(raw: &str) -> Vec<PathBuf> {
+    raw.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter_map(|line| {
+            let rest = line
+                .strip_prefix("file://localhost")
+                .or_else(|| line.strip_prefix("file://"))?;
+            let decoded = percent_decode(rest);
+            (!decoded.is_empty()).then(|| PathBuf::from(decoded))
+        })
+        .collect()
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+const fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn parse_newline_paths(stdout: &str) -> Vec<PathBuf> {
     stdout
         .lines()
@@ -237,7 +443,7 @@ fn parse_newline_paths(stdout: &str) -> Vec<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_newline_paths;
+    use super::{parse_file_uri_list, parse_newline_paths};
     use std::path::PathBuf;
 
     #[test]
@@ -249,6 +455,20 @@ mod tests {
                 PathBuf::from("/tmp/a.png"),
                 PathBuf::from("/tmp/notes.md"),
                 PathBuf::from("/tmp/report.pdf"),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_file_uri_list_decodes_spaces_and_ignores_comments() {
+        let parsed = parse_file_uri_list(
+            "# comment\nfile:///home/heus/My%20Photo.png\r\nfile://localhost/tmp/doc%201.pdf\nhttps://ignored\n",
+        );
+        assert_eq!(
+            parsed,
+            vec![
+                PathBuf::from("/home/heus/My Photo.png"),
+                PathBuf::from("/tmp/doc 1.pdf"),
             ]
         );
     }

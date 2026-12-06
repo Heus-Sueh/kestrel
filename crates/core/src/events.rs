@@ -145,17 +145,21 @@ pub enum AppCommand {
         model_id: ModelId,
         content: String,
     },
-    /// Sends a user message with one or more staged attachments (images and/or documents).
+    /// Sends a user message with optional staged attachments (images and/or documents) and optional
+    /// lazy assistant binding on the first turn (`conversation_id: None`).
     /// Images are gated by `supports_vision == Supported`; text/code/PDF documents work on all models.
     SendMessageWithImages {
         conversation_id: Option<ConversationId>,
         provider_id: ProviderId,
         model_id: ModelId,
+        assistant_id: Option<AssistantId>,
         content: String,
         images: Vec<StagedImageInput>,
     },
     /// Opens the native OS multi-file picker asynchronously to select one or more attachments.
     OpenAttachmentPicker { allow_images: bool },
+    /// Checks the OS clipboard off-thread for copied files (`text/uri-list`) or raster images.
+    PasteClipboardAttachments { allow_images: bool },
     /// Non-destructively edits a message (creates a sibling under the same `parent_id`).
     /// Editing a user message re-runs generation; editing an assistant message saves without re-running.
     EditMessage {
@@ -312,8 +316,10 @@ pub enum ControlEvent {
         conversation_id: ConversationId,
         attachments: BTreeMap<MessageId, Vec<ImageAttachment>>,
     },
-    /// Files selected by the user from the native OS multi-file picker dialog.
+    /// Files selected by the user from the native OS multi-file picker dialog or pasted via clipboard.
     AttachmentsPicked { paths: Vec<PathBuf> },
+    /// Raster image bytes pasted from the OS clipboard (e.g. screenshot via `Ctrl+V`).
+    ClipboardImagePasted { filename: String, bytes: Vec<u8> },
     /// Results returned for an asynchronous `AppCommand::SearchConversations` query.
     SearchResults {
         request_id: u64,

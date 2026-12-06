@@ -180,6 +180,7 @@ async fn m7b_e2e_attach_png_persists_blob_sends_data_uri_reloads_and_cascades_de
             conversation_id: None,
             provider_id: pid.clone(),
             model_id: mid.clone(),
+            assistant_id: None,
             content: "Explain this chart".into(),
             images: vec![
                 StagedImageInput {

@@ -18,14 +18,15 @@ use crate::chat_service::{
 };
 use crate::domain::{
     AppSettings, AssistantId, AssistantProfile, AttachmentId, AttachmentKind, CapabilitySupport,
-    ChatMessage, ChatRequest, ChatStreamEvent, ConversationId, ConversationRecord,
-    ConversationSummary, DocumentPart, DownloadAction, ExportFormat, ExportedConversation,
-    ImageAttachment, ImagePart, InferenceStats, LoadOptions, MAX_IMAGE_ATTACHMENT_BYTES,
-    MAX_IMAGES_PER_MESSAGE, Message, MessageFinalize, MessageId, MessageRole, MessageStatus,
-    ModelCapabilities, ModelId, ModelInfo, ModelListFilter, ModelLoadOptions, ModelLoadState,
-    ModelUserSettings, ProviderConfig, ProviderId, ProviderKind, PullRequest, SamplingParams,
-    SecretRef, StagedImageInput, StagedImageSource, StoredBlob, TokenUsage,
-    classify_attachment_bytes, is_image_mime, is_sensitive_custom_header, validate_image_bytes,
+    ChatMessage, ChatRequest, ChatStreamEvent, ClipboardAttachment, ConversationId,
+    ConversationRecord, ConversationSummary, DocumentPart, DownloadAction, ExportFormat,
+    ExportedConversation, ImageAttachment, ImagePart, InferenceStats, LoadOptions,
+    MAX_IMAGE_ATTACHMENT_BYTES, MAX_IMAGES_PER_MESSAGE, Message, MessageFinalize, MessageId,
+    MessageRole, MessageStatus, ModelCapabilities, ModelId, ModelInfo, ModelListFilter,
+    ModelLoadOptions, ModelLoadState, ModelUserSettings, ProviderConfig, ProviderId, ProviderKind,
+    PullRequest, SamplingParams, SecretRef, StagedImageInput, StagedImageSource, StoredBlob,
+    TokenUsage, classify_attachment_bytes, is_image_mime, is_sensitive_custom_header,
+    validate_image_bytes,
 };
 use crate::error::{CoreError, ProviderError, StorageError};
 use crate::events::{
@@ -871,6 +872,7 @@ async fn dispatch_command(
             conversation_id,
             provider_id,
             model_id,
+            assistant_id,
             content,
             images,
         } => {
@@ -880,6 +882,7 @@ async fn dispatch_command(
                 conversation_id,
                 provider_id,
                 model_id,
+                assistant_id,
                 content,
                 images,
                 tasks,
@@ -907,6 +910,34 @@ async fn dispatch_command(
                             ControlEvent::ErrorBanner(format!("failed to open file picker: {err}")),
                         )
                         .await;
+                    }
+                }
+            });
+        }
+        AppCommand::PasteClipboardAttachments { allow_images } => {
+            let task_ctx = ctx.clone();
+            let cancel = ctx.shutdown_token.child_token();
+            tasks.spawn(async move {
+                match task_ctx
+                    .deps
+                    .file_picker
+                    .read_clipboard_attachments(allow_images, cancel)
+                    .await
+                {
+                    Ok(ClipboardAttachment::FilePaths(paths)) if !paths.is_empty() => {
+                        emit_ignoring_closed(&task_ctx, ControlEvent::AttachmentsPicked { paths })
+                            .await;
+                    }
+                    Ok(ClipboardAttachment::Image { filename, bytes }) if !bytes.is_empty() => {
+                        emit_ignoring_closed(
+                            &task_ctx,
+                            ControlEvent::ClipboardImagePasted { filename, bytes },
+                        )
+                        .await;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::debug!(error = %err, "clipboard attachment read skipped");
                     }
                 }
             });
@@ -2465,6 +2496,7 @@ async fn handle_send_message_cmd(
         conversation_id,
         provider_id,
         model_id,
+        None,
         content,
         Vec::new(),
         tasks,
@@ -2488,11 +2520,13 @@ fn extension_for_mime(mime: &str) -> &'static str {
     }
 }
 
+#[expect(clippy::too_many_arguments)]
 async fn handle_send_message_with_images_cmd(
     ctx: &RuntimeCtx,
     conversation_id: Option<ConversationId>,
     provider_id: ProviderId,
     model_id: ModelId,
+    assistant_id: Option<AssistantId>,
     content: String,
     images: Vec<StagedImageInput>,
     tasks: &mut JoinSet<()>,
@@ -2660,12 +2694,20 @@ async fn handle_send_message_with_images_cmd(
 
     let (mut conv, created_new) = match conversation_id {
         None => {
+            let bound_assistant_id = if let Some(ref aid) = assistant_id {
+                match ctx.deps.assistants.get_assistant(aid).await {
+                    Ok(Some(profile)) => Some(profile.id.as_str().to_owned()),
+                    _ => None,
+                }
+            } else {
+                None
+            };
             let new_conv = ConversationRecord {
                 id: ConversationId::new_ulid(),
                 title: auto_title_from_prompt(&title_seed),
                 provider_id: Some(provider_id.clone()),
                 model_id: Some(model_id.clone()),
-                assistant_id: None,
+                assistant_id: bound_assistant_id,
                 active_leaf_message_id: None,
                 system_prompt: settings.default_system_prompt.clone(),
                 params: SamplingParams::default(),

@@ -572,10 +572,12 @@ fn shortcuts_ctrl_n_focuses_composer_and_sticky_scroll_shows_jump_to_bottom() {
             modifiers: Modifiers::COMMAND,
         }],
     );
-    assert!(matches!(
-        cmds.as_slice(),
-        [AppCommand::CreateConversation { .. }]
-    ));
+    assert!(
+        cmds.is_empty(),
+        "Ctrl+N must return to the clean Home screen without creating an empty SQLite chat: {cmds:?}"
+    );
+    assert!(state.active_chat.conversation.is_none());
+    assert!(state.active_chat.messages.is_empty());
 
     // Detached scroll exposes "Jump to latest ↓" button and clicking re-anchors sticky_scroll.
     state.apply_control_event(ControlEvent::ConversationLoaded {

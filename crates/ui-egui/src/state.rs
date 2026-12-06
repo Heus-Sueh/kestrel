@@ -922,6 +922,7 @@ pub struct StagedImageUi {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ActiveConversationState {
     pub conversation: Option<ConversationRecord>,
+    pub pending_assistant_id: Option<AssistantId>,
     pub ephemeral: bool,
     pub branch_siblings: BTreeMap<MessageId, MessageBranchInfo>,
     pub attachments: BTreeMap<MessageId, Vec<ImageAttachment>>,
@@ -955,6 +956,7 @@ impl Default for ActiveConversationState {
     fn default() -> Self {
         Self {
             conversation: None,
+            pending_assistant_id: None,
             ephemeral: false,
             branch_siblings: BTreeMap::new(),
             attachments: BTreeMap::new(),
@@ -1671,6 +1673,7 @@ impl UiViewState {
                         .sync_drafts_from_conversation(&conversation);
                 }
                 self.active_chat.ephemeral = false;
+                self.active_chat.pending_assistant_id = None;
                 self.active_chat.branch_siblings.clear();
                 self.active_chat.attachments.clear();
                 self.active_chat.ephemeral_attachments.clear();
@@ -1752,6 +1755,9 @@ impl UiViewState {
             }
             ControlEvent::AttachmentsPicked { paths } => {
                 self.stage_attachment_files(paths);
+            }
+            ControlEvent::ClipboardImagePasted { filename, bytes } => {
+                self.stage_image_bytes(filename, bytes);
             }
             ControlEvent::SearchResults {
                 request_id,
@@ -2744,7 +2750,8 @@ impl UiViewState {
         Vec::new()
     }
 
-    /// Starts a fresh chat view, clears active thread selection, and requests composer focus.
+    /// Returns to the clean Home screen for a fresh chat without creating an empty SQLite row
+    /// until the user sends the first message.
     pub fn begin_new_chat(&mut self, commands: &mut Vec<AppCommand>) {
         if self.active_chat.ephemeral
             && let Some(cmd) = self.cancel_active_generation()
@@ -2762,14 +2769,6 @@ impl UiViewState {
             let caps = self.resolved_model_capabilities(pid, mid);
             self.active_chat.known_context_length = caps.context_length;
         }
-        let (provider_id, model_id) = match &self.selected_model {
-            Some((pid, mid)) => (Some(pid.clone()), Some(mid.clone())),
-            None => (None, None),
-        };
-        commands.push(AppCommand::CreateConversation {
-            provider_id,
-            model_id,
-        });
     }
 
     /// Starts an ephemeral (memory-only) chat session that never writes to SQLite or `search_fts`.
@@ -3055,7 +3054,12 @@ impl UiViewState {
         self.active_chat.jump_to_bottom_visible = false;
 
         let conversation_id = self.active_chat.conversation.as_ref().map(|c| c.id.clone());
-        if staged.is_empty() {
+        let assistant_id = if conversation_id.is_none() {
+            self.active_chat.pending_assistant_id.take()
+        } else {
+            None
+        };
+        if staged.is_empty() && assistant_id.is_none() {
             commands.push(AppCommand::SendMessage {
                 conversation_id,
                 provider_id,
@@ -3074,6 +3078,7 @@ impl UiViewState {
                 conversation_id,
                 provider_id,
                 model_id,
+                assistant_id,
                 content,
                 images,
             });
@@ -3413,26 +3418,51 @@ impl UiViewState {
             Some(PendingConfirmation::DeleteAssistant { assistant_id, name });
     }
 
-    /// Starts a new persisted conversation bound to `assistant` (prefilling its default model lazily).
+    /// Arms `assistant` on the Home screen for the next new conversation (prefilling its default
+    /// model lazily without writing an empty conversation to SQLite until the first message).
     pub fn start_chat_with_assistant(
         &mut self,
         assistant: &AssistantProfile,
         commands: &mut Vec<AppCommand>,
     ) {
+        if self.active_chat.ephemeral
+            && let Some(cmd) = self.cancel_active_generation()
+        {
+            commands.push(cmd);
+        }
+        let preserved_draft =
+            if self.active_chat.conversation.is_none() && self.active_chat.messages.is_empty() {
+                std::mem::take(&mut self.active_chat.composer_text)
+            } else {
+                String::new()
+            };
+        let preserved_staged =
+            if self.active_chat.conversation.is_none() && self.active_chat.messages.is_empty() {
+                std::mem::take(&mut self.active_chat.staged_images)
+            } else {
+                Vec::new()
+            };
         self.active_view = ActiveView::Home;
-        self.active_chat.ephemeral = false;
-        self.active_chat.focus_composer_requested = true;
+        self.sidebar_renaming = None;
+        self.active_chat = ActiveConversationState {
+            pending_assistant_id: Some(assistant.id.clone()),
+            composer_text: preserved_draft,
+            staged_images: preserved_staged,
+            system_prompt_draft: self.settings.default_system_prompt.clone(),
+            focus_composer_requested: true,
+            ..Default::default()
+        };
         if let (Some(pid), Some(mid)) = (
             assistant.default_provider_id.as_ref(),
             assistant.default_model_id.as_ref(),
         ) {
             self.selected_model = Some((pid.clone(), mid.clone()));
+            self.active_chat.known_context_length =
+                self.resolved_model_capabilities(pid, mid).context_length;
+        } else if let Some((pid, mid)) = &self.selected_model {
+            self.active_chat.known_context_length =
+                self.resolved_model_capabilities(pid, mid).context_length;
         }
-        commands.push(AppCommand::CreateConversationWithAssistant {
-            assistant_id: Some(assistant.id.clone()),
-            provider_id: assistant.default_provider_id.clone(),
-            model_id: assistant.default_model_id.clone(),
-        });
     }
 
     /// Requests exporting `conversation_id` to `format` (clipboard when `target_path` is `None`).

@@ -6,10 +6,10 @@ use std::path::{Path, PathBuf};
 pub use tokio_util::sync::CancellationToken;
 
 use crate::domain::{
-    AppSettings, AssistantId, AssistantProfile, ConversationId, ConversationRecord,
-    ConversationSummary, ImageAttachment, ImportSummary, Message, MessageBranchInfo,
-    MessageFinalize, MessageId, ModelId, ModelUserSettings, ProviderConfig, ProviderId, SearchHit,
-    SecretRef, StoredBlob, truncate_document_text,
+    AppSettings, AssistantId, AssistantProfile, ClipboardAttachment, ConversationId,
+    ConversationRecord, ConversationSummary, ImageAttachment, ImportSummary, Message,
+    MessageBranchInfo, MessageFinalize, MessageId, ModelId, ModelUserSettings, ProviderConfig,
+    ProviderId, SearchHit, SecretRef, StoredBlob, truncate_document_text,
 };
 use crate::error::StorageError;
 use crate::ports::BoxFuture;
@@ -197,7 +197,7 @@ pub trait BlobStore: Send + Sync {
     ) -> BoxFuture<'a, Result<Vec<u8>, StorageError>>;
 }
 
-/// Non-blocking native OS multi-file picker port implemented by the desktop host.
+/// Non-blocking native OS multi-file picker & clipboard attachment port implemented by the host.
 pub trait FilePicker: Send + Sync {
     /// Opens a native OS dialog to select one or more attachment files (photos, PDFs, documents).
     /// Returns `Ok(Vec::new())` when the user cancels the dialog.
@@ -206,6 +206,16 @@ pub trait FilePicker: Send + Sync {
         allow_images: bool,
         cancel: CancellationToken,
     ) -> BoxFuture<'_, Result<Vec<PathBuf>, StorageError>>;
+
+    /// Reads copied file URIs (`text/uri-list`) or raster image bytes from the OS clipboard.
+    /// Returns `Ok(ClipboardAttachment::Empty)` when the clipboard only holds plain text or is empty.
+    fn read_clipboard_attachments(
+        &self,
+        _allow_images: bool,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<ClipboardAttachment, StorageError>> {
+        Box::pin(async { Ok(ClipboardAttachment::Empty) })
+    }
 }
 
 /// Repository port for reusable named assistant profiles (`assistants` table).

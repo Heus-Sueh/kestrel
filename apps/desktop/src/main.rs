@@ -494,6 +494,7 @@ fn run(startup_origin: Instant) -> Result<(), AppExit> {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_app_id("kestrel")
             .with_title("Kestrel")
+            .with_drag_and_drop(true)
             .with_inner_size(ctx.initial_settings.window_size)
             .with_min_inner_size([320.0, 240.0]),
         ..Default::default()

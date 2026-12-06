@@ -894,6 +894,31 @@ pub struct StagedImageInput {
     pub source: StagedImageSource,
 }
 
+/// Result of inspecting the OS clipboard for pasted images or copied files (off the UI thread).
+#[derive(Clone, PartialEq, Eq)]
+pub enum ClipboardAttachment {
+    /// No image or file URI list found in clipboard (normal text paste applies).
+    Empty,
+    /// One or more local file paths copied from a file manager (`text/uri-list`).
+    FilePaths(Vec<PathBuf>),
+    /// Inline raster image bytes copied from a screenshot tool or image viewer.
+    Image { filename: String, bytes: Vec<u8> },
+}
+
+impl fmt::Debug for ClipboardAttachment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => f.write_str("ClipboardAttachment::Empty"),
+            Self::FilePaths(paths) => f.debug_tuple("FilePaths").field(paths).finish(),
+            Self::Image { filename, bytes } => f
+                .debug_struct("Image")
+                .field("filename", filename)
+                .field("bytes_len", &bytes.len())
+                .finish(),
+        }
+    }
+}
+
 /// Content-addressed blob metadata returned by [`crate::ports::storage::BlobStore`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredBlob {
