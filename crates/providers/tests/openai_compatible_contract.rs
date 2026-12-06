@@ -246,6 +246,7 @@ async fn openai_compatible_chat_stream_forwards_headers_filters_samplers_and_han
             ..Default::default()
         },
         assistant_prefill: None,
+        tools: Vec::new(),
     };
 
     let mut stream = provider
@@ -264,6 +265,7 @@ async fn openai_compatible_chat_stream_forwards_headers_filters_samplers_and_han
                 usage_tokens = Some((u.prompt_tokens, u.completion_tokens))
             }
             ChatStreamEvent::Finished { finish_reason } => finish = Some(finish_reason),
+            ChatStreamEvent::ToolCallDelta { .. } => {}
         }
     }
     assert_eq!(reasoning, "Plan.Deep");
@@ -290,6 +292,7 @@ async fn openai_compatible_chat_stream_forwards_headers_filters_samplers_and_han
             ..Default::default()
         },
         assistant_prefill: None,
+        tools: Vec::new(),
     };
     let cancel = CancellationToken::new();
     cancel.cancel();
@@ -358,6 +361,7 @@ async fn openai_compatible_maps_auth_rate_limit_context_limit_and_timeout_errors
         messages: vec![ChatMessage::text(MessageRole::User, "huge prompt")],
         params: SamplingParams::default(),
         assistant_prefill: None,
+        tools: Vec::new(),
     };
     assert!(matches!(
         provider.chat_stream(req, CancellationToken::new()).await,

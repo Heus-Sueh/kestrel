@@ -750,6 +750,7 @@ fn render_message_stream(
                     .message
                     .error_message
                     .clone();
+                let msg_metadata = state.active_chat.messages[idx].message.metadata.clone();
                 let rev = state.active_chat.messages[idx].content_revision;
                 let conv_provider = state
                     .active_chat
@@ -902,7 +903,106 @@ fn render_message_stream(
                     return;
                 }
 
-                // Assistant / System / Tool: full-width calm editorial prose directly on canvas.
+                if role == MessageRole::Tool {
+                    let tool_name = msg_metadata
+                        .get("tool_name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("tool");
+                    let is_err = msg_metadata
+                        .get("is_error")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let expanded = state.expanded_tool_messages.contains(&msg_id);
+                    let toggle_text = if expanded {
+                        format!("v Tool · {tool_name}")
+                    } else {
+                        format!("> Tool · {tool_name}")
+                    };
+                    let border = if is_err {
+                        tokens.status_error
+                    } else {
+                        tokens.border_subtle
+                    };
+
+                    Frame::NONE
+                        .fill(tokens.bg_elevated)
+                        .stroke(Stroke::new(1.0, border))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.set_max_width(col_width);
+                            ui.horizontal_wrapped(|ui| {
+                                let toggle_btn = ui.add(
+                                    Button::new(
+                                        RichText::new(&toggle_text)
+                                            .small()
+                                            .strong()
+                                            .color(tokens.text_primary),
+                                    )
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::NONE),
+                                );
+                                if toggle_btn.has_focus() {
+                                    draw_focus_ring(ui, toggle_btn.rect, 6, tokens);
+                                }
+                                let toggle_label =
+                                    format!("Toggle tool output for {tool_name} ({msg_id})");
+                                toggle_btn.widget_info(|| {
+                                    WidgetInfo::selected(
+                                        Role::Button,
+                                        true,
+                                        expanded,
+                                        toggle_label.clone(),
+                                    )
+                                });
+                                if toggle_btn.clicked() {
+                                    state.toggle_tool_message_expanded(&msg_id);
+                                }
+
+                                let badge_color = if is_err {
+                                    tokens.status_error
+                                } else {
+                                    tokens.status_ok
+                                };
+                                let badge_text = if is_err { "Error" } else { "Result" };
+                                ui.label(RichText::new(badge_text).small().color(badge_color));
+                            });
+
+                            if state.expanded_tool_messages.contains(&msg_id) {
+                                ui.add_space(6.0);
+                                Frame::NONE
+                                    .fill(tokens.bg_sidebar)
+                                    .stroke(Stroke::new(1.0, tokens.border_subtle))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(Margin::same(8))
+                                    .show(ui, |ui| {
+                                        egui::ScrollArea::vertical()
+                                            .id_salt(format!("kestrel_tool_out_{msg_id}"))
+                                            .max_height(240.0)
+                                            .show(ui, |ui| {
+                                                let body = if content.is_empty() {
+                                                    "(empty tool output)"
+                                                } else {
+                                                    content.as_str()
+                                                };
+                                                ui.add(
+                                                    Label::new(
+                                                        RichText::new(body)
+                                                            .monospace()
+                                                            .small()
+                                                            .color(tokens.text_primary),
+                                                    )
+                                                    .selectable(true),
+                                                );
+                                            });
+                                    });
+                            }
+                        });
+                    ui.add_space(12.0);
+                    return;
+                }
+
+                // Assistant / System: full-width calm editorial prose directly on canvas.
                 let md_style = MarkdownRenderStyle {
                     dark_mode,
                     font_scale,
@@ -1014,6 +1114,33 @@ fn render_message_stream(
                             let _ = md_cache.render_message(
                                 ui, tokens, &msg_id, rev, &content, md_style,
                             );
+                        } else if let Some(calls) = msg_metadata
+                            .get("tool_calls")
+                            .and_then(|v| v.as_array())
+                            .filter(|arr| !arr.is_empty())
+                        {
+                            let names: Vec<&str> = calls
+                                .iter()
+                                .filter_map(|c| c.get("name").and_then(|n| n.as_str()))
+                                .collect();
+                            let summary = if names.is_empty() {
+                                format!("Requested {} tool call(s)", calls.len())
+                            } else {
+                                format!("Requested tool: {}", names.join(", "))
+                            };
+                            Frame::NONE
+                                .fill(tokens.bg_elevated)
+                                .stroke(Stroke::new(1.0, tokens.border_subtle))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(10, 6))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(summary)
+                                            .monospace()
+                                            .small()
+                                            .color(tokens.text_secondary),
+                                    );
+                                });
                         } else if status == MessageStatus::Streaming {
                             ui.label(
                                 RichText::new("Thinking…").small().color(tokens.text_muted),

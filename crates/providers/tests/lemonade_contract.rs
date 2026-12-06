@@ -662,6 +662,7 @@ async fn lemonade_load_unload_system_info_stats_and_chat_stream_contracts() {
             ..SamplingParams::default()
         },
         assistant_prefill: None,
+        tools: Vec::new(),
     };
     let mut stream = provider
         .chat_stream(request, CancellationToken::new())
@@ -842,6 +843,7 @@ async fn lemonade_supports_custom_api_prefix_headers_and_live_lemond_system_info
                 messages: vec![ChatMessage::text(MessageRole::User, "ping")],
                 params: SamplingParams::default(),
                 assistant_prefill: None,
+                tools: Vec::new(),
             },
             CancellationToken::new(),
         )
@@ -1037,6 +1039,7 @@ async fn lemonade_chat_stream_forwards_all_sampling_params_prefill_and_timeout()
                     stop: vec!["\n\n".to_owned(), "STOP".to_owned()],
                 },
                 assistant_prefill: Some("Sure, here is".to_owned()),
+                tools: Vec::new(),
             },
             CancellationToken::new(),
         )
@@ -1072,6 +1075,7 @@ async fn lemonade_chat_stream_forwards_all_sampling_params_prefill_and_timeout()
                 messages: vec![ChatMessage::text(MessageRole::User, "Hello")],
                 params: SamplingParams::default(),
                 assistant_prefill: None,
+                tools: Vec::new(),
             },
             CancellationToken::new(),
         )

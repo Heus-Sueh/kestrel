@@ -1063,6 +1063,191 @@ pub fn truncate_document_text(text: &str) -> String {
     }
 }
 
+/// Maximum number of agentic tool-calling rounds allowed within a single user turn.
+pub const MAX_TOOL_ROUNDS: usize = 8;
+
+/// Maximum UTF-8 byte length captured from a single MCP tool execution output (64 KiB).
+pub const MAX_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
+
+/// Stable string identifier for a configured MCP server (`mcp_servers.id`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct McpServerId(String);
+
+impl McpServerId {
+    #[must_use]
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
+    #[must_use]
+    pub fn new_ulid() -> Self {
+        Self(new_ulid())
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for McpServerId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Persisted configuration for a local stdio MCP server (`mcp_servers` table).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpServerConfig {
+    pub id: McpServerId,
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+impl fmt::Debug for McpServerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let env_keys: Vec<&String> = self.env.keys().collect();
+        f.debug_struct("McpServerConfig")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("command", &self.command)
+            .field("args", &self.args)
+            .field("env_keys", &env_keys)
+            .field("enabled", &self.enabled)
+            .finish()
+    }
+}
+
+impl McpServerConfig {
+    /// Validates required fields and rejects empty or control-character-corrupted inputs.
+    pub fn validate(&self) -> Result<(), StorageError> {
+        if self.id.as_str().trim().is_empty() {
+            return Err(StorageError::InvalidConfig(
+                "MCP server id must not be empty".to_owned(),
+            ));
+        }
+        let name = self.name.trim();
+        if name.is_empty() || name.chars().count() > 120 {
+            return Err(StorageError::InvalidConfig(
+                "MCP server name must be between 1 and 120 characters".to_owned(),
+            ));
+        }
+        let cmd = self.command.trim();
+        if cmd.is_empty() || cmd.contains('\0') || cmd.contains('\n') {
+            return Err(StorageError::InvalidConfig(
+                "MCP server command must be a non-empty executable name or path".to_owned(),
+            ));
+        }
+        for arg in &self.args {
+            if arg.contains('\0') {
+                return Err(StorageError::InvalidConfig(
+                    "MCP server arguments must not contain NUL bytes".to_owned(),
+                ));
+            }
+        }
+        for (k, v) in &self.env {
+            let key = k.trim();
+            if key.is_empty() || key.contains('=') || key.contains('\0') || v.contains('\0') {
+                return Err(StorageError::InvalidConfig(format!(
+                    "invalid MCP environment variable '{k}'"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Generates a collision-safe OpenAI function name (`mcp__<server_slug>__<tool_slug>`) <= 64 chars.
+#[must_use]
+pub fn qualify_mcp_tool_name(server_id: &McpServerId, tool_name: &str) -> String {
+    fn slug(raw: &str, max_len: usize) -> String {
+        let mut out = String::with_capacity(raw.len().min(max_len));
+        for ch in raw.chars() {
+            if out.len() >= max_len {
+                break;
+            }
+            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+                out.push(ch);
+            } else {
+                out.push('_');
+            }
+        }
+        if out.is_empty() {
+            out.push_str("tool");
+        }
+        out
+    }
+    let srv = slug(server_id.as_str(), 20);
+    let tool = slug(tool_name, 36);
+    format!("mcp__{srv}__{tool}")
+}
+
+/// Discovered tool metadata advertised by a connected MCP server via `tools/list`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolDefinition {
+    pub server_id: McpServerId,
+    pub server_name: String,
+    pub name: String,
+    pub qualified_name: String,
+    pub description: String,
+    pub input_schema: serde_json::Value,
+}
+
+/// Model-requested tool invocation emitted in an OpenAI/Lemonade `tool_calls` turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments_json: String,
+}
+
+/// Output returned after executing (or denying) an MCP tool call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolExecutionResult {
+    pub tool_call_id: String,
+    pub content: String,
+    pub is_error: bool,
+}
+
+/// Explicit user decision for a pending MCP tool call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolApprovalDecision {
+    Approve,
+    Deny { reason: Option<String> },
+}
+
+/// Pending tool execution awaiting explicit user approval in the UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingToolApproval {
+    pub approval_id: String,
+    pub conversation_id: ConversationId,
+    pub tool_call_id: String,
+    pub server_id: McpServerId,
+    pub server_name: String,
+    pub tool_name: String,
+    pub qualified_name: String,
+    pub arguments_pretty: String,
+}
+
+/// Live connection and tool-discovery state for a configured MCP server.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum McpServerStatus {
+    Disconnected,
+    Connecting,
+    Connected { tools: Vec<ToolDefinition> },
+    Error(String),
+}
+
 /// Single turn in an outgoing `ChatRequest`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
@@ -1070,16 +1255,22 @@ pub struct ChatMessage {
     pub content: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<ImagePart>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCall>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
 }
 
 impl ChatMessage {
-    /// Constructs a text-only [`ChatMessage`] with no attached images.
+    /// Constructs a text-only [`ChatMessage`] with no attached images or tool calls.
     #[must_use]
     pub fn text(role: MessageRole, content: impl Into<String>) -> Self {
         Self {
             role,
             content: content.into(),
             images: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
         }
     }
 }
@@ -1091,6 +1282,8 @@ pub struct ChatRequest {
     pub messages: Vec<ChatMessage>,
     pub params: SamplingParams,
     pub assistant_prefill: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<ToolDefinition>,
 }
 
 /// Terminal reason reported at the end of a chat stream.
@@ -1108,8 +1301,16 @@ pub enum FinishReason {
 pub enum ChatStreamEvent {
     ReasoningDelta(String),
     ContentDelta(String),
+    ToolCallDelta {
+        index: usize,
+        id: Option<String>,
+        name: Option<String>,
+        arguments_delta: String,
+    },
     Usage(TokenUsage),
-    Finished { finish_reason: FinishReason },
+    Finished {
+        finish_reason: FinishReason,
+    },
 }
 
 /// Options supplied when loading a model via `ModelLifecycle::load_model`.

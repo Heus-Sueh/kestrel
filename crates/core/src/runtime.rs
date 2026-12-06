@@ -1,13 +1,13 @@
 //! Headless core runtime loop, UI handle, provider orchestration, and validated settings service.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
-use tokio::sync::{RwLock as AsyncRwLock, mpsc};
+use tokio::sync::{RwLock as AsyncRwLock, mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
@@ -21,12 +21,13 @@ use crate::domain::{
     ChatMessage, ChatRequest, ChatStreamEvent, ClipboardAttachment, ConversationId,
     ConversationRecord, ConversationSummary, DocumentPart, DownloadAction, ExportFormat,
     ExportedConversation, ImageAttachment, ImagePart, InferenceStats, LoadOptions,
-    MAX_IMAGE_ATTACHMENT_BYTES, MAX_IMAGES_PER_MESSAGE, Message, MessageFinalize, MessageId,
-    MessageRole, MessageStatus, ModelCapabilities, ModelId, ModelInfo, ModelListFilter,
-    ModelLoadOptions, ModelLoadState, ModelUserSettings, ProviderConfig, ProviderId, ProviderKind,
-    PullRequest, SamplingParams, SecretRef, StagedImageInput, StagedImageSource, StoredBlob,
-    TokenUsage, classify_attachment_bytes, is_image_mime, is_sensitive_custom_header,
-    validate_image_bytes,
+    MAX_IMAGE_ATTACHMENT_BYTES, MAX_IMAGES_PER_MESSAGE, MAX_TOOL_ROUNDS, McpServerConfig,
+    McpServerId, McpServerStatus, Message, MessageFinalize, MessageId, MessageRole, MessageStatus,
+    ModelCapabilities, ModelId, ModelInfo, ModelListFilter, ModelLoadOptions, ModelLoadState,
+    ModelUserSettings, PendingToolApproval, ProviderConfig, ProviderId, ProviderKind, PullRequest,
+    SamplingParams, SecretRef, StagedImageInput, StagedImageSource, StoredBlob, TokenUsage,
+    ToolApprovalDecision, ToolCall, ToolDefinition, ToolExecutionResult, classify_attachment_bytes,
+    is_image_mime, is_sensitive_custom_header, new_ulid, validate_image_bytes,
 };
 use crate::error::{CoreError, ProviderError, StorageError};
 use crate::events::{
@@ -40,11 +41,11 @@ use crate::export::{
 use crate::model_service::{ModelEnsureOutcome, ModelService, ModelSwitchError};
 use crate::ports::BoxFuture;
 use crate::ports::provider::{
-    AiProvider, ProviderFactory, ProviderRegistry, UnsupportedProviderFactory,
+    AiProvider, McpClient, ProviderFactory, ProviderRegistry, UnsupportedProviderFactory,
 };
 use crate::ports::storage::{
     AssistantRepository, BlobStore, ConversationRepository, ExportFileStore, FilePicker,
-    ModelSettingsRepository, ProviderRepository, SecretStore, SettingsStore,
+    McpServerRepository, ModelSettingsRepository, ProviderRepository, SecretStore, SettingsStore,
 };
 
 const STATS_FETCH_TIMEOUT: Duration = Duration::from_secs(2);
@@ -186,6 +187,75 @@ impl FilePicker for NoopFilePicker {
     }
 }
 
+struct NoopMcpServerRepository;
+
+impl McpServerRepository for NoopMcpServerRepository {
+    fn list_mcp_servers(&self) -> BoxFuture<'_, Result<Vec<McpServerConfig>, StorageError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn upsert_mcp_server(
+        &self,
+        _server: McpServerConfig,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async {
+            Err(StorageError::Database(
+                "MCP server repository is not configured".to_owned(),
+            ))
+        })
+    }
+
+    fn delete_mcp_server<'a>(
+        &'a self,
+        _server_id: &'a McpServerId,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async {
+            Err(StorageError::Database(
+                "MCP server repository is not configured".to_owned(),
+            ))
+        })
+    }
+}
+
+struct NoopMcpClient;
+
+impl McpClient for NoopMcpClient {
+    fn connect_and_list_tools(
+        &self,
+        _config: McpServerConfig,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<Vec<ToolDefinition>, ProviderError>> {
+        Box::pin(async {
+            Err(ProviderError::Unsupported {
+                capability: "MCP client",
+            })
+        })
+    }
+
+    fn call_tool(
+        &self,
+        _config: McpServerConfig,
+        _tool_call_id: String,
+        _tool_name: String,
+        _arguments: serde_json::Value,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<ToolExecutionResult, ProviderError>> {
+        Box::pin(async {
+            Err(ProviderError::Unsupported {
+                capability: "MCP tool execution",
+            })
+        })
+    }
+
+    fn disconnect_server<'a>(&'a self, _server_id: &'a McpServerId) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn disconnect_all(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
 /// Port dependencies injected into [`AppCore::spawn`] by the composition root.
 #[derive(Clone)]
 pub struct CoreDependencies {
@@ -197,6 +267,8 @@ pub struct CoreDependencies {
     pub export_files: Arc<dyn ExportFileStore>,
     pub blobs: Arc<dyn BlobStore>,
     pub file_picker: Arc<dyn FilePicker>,
+    pub mcp_servers: Arc<dyn McpServerRepository>,
+    pub mcp_client: Arc<dyn McpClient>,
     pub secrets: Arc<dyn SecretStore>,
     pub provider_factory: Arc<dyn ProviderFactory>,
     pub checkpoint_policy: CheckpointPolicy,
@@ -221,6 +293,8 @@ impl CoreDependencies {
             export_files: Arc::new(NoopExportFileStore),
             blobs: Arc::new(NoopBlobStore),
             file_picker: Arc::new(NoopFilePicker),
+            mcp_servers: Arc::new(NoopMcpServerRepository),
+            mcp_client: Arc::new(NoopMcpClient),
             secrets,
             provider_factory: Arc::new(UnsupportedProviderFactory),
             checkpoint_policy: CheckpointPolicy::default(),
@@ -267,6 +341,20 @@ impl CoreDependencies {
     #[must_use]
     pub fn with_file_picker(mut self, file_picker: Arc<dyn FilePicker>) -> Self {
         self.file_picker = file_picker;
+        self
+    }
+
+    /// Replaces the [`McpServerRepository`] used to persist MCP stdio server configs.
+    #[must_use]
+    pub fn with_mcp_servers(mut self, mcp_servers: Arc<dyn McpServerRepository>) -> Self {
+        self.mcp_servers = mcp_servers;
+        self
+    }
+
+    /// Replaces the [`McpClient`] transport used for MCP `tools/list` and `tools/call`.
+    #[must_use]
+    pub fn with_mcp_client(mut self, mcp_client: Arc<dyn McpClient>) -> Self {
+        self.mcp_client = mcp_client;
         self
     }
 
@@ -542,6 +630,8 @@ struct RuntimeCtx {
     model_cache: Arc<StdMutex<HashMap<(ProviderId, ModelId), ModelInfo>>>,
     active_streams: Arc<StdMutex<HashMap<ConversationId, ActiveStreamEntry>>>,
     active_pulls: Arc<StdMutex<HashMap<(ProviderId, ModelId), ActivePullEntry>>>,
+    mcp_tools: Arc<StdMutex<HashMap<McpServerId, Vec<ToolDefinition>>>>,
+    pending_approvals: Arc<StdMutex<HashMap<String, oneshot::Sender<ToolApprovalDecision>>>>,
     telemetry_poller: Arc<StdMutex<Option<CancellationToken>>>,
     coalescer: StreamDeltaCoalescer,
     control_tx: mpsc::Sender<ControlEvent>,
@@ -565,6 +655,8 @@ async fn run_event_loop(
         model_cache: Arc::new(StdMutex::new(HashMap::new())),
         active_streams: Arc::new(StdMutex::new(HashMap::new())),
         active_pulls: Arc::new(StdMutex::new(HashMap::new())),
+        mcp_tools: Arc::new(StdMutex::new(HashMap::new())),
+        pending_approvals: Arc::new(StdMutex::new(HashMap::new())),
         telemetry_poller: Arc::new(StdMutex::new(None)),
         deps,
         coalescer,
@@ -647,11 +739,18 @@ async fn drain_active_streams_and_tasks(ctx: &RuntimeCtx, tasks: &mut JoinSet<()
         token.cancel();
     }
 
+    ctx.pending_approvals
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
+
     while let Some(res) = tasks.join_next().await {
         if let Err(err) = res {
             tracing::warn!(error = %err, "background core task failed while draining shutdown");
         }
     }
+
+    ctx.deps.mcp_client.disconnect_all().await;
 }
 
 async fn dispatch_command(
@@ -676,6 +775,11 @@ async fn dispatch_command(
                     && !assistants.is_empty()
                 {
                     emit_ignoring_closed(ctx, ControlEvent::AssistantsUpdated(assistants)).await;
+                }
+                if let Ok(mcp_servers) = ctx.deps.mcp_servers.list_mcp_servers().await
+                    && !mcp_servers.is_empty()
+                {
+                    emit_ignoring_closed(ctx, ControlEvent::McpServersUpdated(mcp_servers)).await;
                 }
                 for (provider_id, reason) in startup_issues {
                     emit_ignoring_closed(
@@ -1135,6 +1239,32 @@ async fn dispatch_command(
         }
         AppCommand::ImportBackupJson { json } => {
             handle_import_backup_json_cmd(ctx, json).await;
+        }
+        AppCommand::UpsertMcpServer(server) => {
+            handle_upsert_mcp_server_cmd(ctx, server).await;
+        }
+        AppCommand::DeleteMcpServer { server_id } => {
+            handle_delete_mcp_server_cmd(ctx, server_id).await;
+        }
+        AppCommand::ConnectMcpServer { server_id } => {
+            handle_connect_mcp_server_cmd(ctx, server_id, tasks).await;
+        }
+        AppCommand::DisconnectMcpServer { server_id } => {
+            handle_disconnect_mcp_server_cmd(ctx, server_id).await;
+        }
+        AppCommand::RespondToolApproval {
+            approval_id,
+            decision,
+        } => {
+            let sender = ctx
+                .pending_approvals
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&approval_id);
+            if let Some(tx) = sender {
+                let _ = tx.send(decision);
+            }
+            emit_ignoring_closed(ctx, ControlEvent::ToolApprovalResolved { approval_id }).await;
         }
         AppCommand::Shutdown => {}
     }
@@ -3841,6 +3971,7 @@ async fn run_ephemeral_chat_turn_inner(
         messages,
         params,
         assistant_prefill: None,
+        tools: Vec::new(),
     };
 
     let mut stream = match provider.chat_stream(request, cancel.clone()).await {
@@ -3875,6 +4006,7 @@ async fn run_ephemeral_chat_turn_inner(
                 ctx.coalescer
                     .push_reasoning(conversation_id, message_id, &chunk);
             }
+            Some(Ok(ChatStreamEvent::ToolCallDelta { .. })) => {}
             Some(Ok(ChatStreamEvent::Usage(usage))) => {
                 *sse_usage = Some(usage);
             }
@@ -3914,6 +4046,179 @@ async fn spawn_persisted_assistant_turn(
     });
 }
 
+async fn handle_upsert_mcp_server_cmd(ctx: &RuntimeCtx, server: McpServerConfig) {
+    if let Err(err) = server.validate() {
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        return;
+    }
+    let server_id = server.id.clone();
+    if let Err(err) = ctx.deps.mcp_servers.upsert_mcp_server(server).await {
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        return;
+    }
+    ctx.deps.mcp_client.disconnect_server(&server_id).await;
+    ctx.mcp_tools
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&server_id);
+    emit_ignoring_closed(
+        ctx,
+        ControlEvent::McpServerStatusUpdated {
+            server_id,
+            status: McpServerStatus::Disconnected,
+        },
+    )
+    .await;
+    if let Ok(list) = ctx.deps.mcp_servers.list_mcp_servers().await {
+        emit_ignoring_closed(ctx, ControlEvent::McpServersUpdated(list)).await;
+    }
+}
+
+async fn handle_delete_mcp_server_cmd(ctx: &RuntimeCtx, server_id: McpServerId) {
+    ctx.deps.mcp_client.disconnect_server(&server_id).await;
+    ctx.mcp_tools
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&server_id);
+    if let Err(err) = ctx.deps.mcp_servers.delete_mcp_server(&server_id).await {
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        return;
+    }
+    emit_ignoring_closed(
+        ctx,
+        ControlEvent::McpServerStatusUpdated {
+            server_id,
+            status: McpServerStatus::Disconnected,
+        },
+    )
+    .await;
+    if let Ok(list) = ctx.deps.mcp_servers.list_mcp_servers().await {
+        emit_ignoring_closed(ctx, ControlEvent::McpServersUpdated(list)).await;
+    }
+}
+
+async fn handle_disconnect_mcp_server_cmd(ctx: &RuntimeCtx, server_id: McpServerId) {
+    ctx.deps.mcp_client.disconnect_server(&server_id).await;
+    ctx.mcp_tools
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&server_id);
+    emit_ignoring_closed(
+        ctx,
+        ControlEvent::McpServerStatusUpdated {
+            server_id,
+            status: McpServerStatus::Disconnected,
+        },
+    )
+    .await;
+}
+
+async fn handle_connect_mcp_server_cmd(
+    ctx: &RuntimeCtx,
+    server_id: McpServerId,
+    tasks: &mut JoinSet<()>,
+) {
+    let server = match ctx.deps.mcp_servers.list_mcp_servers().await {
+        Ok(list) => list.into_iter().find(|s| s.id == server_id),
+        Err(err) => {
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+            return;
+        }
+    };
+    let Some(config) = server else {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner(format!("MCP server '{server_id}' not found")),
+        )
+        .await;
+        return;
+    };
+    if !config.enabled {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner(format!("MCP server '{}' is disabled", config.name)),
+        )
+        .await;
+        return;
+    }
+
+    emit_ignoring_closed(
+        ctx,
+        ControlEvent::McpServerStatusUpdated {
+            server_id: server_id.clone(),
+            status: McpServerStatus::Connecting,
+        },
+    )
+    .await;
+
+    let task_ctx = ctx.clone();
+    let cancel = ctx.shutdown_token.child_token();
+    tasks.spawn(async move {
+        match task_ctx
+            .deps
+            .mcp_client
+            .connect_and_list_tools(config, cancel)
+            .await
+        {
+            Ok(tools) => {
+                task_ctx
+                    .mcp_tools
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(server_id.clone(), tools.clone());
+                emit_ignoring_closed(
+                    &task_ctx,
+                    ControlEvent::McpServerStatusUpdated {
+                        server_id,
+                        status: McpServerStatus::Connected { tools },
+                    },
+                )
+                .await;
+            }
+            Err(err) => {
+                task_ctx
+                    .mcp_tools
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&server_id);
+                emit_ignoring_closed(
+                    &task_ctx,
+                    ControlEvent::McpServerStatusUpdated {
+                        server_id,
+                        status: McpServerStatus::Error(err.to_string()),
+                    },
+                )
+                .await;
+            }
+        }
+    });
+}
+
+async fn active_mcp_tools_for_turn(ctx: &RuntimeCtx) -> Vec<ToolDefinition> {
+    let enabled_ids: HashSet<McpServerId> = ctx
+        .deps
+        .mcp_servers
+        .list_mcp_servers()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| s.enabled)
+        .map(|s| s.id)
+        .collect();
+    if enabled_ids.is_empty() {
+        return Vec::new();
+    }
+    let guard = ctx.mcp_tools.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut tools = Vec::new();
+    for (sid, list) in guard.iter() {
+        if enabled_ids.contains(sid) {
+            tools.extend(list.iter().cloned());
+        }
+    }
+    tools.sort_by(|a, b| a.qualified_name.cmp(&b.qualified_name));
+    tools
+}
+
 async fn run_persisted_chat_turn(
     ctx: RuntimeCtx,
     plan: PersistedTurnPlan,
@@ -3929,201 +4234,426 @@ async fn run_persisted_chat_turn(
         released: false,
     };
 
-    let now = unix_timestamp_secs();
-    let (mut assistant_msg, assistant_prefill) = match plan.reopen_existing {
-        Some(existing) => {
-            let prefill = existing.content.clone();
-            (existing, Some(prefill))
+    let mut current_branch = plan.prompt_branch;
+    let mut next_parent_id = plan.parent_id;
+    let mut pending_reopen = plan.reopen_existing;
+    let mut last_message_id: Option<MessageId> = None;
+    let mut last_completion_stats: Option<InferenceStats> = None;
+    let mut final_terminal_event: Option<ControlEvent> = None;
+
+    for round in 0..MAX_TOOL_ROUNDS {
+        let now = unix_timestamp_secs();
+        let (mut assistant_msg, assistant_prefill) = match pending_reopen.take() {
+            Some(existing) => {
+                let prefill = existing.content.clone();
+                (existing, Some(prefill))
+            }
+            None => {
+                let fresh = Message {
+                    id: MessageId::new_ulid(),
+                    conversation_id: conversation_id.clone(),
+                    parent_id: next_parent_id.clone(),
+                    role: MessageRole::Assistant,
+                    content: String::new(),
+                    reasoning: None,
+                    status: MessageStatus::Streaming,
+                    provider_id: Some(provider_id.clone()),
+                    model_id: Some(model_id.clone()),
+                    error_code: None,
+                    error_message: None,
+                    usage: None,
+                    metadata: serde_json::json!({}),
+                    created_at: now,
+                    completed_at: None,
+                };
+                if let Err(err) = ctx.deps.conversations.append_message(fresh.clone()).await {
+                    guard.release();
+                    emit_ignoring_closed(&ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+                    return;
+                }
+                emit_ignoring_closed(
+                    &ctx,
+                    ControlEvent::MessagePersisted {
+                        conversation_id: conversation_id.clone(),
+                        message: fresh.clone(),
+                    },
+                )
+                .await;
+                let mut active_branch = current_branch.clone();
+                active_branch.push(fresh.clone());
+                emit_branch_siblings_if_any(&ctx, &conversation_id, &active_branch).await;
+                (fresh, None)
+            }
+        };
+
+        let message_id = assistant_msg.id.clone();
+        last_message_id = Some(message_id.clone());
+        if emit_control_event(
+            &ctx.control_tx,
+            ctx.repaint.as_ref(),
+            ControlEvent::GenerationStarted {
+                conversation_id: conversation_id.clone(),
+                message_id: message_id.clone(),
+                provider_id: provider_id.clone(),
+                model_id: model_id.clone(),
+            },
+        )
+        .await
+        .is_err()
+        {
+            return;
         }
-        None => {
-            let fresh = Message {
+
+        let mut accumulated_content = assistant_msg.content.clone();
+        let mut accumulated_reasoning = assistant_msg.reasoning.clone().unwrap_or_default();
+        let mut accumulated_tool_calls: Vec<ToolCall> = Vec::new();
+        let mut sse_usage: Option<TokenUsage> = None;
+
+        let live_snapshot = live_snapshot_handle(&ctx, &conversation_id);
+        if let Some(ref handle) = live_snapshot {
+            *handle.lock().unwrap_or_else(PoisonError::into_inner) = Some(LiveStreamSnapshot {
+                message_id: message_id.clone(),
+                content: accumulated_content.clone(),
+                reasoning: accumulated_reasoning.clone(),
+            });
+        }
+
+        let outcome = match provider.as_ref() {
+            None => PersistedStreamOutcome::Failed {
+                code: "provider_unavailable",
+                message: format!("provider '{provider_id}' is not configured or is disabled"),
+            },
+            Some(provider) => {
+                run_persisted_chat_turn_inner(
+                    &ctx,
+                    &plan.conversation,
+                    &message_id,
+                    &provider_id,
+                    provider,
+                    &model_id,
+                    &current_branch,
+                    assistant_prefill,
+                    &plan.cancel,
+                    live_snapshot.as_ref(),
+                    &mut accumulated_content,
+                    &mut accumulated_reasoning,
+                    &mut accumulated_tool_calls,
+                    &mut sse_usage,
+                )
+                .await
+            }
+        };
+
+        // Strict ordering barrier: flush buffered deltas before committing & emitting terminal/tool events.
+        ctx.coalescer.flush_stream(&conversation_id, &message_id);
+
+        let wants_tool_round = matches!(outcome, PersistedStreamOutcome::Completed)
+            && !accumulated_tool_calls.is_empty()
+            && round + 1 < MAX_TOOL_ROUNDS;
+
+        let is_completed = matches!(outcome, PersistedStreamOutcome::Completed);
+        let completion_stats = if is_completed && !wants_tool_round {
+            match provider.as_ref() {
+                Some(provider) => {
+                    collect_completion_stats(provider, sse_usage, &ctx.shutdown_token).await
+                }
+                None => None,
+            }
+        } else {
+            merge_inference_stats(None, sse_usage)
+        };
+        last_completion_stats = completion_stats;
+
+        let final_usage = last_completion_stats.as_ref().map(|s| TokenUsage {
+            prompt_tokens: s.prompt_tokens,
+            completion_tokens: s.completion_tokens,
+            total_tokens: match (s.prompt_tokens, s.completion_tokens) {
+                (Some(p), Some(c)) => p.checked_add(c),
+                _ => sse_usage.and_then(|u| u.total_tokens),
+            },
+            tokens_per_second: s.tokens_per_second,
+        });
+
+        let completed_at = unix_timestamp_secs();
+        let reasoning_opt = (!accumulated_reasoning.is_empty()).then_some(accumulated_reasoning);
+        if !accumulated_tool_calls.is_empty() {
+            assistant_msg.metadata = serde_json::json!({
+                "tool_calls": accumulated_tool_calls,
+            });
+        }
+
+        let (status, error_code, error_message, terminal_event) = match outcome {
+            PersistedStreamOutcome::Completed => (
+                MessageStatus::Completed,
+                None,
+                None,
+                ControlEvent::GenerationCompleted {
+                    conversation_id: conversation_id.clone(),
+                    message_id: message_id.clone(),
+                },
+            ),
+            PersistedStreamOutcome::Stopped => (
+                MessageStatus::Stopped,
+                None,
+                None,
+                ControlEvent::GenerationStopped {
+                    conversation_id: conversation_id.clone(),
+                    message_id: message_id.clone(),
+                },
+            ),
+            PersistedStreamOutcome::Failed { code, message } => (
+                MessageStatus::Error,
+                Some(code.to_owned()),
+                Some(message.clone()),
+                ControlEvent::GenerationFailed {
+                    conversation_id: conversation_id.clone(),
+                    message_id: message_id.clone(),
+                    error: message,
+                },
+            ),
+        };
+
+        let finalize = MessageFinalize {
+            conversation_id: conversation_id.clone(),
+            message_id: message_id.clone(),
+            content: accumulated_content.clone(),
+            reasoning: reasoning_opt.clone(),
+            status,
+            error_code: error_code.clone(),
+            error_message: error_message.clone(),
+            usage: final_usage,
+            metadata: assistant_msg.metadata.clone(),
+            completed_at,
+        };
+
+        if let Err(err) = ctx.deps.conversations.finalize_message(finalize).await {
+            tracing::error!(
+                conversation_id = %conversation_id,
+                message_id = %message_id,
+                error = %err,
+                "failed to finalize assistant message in SQLite"
+            );
+        }
+
+        assistant_msg.content = accumulated_content;
+        assistant_msg.reasoning = reasoning_opt;
+        assistant_msg.status = status;
+        assistant_msg.error_code = error_code;
+        assistant_msg.error_message = error_message;
+        assistant_msg.usage = final_usage;
+        assistant_msg.completed_at = Some(completed_at);
+
+        emit_ignoring_closed(
+            &ctx,
+            ControlEvent::MessageUpdated {
+                conversation_id: conversation_id.clone(),
+                message: assistant_msg.clone(),
+            },
+        )
+        .await;
+
+        if !wants_tool_round {
+            final_terminal_event = Some(terminal_event);
+            break;
+        }
+
+        current_branch.push(assistant_msg.clone());
+        let mut chain_parent = Some(assistant_msg.id.clone());
+
+        let available_tools = active_mcp_tools_for_turn(&ctx).await;
+        let server_configs: HashMap<McpServerId, McpServerConfig> = ctx
+            .deps
+            .mcp_servers
+            .list_mcp_servers()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| (s.id.clone(), s))
+            .collect();
+
+        let mut cancelled_during_tools = false;
+        for call in accumulated_tool_calls {
+            let matched = available_tools
+                .iter()
+                .find(|t| t.qualified_name == call.name || t.name == call.name)
+                .cloned();
+
+            let (result, display_tool_name, display_server_name) = match matched {
+                None => (
+                    ToolExecutionResult {
+                        tool_call_id: call.id.clone(),
+                        content: format!(
+                            "Tool '{}' is not currently connected or available.",
+                            call.name
+                        ),
+                        is_error: true,
+                    },
+                    call.name.clone(),
+                    "unknown".to_owned(),
+                ),
+                Some(tool_def) => {
+                    let parsed_args: serde_json::Value = if call.arguments_json.trim().is_empty() {
+                        serde_json::json!({})
+                    } else {
+                        serde_json::from_str(&call.arguments_json)
+                            .unwrap_or_else(|_| serde_json::json!({ "raw": call.arguments_json }))
+                    };
+                    let arguments_pretty = serde_json::to_string_pretty(&parsed_args)
+                        .unwrap_or_else(|_| call.arguments_json.clone());
+
+                    let approval_id = new_ulid();
+                    let (tx, rx) = oneshot::channel();
+                    ctx.pending_approvals
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(approval_id.clone(), tx);
+
+                    emit_ignoring_closed(
+                        &ctx,
+                        ControlEvent::ToolApprovalRequested(PendingToolApproval {
+                            approval_id: approval_id.clone(),
+                            conversation_id: conversation_id.clone(),
+                            tool_call_id: call.id.clone(),
+                            server_id: tool_def.server_id.clone(),
+                            server_name: tool_def.server_name.clone(),
+                            tool_name: tool_def.name.clone(),
+                            qualified_name: tool_def.qualified_name.clone(),
+                            arguments_pretty,
+                        }),
+                    )
+                    .await;
+
+                    let decision = tokio::select! {
+                        biased;
+                        () = plan.cancel.cancelled() => None,
+                        res = rx => res.ok(),
+                    };
+
+                    ctx.pending_approvals
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .remove(&approval_id);
+                    emit_ignoring_closed(&ctx, ControlEvent::ToolApprovalResolved { approval_id })
+                        .await;
+
+                    let Some(decision) = decision else {
+                        cancelled_during_tools = true;
+                        break;
+                    };
+
+                    let exec_res = match decision {
+                        ToolApprovalDecision::Deny { reason } => ToolExecutionResult {
+                            tool_call_id: call.id.clone(),
+                            content: reason
+                                .unwrap_or_else(|| "Tool execution denied by user.".to_owned()),
+                            is_error: true,
+                        },
+                        ToolApprovalDecision::Approve => {
+                            if let Some(cfg) = server_configs.get(&tool_def.server_id).cloned() {
+                                match ctx
+                                    .deps
+                                    .mcp_client
+                                    .call_tool(
+                                        cfg,
+                                        call.id.clone(),
+                                        tool_def.name.clone(),
+                                        parsed_args,
+                                        plan.cancel.clone(),
+                                    )
+                                    .await
+                                {
+                                    Ok(res) => res,
+                                    Err(ProviderError::Cancelled) => {
+                                        cancelled_during_tools = true;
+                                        break;
+                                    }
+                                    Err(err) => ToolExecutionResult {
+                                        tool_call_id: call.id.clone(),
+                                        content: format!("Tool execution error: {err}"),
+                                        is_error: true,
+                                    },
+                                }
+                            } else {
+                                ToolExecutionResult {
+                                    tool_call_id: call.id.clone(),
+                                    content: format!(
+                                        "MCP server '{}' is no longer configured.",
+                                        tool_def.server_name
+                                    ),
+                                    is_error: true,
+                                }
+                            }
+                        }
+                    };
+                    (exec_res, tool_def.name, tool_def.server_name)
+                }
+            };
+
+            let tool_now = unix_timestamp_secs();
+            let tool_msg = Message {
                 id: MessageId::new_ulid(),
                 conversation_id: conversation_id.clone(),
-                parent_id: plan.parent_id.clone(),
-                role: MessageRole::Assistant,
-                content: String::new(),
+                parent_id: chain_parent.clone(),
+                role: MessageRole::Tool,
+                content: result.content,
                 reasoning: None,
-                status: MessageStatus::Streaming,
-                provider_id: Some(provider_id.clone()),
-                model_id: Some(model_id.clone()),
+                status: MessageStatus::Completed,
+                provider_id: None,
+                model_id: None,
                 error_code: None,
                 error_message: None,
                 usage: None,
-                metadata: serde_json::json!({}),
-                created_at: now,
-                completed_at: None,
+                metadata: serde_json::json!({
+                    "tool_call_id": result.tool_call_id,
+                    "tool_name": display_tool_name,
+                    "server_name": display_server_name,
+                    "is_error": result.is_error,
+                }),
+                created_at: tool_now,
+                completed_at: Some(tool_now),
             };
-            if let Err(err) = ctx.deps.conversations.append_message(fresh.clone()).await {
-                guard.release();
-                emit_ignoring_closed(&ctx, ControlEvent::ErrorBanner(err.to_string())).await;
-                return;
+            if let Err(err) = ctx
+                .deps
+                .conversations
+                .append_message(tool_msg.clone())
+                .await
+            {
+                final_terminal_event = Some(ControlEvent::GenerationFailed {
+                    conversation_id: conversation_id.clone(),
+                    message_id: message_id.clone(),
+                    error: err.to_string(),
+                });
+                cancelled_during_tools = true;
+                break;
             }
             emit_ignoring_closed(
                 &ctx,
                 ControlEvent::MessagePersisted {
                     conversation_id: conversation_id.clone(),
-                    message: fresh.clone(),
+                    message: tool_msg.clone(),
                 },
             )
             .await;
-            let mut active_branch = plan.prompt_branch.clone();
-            active_branch.push(fresh.clone());
-            emit_branch_siblings_if_any(&ctx, &conversation_id, &active_branch).await;
-            (fresh, None)
+            chain_parent = Some(tool_msg.id.clone());
+            current_branch.push(tool_msg);
         }
-    };
 
-    let message_id = assistant_msg.id.clone();
-    if emit_control_event(
-        &ctx.control_tx,
-        ctx.repaint.as_ref(),
-        ControlEvent::GenerationStarted {
-            conversation_id: conversation_id.clone(),
-            message_id: message_id.clone(),
-            provider_id: provider_id.clone(),
-            model_id: model_id.clone(),
-        },
-    )
-    .await
-    .is_err()
-    {
-        return;
-    }
-
-    let mut accumulated_content = assistant_msg.content.clone();
-    let mut accumulated_reasoning = assistant_msg.reasoning.clone().unwrap_or_default();
-    let mut sse_usage: Option<TokenUsage> = None;
-
-    let live_snapshot = live_snapshot_handle(&ctx, &conversation_id);
-    if let Some(ref handle) = live_snapshot {
-        *handle.lock().unwrap_or_else(PoisonError::into_inner) = Some(LiveStreamSnapshot {
-            message_id: message_id.clone(),
-            content: accumulated_content.clone(),
-            reasoning: accumulated_reasoning.clone(),
-        });
-    }
-
-    let outcome = match provider.as_ref() {
-        None => PersistedStreamOutcome::Failed {
-            code: "provider_unavailable",
-            message: format!("provider '{provider_id}' is not configured or is disabled"),
-        },
-        Some(provider) => {
-            run_persisted_chat_turn_inner(
-                &ctx,
-                &plan.conversation,
-                &message_id,
-                &provider_id,
-                provider,
-                &model_id,
-                &plan.prompt_branch,
-                assistant_prefill,
-                &plan.cancel,
-                live_snapshot.as_ref(),
-                &mut accumulated_content,
-                &mut accumulated_reasoning,
-                &mut sse_usage,
-            )
-            .await
-        }
-    };
-
-    // Strict ordering barrier: flush buffered deltas before committing & emitting terminal control event.
-    ctx.coalescer.flush_stream(&conversation_id, &message_id);
-
-    let is_completed = matches!(outcome, PersistedStreamOutcome::Completed);
-    let completion_stats = if is_completed {
-        match provider.as_ref() {
-            Some(provider) => {
-                collect_completion_stats(provider, sse_usage, &ctx.shutdown_token).await
+        if cancelled_during_tools {
+            if final_terminal_event.is_none() {
+                final_terminal_event = Some(ControlEvent::GenerationStopped {
+                    conversation_id: conversation_id.clone(),
+                    message_id,
+                });
             }
-            None => None,
+            break;
         }
-    } else {
-        merge_inference_stats(None, sse_usage)
-    };
-
-    let final_usage = completion_stats.as_ref().map(|s| TokenUsage {
-        prompt_tokens: s.prompt_tokens,
-        completion_tokens: s.completion_tokens,
-        total_tokens: match (s.prompt_tokens, s.completion_tokens) {
-            (Some(p), Some(c)) => p.checked_add(c),
-            _ => sse_usage.and_then(|u| u.total_tokens),
-        },
-        tokens_per_second: s.tokens_per_second,
-    });
-
-    let completed_at = unix_timestamp_secs();
-    let reasoning_opt = (!accumulated_reasoning.is_empty()).then_some(accumulated_reasoning);
-    let (status, error_code, error_message, terminal_event) = match outcome {
-        PersistedStreamOutcome::Completed => (
-            MessageStatus::Completed,
-            None,
-            None,
-            ControlEvent::GenerationCompleted {
-                conversation_id: conversation_id.clone(),
-                message_id: message_id.clone(),
-            },
-        ),
-        PersistedStreamOutcome::Stopped => (
-            MessageStatus::Stopped,
-            None,
-            None,
-            ControlEvent::GenerationStopped {
-                conversation_id: conversation_id.clone(),
-                message_id: message_id.clone(),
-            },
-        ),
-        PersistedStreamOutcome::Failed { code, message } => (
-            MessageStatus::Error,
-            Some(code.to_owned()),
-            Some(message.clone()),
-            ControlEvent::GenerationFailed {
-                conversation_id: conversation_id.clone(),
-                message_id: message_id.clone(),
-                error: message,
-            },
-        ),
-    };
-
-    let finalize = MessageFinalize {
-        conversation_id: conversation_id.clone(),
-        message_id: message_id.clone(),
-        content: accumulated_content.clone(),
-        reasoning: reasoning_opt.clone(),
-        status,
-        error_code: error_code.clone(),
-        error_message: error_message.clone(),
-        usage: final_usage,
-        metadata: assistant_msg.metadata.clone(),
-        completed_at,
-    };
-
-    if let Err(err) = ctx.deps.conversations.finalize_message(finalize).await {
-        tracing::error!(
-            conversation_id = %conversation_id,
-            message_id = %message_id,
-            error = %err,
-            "failed to finalize assistant message in SQLite"
-        );
+        next_parent_id = chain_parent;
     }
 
-    assistant_msg.content = accumulated_content;
-    assistant_msg.reasoning = reasoning_opt;
-    assistant_msg.status = status;
-    assistant_msg.error_code = error_code;
-    assistant_msg.error_message = error_message;
-    assistant_msg.usage = final_usage;
-    assistant_msg.completed_at = Some(completed_at);
-
-    emit_ignoring_closed(
-        &ctx,
-        ControlEvent::MessageUpdated {
-            conversation_id: conversation_id.clone(),
-            message: assistant_msg,
-        },
-    )
-    .await;
+    let Some(terminal_event) = final_terminal_event else {
+        guard.release();
+        return;
+    };
 
     let emitted_ok = match ctx.control_tx.reserve().await {
         Ok(permit) => {
@@ -4139,7 +4669,7 @@ async fn run_persisted_chat_turn(
     };
 
     if emitted_ok {
-        if let Some(stats) = completion_stats {
+        if let (Some(message_id), Some(stats)) = (last_message_id, last_completion_stats) {
             emit_ignoring_closed(
                 &ctx,
                 ControlEvent::GenerationStatsUpdated {
@@ -4168,6 +4698,7 @@ async fn run_persisted_chat_turn_inner(
     live_snapshot: Option<&Arc<StdMutex<Option<LiveStreamSnapshot>>>>,
     accumulated_content: &mut String,
     accumulated_reasoning: &mut String,
+    accumulated_tool_calls: &mut Vec<ToolCall>,
     sse_usage: &mut Option<TokenUsage>,
 ) -> PersistedStreamOutcome {
     if cancel.is_cancelled() {
@@ -4349,11 +4880,18 @@ async fn run_persisted_chat_turn_inner(
         &docs_by_message,
     );
 
+    let tools = if caps.supports_tools == CapabilitySupport::Supported {
+        active_mcp_tools_for_turn(ctx).await
+    } else {
+        Vec::new()
+    };
+
     let request = ChatRequest {
         model: model_id.clone(),
         messages,
         params,
         assistant_prefill,
+        tools,
     };
 
     let mut stream = match provider.chat_stream(request, cancel.clone()).await {
@@ -4370,6 +4908,7 @@ async fn run_persisted_chat_turn_inner(
 
     let mut checkpoint_tracker =
         StreamCheckpointTracker::new(ctx.deps.checkpoint_policy, Instant::now());
+    let mut tool_calls_by_index: BTreeMap<usize, ToolCall> = BTreeMap::new();
 
     loop {
         let next_item = tokio::select! {
@@ -4447,10 +4986,43 @@ async fn run_persisted_chat_turn_inner(
                     }
                 }
             }
+            Some(Ok(ChatStreamEvent::ToolCallDelta {
+                index,
+                id,
+                name,
+                arguments_delta,
+            })) => {
+                let entry = tool_calls_by_index
+                    .entry(index)
+                    .or_insert_with(|| ToolCall {
+                        id: String::new(),
+                        name: String::new(),
+                        arguments_json: String::new(),
+                    });
+                if let Some(id_val) = id
+                    && !id_val.is_empty()
+                {
+                    entry.id = id_val;
+                }
+                if let Some(name_val) = name
+                    && !name_val.is_empty()
+                {
+                    entry.name.push_str(&name_val);
+                }
+                entry.arguments_json.push_str(&arguments_delta);
+            }
             Some(Ok(ChatStreamEvent::Usage(usage))) => {
                 *sse_usage = Some(usage);
             }
             Some(Ok(ChatStreamEvent::Finished { .. })) | None => {
+                for (idx, mut tc) in tool_calls_by_index {
+                    if tc.id.is_empty() {
+                        tc.id = format!("call_{}_{idx}", new_ulid());
+                    }
+                    if !tc.name.is_empty() {
+                        accumulated_tool_calls.push(tc);
+                    }
+                }
                 return PersistedStreamOutcome::Completed;
             }
             Some(Err(ProviderError::Cancelled)) => return PersistedStreamOutcome::Stopped,
@@ -4636,6 +5208,7 @@ async fn run_quick_prompt_inner(
         messages: vec![ChatMessage::text(MessageRole::User, prompt)],
         params: SamplingParams::default(),
         assistant_prefill: None,
+        tools: Vec::new(),
     };
 
     let mut stream = match provider.chat_stream(request, cancel.clone()).await {
@@ -4665,6 +5238,7 @@ async fn run_quick_prompt_inner(
                 ctx.coalescer
                     .push_reasoning(conversation_id, message_id, &chunk);
             }
+            Some(Ok(ChatStreamEvent::ToolCallDelta { .. })) => {}
             Some(Ok(ChatStreamEvent::Usage(usage))) => {
                 *sse_usage = Some(usage);
             }

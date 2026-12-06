@@ -794,6 +794,8 @@ async fn vision_capability_gates_persisted_override_and_ephemeral_zero_disk() {
                     mime_type: "image/png".into(),
                     bytes: SAMPLE_PNG.to_vec(),
                 }],
+                tool_calls: Vec::new(),
+                tool_call_id: None,
             }],
             system_prompt: String::new(),
             params: SamplingParams::default(),

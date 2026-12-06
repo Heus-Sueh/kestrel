@@ -139,6 +139,7 @@ async fn lemonade_live_server_smoke_lifecycle_stream_cancel_and_stats() {
                     ..SamplingParams::default()
                 },
                 assistant_prefill: None,
+                tools: Vec::new(),
             },
             CancellationToken::new(),
         )
@@ -152,7 +153,7 @@ async fn lemonade_live_server_smoke_lifecycle_stream_cancel_and_stats() {
             ChatStreamEvent::ContentDelta(chunk) | ChatStreamEvent::ReasoningDelta(chunk) => {
                 output.push_str(&chunk);
             }
-            ChatStreamEvent::Usage(_) => {}
+            ChatStreamEvent::Usage(_) | ChatStreamEvent::ToolCallDelta { .. } => {}
             ChatStreamEvent::Finished { .. } => {
                 saw_finished = true;
             }
@@ -180,6 +181,7 @@ async fn lemonade_live_server_smoke_lifecycle_stream_cancel_and_stats() {
                     ..SamplingParams::default()
                 },
                 assistant_prefill: None,
+                tools: Vec::new(),
             },
             cancel.clone(),
         )
@@ -193,7 +195,7 @@ async fn lemonade_live_server_smoke_lifecycle_stream_cancel_and_stats() {
                 cancel.cancel();
             }
             Ok(ChatStreamEvent::Finished { .. }) => break,
-            Ok(ChatStreamEvent::Usage(_)) => {}
+            Ok(ChatStreamEvent::Usage(_)) | Ok(ChatStreamEvent::ToolCallDelta { .. }) => {}
             Err(ProviderError::Cancelled) => {
                 cancelled_mid_stream = true;
                 break;

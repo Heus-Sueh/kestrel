@@ -89,6 +89,8 @@ async fn lemonade_and_openai_encode_text_only_as_string_and_multimodal_as_image_
                     mime_type: "image/png".into(),
                     bytes: SAMPLE_PNG.to_vec(),
                 }],
+                tool_calls: Vec::new(),
+                tool_call_id: None,
             },
             ChatMessage {
                 role: MessageRole::User,
@@ -97,10 +99,13 @@ async fn lemonade_and_openai_encode_text_only_as_string_and_multimodal_as_image_
                     mime_type: "image/jpeg".into(),
                     bytes: vec![0xFF, 0xD8, 0xFF, 0xE0],
                 }],
+                tool_calls: Vec::new(),
+                tool_call_id: None,
             },
         ],
         params: SamplingParams::default(),
         assistant_prefill: None,
+        tools: Vec::new(),
     };
 
     for provider in [&lemonade as &dyn AiProvider, &openai as &dyn AiProvider] {

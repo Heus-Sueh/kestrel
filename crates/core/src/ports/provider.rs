@@ -8,9 +8,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::domain::{
     ChatRequest, ChatStreamEvent, DownloadAction, DownloadInfo, InferenceStats, LoadOptions,
-    ModelId, ModelInfo, ModelListFilter, ModelLoadOptions, ModelServerOptions,
-    ProviderCapabilities, ProviderConfig, ProviderId, ProviderKind, ProviderStatus,
-    PullProgressEvent, PullRequest, SystemInfo, SystemStats,
+    McpServerConfig, McpServerId, ModelId, ModelInfo, ModelListFilter, ModelLoadOptions,
+    ModelServerOptions, ProviderCapabilities, ProviderConfig, ProviderId, ProviderKind,
+    ProviderStatus, PullProgressEvent, PullRequest, SystemInfo, SystemStats, ToolDefinition,
+    ToolExecutionResult,
 };
 use crate::error::ProviderError;
 use crate::ports::{BoxFuture, BoxStream};
@@ -20,6 +21,32 @@ pub type ChatEventStream = BoxStream<'static, Result<ChatStreamEvent, ProviderEr
 
 /// Streaming progress sequence returned by `ModelCatalog::pull_model`.
 pub type PullProgressStream = BoxStream<'static, Result<PullProgressEvent, ProviderError>>;
+
+/// Headless Model Context Protocol (MCP) client port implemented by transport adapters.
+pub trait McpClient: Send + Sync {
+    /// Connects to `config` (performing `initialize` + `notifications/initialized`) and lists its tools.
+    fn connect_and_list_tools(
+        &self,
+        config: McpServerConfig,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<Vec<ToolDefinition>, ProviderError>>;
+
+    /// Invokes `tool_name` on `config` with JSON `arguments` after explicit user approval.
+    fn call_tool(
+        &self,
+        config: McpServerConfig,
+        tool_call_id: String,
+        tool_name: String,
+        arguments: serde_json::Value,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<ToolExecutionResult, ProviderError>>;
+
+    /// Terminates any active session/child process for `server_id`.
+    fn disconnect_server<'a>(&'a self, server_id: &'a McpServerId) -> BoxFuture<'a, ()>;
+
+    /// Terminates all active MCP server sessions cleanly (called during shutdown).
+    fn disconnect_all(&self) -> BoxFuture<'_, ()>;
+}
 
 /// Primary provider port implemented by local and remote inference adapters.
 pub trait AiProvider: Send + Sync {

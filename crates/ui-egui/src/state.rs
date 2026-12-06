@@ -8,13 +8,14 @@ use kestrel_core::domain::{
     AppSettings, AssistantId, AssistantProfile, BackendId, CapabilitySupport, ChatMessage,
     ConversationId, ConversationRecord, ConversationSummary, DownloadInfo, ExportFormat,
     ImageAttachment, ImagePart, InferenceStats, LoadOptions, LoadedModelInfo,
-    MAX_IMAGES_PER_MESSAGE, Message, MessageBranchInfo, MessageId, MessageRole, MessageStatus,
-    ModelCapabilities, ModelCapabilityOverrides, ModelId, ModelInfo, ModelListFilter,
-    ModelLoadOptions, ModelLoadState, ModelServerOptions, ModelUserSettings, ProviderConfig,
+    MAX_IMAGES_PER_MESSAGE, McpServerConfig, McpServerId, McpServerStatus, Message,
+    MessageBranchInfo, MessageId, MessageRole, MessageStatus, ModelCapabilities,
+    ModelCapabilityOverrides, ModelId, ModelInfo, ModelListFilter, ModelLoadOptions,
+    ModelLoadState, ModelServerOptions, ModelUserSettings, PendingToolApproval, ProviderConfig,
     ProviderId, ProviderKind, ProviderStatus, PullProgressEvent, SamplingParams, SearchHit,
     SecretRef, StagedImageInput, StagedImageSource, SystemInfo, SystemStats, ThemePreference,
-    TokenUsage, is_image_mime, is_non_loopback_plain_http, is_sensitive_custom_header,
-    looks_like_image_filename, validate_image_bytes,
+    TokenUsage, ToolApprovalDecision, is_image_mime, is_non_loopback_plain_http,
+    is_sensitive_custom_header, looks_like_image_filename, validate_image_bytes,
 };
 use kestrel_core::events::{AppCommand, ControlEvent, ProviderSecretUpdate, StreamDelta};
 
@@ -36,6 +37,7 @@ pub enum SettingsTab {
     General,
     Appearance,
     Inference,
+    Tools,
     Hardware,
     Shortcuts,
 }
@@ -824,6 +826,108 @@ pub enum PendingConfirmation {
         assistant_id: AssistantId,
         name: String,
     },
+    DeleteMcpServer {
+        server_id: McpServerId,
+        name: String,
+    },
+}
+
+/// Editable draft state for creating or updating a local stdio [`McpServerConfig`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpServerDraft {
+    pub editing_id: Option<McpServerId>,
+    pub created_at: i64,
+    pub name: String,
+    pub command: String,
+    pub args_text: String,
+    pub env_text: String,
+    pub enabled: bool,
+    pub validation_error: Option<String>,
+}
+
+impl Default for McpServerDraft {
+    fn default() -> Self {
+        Self {
+            editing_id: None,
+            created_at: 0,
+            name: String::new(),
+            command: String::new(),
+            args_text: String::new(),
+            env_text: String::new(),
+            enabled: true,
+            validation_error: None,
+        }
+    }
+}
+
+impl McpServerDraft {
+    #[must_use]
+    pub fn from_config(cfg: &McpServerConfig) -> Self {
+        let env_text = cfg
+            .env
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        Self {
+            editing_id: Some(cfg.id.clone()),
+            created_at: cfg.created_at,
+            name: cfg.name.clone(),
+            command: cfg.command.clone(),
+            args_text: cfg.args.join("\n"),
+            env_text,
+            enabled: cfg.enabled,
+            validation_error: None,
+        }
+    }
+
+    pub fn into_config(&self, now: i64) -> Result<McpServerConfig, String> {
+        let args: Vec<String> = self
+            .args_text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let mut env = BTreeMap::new();
+        for line in self.env_text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Some((k, v)) = trimmed.split_once('=') else {
+                return Err(format!(
+                    "Environment entry '{trimmed}' must use KEY=VALUE or KEY=env:VAR_NAME format."
+                ));
+            };
+            let key = k.trim();
+            if key.is_empty() {
+                return Err("Environment variable name must not be empty.".to_owned());
+            }
+            env.insert(key.to_owned(), v.trim().to_owned());
+        }
+        let id = self
+            .editing_id
+            .clone()
+            .unwrap_or_else(McpServerId::new_ulid);
+        let created_at = if self.created_at > 0 {
+            self.created_at
+        } else {
+            now
+        };
+        let cfg = McpServerConfig {
+            id,
+            name: self.name.trim().to_owned(),
+            command: self.command.trim().to_owned(),
+            args,
+            env,
+            enabled: self.enabled,
+            created_at,
+            updated_at: now,
+        };
+        cfg.validate().map_err(|e| e.to_string())?;
+        Ok(cfg)
+    }
 }
 
 /// Editable draft state for creating or updating a reusable [`AssistantProfile`].
@@ -1060,6 +1164,11 @@ pub struct UiViewState {
     pub last_submitted_prompt: Option<String>,
     pub assistants: Vec<AssistantProfile>,
     pub assistant_draft: Option<AssistantDraft>,
+    pub mcp_servers: Vec<McpServerConfig>,
+    pub mcp_statuses: BTreeMap<McpServerId, McpServerStatus>,
+    pub mcp_draft: Option<McpServerDraft>,
+    pub pending_tool_approvals: Vec<PendingToolApproval>,
+    pub expanded_tool_messages: HashSet<MessageId>,
     pub pending_export_copy: Option<(ExportFormat, String)>,
     pub export_status_notice: Option<String>,
     pub backup_export_path_draft: String,
@@ -1114,6 +1223,11 @@ impl Default for UiViewState {
             last_submitted_prompt: None,
             assistants: Vec::new(),
             assistant_draft: None,
+            mcp_servers: Vec::new(),
+            mcp_statuses: BTreeMap::new(),
+            mcp_draft: None,
+            pending_tool_approvals: Vec::new(),
+            expanded_tool_messages: HashSet::new(),
             pending_export_copy: None,
             export_status_notice: None,
             backup_export_path_draft: String::new(),
@@ -2089,6 +2203,27 @@ impl UiViewState {
                     summary.messages_imported
                 ));
             }
+            ControlEvent::McpServersUpdated(servers) => {
+                let valid_ids: HashSet<&McpServerId> = servers.iter().map(|s| &s.id).collect();
+                self.mcp_statuses.retain(|id, _| valid_ids.contains(id));
+                self.mcp_servers = servers;
+            }
+            ControlEvent::McpServerStatusUpdated { server_id, status } => {
+                self.mcp_statuses.insert(server_id, status);
+            }
+            ControlEvent::ToolApprovalRequested(req) => {
+                if !self
+                    .pending_tool_approvals
+                    .iter()
+                    .any(|existing| existing.approval_id == req.approval_id)
+                {
+                    self.pending_tool_approvals.push(req);
+                }
+            }
+            ControlEvent::ToolApprovalResolved { approval_id, .. } => {
+                self.pending_tool_approvals
+                    .retain(|req| req.approval_id != approval_id);
+            }
             ControlEvent::ErrorBanner(message) => {
                 if let Some(provider) = self.active_provider_mut() {
                     provider.probing = false;
@@ -3014,6 +3149,8 @@ impl UiViewState {
                             role: m.message.role,
                             content: m.message.content.clone(),
                             images,
+                            tool_calls: Vec::new(),
+                            tool_call_id: None,
                         })
                     }
                 })
@@ -3150,6 +3287,8 @@ impl UiViewState {
                             role: m.message.role,
                             content: m.message.content.clone(),
                             images,
+                            tool_calls: Vec::new(),
+                            tool_call_id: None,
                         })
                     }
                 })
@@ -3329,7 +3468,91 @@ impl UiViewState {
             PendingConfirmation::DeleteAssistant { assistant_id, .. } => {
                 commands.push(AppCommand::DeleteAssistant { assistant_id });
             }
+            PendingConfirmation::DeleteMcpServer { server_id, .. } => {
+                commands.push(AppCommand::DeleteMcpServer { server_id });
+            }
         }
+    }
+
+    /// Starts creating a new MCP server configuration draft.
+    pub fn begin_new_mcp_server(&mut self) {
+        self.mcp_draft = Some(McpServerDraft::default());
+    }
+
+    /// Opens an existing MCP server configuration for editing.
+    pub fn begin_edit_mcp_server(&mut self, server: &McpServerConfig) {
+        self.mcp_draft = Some(McpServerDraft::from_config(server));
+    }
+
+    /// Closes the active MCP server editor without saving.
+    pub fn cancel_mcp_draft(&mut self) {
+        self.mcp_draft = None;
+    }
+
+    /// Validates the active MCP server draft and emits [`AppCommand::UpsertMcpServer`].
+    pub fn submit_mcp_draft(&mut self, commands: &mut Vec<AppCommand>) {
+        let Some(draft) = self.mcp_draft.as_mut() else {
+            return;
+        };
+        let now = kestrel_core::chat_service::unix_timestamp_secs();
+        match draft.into_config(now) {
+            Ok(server) => {
+                self.mcp_draft = None;
+                commands.push(AppCommand::UpsertMcpServer(server));
+            }
+            Err(err) => {
+                draft.validation_error = Some(err);
+            }
+        }
+    }
+
+    /// Opens the destructive confirmation modal for removing an MCP server configuration.
+    pub fn request_delete_mcp_server(&mut self, server_id: McpServerId, name: String) {
+        self.pending_confirmation = Some(PendingConfirmation::DeleteMcpServer { server_id, name });
+    }
+
+    /// Responds to the frontmost pending tool approval request and removes it optimistically.
+    pub fn respond_to_active_tool_approval(
+        &mut self,
+        decision: ToolApprovalDecision,
+        commands: &mut Vec<AppCommand>,
+    ) {
+        if self.pending_tool_approvals.is_empty() {
+            return;
+        }
+        let req = self.pending_tool_approvals.remove(0);
+        commands.push(AppCommand::RespondToolApproval {
+            approval_id: req.approval_id,
+            decision,
+        });
+    }
+
+    /// Toggles expansion of a persisted `MessageRole::Tool` result card in the chat timeline.
+    pub fn toggle_tool_message_expanded(&mut self, message_id: &MessageId) {
+        if !self.expanded_tool_messages.remove(message_id) {
+            self.expanded_tool_messages.insert(message_id.clone());
+        }
+    }
+
+    /// Returns the total number of tools currently discovered across connected MCP servers.
+    #[must_use]
+    pub fn connected_mcp_tool_count(&self) -> usize {
+        self.mcp_statuses
+            .values()
+            .map(|status| match status {
+                McpServerStatus::Connected { tools } => tools.len(),
+                _ => 0,
+            })
+            .sum()
+    }
+
+    /// Returns `true` when the currently selected model resolves `supports_tools == Supported`.
+    #[must_use]
+    pub fn active_model_supports_tools(&self) -> bool {
+        self.selected_model.as_ref().is_some_and(|(pid, mid)| {
+            self.resolved_model_capabilities(pid, mid).supports_tools
+                == CapabilitySupport::Supported
+        })
     }
 
     /// Switches to the Assistants management view.

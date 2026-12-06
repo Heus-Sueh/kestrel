@@ -143,6 +143,22 @@ struct OpenAiStreamDelta {
     content: Option<String>,
     reasoning_content: Option<String>,
     reasoning: Option<String>,
+    tool_calls: Option<Vec<OpenAiStreamToolCallDelta>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct OpenAiStreamToolCallDelta {
+    index: usize,
+    id: Option<String>,
+    function: Option<OpenAiStreamFunctionDelta>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct OpenAiStreamFunctionDelta {
+    name: Option<String>,
+    arguments: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -322,6 +338,29 @@ fn process_sse_payload<S>(state: &mut SseParserState<S>, data: &str) -> Result<(
         {
             for ev in state.splitter.push(&content) {
                 state.pending_events.push_back(Ok(ev));
+            }
+        }
+
+        if let Some(tool_calls) = choice.delta.tool_calls {
+            for tc in tool_calls {
+                let (name, arguments_delta) = match tc.function {
+                    Some(func) => (
+                        func.name.filter(|s| !s.is_empty()),
+                        func.arguments.unwrap_or_default(),
+                    ),
+                    None => (None, String::new()),
+                };
+                let id = tc.id.filter(|s| !s.is_empty());
+                if id.is_some() || name.is_some() || !arguments_delta.is_empty() {
+                    state
+                        .pending_events
+                        .push_back(Ok(ChatStreamEvent::ToolCallDelta {
+                            index: tc.index,
+                            id,
+                            name,
+                            arguments_delta,
+                        }));
+                }
             }
         }
 

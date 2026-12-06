@@ -6,7 +6,7 @@ use kestrel_core::error::StorageError;
 use rusqlite::Connection;
 
 /// Current SQLite schema version supported by this build.
-pub const CURRENT_DB_SCHEMA_VERSION: u32 = 1;
+pub const CURRENT_DB_SCHEMA_VERSION: u32 = 2;
 
 const MIGRATION_V1_SQL: &str = r#"
 CREATE TABLE providers (
@@ -113,6 +113,19 @@ CREATE VIRTUAL TABLE search_fts USING fts5(
 );
 "#;
 
+const MIGRATION_V2_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS mcp_servers (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    command TEXT NOT NULL,
+    args_json TEXT NOT NULL DEFAULT '[]',
+    env_json TEXT NOT NULL DEFAULT '{}',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+"#;
+
 pub(crate) fn map_db_err(err: rusqlite::Error) -> StorageError {
     StorageError::Database(err.to_string())
 }
@@ -191,15 +204,25 @@ fn run_migrations(conn: &mut Connection) -> Result<(), StorageError> {
         });
     }
 
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let applied_at = i64::try_from(now_secs).unwrap_or(i64::MAX);
+
     if current_version < 1 {
         tx.execute_batch(MIGRATION_V1_SQL).map_err(map_db_err)?;
-        let now_secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let applied_at = i64::try_from(now_secs).unwrap_or(i64::MAX);
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (1, ?1)",
+            [applied_at],
+        )
+        .map_err(map_db_err)?;
+    }
+
+    if current_version < 2 {
+        tx.execute_batch(MIGRATION_V2_SQL).map_err(map_db_err)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (2, ?1)",
             [applied_at],
         )
         .map_err(map_db_err)?;
@@ -298,7 +321,7 @@ mod tests {
             err,
             StorageError::UnsupportedSchemaVersion {
                 found: 99,
-                supported: 1
+                supported: CURRENT_DB_SCHEMA_VERSION
             }
         );
     }

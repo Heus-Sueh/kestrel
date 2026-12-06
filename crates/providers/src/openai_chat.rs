@@ -29,12 +29,50 @@ pub(crate) struct ChatCompletionRequestDto<'a> {
     pub(crate) presence_penalty: Option<f32>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) stop: Vec<&'a str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) tools: Vec<OpenAiToolDto<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) tool_choice: Option<&'static str>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct OpenAiToolDto<'a> {
+    #[serde(rename = "type")]
+    pub(crate) kind: &'static str,
+    pub(crate) function: OpenAiFunctionDefDto<'a>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct OpenAiFunctionDefDto<'a> {
+    pub(crate) name: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    pub(crate) description: &'a str,
+    pub(crate) parameters: &'a serde_json::Value,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct OpenAiToolCallDto<'a> {
+    pub(crate) id: &'a str,
+    #[serde(rename = "type")]
+    pub(crate) kind: &'static str,
+    pub(crate) function: OpenAiToolCallFunctionDto<'a>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct OpenAiToolCallFunctionDto<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) arguments: &'a str,
 }
 
 #[derive(Debug, Serialize)]
 pub(crate) struct ChatMessageDto<'a> {
     pub(crate) role: &'static str,
-    pub(crate) content: ChatMessageContentDto<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) content: Option<ChatMessageContentDto<'a>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) tool_calls: Vec<OpenAiToolCallDto<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) tool_call_id: Option<&'a str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -97,7 +135,14 @@ pub(crate) fn build_chat_request_dto(request: &ChatRequest) -> ChatCompletionReq
         .iter()
         .map(|msg| {
             let content = if msg.images.is_empty() {
-                ChatMessageContentDto::Text(msg.content.as_str())
+                if msg.role == MessageRole::Assistant
+                    && !msg.tool_calls.is_empty()
+                    && msg.content.is_empty()
+                {
+                    None
+                } else {
+                    Some(ChatMessageContentDto::Text(msg.content.as_str()))
+                }
             } else {
                 let mut parts = Vec::with_capacity(msg.images.len() + 1);
                 if !msg.content.is_empty() {
@@ -113,11 +158,25 @@ pub(crate) fn build_chat_request_dto(request: &ChatRequest) -> ChatCompletionReq
                         },
                     });
                 }
-                ChatMessageContentDto::Parts(parts)
+                Some(ChatMessageContentDto::Parts(parts))
             };
+            let tool_calls = msg
+                .tool_calls
+                .iter()
+                .map(|call| OpenAiToolCallDto {
+                    id: call.id.as_str(),
+                    kind: "function",
+                    function: OpenAiToolCallFunctionDto {
+                        name: call.name.as_str(),
+                        arguments: call.arguments_json.as_str(),
+                    },
+                })
+                .collect();
             ChatMessageDto {
                 role: msg.role.as_str(),
                 content,
+                tool_calls,
+                tool_call_id: msg.tool_call_id.as_deref(),
             }
         })
         .collect();
@@ -129,9 +188,25 @@ pub(crate) fn build_chat_request_dto(request: &ChatRequest) -> ChatCompletionReq
     {
         messages.push(ChatMessageDto {
             role: MessageRole::Assistant.as_str(),
-            content: ChatMessageContentDto::Text(prefill),
+            content: Some(ChatMessageContentDto::Text(prefill)),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
         });
     }
+
+    let tools: Vec<OpenAiToolDto<'_>> = request
+        .tools
+        .iter()
+        .map(|tool| OpenAiToolDto {
+            kind: "function",
+            function: OpenAiFunctionDefDto {
+                name: tool.qualified_name.as_str(),
+                description: tool.description.as_str(),
+                parameters: &tool.input_schema,
+            },
+        })
+        .collect();
+    let tool_choice = (!tools.is_empty()).then_some("auto");
 
     ChatCompletionRequestDto {
         model: request.model.as_str(),
@@ -149,6 +224,8 @@ pub(crate) fn build_chat_request_dto(request: &ChatRequest) -> ChatCompletionReq
         frequency_penalty: request.params.frequency_penalty,
         presence_penalty: request.params.presence_penalty,
         stop: request.params.stop.iter().map(String::as_str).collect(),
+        tools,
+        tool_choice,
     }
 }
 

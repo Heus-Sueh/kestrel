@@ -6,14 +6,17 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use egui::{
-    Button, CentralPanel, CornerRadius, Frame, Id, Key, KeyboardShortcut, Margin, Modifiers, Panel,
-    Popup, RichText, Role, Stroke, TextEdit, Ui, WidgetInfo,
+    Button, CentralPanel, CornerRadius, Frame, Id, Key, KeyboardShortcut, Label, Margin, Modifiers,
+    Panel, Popup, RichText, Role, ScrollArea, Stroke, TextEdit, Ui, WidgetInfo,
 };
 use fastframe_ui::{
     Alert, Button as FfButton, ButtonRole, Dialog, DialogEntrance, Kbd, Slider as FfSlider, TabBar,
     alert_styles, tab_bar_styles,
 };
-use kestrel_core::domain::{ConversationId, MessageId, ModelId, ProviderId, ThemePreference};
+use kestrel_core::domain::{
+    ConversationId, MessageId, ModelId, PendingToolApproval, ProviderId, ThemePreference,
+    ToolApprovalDecision,
+};
 use kestrel_core::events::AppCommand;
 use kestrel_core::runtime::CoreHandle;
 
@@ -29,6 +32,7 @@ use crate::state::{ActiveView, PendingConfirmation, SettingsTab, UiViewState};
 use crate::theme::{
     MAX_FONT_SCALE, MIN_FONT_SCALE, ThemeTokens, apply_theme, clamp_font_scale, theme_label,
 };
+use crate::tools_view::render_settings_tools;
 
 const READABLE_MAX_WIDTH: f32 = 760.0;
 const MODELS_MAX_WIDTH: f32 = 920.0;
@@ -446,6 +450,22 @@ pub fn render_shell_with_cache(
         }
     }
 
+    if !state.pending_tool_approvals.is_empty() {
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            let mut cmds = Vec::new();
+            state.respond_to_active_tool_approval(
+                ToolApprovalDecision::Deny {
+                    reason: Some("Denied via Escape".to_owned()),
+                },
+                &mut cmds,
+            );
+            for cmd in cmds {
+                on_command(cmd);
+            }
+        }
+        return;
+    }
+
     if state.quick_search.open {
         render_quick_search_modal(&ctx, state, &tokens, on_command);
     }
@@ -461,6 +481,20 @@ pub fn render_shell_with_cache(
     } else if ctx.data(|d| d.get_temp::<bool>(modal_focus_key).unwrap_or(false)) {
         ctx.data_mut(|d| d.remove::<bool>(modal_focus_key));
     }
+
+    let tool_focus_key = Id::unique("kestrel_tool_approval_modal_focused");
+    if let Some(pending_tool) = state.pending_tool_approvals.first().cloned() {
+        render_tool_approval_modal(
+            &ctx,
+            state,
+            &tokens,
+            tool_focus_key,
+            &pending_tool,
+            on_command,
+        );
+    } else if ctx.data(|d| d.get_temp::<bool>(tool_focus_key).unwrap_or(false)) {
+        ctx.data_mut(|d| d.remove::<bool>(tool_focus_key));
+    }
 }
 
 fn handle_global_shortcuts(
@@ -468,6 +502,22 @@ fn handle_global_shortcuts(
     state: &mut UiViewState,
     on_command: &mut dyn FnMut(AppCommand),
 ) {
+    if !state.pending_tool_approvals.is_empty() {
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            let mut cmds = Vec::new();
+            state.respond_to_active_tool_approval(
+                ToolApprovalDecision::Deny {
+                    reason: Some("Denied via Escape".to_owned()),
+                },
+                &mut cmds,
+            );
+            for cmd in cmds {
+                on_command(cmd);
+            }
+        }
+        return;
+    }
+
     if state.quick_search.open {
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             state.close_quick_search();
@@ -731,10 +781,11 @@ fn render_settings_pane(
     ui.heading(RichText::new("Settings").color(tokens.text_primary));
     ui.add_space(10.0);
 
-    const SETTINGS_TABS: [(SettingsTab, &str); 5] = [
+    const SETTINGS_TABS: [(SettingsTab, &str); 6] = [
         (SettingsTab::General, "General"),
         (SettingsTab::Appearance, "Appearance"),
         (SettingsTab::Inference, "Inference"),
+        (SettingsTab::Tools, "Tools"),
         (SettingsTab::Hardware, "Hardware"),
         (SettingsTab::Shortcuts, "Shortcuts"),
     ];
@@ -758,6 +809,7 @@ fn render_settings_pane(
         SettingsTab::General => render_settings_general(ui, state, info, tokens, on_command),
         SettingsTab::Appearance => render_settings_appearance(ui, state, tokens, on_command),
         SettingsTab::Inference => render_settings_inference(ui, state, tokens, on_command),
+        SettingsTab::Tools => render_settings_tools(ui, state, tokens, on_command),
         SettingsTab::Hardware => render_hardware_settings(ui, state, tokens, on_command),
         SettingsTab::Shortcuts => render_settings_shortcuts(ui, tokens),
     }
@@ -1250,6 +1302,13 @@ fn render_confirmation_modal(
             "Delete Assistant",
             "Confirm Delete Assistant",
         ),
+        PendingConfirmation::DeleteMcpServer { name, .. } => (
+            format!("Delete MCP server \"{name}\"?"),
+            "This disconnects the MCP server and removes its saved command configuration. Existing chat history is preserved.".to_owned(),
+            "Cancel Delete MCP Server",
+            "Delete MCP Server",
+            "Confirm Delete MCP Server",
+        ),
     };
 
     let needs_initial_focus = !ctx.data(|d| d.get_temp::<bool>(focus_key).unwrap_or(false));
@@ -1298,6 +1357,128 @@ fn render_confirmation_modal(
         }
         None if dialog_resp.closed || !open => {
             state.cancel_pending_confirmation();
+        }
+        None => {}
+    }
+}
+
+fn render_tool_approval_modal(
+    ctx: &egui::Context,
+    state: &mut UiViewState,
+    tokens: &ThemeTokens,
+    focus_key: Id,
+    req: &PendingToolApproval,
+    on_command: &mut dyn FnMut(AppCommand),
+) {
+    let needs_initial_focus = !ctx.data(|d| d.get_temp::<bool>(focus_key).unwrap_or(false));
+    let decision: Cell<Option<bool>> = Cell::new(None);
+    let decision_ref = &decision;
+    let mut open = true;
+    let queue_note = if state.pending_tool_approvals.len() > 1 {
+        format!(" (1 of {})", state.pending_tool_approvals.len())
+    } else {
+        String::new()
+    };
+
+    let _ = Dialog::new("kestrel_tool_approval_modal")
+        .title(format!("Approve tool call?{queue_note}"))
+        .description(
+            "The model requested an external MCP tool execution. Review the server, tool, and arguments before approving.",
+        )
+        .width(500.0)
+        .centered()
+        .close_button(false)
+        .overlay_closable(false)
+        .entrance(DialogEntrance::None)
+        .footer(move |ui| {
+            // Dialog footer lays out right-to-left: add Approve first, then Deny.
+            let approve_btn = ui.add(FfButton::primary("Approve Tool Call"));
+            approve_btn
+                .widget_info(|| WidgetInfo::labeled(Role::Button, true, "Approve Tool Call"));
+            if approve_btn.clicked() {
+                decision_ref.set(Some(true));
+            }
+
+            let deny_btn = ui.add(FfButton::new("Deny").role(ButtonRole::Cancel));
+            deny_btn.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Deny Tool Call"));
+            if needs_initial_focus {
+                deny_btn.request_focus();
+                ui.ctx().data_mut(|d| d.insert_temp(focus_key, true));
+            }
+            if deny_btn.clicked() {
+                decision_ref.set(Some(false));
+            }
+        })
+        .show(ctx, &mut open, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Server:").small().color(tokens.text_secondary));
+                ui.label(
+                    RichText::new(&req.server_name)
+                        .small()
+                        .strong()
+                        .color(tokens.text_primary),
+                );
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Tool:").small().color(tokens.text_secondary));
+                ui.label(
+                    RichText::new(&req.tool_name)
+                        .monospace()
+                        .small()
+                        .strong()
+                        .color(tokens.accent_primary),
+                );
+            });
+
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("Arguments (JSON)")
+                    .small()
+                    .color(tokens.text_secondary),
+            );
+            ui.add_space(4.0);
+            Frame::NONE
+                .fill(tokens.bg_sidebar)
+                .stroke(Stroke::new(1.0, tokens.border_subtle))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::same(10))
+                .show(ui, |ui| {
+                    ScrollArea::vertical()
+                        .id_salt("kestrel_tool_approval_args_scroll")
+                        .max_height(200.0)
+                        .show(ui, |ui| {
+                            ui.add(
+                                Label::new(
+                                    RichText::new(&req.arguments_pretty)
+                                        .monospace()
+                                        .small()
+                                        .color(tokens.text_primary),
+                                )
+                                .selectable(true),
+                            );
+                        });
+                });
+        });
+
+    match decision.get() {
+        Some(true) => {
+            let mut cmds = Vec::new();
+            state.respond_to_active_tool_approval(ToolApprovalDecision::Approve, &mut cmds);
+            for cmd in cmds {
+                on_command(cmd);
+            }
+        }
+        Some(false) => {
+            let mut cmds = Vec::new();
+            state.respond_to_active_tool_approval(
+                ToolApprovalDecision::Deny {
+                    reason: Some("Denied by user".to_owned()),
+                },
+                &mut cmds,
+            );
+            for cmd in cmds {
+                on_command(cmd);
+            }
         }
         None => {}
     }

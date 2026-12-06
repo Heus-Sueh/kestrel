@@ -8,15 +8,16 @@ use std::thread::JoinHandle;
 
 use kestrel_core::domain::{
     AssistantId, AssistantProfile, AttachmentId, ConversationId, ConversationRecord,
-    ConversationSummary, ImageAttachment, ImportSummary, Message, MessageBranchInfo,
-    MessageFinalize, MessageId, MessageRole, MessageStatus, ModelCapabilityOverrides, ModelId,
-    ModelUserSettings, ProviderConfig, ProviderId, ProviderKind, SamplingParams, SearchHit,
-    SecretRef, TokenUsage,
+    ConversationSummary, ImageAttachment, ImportSummary, McpServerConfig, McpServerId, Message,
+    MessageBranchInfo, MessageFinalize, MessageId, MessageRole, MessageStatus,
+    ModelCapabilityOverrides, ModelId, ModelUserSettings, ProviderConfig, ProviderId, ProviderKind,
+    SamplingParams, SearchHit, SecretRef, TokenUsage,
 };
 use kestrel_core::error::StorageError;
 use kestrel_core::ports::BoxFuture;
 use kestrel_core::ports::storage::{
-    AssistantRepository, ConversationRepository, ModelSettingsRepository, ProviderRepository,
+    AssistantRepository, ConversationRepository, McpServerRepository, ModelSettingsRepository,
+    ProviderRepository,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -133,6 +134,17 @@ enum DbRequest {
     },
     DeleteAssistant {
         assistant_id: AssistantId,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    ListMcpServers {
+        reply: oneshot::Sender<Result<Vec<McpServerConfig>, StorageError>>,
+    },
+    UpsertMcpServer {
+        server: McpServerConfig,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    DeleteMcpServer {
+        server_id: McpServerId,
         reply: oneshot::Sender<Result<(), StorageError>>,
     },
     ListProviders {
@@ -602,6 +614,33 @@ impl AssistantRepository for SqliteStore {
     }
 }
 
+impl McpServerRepository for SqliteStore {
+    fn list_mcp_servers(&self) -> BoxFuture<'_, Result<Vec<McpServerConfig>, StorageError>> {
+        Box::pin(async move { self.call(|reply| DbRequest::ListMcpServers { reply }).await })
+    }
+
+    fn upsert_mcp_server(
+        &self,
+        server: McpServerConfig,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async move {
+            self.call(|reply| DbRequest::UpsertMcpServer { server, reply })
+                .await
+        })
+    }
+
+    fn delete_mcp_server<'a>(
+        &'a self,
+        server_id: &'a McpServerId,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async move {
+            let server_id = server_id.clone();
+            self.call(|reply| DbRequest::DeleteMcpServer { server_id, reply })
+                .await
+        })
+    }
+}
+
 impl ProviderRepository for SqliteStore {
     fn list_providers(&self) -> BoxFuture<'_, Result<Vec<ProviderConfig>, StorageError>> {
         Box::pin(async move { self.call(|reply| DbRequest::ListProviders { reply }).await })
@@ -845,6 +884,15 @@ fn worker_main(
                 reply,
             } => {
                 let _ = reply.send(handle_delete_assistant(&mut conn, &assistant_id));
+            }
+            DbRequest::ListMcpServers { reply } => {
+                let _ = reply.send(handle_list_mcp_servers(&conn));
+            }
+            DbRequest::UpsertMcpServer { server, reply } => {
+                let _ = reply.send(handle_upsert_mcp_server(&conn, server));
+            }
+            DbRequest::DeleteMcpServer { server_id, reply } => {
+                let _ = reply.send(handle_delete_mcp_server(&conn, &server_id));
             }
             DbRequest::ListProviders { reply } => {
                 let _ = reply.send(handle_list_providers(&conn));
@@ -2447,4 +2495,94 @@ fn handle_list_conversation_attachments(
         out.entry(att.message_id.clone()).or_default().push(att);
     }
     Ok(out)
+}
+
+fn handle_list_mcp_servers(conn: &Connection) -> Result<Vec<McpServerConfig>, StorageError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, name, command, args_json, env_json, enabled, created_at, updated_at
+             FROM mcp_servers
+             ORDER BY name COLLATE NOCASE ASC, created_at ASC",
+        )
+        .map_err(map_db_err)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, i64>(7)?,
+            ))
+        })
+        .map_err(map_db_err)?;
+
+    let mut out = Vec::new();
+    for row in rows {
+        let (id, name, command, args_json, env_json, enabled, created_at, updated_at) =
+            row.map_err(map_db_err)?;
+        let args: Vec<String> = serde_json::from_str(&args_json)
+            .map_err(|e| StorageError::Database(format!("invalid mcp_servers args_json: {e}")))?;
+        let env: BTreeMap<String, String> = serde_json::from_str(&env_json)
+            .map_err(|e| StorageError::Database(format!("invalid mcp_servers env_json: {e}")))?;
+        out.push(McpServerConfig {
+            id: McpServerId::new(id),
+            name,
+            command,
+            args,
+            env,
+            enabled: enabled != 0,
+            created_at,
+            updated_at,
+        });
+    }
+    Ok(out)
+}
+
+fn handle_upsert_mcp_server(
+    conn: &Connection,
+    server: McpServerConfig,
+) -> Result<(), StorageError> {
+    server.validate()?;
+    let args_json = serialize_json(&server.args)?;
+    let env_json = serialize_json(&server.env)?;
+    conn.execute(
+        "INSERT INTO mcp_servers (
+            id, name, command, args_json, env_json, enabled, created_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            command = excluded.command,
+            args_json = excluded.args_json,
+            env_json = excluded.env_json,
+            enabled = excluded.enabled,
+            updated_at = excluded.updated_at",
+        params![
+            server.id.as_str(),
+            server.name,
+            server.command,
+            args_json,
+            env_json,
+            i64::from(server.enabled),
+            server.created_at,
+            server.updated_at,
+        ],
+    )
+    .map_err(map_db_err)?;
+    Ok(())
+}
+
+fn handle_delete_mcp_server(
+    conn: &Connection,
+    server_id: &McpServerId,
+) -> Result<(), StorageError> {
+    conn.execute(
+        "DELETE FROM mcp_servers WHERE id = ?1",
+        [server_id.as_str()],
+    )
+    .map_err(map_db_err)?;
+    Ok(())
 }

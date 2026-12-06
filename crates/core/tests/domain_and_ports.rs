@@ -604,6 +604,7 @@ async fn port_traits_are_object_safe_and_invocable_via_arc_dyn() {
         messages: vec![ChatMessage::text(MessageRole::User, "hi")],
         params: SamplingParams::default(),
         assistant_prefill: None,
+        tools: Vec::new(),
     };
     let _evt = ChatStreamEvent::Finished {
         finish_reason: FinishReason::Stop,

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::domain::{
     CapabilitySupport, ChatMessage, DocumentPart, ImagePart, Message, MessageId, MessageRole,
-    MessageStatus, ModelCapabilities, ModelCapabilityOverrides, SamplingParams,
+    MessageStatus, ModelCapabilities, ModelCapabilityOverrides, SamplingParams, ToolCall,
 };
 use crate::error::ProviderError;
 
@@ -195,6 +195,22 @@ pub fn build_chat_messages_with_attachments(
         let images = images_by_message.get(&msg.id).cloned().unwrap_or_default();
         let docs = docs_by_message.get(&msg.id);
         let has_docs = docs.is_some_and(|d| !d.is_empty());
+        let tool_calls: Vec<ToolCall> = if msg.role == MessageRole::Assistant {
+            msg.metadata
+                .get("tool_calls")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let tool_call_id = if msg.role == MessageRole::Tool {
+            msg.metadata
+                .get("tool_call_id")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+        } else {
+            None
+        };
         // Skip empty streaming/pending placeholders (e.g., the assistant row being generated).
         if matches!(
             msg.status,
@@ -202,6 +218,7 @@ pub fn build_chat_messages_with_attachments(
         ) && msg.content.is_empty()
             && images.is_empty()
             && !has_docs
+            && tool_calls.is_empty()
         {
             continue;
         }
@@ -211,6 +228,7 @@ pub fn build_chat_messages_with_attachments(
             && msg.content.is_empty()
             && images.is_empty()
             && !has_docs
+            && tool_calls.is_empty()
         {
             continue;
         }
@@ -243,6 +261,8 @@ pub fn build_chat_messages_with_attachments(
             role: msg.role,
             content,
             images,
+            tool_calls,
+            tool_call_id,
         });
     }
 

@@ -134,6 +134,7 @@ async fn sse_parser_handles_fragmented_chunks_and_cross_chunk_think_tags() {
             ChatStreamEvent::ContentDelta(text) => content.push_str(&text),
             ChatStreamEvent::Usage(u) => usage = Some(u),
             ChatStreamEvent::Finished { finish_reason } => finished = Some(finish_reason),
+            ChatStreamEvent::ToolCallDelta { .. } => {}
         }
     }
 

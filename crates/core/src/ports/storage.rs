@@ -7,9 +7,10 @@ pub use tokio_util::sync::CancellationToken;
 
 use crate::domain::{
     AppSettings, AssistantId, AssistantProfile, ClipboardAttachment, ConversationId,
-    ConversationRecord, ConversationSummary, ImageAttachment, ImportSummary, Message,
-    MessageBranchInfo, MessageFinalize, MessageId, ModelId, ModelUserSettings, ProviderConfig,
-    ProviderId, SearchHit, SecretRef, StoredBlob, truncate_document_text,
+    ConversationRecord, ConversationSummary, ImageAttachment, ImportSummary, McpServerConfig,
+    McpServerId, Message, MessageBranchInfo, MessageFinalize, MessageId, ModelId,
+    ModelUserSettings, ProviderConfig, ProviderId, SearchHit, SecretRef, StoredBlob,
+    truncate_document_text,
 };
 use crate::error::StorageError;
 use crate::ports::BoxFuture;
@@ -237,6 +238,19 @@ pub trait AssistantRepository: Send + Sync {
     fn delete_assistant<'a>(
         &'a self,
         assistant_id: &'a AssistantId,
+    ) -> BoxFuture<'a, Result<(), StorageError>>;
+}
+
+/// Repository port for persisted MCP server configurations (`mcp_servers` table).
+pub trait McpServerRepository: Send + Sync {
+    fn list_mcp_servers(&self) -> BoxFuture<'_, Result<Vec<McpServerConfig>, StorageError>>;
+
+    fn upsert_mcp_server(&self, server: McpServerConfig)
+    -> BoxFuture<'_, Result<(), StorageError>>;
+
+    fn delete_mcp_server<'a>(
+        &'a self,
+        server_id: &'a McpServerId,
     ) -> BoxFuture<'a, Result<(), StorageError>>;
 }
 

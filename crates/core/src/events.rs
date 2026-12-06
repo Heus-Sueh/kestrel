@@ -11,10 +11,11 @@ use tokio::sync::mpsc;
 use crate::domain::{
     AppSettings, AssistantId, AssistantProfile, ChatMessage, ConversationId, ConversationRecord,
     ConversationSummary, DownloadAction, DownloadInfo, ExportFormat, ImageAttachment,
-    ImportSummary, InferenceStats, LoadOptions, Message, MessageBranchInfo, MessageId, ModelId,
-    ModelInfo, ModelListFilter, ModelLoadOptions, ModelLoadState, ModelServerOptions,
-    ModelUserSettings, ProviderConfig, ProviderId, ProviderStatus, PullProgressEvent, PullRequest,
-    SamplingParams, SearchHit, StagedImageInput, SystemInfo, SystemStats,
+    ImportSummary, InferenceStats, LoadOptions, McpServerConfig, McpServerId, McpServerStatus,
+    Message, MessageBranchInfo, MessageId, ModelId, ModelInfo, ModelListFilter, ModelLoadOptions,
+    ModelLoadState, ModelServerOptions, ModelUserSettings, PendingToolApproval, ProviderConfig,
+    ProviderId, ProviderStatus, PullProgressEvent, PullRequest, SamplingParams, SearchHit,
+    StagedImageInput, SystemInfo, SystemStats, ToolApprovalDecision,
 };
 use crate::error::CoreError;
 
@@ -284,6 +285,19 @@ pub enum AppCommand {
     ImportBackupFromPath { path: PathBuf },
     /// Validates and atomically imports a `KestrelBackupV1` JSON payload string.
     ImportBackupJson { json: String },
+    /// Validates and persists an MCP server configuration.
+    UpsertMcpServer(McpServerConfig),
+    /// Deletes an MCP server configuration and disconnects any active session.
+    DeleteMcpServer { server_id: McpServerId },
+    /// Connects (or reconnects) to an MCP server and refreshes its discovered tools.
+    ConnectMcpServer { server_id: McpServerId },
+    /// Disconnects a running MCP server session cleanly.
+    DisconnectMcpServer { server_id: McpServerId },
+    /// Explicit user approval or denial for a pending MCP tool call.
+    RespondToolApproval {
+        approval_id: String,
+        decision: ToolApprovalDecision,
+    },
     /// Cancels active background work and cleanly shuts down the core runtime.
     Shutdown,
 }
@@ -474,6 +488,17 @@ pub enum ControlEvent {
         provider_id: ProviderId,
         stats: Result<SystemStats, String>,
     },
+    /// Updated list of configured MCP servers persisted in SQLite.
+    McpServersUpdated(Vec<McpServerConfig>),
+    /// Live connection and discovered-tool state for a configured MCP server.
+    McpServerStatusUpdated {
+        server_id: McpServerId,
+        status: McpServerStatus,
+    },
+    /// Model requested an MCP tool call that requires explicit user approval before executing.
+    ToolApprovalRequested(PendingToolApproval),
+    /// Pending tool approval was resolved (approved, denied, or cancelled).
+    ToolApprovalResolved { approval_id: String },
     /// Non-fatal operational or validation error banner surfaced to the UI.
     ErrorBanner(String),
     /// Core runtime loop has cancelled child tasks and is ready to join.
