@@ -127,140 +127,146 @@ Each item requires its own mini-STUDY & design review so core stability and low 
 
 ---
 
-## Agentic Workspace Roadmap *(Post-M7: M8–M16)*
+## Agentic Workspace & Small-Model Intelligence Roadmap *(Post-M7: M8–M16)*
 
 Architectural invariants preserved across every milestone below:
 - **Zero business logic or I/O in `kestrel-ui`**; event-driven repaint only (**0 idle repaints**) with AccessKit labels and WCAG 2.2 AA contrast.
-- **Keep `kestrel-core` lean and dependency-free of UI/HTTP/SQLite:** extract new workspace crates (`crates/tools-coding`, `crates/tools-work`, `crates/voice`, `crates/email`) *only* when a milestone introduces heavy or isolated domain dependencies, wired via traits and registries.
-- **Unified safety & approval gate:** every sensitive or external operation (terminal commands, file writes outside project root, Git commits, MCP tools, sending email) passes through the explicit approval flow and `CancellationToken` lifecycle introduced in `M7c`.
+- **Delegate to runtimes & specialized libraries; never duplicate:** leverage Lemonade / `llama.cpp` capabilities (Grammar-Constrained Decoding, `/v1/embeddings`, `/v1/rerank`, Speculative Decoding, native Tool Calling, Reasoning Effort) and isolated domain crates (`crates/tools-coding`, `crates/tools-work`, `crates/voice`, `crates/email`) rather than reimplementing runtime features inside `kestrel-core`.
+- **Small-Model First Reliability:** optimize context budgets, structured outputs, schema validation, targeted repair, hybrid RAG, and verifiable execution so 4B–14B local models stay accurate and fast.
+- **Unified safety & approval gate:** every sensitive or external operation (terminal commands, file writes outside project root, Git commits, MCP tools, code execution, sending email) passes through the explicit approval flow and `CancellationToken` lifecycle introduced in `M7c`.
 - **Versioned forward-only SQLite migrations** (`v3`, `v4`, ...) and **strict zero-disk secret hygiene** (OS keyring / `env:VAR_NAME` / session-only memory).
 
 ---
 
 ### High Priority — Core Agentic Workspace (M8–M11)
 
-## M8 — Projects, Sessions & Background Jobs
+## M8 — Projects, Sessions, Context Engine & Background Jobs
 
-- **Goal:** Introduce project-scoped workspaces with shared files, tabbed sessions, response forking, independent context/instructions, and cancellable background task execution.
+- **Goal:** Introduce project-scoped workspaces with shared files, tabbed sessions, response forking, cancellable background jobs, and the **Context Engine** + **lexical RAG** foundation for small-model reliability.
 - **Deliverables:**
-  - **SQLite migration `v3`:** `projects` table (`id`, `name`, `goal`, `instructions`, `root_dir`, `default_provider_id`, `default_model_id`, `archived`, timestamps), `project_files` table (linking project-shared blobs or local file references), `background_jobs` table, and nullable `conversations.project_id` FK.
-  - **Core services (`kestrel-core`):** project CRUD (create, rename, archive, delete), context/prompt precedence (`Session > Project > Assistant > Model > Global`), `ForkFromMessage` (branch a response into a new session preserving ancestry), and an async `JobRunner` with bounded concurrency, progress events, and `CancellationToken` cancellation.
-  - **UI (`kestrel-ui`):** project switcher & scoped conversation history in sidebar, tabbed sessions bar (`SessionTabs`) within the active project, shared project files panel, per-project instructions editor, and background jobs indicator/drawer.
+  - **SQLite migration `v3`:** `projects` table (`id`, `name`, `goal`, `instructions`, `root_dir`, `default_provider_id`, `default_model_id`, `archived`, timestamps), `project_files` table (shared project files/blobs + FTS5-indexed chunks), `background_jobs` table (persisted status/progress/checkpoint metadata), and nullable `conversations.project_id` FK.
+  - **Projects & Sessions (`kestrel-core`):** project CRUD (create, rename, archive, delete), context/prompt precedence (`Session > Project > Assistant > Model > Global`), `ForkFromMessage` (branch any message into an independent session preserving ancestry), and an async `JobRunner` with bounded concurrency, progress events, and `CancellationToken` cancellation.
+  - **Context Engine (`kestrel-core::context`, High Priority):**
+    - *Dynamic Context Budget:* dynamically allocate token budgets across system/project/skills, RAG/memory, active history, and output reserve using the active model's real `context_length`.
+    - *Context Compression & Pruning:* summarize older turns once usage crosses a configurable threshold (e.g., 75%) and prune oversized historical tool outputs into compact summaries + references.
+    - *Selective History Retrieval & Lexical RAG base:* retrieve relevant older turns and project-shared document chunks via SQLite FTS5 rather than blind head-truncation; deduplicate repeated file/chunk injections by SHA-256 (`Prompt Deduplication`).
+  - **UI (`kestrel-ui`) & CLI (`kestrel-cli`):** project switcher & project-scoped conversation list in sidebar, tabbed sessions bar (`SessionTabs`) per project, shared project files panel, per-project instructions editor, fork button on messages, background jobs indicator/drawer, and `kestrel projects` CLI commands.
 - **Acceptance Criteria:**
-  1. Projects isolate instructions, shared files, and conversation history; existing non-project conversations migrate cleanly from `v2 → v3`.
+  1. Projects isolate instructions, shared files, and conversation history; existing `v2` conversations migrate cleanly from `v2 → v3`.
   2. Forking any message creates an independent session tab without mutating the original thread.
-  3. Background jobs run off the UI thread, survive switching tabs/views, report progress, and cancel cleanly on user Stop or app shutdown.
+  3. Dynamic Context Budget, Context Pruning, Context Compression, and Selective History Retrieval pass deterministic unit tests proving prompt payloads stay within budget while preserving relevant earlier turns.
+  4. Background jobs run off the UI thread, survive switching views, persist checkpoints/outcomes, and cancel cleanly on Stop or shutdown.
 
 ---
 
-## M9 — Skills System (`SKILL.md` & Agent Skills Compatibility)
+## M9 — Skills System (`SKILL.md`), Prompt Templates & Structured Output Reliability
 
-- **Goal:** Provide reusable, composable agent instruction packages compatible with the open Agent Skills (`SKILL.md`) format for both Coding Agent and Work Agent.
+- **Goal:** Deliver Agent Skills (`SKILL.md`), parameterized Prompt Templates, and the **Structured Output + Schema Validation + Retry & Repair** engine backed by runtime Grammar-Constrained Decoding.
 - **Deliverables:**
-  - **Agent Skills parser & registry (`kestrel-core` + `kestrel-storage`):** parse `SKILL.md` (YAML frontmatter `name`/`description` + Markdown body) plus auxiliary files (`references/`, `scripts/`, `assets/`), supporting global (`<data_dir>/skills/`) and project-scoped (`<project_root>/.kestrel/skills/` and compatible `.agents/skills/`) discovery.
-  - **Installation & management:** install external skills from local folder/archive/URL (read-only import), create and edit `SKILL.md` directly inside Kestrel, enable/disable skills individually, and preserve compatibility with skills authored for other Agent Skills tools.
-  - **Activation & progressive loading:** manual invocation via `@skill` autocomplete in the chat composer **and** automatic task-based selection (advertising lightweight metadata and loading full `SKILL.md`/references on demand to conserve context window).
-  - **Shared agent integration:** expose active skills uniformly to Chat, Coding Agent (`M10`), and Work Agent (`M11`).
+  - **Agent Skills (`kestrel-core` + `kestrel-storage`):** parse open Agent Skills (`SKILL.md` YAML frontmatter + Markdown body + `references/`, `scripts/`, `assets/`), global (`<data_dir>/skills/`) and project-scoped (`<project_root>/.kestrel/skills/`, `.agents/skills/`) discovery, external install, in-app creation/editing, per-skill enable/disable, `@skill` manual invocation, and automatic lightweight task-based selection shared across Chat, Coding Agent (`M10`), and Work Agent (`M11`).
+  - **Prompt Templates:** reusable parameterized prompt templates (`{{var}}`) for common tasks integrated with Assistants and Skills.
+  - **Structured Reliability Layer (`kestrel-core` + `kestrel-providers`, High Priority):**
+    - *Grammar-Constrained Decoding (Runtime Integration):* pass `response_format` (`json_schema` / GBNF) to Lemonade / `llama.cpp` / OpenAI-compatible providers gated by `ModelCapabilities::supports_structured_output`.
+    - *Structured Output + Schema Validation + Output Validation + Retry & Repair:* deterministic JSON Schema & domain rule validation in `kestrel-core` with bounded targeted repair loops sending only the validation error back to the model.
 - **Acceptance Criteria:**
-  1. Valid third-party `SKILL.md` packages load with their auxiliary reference files without manual conversion.
-  2. `@skill` activation and automatic selection both inject only enabled skills from global + active project scope, respecting context limits.
-  3. Creating, editing, toggling, and removing skills updates availability immediately with zero UI-thread file I/O.
+  1. Third-party `SKILL.md` packages load with auxiliary reference files without manual conversion; `@skill` and automatic selection respect global + active project scope.
+  2. Structured Output tests prove `response_format` wire serialization, invalid-output rejection, and automatic targeted repair to valid schema-compliant JSON.
 
 ---
 
 ## M10 — Unified Tool Runtime & Coding Agent
 
-- **Goal:** Turn Kestrel into a safe, local-first coding agent capable of indexing repositories, searching code, proposing reviewable diffs, running terminal commands/tests, and working with Git.
+- **Goal:** Build a safe, local-first Coding Agent powered by a unified `ToolRegistry`, repository/AST/LSP intelligence, hybrid RAG, Planner + Executor + Self-Verification, reviewable Git diffs, and controlled command/code execution.
 - **Deliverables:**
-  - **Unified `ToolRegistry` (`kestrel-core`):** generalize `M7c` tool dispatch so built-in native tools and external MCP servers share one schema, capability gate, and explicit approval pipeline.
+  - **Unified `ToolRegistry` & Agentic Execution (`kestrel-core`):**
+    - Unify built-in native tools and external MCP servers (`M7c`) behind one capability gate and explicit approval pipeline.
+    - *Task Decomposition, Planner + Executor, Chain of Tools & Self-Verification (High Priority):* structured JSON plan generation (`M9`), step-by-step tool chaining under explicit approval, and objective self-verification (compiler/test/schema checks) before completion.
+    - *Checkpointing, Execution Recovery, Dependency Tracking & Dynamic Planning (Medium Priority):* persist plan step checkpoints in `background_jobs` so long runs recover after crash/timeout and replan only impacted downstream steps (`depends_on`); optional *Parallel Task Execution* for independent read-only steps (Low Priority).
   - **New crate `crates/tools-coding`:**
-    - Repository indexing (`.gitignore`-aware traversal via `ignore`), directory navigation, file reading/analysis, fast textual/regex search, and persistent per-project repo index in SQLite/FTS5 (plus optional semantic code search backed by local `/v1/embeddings` when available, with lexical fallback).
-    - Safe file creation/editing via staged patches (`similar`) — never silently overwriting files.
-    - Terminal command execution with bounded output, timeouts, live streaming, and `CancellationToken` kill.
-    - Git integration (`status`, `diff`, `log`, `commit` with explicit confirmation) and test-runner execution + failure analysis/fix suggestions.
-  - **Security & Review UX (`kestrel-ui`):**
-    - `WorkspacePolicy` restricting file/command access to `project.root_dir` with sensitive-path denylist (`.env`, SSH/private keys) and explicit confirmation before any sensitive operation.
-    - Native diff viewer for proposed edits with **Accept / Reject / Apply** review before mutating disk.
+    - Repository indexing (`.gitignore`-aware via `ignore`), directory navigation, file reading, fast textual/regex search, **AST Parsing** (`tree-sitter`), and **LSP Integration** (stdio JSON-RPC client reusing the `mcp_stdio` pattern).
+    - **Hybrid Search (lexical FTS5 + semantic `/v1/embeddings` via RRF)** and **Reranking** (via Lemonade/`llama.cpp` `/v1/rerank` when available), plus *Hierarchical Summarization* of repository files.
+    - **Git Diff Engine (`similar`):** staged edits rendered as native diffs with **Accept / Reject / Apply** review prior to touching disk, plus Git `status`/`diff`/`log`/`commit` (explicit confirmation).
+    - **Controlled Terminal & Code Execution:** sandboxed `WorkspacePolicy` restricted to `project.root_dir` with sensitive-path denylist (`.env`, SSH keys), bounded output, timeouts, live streaming, test-runner output parsing, and mandatory user approval.
 - **Acceptance Criteria:**
-  1. Attempts to read/write outside `project.root_dir` or run terminal commands/commits without explicit approval are blocked and tested.
-  2. Agent-proposed edits render accurate diffs and only touch disk upon user acceptance.
-  3. Indexing, searching, editing, running tests, and creating a commit succeed end-to-end on a real local Git test repository.
+  1. Access outside `project.root_dir`, terminal/code execution, and Git commits are blocked without explicit user approval.
+  2. Proposed code edits render accurate diffs and only mutate files after user acceptance.
+  3. Planner + Executor + Self-Verification + Execution Recovery pass end-to-end on a real local Git test repository.
 
 ---
 
-## M11 — Work Agent (Documents, Spreadsheets & Presentations)
+## M11 — Work Agent (Documents, Spreadsheets, SQL & Presentations)
 
-- **Goal:** Enable multi-file knowledge work across PDF, DOCX, XLSX, CSV, PPTX, Markdown, text, and images within projects, including generation, editing, versioning, and export.
+- **Goal:** Enable reliable multi-file knowledge work across PDF, DOCX, XLSX, CSV, PPTX, Markdown, text, and images within projects using structured templates, SQL validation, and versioned outputs.
 - **Deliverables:**
-  - **New crate `crates/tools-work`** registered in `ToolRegistry` (pure-Rust / `unsafe_code = "forbid"`):
-    - **Read & extract:** PDF, DOCX (`zip` + XML), XLSX (`calamine`), CSV (`csv`), PPTX (`zip` + XML), Markdown/plain text, and images (`M7b`).
-    - **Create, edit & export:** structured reports (Markdown/HTML/PDF), spreadsheets (XLSX via `rust_xlsxwriter`, CSV), documents (DOCX), and presentations (PPTX).
-    - **Multi-file batch workflows:** process multiple project files in a single task using `BackgroundJobs` (`M8`).
-  - **Versioning & UI (`kestrel-storage` + `kestrel-ui`):**
-    - `project_file_versions` table tracking artifact revisions and change history.
-    - In-project preview of generated documents/tables/slides, version comparison (textual/structural diff), and export in compatible formats.
+  - **New crate `crates/tools-work`** registered in `ToolRegistry` (`unsafe_code = "forbid"`):
+    - **Document Parsing & OCR:** read/extract PDF, DOCX, XLSX (`calamine`), CSV, PPTX, Markdown/text, and images (`M7b`); pluggable **OCR** via Lemonade vision models or external OCR binary (e.g., Tesseract) when active model lacks vision.
+    - **SQL Generation + Validation:** load CSV/XLSX tables into temporary *read-only* SQLite connections, validate generated SQL (`EXPLAIN` + read-only guard) before execution, and auto-repair invalid queries (`M9`).
+    - **Layout Templates & Creation/Export:** create and edit Markdown reports, XLSX (`rust_xlsxwriter`), CSV, DOCX, and PPTX by having smaller models fill validated JSON layout schemas (`M9`) rendered deterministically by Rust templates.
+    - **Contextual & Recursive Retrieval:** prefix document chunks with section context headers during indexing and support summary-first recursive drill-down across multi-file batches running in `BackgroundJobs` (`M8`).
+  - **Versioning & UI (`kestrel-storage` + `kestrel-ui`):** `project_file_versions` table for revision history, in-project preview of generated results, version comparison (diff), and export in compatible formats.
 - **Acceptance Criteria:**
-  1. Round-trip automated tests verify reading, extracting, creating, editing, and exporting PDF/DOCX/XLSX/CSV/PPTX/Markdown fixtures.
-  2. Multi-file analysis tasks run asynchronously in `BackgroundJobs` and persist versioned outputs linked to the active project.
-  3. Version comparison highlights edits between document revisions cleanly inside the project view.
+  1. Round-trip tests verify parsing, SQL generation+validation, templated creation, editing, and export across PDF/DOCX/XLSX/CSV/PPTX/Markdown fixtures.
+  2. Multi-file tasks run asynchronously in `BackgroundJobs` with versioned artifacts and visual diff comparison inside the project.
 
 ---
 
 ### Later Phase — Routing, Intelligence, Voice & Productivity (M12–M16)
 
-## M12 — Advanced Model Routing & Hardware Advisor
+## M12 — Intelligent Model Routing & Hardware Advisor
 
-- **Goal:** Give users intelligent control over where each session runs (local, LAN remote, cloud) and data-driven hardware guidance for choosing and tuning local models.
+- **Goal:** Intelligently route sessions and sub-tasks across local, LAN remote, and cloud runtimes while providing data-driven hardware guidance and runtime tuning.
 - **Deliverables:**
-  - **Model Routing (extends `M4`/`M5`):**
-    - Per-session provider & model selection, global defaults, and `reasoning_effort` control when supported by the provider/model.
-    - Presets and local discovery for multiple local runtimes (Lemonade, Ollama, `llama.cpp` server, LM Studio) alongside remote LAN and cloud OpenAI-compatible endpoints.
-    - Configurable **Auto-Router** mapping task categories (fast chat, coding, vision, tool calling, deep reasoning) to preferred provider/model profiles, while preserving live connection & active-model status indicators.
+  - **Intelligent Model Router (`kestrel-core::routing`, extends `M4`/`M5`):**
+    - *Capability-Based Routing & Task-Based Model Routing:* match tasks (chat, coding, vision, tools, structured output, embeddings, reranking) against resolved `ModelCapabilities` across Lemonade, Ollama, `llama.cpp` server, LM Studio, LAN remote, and cloud OpenAI-compatible endpoints.
+    - *Complexity Estimation & Model Cascading:* lightweight complexity heuristics start on a fast small local model and escalate to a larger local/remote model only when validation/verification fails or complexity exceeds threshold.
+    - *Model Specialization & Reasoning Effort Selection:* dedicated model roles (coder, vision, embedder, reranker) and `reasoning_effort` selection when supported by provider/model.
   - **Hardware & Model Advisor (extends `M4` Hardware tab):**
-    - Native host detection (CPU, RAM, GPU, VRAM, acceleration backends, installed local runtimes, locally available models) combining `sysinfo` with Lemonade `/v1/system-info`.
-    - Analytical RAM/VRAM estimator (`quantized_weights + KV_cache(context_length)`), quantization recommendations (`Q4_K_M`, `Q6_K`, `Q8_0`, etc.), safe context-size suggestions, runtime-specific parameter hints, and explicit hardware bottleneck warnings (e.g., partial RAM offload).
+    - Native CPU/RAM/GPU/VRAM & accelerator detection (`sysinfo` + Lemonade `/v1/system-info`), installed runtime & local model discovery.
+    - Analytical RAM/VRAM estimator (`quantized_weights + KV_cache(ctx)`), quantization & context-size recommendations, **Speculative Decoding** target+draft pairing via `ModelOptions`/`llamacpp_args`, and hardware bottleneck alerts.
 - **Acceptance Criteria:**
-  1. Auto-router deterministically routes task classes according to user rules and falls back cleanly when a target provider is offline.
-  2. Hardware Advisor accurately estimates memory footprints against known model parameter/quantization test vectors and flags VRAM overflow without requiring Lemonade to be running.
+  1. Cascading and capability-based routing deterministically select eligible models, escalate on failed validation, and fall back cleanly when offline.
+  2. Hardware Advisor estimates memory footprints accurately against test vectors and flags VRAM overflow independently of Lemonade.
 
 ---
 
-## M13 — Persistent Memory (Global & Project-Scoped)
+## M13 — Persistent & Episodic Memory (Global & Project-Scoped)
 
-- **Goal:** Retain useful preferences, facts, and project context across conversations with strict scope isolation and full user transparency/control.
+- **Goal:** Maintain durable, transparent, scope-isolated memory across conversations with episodic learning, decision history, consolidation, and optional knowledge graph.
 - **Deliverables:**
-  - **SQLite migration (`memories` table):** `scope` (`global` | `project`), optional `project_id`, `category`, `content`, `source_conversation_id`, optional `embedding` vector, timestamps, plus FTS5 indexing.
-  - **Retrieval & import:** automatic context retrieval combining FTS5/BM25 and optional semantic search (when a local/remote embedding model is configured), plus importing selected context from prior conversations.
-  - **User control UI:** dedicated Memory manager (view, search, edit, delete, filter by Global vs. Project), strict isolation between global and project memory, and configurable capture policy (ask before saving / auto-save with transparent badge / off).
+  - **SQLite migration (`memories`, `decision_history`, optional `memory_entities`/`memory_relations`):**
+    - *Persistent Memory (Global)*, *Project Memory (Isolated)*, *Episodic Memory* (completed tasks, errors, verified fixes), and *Decision History* (editable per-project decision log).
+    - *Hybrid Retrieval + Query Expansion + Reranking:* automatic retrieval via SQLite FTS5 + optional `/v1/embeddings` and `/v1/rerank`, plus importing context from previous conversations.
+    - *Memory Consolidation, Expiration & Conflict Resolution:* background consolidation job merging duplicates, optional TTL expiration for non-pinned entries, conflict detection/resolution with explicit user visibility, and optional lightweight *Knowledge Graph* relations (Low Priority).
+  - **User Control UI:** full Memory inspector (view, search, edit, pin, delete, Global vs. Project isolation) and configurable capture policy (ask / auto with badge / off).
 - **Acceptance Criteria:**
-  1. Project-scoped memories never leak into other projects or Temporary Chats (`M6`).
-  2. Users can inspect, edit, disable, and permanently delete any stored memory with immediate FTS5/index consistency.
+  1. Project memories never leak across projects or into Temporary Chats (`M6`).
+  2. Users can inspect, edit, consolidate, and permanently delete any memory with immediate FTS5/index consistency.
 
 ---
 
 ## M14 — Deep Research Agent
 
-- **Goal:** Support thorough multi-source web research inside projects with verifiable citations, contradiction detection, and resumable reports.
+- **Goal:** Support thorough multi-source web research inside projects with evidence-backed verification, contradiction detection, and resumable reports.
 - **Deliverables:**
-  - **Pluggable Web Search & Fetch ports (`kestrel-core` + `kestrel-providers`):** configurable search backends (e.g., local SearXNG, Brave, Tavily, DuckDuckGo) and clean HTML/article extraction over `rustls`.
-  - **Multi-stage research pipeline (`BackgroundJobs`):** query decomposition → multi-source search & page reading → fact extraction & cross-source verification → contradiction identification → structured Markdown report with inline citations and reference list.
-  - **Project integration:** organize research runs by project, export reports (Markdown/JSON/PDF), and resume/extend a prior research report in a new session.
+  - **Pluggable Web Search & Fetch (`kestrel-core` + `kestrel-providers`):** configurable search providers (local SearXNG, Brave, Tavily, DuckDuckGo) and clean article extraction over `rustls`.
+  - **Multi-stage pipeline (`BackgroundJobs`):** query decomposition & expansion → multi-source retrieval & recursive reading → **Contradiction Detection**, **Confidence Estimation**, and **Evidence-Based Hallucination Detection** (linking every report claim to retrieved source spans) → structured Markdown report with verifiable citations.
+  - **Project integration:** organize research by project, export reports (Markdown/JSON/PDF), and resume/extend saved research in new sessions.
 - **Acceptance Criteria:**
-  1. Every claim in a generated research report links to retrieved source URLs captured in the run ledger.
-  2. Deterministic mock-HTTP E2E tests verify multi-source synthesis, contradiction flagging, cancellation mid-run, and resuming a saved research session.
+  1. Every synthesized claim maps to verified source evidence or is explicitly flagged as unsupported/contradicted.
+  2. Deterministic mock-HTTP E2E tests verify multi-source synthesis, contradiction flagging, cancellation, and session resumption.
 
 ---
 
-## M15 — Voice (Local Speech-to-Text Input)
+## M15 — Voice (Local Speech-to-Text & VAD)
 
-- **Goal:** Enable low-latency local voice input directly inside the chat composer without cloud lock-in.
+- **Goal:** Enable low-latency local voice input directly inside the chat composer using local STT and Voice Activity Detection.
 - **Deliverables:**
-  - **New crate `crates/voice`:** off-UI-thread microphone capture (`cpal`) with clean device teardown and live recording level/state indicator.
-  - **Local STT adapter:** `/v1/audio/transcriptions` integration supporting Lemonade / `whisper.cpp` / OpenAI-compatible local speech models, configurable transcription language, and load policy (**on-demand** vs. **keep loaded** for low first-utterance latency).
-  - **Composer UX:** visual recording & processing indicator, inserting transcribed text into the composer for review/editing before sending through the normal chat flow.
+  - **New crate `crates/voice`:** off-UI-thread microphone capture (`cpal`) + **VAD (Voice Activity Detection)** to trim silence and detect speech endpoints automatically before transcription.
+  - **Local STT adapter:** `/v1/audio/transcriptions` integration supporting Lemonade / `whisper.cpp` / OpenAI-compatible local speech models, configurable language, and load policy (**on-demand** vs. **keep loaded**).
+  - **Composer UX:** visual recording/VAD/processing indicator inserting editable transcribed text into the composer before normal send.
 - **Acceptance Criteria:**
-  1. Recording and transcription run strictly off the UI thread with clean cancellation and zero leaked audio streams.
-  2. Transcribed text lands editable in the composer (never auto-sent without user action) and respects the selected load policy.
+  1. Audio capture, VAD, and transcription run strictly off the UI thread with clean cancellation and zero leaked audio streams.
+  2. Transcribed text lands editable in the composer and respects the selected load policy.
 
 ---
 
@@ -269,9 +275,9 @@ Architectural invariants preserved across every milestone below:
 Each sub-milestone is independent and can be prioritized in any order after `M8`:
 
 - **M16a — Notes & Tasks:**
-  - SQLite tables `notes` and `tasks` linked to `project_id` and optionally `conversation_id`, full FTS5 search, task priorities, due dates, progress states, integrated calendar/date view in `egui`, and AI tools to organize/create notes and tasks.
+  - SQLite tables `notes` and `tasks` linked to `project_id` and optionally `conversation_id`, full FTS5 search, task priorities, due dates, progress tracking, integrated calendar/date view in `egui`, and AI tools to organize/create notes and tasks.
 - **M16b — Email Integration (`crates/email`):**
   - IMAP/SMTP and/or OAuth2 provider connectors with credentials/tokens stored strictly in the OS keyring (**zero secrets on disk**); tools to read, search, summarize, classify, and draft replies linked to projects/tasks; **mandatory explicit user confirmation before sending any email**.
 - **M16c — Image Gallery & Generation:**
   - Image generation via `/v1/images/generations` (Lemonade SD/FLUX or compatible providers), persisted in `blobs/<sha256>` with `generated_images` metadata (`prompt`, `model_id`, parameters, `project_id`, timestamps).
-  - Virtualized project-aware gallery view with full viewer, external image import, prompt/history search & filtering, export, and direct chat/project integration.
+  - Virtualized project-aware gallery view with viewer, external image import, prompt/history search & filtering, export, and direct chat/project integration.
