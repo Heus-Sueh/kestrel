@@ -1861,6 +1861,63 @@ fn render_floating_composer(
                         .color(tokens.text_muted),
                 );
                 lbl.widget_info(|| WidgetInfo::labeled(Role::Label, true, gauge_text.clone()));
+                if let Some(last_report) = state.active_chat.context_history.last() {
+                    let inspect_btn = ui
+                        .add(
+                            Button::new(
+                                RichText::new(format!("Inspect ({})", last_report.profile.label()))
+                                    .small()
+                                    .color(tokens.accent_primary),
+                            )
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::new(1.0, tokens.border_subtle))
+                            .corner_radius(CornerRadius::same(10)),
+                        )
+                        .on_hover_text(
+                            "Open Context Inspector (token breakdown, RAG, pruning, history)",
+                        );
+                    inspect_btn.widget_info(|| {
+                        WidgetInfo::labeled(Role::Button, true, "Open Context Inspector")
+                    });
+                    if inspect_btn.clicked() {
+                        state.context_inspector_turn_index =
+                            Some(state.active_chat.context_history.len().saturating_sub(1));
+                        state.context_inspector_open = true;
+                    }
+                }
+            } else if let Some(last_report) = state.active_chat.context_history.last() {
+                let gauge_text = format!(
+                    "Context: ~{} / {} tokens",
+                    last_report.estimated_prompt_tokens, last_report.max_context_tokens
+                );
+                let lbl = ui.label(
+                    RichText::new(gauge_text.clone())
+                        .small()
+                        .color(tokens.text_muted),
+                );
+                lbl.widget_info(|| WidgetInfo::labeled(Role::Label, true, gauge_text.clone()));
+                let inspect_btn = ui
+                    .add(
+                        Button::new(
+                            RichText::new(format!("Inspect ({})", last_report.profile.label()))
+                                .small()
+                                .color(tokens.accent_primary),
+                        )
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::new(1.0, tokens.border_subtle))
+                        .corner_radius(CornerRadius::same(10)),
+                    )
+                    .on_hover_text(
+                        "Open Context Inspector (token breakdown, RAG, pruning, history)",
+                    );
+                inspect_btn.widget_info(|| {
+                    WidgetInfo::labeled(Role::Button, true, "Open Context Inspector")
+                });
+                if inspect_btn.clicked() {
+                    state.context_inspector_turn_index =
+                        Some(state.active_chat.context_history.len().saturating_sub(1));
+                    state.context_inspector_open = true;
+                }
             } else if !has_model {
                 ui.label(
                     RichText::new("Select a model to send.")

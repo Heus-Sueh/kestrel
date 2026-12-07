@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 
+use crate::context::ContextAssemblyReport;
 use crate::domain::{
     AppSettings, AssistantId, AssistantProfile, BackgroundJobId, BackgroundJobRecord, ChatMessage,
     ConversationId, ConversationRecord, ConversationSummary, DownloadAction, DownloadInfo,
@@ -553,6 +554,11 @@ pub enum ControlEvent {
     },
     /// Updated list of recent and active background jobs.
     BackgroundJobsUpdated(Vec<BackgroundJobRecord>),
+    /// Structured observability snapshot of how the outgoing prompt context was assembled for a turn.
+    ContextAssembled {
+        conversation_id: ConversationId,
+        report: ContextAssemblyReport,
+    },
     /// Non-fatal operational or validation error banner surfaced to the UI.
     ErrorBanner(String),
     /// Core runtime loop has cancelled child tasks and is ready to join.

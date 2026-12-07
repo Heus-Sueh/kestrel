@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
 use kestrel_core::chat_service::resolve_model_capabilities;
+use kestrel_core::context::ContextAssemblyReport;
 use kestrel_core::domain::{
     AppSettings, AssistantId, AssistantProfile, BackendId, BackgroundJobId, BackgroundJobRecord,
     CapabilitySupport, ChatMessage, ConversationId, ConversationRecord, ConversationSummary,
@@ -1118,6 +1119,8 @@ pub struct ActiveConversationState {
     pub jump_to_bottom_visible: bool,
     pub last_turn_tokens: Option<u32>,
     pub known_context_length: Option<u32>,
+    /// Per-turn Context Engine observability snapshots for the active conversation.
+    pub context_history: Vec<ContextAssemblyReport>,
     pub focus_composer_requested: bool,
     pub focus_rename_requested: bool,
     pub focus_edit_requested: bool,
@@ -1152,6 +1155,7 @@ impl Default for ActiveConversationState {
             jump_to_bottom_visible: false,
             last_turn_tokens: None,
             known_context_length: None,
+            context_history: Vec::new(),
             focus_composer_requested: false,
             focus_rename_requested: false,
             focus_edit_requested: false,
@@ -1241,6 +1245,8 @@ pub struct UiViewState {
     pub open_session_tabs: Vec<ConversationId>,
     pub background_jobs: Vec<BackgroundJobRecord>,
     pub jobs_drawer_open: bool,
+    pub context_inspector_open: bool,
+    pub context_inspector_turn_index: Option<usize>,
     pub mcp_servers: Vec<McpServerConfig>,
     pub mcp_statuses: BTreeMap<McpServerId, McpServerStatus>,
     pub mcp_draft: Option<McpServerDraft>,
@@ -1310,6 +1316,8 @@ impl Default for UiViewState {
             open_session_tabs: Vec::new(),
             background_jobs: Vec::new(),
             jobs_drawer_open: false,
+            context_inspector_open: false,
+            context_inspector_turn_index: None,
             mcp_servers: Vec::new(),
             mcp_statuses: BTreeMap::new(),
             mcp_draft: None,
@@ -1761,6 +1769,26 @@ impl UiViewState {
                 }
                 self.error_banner = Some(error);
             }
+            ControlEvent::ContextAssembled {
+                conversation_id,
+                report,
+            } => {
+                let matches_active = self
+                    .active_chat
+                    .conversation
+                    .as_ref()
+                    .is_some_and(|c| c.id == conversation_id)
+                    || self.active_chat.conversation.is_none();
+                if matches_active {
+                    const MAX_CONTEXT_HISTORY: usize = 32;
+                    if self.active_chat.context_history.len() >= MAX_CONTEXT_HISTORY {
+                        self.active_chat.context_history.remove(0);
+                    }
+                    self.active_chat.context_history.push(report);
+                    self.context_inspector_turn_index =
+                        Some(self.active_chat.context_history.len().saturating_sub(1));
+                }
+            }
             ControlEvent::GenerationStatsUpdated {
                 conversation_id,
                 message_id,
@@ -1926,6 +1954,9 @@ impl UiViewState {
                     self.active_chat.sticky_scroll = true;
                     self.active_chat.pending_scroll_to_bottom = true;
                     self.active_chat.jump_to_bottom_visible = false;
+                    self.active_chat.context_history.clear();
+                    self.context_inspector_open = false;
+                    self.context_inspector_turn_index = None;
                 } else if let Some((edit_id, _)) = &self.active_chat.editing_message
                     && !self
                         .active_chat

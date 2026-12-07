@@ -16,7 +16,7 @@ use crate::chat_service::{
     build_chat_messages_with_attachments, error_code_for_provider_error,
     resolve_model_capabilities, resolve_sampling_params, unix_timestamp_secs,
 };
-use crate::context::{ContextBudgetConfig, assemble_context, chunk_document_text};
+use crate::context::{ContextBudgetConfig, assemble_context_adaptive, chunk_document_text};
 use crate::domain::{
     AppSettings, AssistantId, AssistantProfile, AttachmentId, AttachmentKind, BackgroundJobId,
     BackgroundJobRecord, BackgroundJobStatus, CapabilitySupport, ChatMessage, ChatRequest,
@@ -5084,32 +5084,53 @@ async fn run_persisted_chat_turn_inner(
     } else {
         Vec::new()
     };
-    let context_cfg =
-        ContextBudgetConfig::for_context_length(caps.context_length, params.max_tokens);
-    let (messages, context_report) =
-        assemble_context(raw_messages, &rag_chunks, latest_user_query, &context_cfg);
-    if context_report.pruned_tool_messages > 0
-        || context_report.compressed_messages > 0
-        || context_report.injected_rag_chunks > 0
-    {
-        tracing::debug!(
-            conversation_id = %conversation.id,
-            budget = context_report.budget_tokens,
-            est_tokens = context_report.estimated_prompt_tokens,
-            pruned_tools = context_report.pruned_tool_messages,
-            compressed = context_report.compressed_messages,
-            retrieved = context_report.retrieved_historical_messages,
-            rag_chunks = context_report.injected_rag_chunks,
-            dedup_chunks = context_report.deduplicated_chunks,
-            "context engine assembled prompt"
-        );
-    }
-
     let tools = if caps.supports_tools == CapabilitySupport::Supported {
         active_mcp_tools_for_turn(ctx).await
     } else {
         Vec::new()
     };
+
+    let context_cfg =
+        ContextBudgetConfig::for_context_length(caps.context_length, params.max_tokens);
+    let (messages, mut context_report) = assemble_context_adaptive(
+        raw_messages,
+        &rag_chunks,
+        &tools,
+        latest_user_query,
+        &context_cfg,
+    );
+    let user_turns = prompt_branch
+        .iter()
+        .filter(|m| m.role == MessageRole::User)
+        .count()
+        .max(1);
+    context_report.turn_index = u32::try_from(user_turns).unwrap_or(u32::MAX);
+    context_report.created_at = unix_timestamp_secs();
+
+    tracing::debug!(
+        conversation_id = %conversation.id,
+        turn = context_report.turn_index,
+        profile = context_report.profile.label(),
+        budget = context_report.budget_tokens,
+        est_tokens = context_report.estimated_prompt_tokens,
+        remaining = context_report.remaining_budget_tokens,
+        tools_tokens = context_report.category_tokens.tools_schema,
+        pruned_tools = context_report.pruned_tool_messages,
+        compressed = context_report.compressed_messages,
+        retrieved = context_report.retrieved_historical_messages,
+        rag_chunks = context_report.injected_rag_chunks,
+        dedup_chunks = context_report.deduplicated_chunks,
+        "context engine assembled prompt"
+    );
+    let _ = emit_control_event(
+        &ctx.control_tx,
+        ctx.repaint.as_ref(),
+        ControlEvent::ContextAssembled {
+            conversation_id: conversation.id.clone(),
+            report: context_report,
+        },
+    )
+    .await;
 
     let request = ChatRequest {
         model: model_id.clone(),

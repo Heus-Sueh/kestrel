@@ -1,6 +1,10 @@
 use std::path::PathBuf;
 
 use egui::{Context, RawInput, Rect, Vec2};
+use kestrel_core::context::{
+    ContextAssemblyReport, ContextCategoryTokens, ContextItemDisposition, ContextTaskProfile,
+    ContextTraceEntry,
+};
 use kestrel_core::domain::{
     AppSettings, BackgroundJobId, BackgroundJobRecord, BackgroundJobStatus, ConversationId,
     ConversationRecord, ConversationSummary, Message, MessageId, MessageRole, MessageStatus,
@@ -225,7 +229,106 @@ fn m8_ui_projects_view_session_tabs_fork_and_background_jobs_settle_zero_idle_re
         ctx.repaint_causes()
     );
 
-    // 3. Closing active tab switches cleanly to the remaining tab.
+    // 3. Context Observability & Context Inspector modal (2 turns) + AccessKit + 0 idle repaints.
+    state.jobs_drawer_open = false;
+    state.apply_control_event(ControlEvent::ContextAssembled {
+        conversation_id: c1.clone(),
+        report: ContextAssemblyReport {
+            turn_index: 1,
+            created_at: 21,
+            profile: ContextTaskProfile::RagFocused,
+            profile_reason: "RAG-focused: prioritizes project knowledge chunks".into(),
+            max_context_tokens: 4096,
+            budget_tokens: 3072,
+            remaining_budget_tokens: 2400,
+            estimated_prompt_tokens: 672,
+            category_tokens: ContextCategoryTokens {
+                system_and_project: 120,
+                tools_schema: 0,
+                rag_context: 240,
+                recent_history: 312,
+                retrieved_history: 0,
+                compressed_summary: 0,
+                output_reserve: 1024,
+            },
+            pruned_tool_messages: 0,
+            compressed_messages: 0,
+            retrieved_historical_messages: 0,
+            injected_rag_chunks: 1,
+            deduplicated_chunks: 0,
+            trace: vec![ContextTraceEntry {
+                category: "rag".into(),
+                label: "roadmap.md #1".into(),
+                tokens: 240,
+                disposition: ContextItemDisposition::Included,
+                reason: "Top lexical match from project files".into(),
+            }],
+        },
+    });
+    state.apply_control_event(ControlEvent::ContextAssembled {
+        conversation_id: c1.clone(),
+        report: ContextAssemblyReport {
+            turn_index: 2,
+            created_at: 22,
+            profile: ContextTaskProfile::ToolHeavy,
+            profile_reason: "Tool-heavy: reserves tool schemas and tightens tool pruning".into(),
+            max_context_tokens: 4096,
+            budget_tokens: 2800,
+            remaining_budget_tokens: 1950,
+            estimated_prompt_tokens: 850,
+            category_tokens: ContextCategoryTokens {
+                system_and_project: 120,
+                tools_schema: 272,
+                rag_context: 140,
+                recent_history: 590,
+                retrieved_history: 0,
+                compressed_summary: 0,
+                output_reserve: 1024,
+            },
+            pruned_tool_messages: 1,
+            compressed_messages: 0,
+            retrieved_historical_messages: 0,
+            injected_rag_chunks: 1,
+            deduplicated_chunks: 0,
+            trace: vec![ContextTraceEntry {
+                category: "tool_output".into(),
+                label: "Historical tool output #2".into(),
+                tokens: 180,
+                disposition: ContextItemDisposition::Pruned,
+                reason: "Trimmed oversized historical tool output".into(),
+            }],
+        },
+    });
+    assert_eq!(state.active_chat.context_history.len(), 2);
+
+    let (out_chat, _) = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime);
+    let has_inspect_btn = out_chat
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .is_some_and(|u| {
+            u.nodes
+                .iter()
+                .any(|(_, n)| n.label() == Some("Open Context Inspector"))
+        });
+    assert!(
+        has_inspect_btn,
+        "expected AccessKit label 'Open Context Inspector'"
+    );
+
+    state.context_inspector_open = true;
+    for _ in 0..3 {
+        let _ = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime);
+    }
+    let _ = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime);
+    assert!(
+        !ctx.has_requested_repaint(),
+        "Context Inspector modal must settle with zero idle repaints: {:?}",
+        ctx.repaint_causes()
+    );
+    state.context_inspector_open = false;
+
+    // 4. Closing active tab switches cleanly to the remaining tab.
     let mut close_cmds = Vec::new();
     state.close_session_tab(&c1, &mut close_cmds);
     assert_eq!(state.open_session_tabs, vec![c2.clone()]);

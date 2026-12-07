@@ -147,9 +147,12 @@ Architectural invariants preserved across every milestone below:
   - **SQLite migration `v3`:** `projects` table (`id`, `name`, `goal`, `instructions`, `root_dir`, `default_provider_id`, `default_model_id`, `archived`, timestamps), `project_files` table (shared project files/blobs + FTS5-indexed chunks), `background_jobs` table (persisted status/progress/checkpoint metadata), and nullable `conversations.project_id` FK.
   - **Projects & Sessions (`kestrel-core`):** project CRUD (create, rename, archive, delete), context/prompt precedence (`Session > Project > Assistant > Model > Global`), `ForkFromMessage` (branch any message into an independent session preserving ancestry), and an async `JobRunner` with bounded concurrency, progress events, and `CancellationToken` cancellation.
   - **Context Engine (`kestrel-core::context`, High Priority):**
-    - *Dynamic Context Budget:* dynamically allocate token budgets across system/project/skills, RAG/memory, active history, and output reserve using the active model's real `context_length`.
+    - *Dynamic & Adaptive Context Management:* dynamically allocate and adapt token budgets based on task profile (`QuickChat`, `ToolHeavy`, `RagFocused`, `LongThread`) — prioritizing critical system/project instructions, reserving extra headroom for tool schemas/results when tools are active, shrinking irrelevant history for standalone queries, and retrieving additional project context during execution.
     - *Context Compression & Pruning:* summarize older turns once usage crosses a configurable threshold (e.g., 75%) and prune oversized historical tool outputs into compact summaries + references.
     - *Selective History Retrieval & Lexical RAG base:* retrieve relevant older turns and project-shared document chunks via SQLite FTS5 rather than blind head-truncation; deduplicate repeated file/chunk injections by SHA-256 (`Prompt Deduplication`).
+    - *Context Observability:* capture and display a per-turn structured breakdown of tokens by category (`system/project`, `tools`, `rag`, `recent_history`, `retrieved_history`, `summary`, `output_reserve`), included items with explicit inclusion reasons, pruned/compressed counts, remaining budget, and per-session context change history.
+  - **Evaluation & Regression Framework *(Cross-Milestone M8–M14, Medium Priority)*:**
+    - Internal deterministic A/B evaluation harness comparing baseline (no optimizations) vs. Context Engine vs. Project RAG (and extended in M9/M10/M13 to Structured Output+Repair, Planner+Executor+Verification, and Memory) to measure fact recall, budget compliance, and token savings reproducibly.
   - **UI (`kestrel-ui`) & CLI (`kestrel-cli`):** project switcher & project-scoped conversation list in sidebar, tabbed sessions bar (`SessionTabs`) per project, shared project files panel, per-project instructions editor, fork button on messages, background jobs indicator/drawer, and `kestrel projects` CLI commands.
 - **Acceptance Criteria:**
   1. Projects isolate instructions, shared files, and conversation history; existing `v2` conversations migrate cleanly from `v2 → v3`.
@@ -181,6 +184,7 @@ Architectural invariants preserved across every milestone below:
   - **Unified `ToolRegistry` & Agentic Execution (`kestrel-core`):**
     - Unify built-in native tools and external MCP servers (`M7c`) behind one capability gate and explicit approval pipeline.
     - *Task Decomposition, Planner + Executor, Chain of Tools & Self-Verification (High Priority):* structured JSON plan generation (`M9`), step-by-step tool chaining under explicit approval, and objective self-verification (compiler/test/schema checks) before completion.
+    - *Execution Budget Management, Loop Detection & Progress Tracking (High Priority):* enforce hard configurable ceilings per task (max plan steps, max model calls, max tool calls, max token budget per run), detect repetitive `(tool, args)` or identical-error loops, and terminate cleanly with an actionable report when no measurable progress occurs.
     - *Checkpointing, Execution Recovery, Dependency Tracking & Dynamic Planning (Medium Priority):* persist plan step checkpoints in `background_jobs` so long runs recover after crash/timeout and replan only impacted downstream steps (`depends_on`); optional *Parallel Task Execution* for independent read-only steps (Low Priority).
   - **New crate `crates/tools-coding`:**
     - Repository indexing (`.gitignore`-aware via `ignore`), directory navigation, file reading, fast textual/regex search, **AST Parsing** (`tree-sitter`), and **LSP Integration** (stdio JSON-RPC client reusing the `mcp_stdio` pattern).
@@ -235,8 +239,8 @@ Architectural invariants preserved across every milestone below:
 - **Deliverables:**
   - **SQLite migration (`memories`, `decision_history`, optional `memory_entities`/`memory_relations`):**
     - *Persistent Memory (Global)*, *Project Memory (Isolated)*, *Episodic Memory* (completed tasks, errors, verified fixes), and *Decision History* (editable per-project decision log).
-    - *Hybrid Retrieval + Query Expansion + Reranking:* automatic retrieval via SQLite FTS5 + optional `/v1/embeddings` and `/v1/rerank`, plus importing context from previous conversations.
-    - *Memory Consolidation, Expiration & Conflict Resolution:* background consolidation job merging duplicates, optional TTL expiration for non-pinned entries, conflict detection/resolution with explicit user visibility, and optional lightweight *Knowledge Graph* relations (Low Priority).
+    - *Hybrid Retrieval, Contextual Memory Retrieval, Relevance Scoring & Query Expansion:* automatic retrieval via SQLite FTS5 + optional `/v1/embeddings` and `/v1/rerank`, scoring memories by recency + semantic/lexical relevance + project context match before injection, plus importing context from previous conversations.
+    - *Memory Consolidation Quality Checks, Expiration & Conflict Resolution:* background consolidation job merging duplicates with quality/fidelity validation (preventing accidental fact loss), optional TTL expiration for non-pinned entries, conflict detection/resolution with explicit user visibility, and optional lightweight *Knowledge Graph* relations (Low Priority).
   - **User Control UI:** full Memory inspector (view, search, edit, pin, delete, Global vs. Project isolation) and configurable capture policy (ask / auto with badge / off).
 - **Acceptance Criteria:**
   1. Project memories never leak across projects or into Temporary Chats (`M6`).

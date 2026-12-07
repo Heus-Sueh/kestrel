@@ -998,6 +998,7 @@ async fn cmd_chat(
     let mut collected_reasoning = String::new();
     let mut tool_events: Vec<Value> = Vec::new();
     let mut usage_json: Option<Value> = None;
+    let mut context_report_json: Option<Value> = None;
     let mut cancel_sent = false;
     let mut terminal_error: Option<String> = None;
     let mut stopped = false;
@@ -1073,6 +1074,9 @@ async fn cmd_chat(
                             decision,
                         })?;
                     }
+                    ControlEvent::ContextAssembled { report, .. } => {
+                        context_report_json = serde_json::to_value(report).ok();
+                    }
                     ControlEvent::GenerationStatsUpdated { stats, .. } => {
                         usage_json = Some(json!({
                             "prompt_tokens": stats.prompt_tokens,
@@ -1122,6 +1126,7 @@ async fn cmd_chat(
                 "reasoning": if collected_reasoning.is_empty() { Value::Null } else { Value::String(collected_reasoning) },
                 "tool_approvals": tool_events,
                 "usage": usage_json,
+                "context_report": context_report_json,
             }))
             .unwrap()
         )?;

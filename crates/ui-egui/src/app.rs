@@ -455,6 +455,18 @@ pub fn render_shell_with_cache(
         render_background_jobs_modal(&ctx, state, &tokens, on_command);
     }
 
+    if state.context_inspector_open && !state.active_chat.context_history.is_empty() {
+        render_context_inspector_modal(&ctx, state, &tokens);
+    }
+
+    if state.context_inspector_open || state.jobs_drawer_open {
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            state.context_inspector_open = false;
+            state.jobs_drawer_open = false;
+        }
+        return;
+    }
+
     if state.quick_search.open {
         render_quick_search_modal(&ctx, state, &tokens, on_command);
     }
@@ -503,6 +515,14 @@ fn handle_global_shortcuts(
             for cmd in cmds {
                 on_command(cmd);
             }
+        }
+        return;
+    }
+
+    if state.context_inspector_open || state.jobs_drawer_open {
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            state.context_inspector_open = false;
+            state.jobs_drawer_open = false;
         }
         return;
     }
@@ -1581,5 +1601,198 @@ fn render_background_jobs_modal(
         for cmd in cmds {
             on_command(cmd);
         }
+    }
+}
+
+fn render_context_inspector_modal(
+    ctx: &egui::Context,
+    state: &mut UiViewState,
+    tokens: &ThemeTokens,
+) {
+    let history_len = state.active_chat.context_history.len();
+    if history_len == 0 {
+        state.context_inspector_open = false;
+        return;
+    }
+
+    let mut selected_idx = state
+        .context_inspector_turn_index
+        .unwrap_or(history_len.saturating_sub(1))
+        .min(history_len.saturating_sub(1));
+    let mut open = state.context_inspector_open;
+    let history_snapshot = state.active_chat.context_history.clone();
+
+    let resp = Dialog::new("kestrel_context_inspector_modal")
+        .title("Context Inspector")
+        .description(
+            "Observability trace showing adaptive profile, token categories, retrieved chunks, and pruning/compression decisions.",
+        )
+        .width(620.0)
+        .centered()
+        .close_button(true)
+        .overlay_closable(true)
+        .entrance(DialogEntrance::None)
+        .show(ctx, &mut open, |ui| {
+            // Turn history selector so users can inspect how context changed across turns.
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("Turn history:")
+                        .small()
+                        .strong()
+                        .color(tokens.text_secondary),
+                );
+                for (idx, item) in history_snapshot.iter().enumerate() {
+                    let is_sel = idx == selected_idx;
+                    let label = format!("Turn {} ({})", item.turn_index.max(1), item.profile.label());
+                    let btn = ui.selectable_label(is_sel, RichText::new(label.clone()).small());
+                    btn.widget_info(|| {
+                        WidgetInfo::selected(
+                            Role::Button,
+                            true,
+                            is_sel,
+                            format!("Inspect context for {label}"),
+                        )
+                    });
+                    if btn.clicked() {
+                        selected_idx = idx;
+                    }
+                }
+            });
+            ui.add_space(6.0);
+
+            let report = &history_snapshot[selected_idx];
+
+            // Profile & Budget summary card
+            Frame::NONE
+                .fill(tokens.bg_sidebar)
+                .stroke(Stroke::new(1.0, tokens.border_subtle))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::same(10))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!("Profile: {}", report.profile.label()))
+                                .small()
+                                .strong()
+                                .color(tokens.accent_primary),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "Prompt: {} / {} input budget (window: {} · remaining: {} tokens)",
+                                report.estimated_prompt_tokens,
+                                report.budget_tokens,
+                                report.max_context_tokens,
+                                report.remaining_budget_tokens,
+                            ))
+                            .small()
+                            .color(tokens.text_primary),
+                        );
+                    });
+                    if !report.profile_reason.is_empty() {
+                        ui.label(
+                            RichText::new(&report.profile_reason)
+                                .small()
+                                .color(tokens.text_secondary),
+                        );
+                    }
+                    ui.add_space(4.0);
+                    let cats = &report.category_tokens;
+                    ui.horizontal_wrapped(|ui| {
+                        for (name, val) in [
+                            ("System/Project", cats.system_and_project),
+                            ("Tools Schema", cats.tools_schema),
+                            ("Project RAG", cats.rag_context),
+                            ("Recent History", cats.recent_history),
+                            ("Retrieved History", cats.retrieved_history),
+                            ("Compressed Summary", cats.compressed_summary),
+                            ("Output Reserve", cats.output_reserve),
+                        ] {
+                            ui.label(
+                                RichText::new(format!("{name}: {val} tok"))
+                                    .small()
+                                    .color(tokens.text_muted),
+                            );
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "RAG injected: {} · Deduped: {} · Retrieved history: {} · Compressed: {} · Pruned tool outputs: {}",
+                            report.injected_rag_chunks,
+                            report.deduplicated_chunks,
+                            report.retrieved_historical_messages,
+                            report.compressed_messages,
+                            report.pruned_tool_messages,
+                        ))
+                        .small()
+                        .color(tokens.text_secondary),
+                    );
+                });
+
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(format!("Context decisions ({} items)", report.trace.len()))
+                    .small()
+                    .strong()
+                    .color(tokens.text_primary),
+            );
+            ui.add_space(4.0);
+
+            ScrollArea::vertical()
+                .id_salt("kestrel_context_inspector_trace_scroll")
+                .max_height(260.0)
+                .show(ui, |ui| {
+                    for entry in &report.trace {
+                        let badge_color = match entry.disposition {
+                            kestrel_core::context::ContextItemDisposition::Included => {
+                                tokens.status_ok
+                            }
+                            kestrel_core::context::ContextItemDisposition::Pruned => {
+                                tokens.status_warn
+                            }
+                            kestrel_core::context::ContextItemDisposition::Compressed => {
+                                tokens.accent_primary
+                            }
+                            kestrel_core::context::ContextItemDisposition::Deduplicated => {
+                                tokens.text_muted
+                            }
+                        };
+                        Frame::NONE
+                            .fill(tokens.bg_sidebar)
+                            .stroke(Stroke::new(1.0, tokens.border_subtle))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(8, 6))
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("[{}]", entry.disposition.label()))
+                                            .small()
+                                            .strong()
+                                            .color(badge_color),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} · {} ({} tok)",
+                                            entry.category, entry.label, entry.tokens
+                                        ))
+                                        .small()
+                                        .strong()
+                                        .color(tokens.text_primary),
+                                    );
+                                });
+                                ui.label(
+                                    RichText::new(&entry.reason)
+                                        .small()
+                                        .color(tokens.text_secondary),
+                                );
+                            });
+                        ui.add_space(4.0);
+                    }
+                });
+        });
+
+    state.context_inspector_turn_index = Some(selected_idx);
+    if resp.closed || !open {
+        state.context_inspector_open = false;
     }
 }
