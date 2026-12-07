@@ -353,6 +353,7 @@ async fn e2e_m6_virtualized_1000_message_load_and_streaming_benchmark() {
             .create_conversation(ConversationRecord {
                 id: conv_id.clone(),
                 title: format!("Virtualized Bench {count}"),
+                project_id: None,
                 provider_id: Some(ProviderId::new("lemonade-local")),
                 model_id: Some(ModelId::new("gemma-4")),
                 assistant_id: None,

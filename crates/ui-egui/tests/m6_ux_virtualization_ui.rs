@@ -247,6 +247,7 @@ fn virtual_message_list_culls_1000_message_thread_and_settles_with_zero_idle_rep
         conversation: ConversationRecord {
             id: cid,
             title: "1000 Messages".into(),
+            project_id: None,
             provider_id: Some(ProviderId::new("lemonade-local")),
             model_id: Some(ModelId::new("Gemma-4-E4B")),
             assistant_id: None,
@@ -539,6 +540,7 @@ fn message_branch_switcher_displays_version_counter_and_dispatches_switch_branch
         conversation: ConversationRecord {
             id: cid.clone(),
             title: "Branch UI".into(),
+            project_id: None,
             provider_id: Some(ProviderId::new("lemonade-local")),
             model_id: Some(ModelId::new("Gemma-4-E4B")),
             assistant_id: None,

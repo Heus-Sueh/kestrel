@@ -80,6 +80,12 @@ pub fn render_chat_view(
         && state.active_chat.conversation.is_some())
         || !state.active_chat.messages.is_empty();
 
+    if state.open_session_tabs.len() > 1
+        || (state.active_project_id.is_some() && !state.open_session_tabs.is_empty())
+    {
+        render_session_tabs_bar(ui, state, tokens, on_command);
+    }
+
     if show_active_thread {
         render_active_chat_layout(
             ui,
@@ -648,6 +654,7 @@ fn render_message_stream(
     let mut commit_edit = false;
     let mut cancel_edit = false;
     let mut request_delete: Option<(kestrel_core::domain::ConversationId, MessageId)> = None;
+    let mut request_fork: Option<(kestrel_core::domain::ConversationId, MessageId)> = None;
     let mut request_regen: Option<MessageId> = None;
     let mut request_continue: Option<MessageId> = None;
     let mut request_branch_switch: Option<MessageId> = None;
@@ -1272,6 +1279,17 @@ fn render_message_stream(
                                 }
 
                                 if !is_ephemeral && let Some(ref cid) = conv_id {
+                                    let fork_btn = ghost_action_button(
+                                        ui,
+                                        "Fork",
+                                        !is_streaming,
+                                        tokens,
+                                        format!("Fork conversation from message {msg_id}"),
+                                    );
+                                    if fork_btn.clicked() {
+                                        request_fork = Some((cid.clone(), msg_id.clone()));
+                                    }
+
                                     let del_btn = ghost_action_button(
                                         ui,
                                         "Delete",
@@ -1382,6 +1400,9 @@ fn render_message_stream(
     }
     if let Some(mid) = request_continue {
         state.request_continue(mid, &mut pending_cmds);
+    }
+    if let Some((cid, mid)) = request_fork {
+        state.fork_from_message(cid, mid, &mut pending_cmds);
     }
     if let Some((cid, mid)) = request_delete {
         state.request_delete_message(cid, mid);
@@ -2359,4 +2380,137 @@ fn format_inference_stats(stats: &InferenceStats) -> Option<String> {
         parts.push(format!("TTFT {ttft:.0} ms"));
     }
     (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+fn render_session_tabs_bar(
+    ui: &mut Ui,
+    state: &mut UiViewState,
+    tokens: &ThemeTokens,
+    on_command: &mut dyn FnMut(AppCommand),
+) {
+    let tabs = state.open_session_tabs.clone();
+    let active_id = state
+        .active_chat
+        .conversation
+        .as_ref()
+        .map(|c| c.id.clone());
+    let mut select_tab = None;
+    let mut close_tab = None;
+    let mut new_tab = false;
+
+    Frame::NONE
+        .fill(tokens.bg_sidebar)
+        .stroke(Stroke::new(1.0, tokens.border_subtle))
+        .inner_margin(Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            egui::ScrollArea::horizontal()
+                .id_salt("kestrel_session_tabs_scroll")
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        for cid in &tabs {
+                            let is_active = active_id.as_ref() == Some(cid);
+                            let raw_title = state
+                                .conversations
+                                .iter()
+                                .find(|c| &c.id == cid)
+                                .map(|c| c.title.as_str())
+                                .or_else(|| {
+                                    state
+                                        .active_chat
+                                        .conversation
+                                        .as_ref()
+                                        .filter(|c| &c.id == cid)
+                                        .map(|c| c.title.as_str())
+                                })
+                                .unwrap_or("Session");
+                            let short_title: String = if raw_title.chars().count() > 24 {
+                                format!("{}…", raw_title.chars().take(23).collect::<String>())
+                            } else {
+                                raw_title.to_owned()
+                            };
+                            let fill = if is_active {
+                                tokens.bg_elevated
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            let stroke = if is_active {
+                                Stroke::new(1.0, tokens.accent_primary)
+                            } else {
+                                Stroke::new(1.0, tokens.border_subtle)
+                            };
+                            Frame::NONE
+                                .fill(fill)
+                                .stroke(stroke)
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(8, 3))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        let tab_btn = ui.add(
+                                            Button::new(RichText::new(&short_title).small().color(
+                                                if is_active {
+                                                    tokens.text_primary
+                                                } else {
+                                                    tokens.text_secondary
+                                                },
+                                            ))
+                                            .frame(false),
+                                        );
+                                        tab_btn.widget_info(|| {
+                                            WidgetInfo::selected(
+                                                Role::Tab,
+                                                true,
+                                                is_active,
+                                                format!("Session tab {raw_title}"),
+                                            )
+                                        });
+                                        if tab_btn.clicked() && !is_active {
+                                            select_tab = Some(cid.clone());
+                                        }
+                                        let close_btn = ui.add(
+                                            Button::new(
+                                                RichText::new("×").small().color(tokens.text_muted),
+                                            )
+                                            .frame(false),
+                                        );
+                                        close_btn.widget_info(|| {
+                                            WidgetInfo::labeled(
+                                                Role::Button,
+                                                true,
+                                                format!("Close session tab {raw_title}"),
+                                            )
+                                        });
+                                        if close_btn.clicked() {
+                                            close_tab = Some(cid.clone());
+                                        }
+                                    });
+                                });
+                        }
+
+                        let add_tab_btn = ui.small_button("+");
+                        add_tab_btn.widget_info(|| {
+                            WidgetInfo::labeled(Role::Button, true, "New session tab")
+                        });
+                        if add_tab_btn.clicked() {
+                            new_tab = true;
+                        }
+                    });
+                });
+        });
+
+    let mut cmds = Vec::new();
+    if let Some(cid) = select_tab {
+        state.select_conversation(cid, &mut cmds);
+    }
+    if let Some(cid) = close_tab {
+        state.close_session_tab(&cid, &mut cmds);
+    }
+    if new_tab {
+        let pid = state.active_project_id.clone();
+        state.new_session_in_project(pid, &mut cmds);
+    }
+    for cmd in cmds {
+        on_command(cmd);
+    }
 }

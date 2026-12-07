@@ -6,11 +6,11 @@ use std::path::{Path, PathBuf};
 pub use tokio_util::sync::CancellationToken;
 
 use crate::domain::{
-    AppSettings, AssistantId, AssistantProfile, ClipboardAttachment, ConversationId,
-    ConversationRecord, ConversationSummary, ImageAttachment, ImportSummary, McpServerConfig,
-    McpServerId, Message, MessageBranchInfo, MessageFinalize, MessageId, ModelId,
-    ModelUserSettings, ProviderConfig, ProviderId, SearchHit, SecretRef, StoredBlob,
-    truncate_document_text,
+    AppSettings, AssistantId, AssistantProfile, BackgroundJobRecord, ClipboardAttachment,
+    ConversationId, ConversationRecord, ConversationSummary, ImageAttachment, ImportSummary,
+    McpServerConfig, McpServerId, Message, MessageBranchInfo, MessageFinalize, MessageId, ModelId,
+    ModelUserSettings, ProjectChunkHit, ProjectFileId, ProjectFileRecord, ProjectId, ProjectRecord,
+    ProviderConfig, ProviderId, SearchHit, SecretRef, StoredBlob, truncate_document_text,
 };
 use crate::error::StorageError;
 use crate::ports::BoxFuture;
@@ -252,6 +252,60 @@ pub trait McpServerRepository: Send + Sync {
         &'a self,
         server_id: &'a McpServerId,
     ) -> BoxFuture<'a, Result<(), StorageError>>;
+}
+
+/// Repository port for workspace projects, shared files, and FTS5 lexical project chunks.
+pub trait ProjectRepository: Send + Sync {
+    fn list_projects(
+        &self,
+        include_archived: bool,
+    ) -> BoxFuture<'_, Result<Vec<ProjectRecord>, StorageError>>;
+
+    fn get_project<'a>(
+        &'a self,
+        project_id: &'a ProjectId,
+    ) -> BoxFuture<'a, Result<Option<ProjectRecord>, StorageError>>;
+
+    fn upsert_project(&self, project: ProjectRecord) -> BoxFuture<'_, Result<(), StorageError>>;
+
+    fn delete_project<'a>(
+        &'a self,
+        project_id: &'a ProjectId,
+    ) -> BoxFuture<'a, Result<(), StorageError>>;
+
+    fn list_project_files<'a>(
+        &'a self,
+        project_id: &'a ProjectId,
+    ) -> BoxFuture<'a, Result<Vec<ProjectFileRecord>, StorageError>>;
+
+    fn add_project_file(
+        &self,
+        file: ProjectFileRecord,
+        chunks: Vec<String>,
+    ) -> BoxFuture<'_, Result<(), StorageError>>;
+
+    fn delete_project_file<'a>(
+        &'a self,
+        project_id: &'a ProjectId,
+        file_id: &'a ProjectFileId,
+    ) -> BoxFuture<'a, Result<(), StorageError>>;
+
+    fn search_project_chunks<'a>(
+        &'a self,
+        project_id: &'a ProjectId,
+        query: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<ProjectChunkHit>, StorageError>>;
+}
+
+/// Repository port for persisted cancellable background jobs (`background_jobs` table).
+pub trait BackgroundJobRepository: Send + Sync {
+    fn list_jobs(
+        &self,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Vec<BackgroundJobRecord>, StorageError>>;
+
+    fn upsert_job(&self, job: BackgroundJobRecord) -> BoxFuture<'_, Result<(), StorageError>>;
 }
 
 /// Port for atomic UTF-8 export writes and size-bounded import reads outside `kestrel-core`.

@@ -134,6 +134,7 @@ impl ConversationRepository for BranchingMemoryRepo {
             .map(|c| ConversationSummary {
                 id: c.id.clone(),
                 title: c.title.clone(),
+                project_id: c.project_id.clone(),
                 provider_id: c.provider_id.clone(),
                 model_id: c.model_id.clone(),
                 active_leaf_message_id: c.active_leaf_message_id.clone(),
@@ -716,6 +717,7 @@ async fn search_conversations_short_circuits_empty_and_forwards_fts_hits() {
     repo.create_conversation(ConversationRecord {
         id: cid.clone(),
         title: "Vulkan Notes".into(),
+        project_id: None,
         provider_id: None,
         model_id: None,
         assistant_id: None,

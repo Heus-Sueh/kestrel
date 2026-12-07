@@ -1,0 +1,236 @@
+use std::path::PathBuf;
+
+use egui::{Context, RawInput, Rect, Vec2};
+use kestrel_core::domain::{
+    AppSettings, BackgroundJobId, BackgroundJobRecord, BackgroundJobStatus, ConversationId,
+    ConversationRecord, ConversationSummary, Message, MessageId, MessageRole, MessageStatus,
+    ProjectFileId, ProjectFileRecord, ProjectId, ProjectRecord, SamplingParams,
+};
+use kestrel_core::events::{AppCommand, ControlEvent};
+use kestrel_ui::app::{UiLaunchInfo, render_shell_with_cache};
+use kestrel_ui::markdown::MarkdownBlockCache;
+use kestrel_ui::state::{ActiveView, UiViewState};
+
+fn launch_info() -> UiLaunchInfo {
+    UiLaunchInfo {
+        data_dir: PathBuf::from("/tmp/kestrel-m8-ui-test"),
+        config_path: PathBuf::from("/tmp/kestrel-m8-ui-test/settings.toml"),
+        measure_startup_origin: None,
+        measure_frames: false,
+        lemonade_binary_detected: false,
+        on_open_folder: Box::new(|_| Ok(())),
+    }
+}
+
+fn run_frame(
+    ctx: &Context,
+    state: &mut UiViewState,
+    info: &UiLaunchInfo,
+    cache: &mut MarkdownBlockCache,
+    ime: &mut bool,
+) -> (egui::FullOutput, Vec<AppCommand>) {
+    let mut emitted = Vec::new();
+    let mut out = ctx.run_ui(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(1240.0, 820.0),
+            )),
+            ..Default::default()
+        },
+        |ui| {
+            render_shell_with_cache(ui, state, info, cache, ime, &mut |cmd| emitted.push(cmd));
+        },
+    );
+    out.textures_delta.clear();
+    (out, emitted)
+}
+
+#[test]
+fn m8_ui_projects_view_session_tabs_fork_and_background_jobs_settle_zero_idle_repaints() {
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let mut state = UiViewState::default();
+    let info = launch_info();
+    let mut cache = MarkdownBlockCache::new();
+    let mut ime = false;
+
+    let pid = ProjectId::new("proj-ui-1");
+    let c1 = ConversationId::new("conv-tab-1");
+    let c2 = ConversationId::new("conv-tab-2");
+
+    state.apply_control_event(ControlEvent::InitialStateLoaded {
+        settings: AppSettings::default(),
+        conversations: vec![
+            ConversationSummary {
+                id: c1.clone(),
+                title: "Architecture Discussion".into(),
+                project_id: Some(pid.clone()),
+                provider_id: None,
+                model_id: None,
+                active_leaf_message_id: None,
+                archived: false,
+                created_at: 10,
+                updated_at: 20,
+            },
+            ConversationSummary {
+                id: c2.clone(),
+                title: "Benchmark Notes".into(),
+                project_id: Some(pid.clone()),
+                provider_id: None,
+                model_id: None,
+                active_leaf_message_id: None,
+                archived: false,
+                created_at: 15,
+                updated_at: 25,
+            },
+        ],
+        providers: Vec::new(),
+    });
+
+    state.apply_control_event(ControlEvent::ProjectsUpdated(vec![ProjectRecord {
+        id: pid.clone(),
+        name: "Alpha Workspace".into(),
+        goal: "Ship M8 cleanly".into(),
+        instructions: "Be concise and evidence-driven.".into(),
+        root_dir: Some("/home/user/alpha".into()),
+        default_provider_id: None,
+        default_model_id: None,
+        archived: false,
+        created_at: 1,
+        updated_at: 1,
+    }]));
+    state.apply_control_event(ControlEvent::ProjectFilesUpdated {
+        project_id: pid.clone(),
+        files: vec![ProjectFileRecord {
+            id: ProjectFileId::new("pf-1"),
+            project_id: pid.clone(),
+            filename: "roadmap.md".into(),
+            mime_type: "text/markdown".into(),
+            size_bytes: 512,
+            sha256: "sha1".into(),
+            rel_path: "blobs/sha1".into(),
+            created_at: 5,
+        }],
+    });
+    state.apply_control_event(ControlEvent::BackgroundJobsUpdated(vec![
+        BackgroundJobRecord {
+            id: BackgroundJobId::new("job-1"),
+            project_id: Some(pid.clone()),
+            conversation_id: None,
+            kind: "index_project_file".into(),
+            title: "Index roadmap.md".into(),
+            status: BackgroundJobStatus::Running,
+            progress: 0.6,
+            summary: "Extracting chunks…".into(),
+            error_message: None,
+            checkpoint_json: "{}".parse().unwrap(),
+            created_at: 5,
+            updated_at: 6,
+            completed_at: None,
+        },
+    ]));
+    assert_eq!(state.active_background_job_count(), 1);
+
+    // 1. Projects view renders with AccessKit 'New Project' button and submits valid project draft.
+    state.open_projects();
+    state.begin_new_project();
+    if let Some(d) = state.project_draft.as_mut() {
+        d.name = "Beta Workspace".into();
+        d.goal = "Analyze specs".into();
+        d.instructions = "Respond in Portuguese.".into();
+    }
+    let mut cmds = Vec::new();
+    state.submit_project_draft(&mut cmds);
+    assert!(matches!(
+        cmds.as_slice(),
+        [AppCommand::UpsertProject(p)] if p.name == "Beta Workspace"
+    ));
+
+    for _ in 0..3 {
+        let _ = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime);
+    }
+    let (out_proj, _) = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime);
+    let has_new_proj_btn = out_proj
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .is_some_and(|u| {
+            u.nodes
+                .iter()
+                .any(|(_, n)| n.label() == Some("New Project"))
+        });
+    assert!(has_new_proj_btn, "expected AccessKit label 'New Project'");
+    assert!(
+        !ctx.has_requested_repaint(),
+        "Projects view must settle with zero idle repaints: {:?}",
+        ctx.repaint_causes()
+    );
+
+    // 2. Open two session tabs in chat view + Background Jobs modal -> Fork action & zero idle repaints.
+    state.active_view = ActiveView::Home;
+    state.active_project_id = Some(pid.clone());
+    let m1 = MessageId::new("m-fork-target");
+    state.apply_control_event(ControlEvent::ConversationLoaded {
+        conversation: ConversationRecord {
+            id: c1.clone(),
+            title: "Architecture Discussion".into(),
+            project_id: Some(pid.clone()),
+            provider_id: None,
+            model_id: None,
+            assistant_id: None,
+            active_leaf_message_id: Some(m1.clone()),
+            system_prompt: String::new(),
+            params: SamplingParams::default(),
+            archived: false,
+            created_at: 10,
+            updated_at: 20,
+        },
+        messages: vec![Message {
+            id: m1.clone(),
+            conversation_id: c1.clone(),
+            parent_id: None,
+            role: MessageRole::Assistant,
+            content: "Here is proposal A.".into(),
+            reasoning: None,
+            status: MessageStatus::Completed,
+            provider_id: None,
+            model_id: None,
+            error_code: None,
+            error_message: None,
+            usage: None,
+            metadata: "{}".parse().unwrap(),
+            created_at: 11,
+            completed_at: Some(11),
+        }],
+    });
+    state.open_session_tabs.push(c2.clone());
+    assert_eq!(state.open_session_tabs.len(), 2);
+
+    let mut fork_cmds = Vec::new();
+    state.fork_from_message(c1.clone(), m1, &mut fork_cmds);
+    assert!(matches!(
+        fork_cmds.as_slice(),
+        [AppCommand::ForkConversationFromMessage { conversation_id, .. }] if conversation_id == &c1
+    ));
+
+    state.jobs_drawer_open = true;
+    for _ in 0..3 {
+        let _ = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime);
+    }
+    let _ = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime);
+    assert!(
+        !ctx.has_requested_repaint(),
+        "Chat with session tabs + jobs modal must settle with zero idle repaints: {:?}",
+        ctx.repaint_causes()
+    );
+
+    // 3. Closing active tab switches cleanly to the remaining tab.
+    let mut close_cmds = Vec::new();
+    state.close_session_tab(&c1, &mut close_cmds);
+    assert_eq!(state.open_session_tabs, vec![c2.clone()]);
+    assert!(matches!(
+        close_cmds.as_slice(),
+        [AppCommand::LoadConversation { conversation_id }] if conversation_id == &c2
+    ));
+}

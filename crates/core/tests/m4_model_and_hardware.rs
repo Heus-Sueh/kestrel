@@ -62,6 +62,7 @@ impl ConversationRepository for MemConversations {
             .map(|(c, _)| ConversationSummary {
                 id: c.id.clone(),
                 title: c.title.clone(),
+                project_id: c.project_id.clone(),
                 provider_id: c.provider_id.clone(),
                 model_id: c.model_id.clone(),
                 active_leaf_message_id: c.active_leaf_message_id.clone(),

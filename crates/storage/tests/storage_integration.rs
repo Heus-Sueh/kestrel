@@ -19,6 +19,7 @@ fn make_conversation(id: &str, title: &str, updated_at: i64) -> ConversationReco
     ConversationRecord {
         id: ConversationId::new(id),
         title: title.to_owned(),
+        project_id: None,
         provider_id: Some(ProviderId::new("lemonade-local")),
         model_id: Some(ModelId::new("llama-3.2-3b")),
         assistant_id: None,

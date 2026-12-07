@@ -512,6 +512,7 @@ async fn app_core_loads_updates_resets_settings_and_shuts_down_cleanly() {
     let seeded_summary = ConversationSummary {
         id: ConversationId::new_ulid(),
         title: "First chat".into(),
+        project_id: None,
         provider_id: None,
         model_id: None,
         active_leaf_message_id: None,

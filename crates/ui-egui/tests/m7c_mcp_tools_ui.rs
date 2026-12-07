@@ -183,6 +183,7 @@ fn m7c_ui_renders_tools_settings_approval_modal_and_tool_cards_with_zero_idle_re
         conversation: ConversationRecord {
             id: conv_id.clone(),
             title: "Tool Chat".into(),
+            project_id: None,
             provider_id: Some(pid.clone()),
             model_id: Some(mid.clone()),
             assistant_id: None,

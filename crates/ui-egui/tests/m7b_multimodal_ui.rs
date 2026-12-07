@@ -251,6 +251,7 @@ fn vision_gating_staging_drag_drop_and_attachment_badges_with_zero_idle_repaints
         conversation: ConversationRecord {
             id: cid.clone(),
             title: "Vision Chat".into(),
+            project_id: None,
             provider_id: Some(pid.clone()),
             model_id: Some(vision_mid.clone()),
             assistant_id: None,

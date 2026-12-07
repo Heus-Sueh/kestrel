@@ -9,13 +9,14 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use crate::domain::{
-    AppSettings, AssistantId, AssistantProfile, ChatMessage, ConversationId, ConversationRecord,
-    ConversationSummary, DownloadAction, DownloadInfo, ExportFormat, ImageAttachment,
-    ImportSummary, InferenceStats, LoadOptions, McpServerConfig, McpServerId, McpServerStatus,
-    Message, MessageBranchInfo, MessageId, ModelId, ModelInfo, ModelListFilter, ModelLoadOptions,
-    ModelLoadState, ModelServerOptions, ModelUserSettings, PendingToolApproval, ProviderConfig,
-    ProviderId, ProviderStatus, PullProgressEvent, PullRequest, SamplingParams, SearchHit,
-    StagedImageInput, SystemInfo, SystemStats, ToolApprovalDecision,
+    AppSettings, AssistantId, AssistantProfile, BackgroundJobId, BackgroundJobRecord, ChatMessage,
+    ConversationId, ConversationRecord, ConversationSummary, DownloadAction, DownloadInfo,
+    ExportFormat, ImageAttachment, ImportSummary, InferenceStats, LoadOptions, McpServerConfig,
+    McpServerId, McpServerStatus, Message, MessageBranchInfo, MessageId, ModelId, ModelInfo,
+    ModelListFilter, ModelLoadOptions, ModelLoadState, ModelServerOptions, ModelUserSettings,
+    PendingToolApproval, ProjectFileId, ProjectFileRecord, ProjectId, ProjectRecord,
+    ProviderConfig, ProviderId, ProviderStatus, PullProgressEvent, PullRequest, SamplingParams,
+    SearchHit, StagedImageInput, SystemInfo, SystemStats, ToolApprovalDecision,
 };
 use crate::error::CoreError;
 
@@ -298,6 +299,50 @@ pub enum AppCommand {
         approval_id: String,
         decision: ToolApprovalDecision,
     },
+    /// Validates and persists a workspace project (`projects` table).
+    UpsertProject(ProjectRecord),
+    /// Archives or unarchives an existing workspace project.
+    ArchiveProject {
+        project_id: ProjectId,
+        archived: bool,
+    },
+    /// Deletes a workspace project and its shared files (preserving detached conversations).
+    DeleteProject { project_id: ProjectId },
+    /// Creates a new persisted conversation optionally bound to `project_id`.
+    CreateConversationInProject {
+        project_id: Option<ProjectId>,
+        provider_id: Option<ProviderId>,
+        model_id: Option<ModelId>,
+    },
+    /// Moves or unassigns a conversation to/from a workspace project.
+    AssignConversationProject {
+        conversation_id: ConversationId,
+        project_id: Option<ProjectId>,
+    },
+    /// Archives or unarchives a persisted conversation.
+    ArchiveConversation {
+        conversation_id: ConversationId,
+        archived: bool,
+    },
+    /// Forks a persisted conversation from `message_id` into an independent new session.
+    ForkConversationFromMessage {
+        conversation_id: ConversationId,
+        message_id: MessageId,
+    },
+    /// Loads the shared file list for `project_id`.
+    LoadProjectFiles { project_id: ProjectId },
+    /// Stores and indexes a shared file for `project_id` in a cancellable background job.
+    AddProjectFile {
+        project_id: ProjectId,
+        file: StagedImageInput,
+    },
+    /// Removes a shared project file and its indexed FTS5 chunks.
+    DeleteProjectFile {
+        project_id: ProjectId,
+        file_id: ProjectFileId,
+    },
+    /// Requests cancellation of an active background job.
+    CancelBackgroundJob { job_id: BackgroundJobId },
     /// Cancels active background work and cleanly shuts down the core runtime.
     Shutdown,
 }
@@ -499,6 +544,15 @@ pub enum ControlEvent {
     ToolApprovalRequested(PendingToolApproval),
     /// Pending tool approval was resolved (approved, denied, or cancelled).
     ToolApprovalResolved { approval_id: String },
+    /// Updated list of workspace projects persisted in SQLite.
+    ProjectsUpdated(Vec<ProjectRecord>),
+    /// Updated shared file list for a workspace project.
+    ProjectFilesUpdated {
+        project_id: ProjectId,
+        files: Vec<ProjectFileRecord>,
+    },
+    /// Updated list of recent and active background jobs.
+    BackgroundJobsUpdated(Vec<BackgroundJobRecord>),
     /// Non-fatal operational or validation error banner surfaced to the UI.
     ErrorBanner(String),
     /// Core runtime loop has cancelled child tasks and is ready to join.

@@ -529,6 +529,7 @@ async fn e2e_synthetic_m3_load_and_streaming_frame_metrics() {
             .create_conversation(ConversationRecord {
                 id: conv_id.clone(),
                 title: format!("Bench {count} messages"),
+                project_id: None,
                 provider_id: Some(ProviderId::new("lemonade-local")),
                 model_id: Some(ModelId::new("gemma-4")),
                 assistant_id: None,

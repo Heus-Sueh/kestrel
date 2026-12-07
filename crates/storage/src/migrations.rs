@@ -6,7 +6,7 @@ use kestrel_core::error::StorageError;
 use rusqlite::Connection;
 
 /// Current SQLite schema version supported by this build.
-pub const CURRENT_DB_SCHEMA_VERSION: u32 = 2;
+pub const CURRENT_DB_SCHEMA_VERSION: u32 = 3;
 
 const MIGRATION_V1_SQL: &str = r#"
 CREATE TABLE providers (
@@ -126,6 +126,62 @@ CREATE TABLE IF NOT EXISTS mcp_servers (
 );
 "#;
 
+const MIGRATION_V3_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS projects (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    goal TEXT NOT NULL DEFAULT '',
+    instructions TEXT NOT NULL DEFAULT '',
+    root_dir TEXT,
+    default_provider_id TEXT,
+    default_model_id TEXT,
+    archived INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+ALTER TABLE conversations ADD COLUMN project_id TEXT REFERENCES projects(id) ON DELETE SET NULL;
+CREATE INDEX IF NOT EXISTS idx_conversations_project ON conversations(project_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS project_files (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    filename TEXT NOT NULL,
+    mime_type TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    rel_path TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_project_files_project ON project_files(project_id, created_at DESC);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS project_chunks_fts USING fts5(
+    project_id UNINDEXED,
+    file_id UNINDEXED,
+    filename,
+    chunk_index UNINDEXED,
+    sha256 UNINDEXED,
+    content
+);
+
+CREATE TABLE IF NOT EXISTS background_jobs (
+    id TEXT PRIMARY KEY,
+    project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+    conversation_id TEXT REFERENCES conversations(id) ON DELETE SET NULL,
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('queued', 'running', 'completed', 'cancelled', 'failed')),
+    progress REAL NOT NULL DEFAULT 0.0,
+    summary TEXT NOT NULL DEFAULT '',
+    error_message TEXT,
+    checkpoint_json TEXT NOT NULL DEFAULT '{}',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    completed_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_background_jobs_updated ON background_jobs(updated_at DESC);
+"#;
+
 pub(crate) fn map_db_err(err: rusqlite::Error) -> StorageError {
     StorageError::Database(err.to_string())
 }
@@ -228,6 +284,15 @@ fn run_migrations(conn: &mut Connection) -> Result<(), StorageError> {
         .map_err(map_db_err)?;
     }
 
+    if current_version < 3 {
+        tx.execute_batch(MIGRATION_V3_SQL).map_err(map_db_err)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (3, ?1)",
+            [applied_at],
+        )
+        .map_err(map_db_err)?;
+    }
+
     tx.commit().map_err(map_db_err)?;
     Ok(())
 }
@@ -276,6 +341,12 @@ fn recover_orphaned_streams(conn: &mut Connection) -> Result<(), StorageError> {
         }
         updated
     };
+    let _ = tx.execute(
+        "UPDATE background_jobs
+         SET status = 'cancelled', summary = 'Interrupted by previous shutdown'
+         WHERE status IN ('queued', 'running')",
+        [],
+    );
     tx.commit().map_err(map_db_err)?;
 
     if recovered > 0 {

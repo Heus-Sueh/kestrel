@@ -5,17 +5,18 @@ use std::path::PathBuf;
 
 use kestrel_core::chat_service::resolve_model_capabilities;
 use kestrel_core::domain::{
-    AppSettings, AssistantId, AssistantProfile, BackendId, CapabilitySupport, ChatMessage,
-    ConversationId, ConversationRecord, ConversationSummary, DownloadInfo, ExportFormat,
-    ImageAttachment, ImagePart, InferenceStats, LoadOptions, LoadedModelInfo,
-    MAX_IMAGES_PER_MESSAGE, McpServerConfig, McpServerId, McpServerStatus, Message,
-    MessageBranchInfo, MessageId, MessageRole, MessageStatus, ModelCapabilities,
+    AppSettings, AssistantId, AssistantProfile, BackendId, BackgroundJobId, BackgroundJobRecord,
+    CapabilitySupport, ChatMessage, ConversationId, ConversationRecord, ConversationSummary,
+    DownloadInfo, ExportFormat, ImageAttachment, ImagePart, InferenceStats, LoadOptions,
+    LoadedModelInfo, MAX_IMAGES_PER_MESSAGE, McpServerConfig, McpServerId, McpServerStatus,
+    Message, MessageBranchInfo, MessageId, MessageRole, MessageStatus, ModelCapabilities,
     ModelCapabilityOverrides, ModelId, ModelInfo, ModelListFilter, ModelLoadOptions,
-    ModelLoadState, ModelServerOptions, ModelUserSettings, PendingToolApproval, ProviderConfig,
-    ProviderId, ProviderKind, ProviderStatus, PullProgressEvent, SamplingParams, SearchHit,
-    SecretRef, StagedImageInput, StagedImageSource, SystemInfo, SystemStats, ThemePreference,
-    TokenUsage, ToolApprovalDecision, is_image_mime, is_non_loopback_plain_http,
-    is_sensitive_custom_header, looks_like_image_filename, validate_image_bytes,
+    ModelLoadState, ModelServerOptions, ModelUserSettings, PendingToolApproval, ProjectFileId,
+    ProjectFileRecord, ProjectId, ProjectRecord, ProviderConfig, ProviderId, ProviderKind,
+    ProviderStatus, PullProgressEvent, SamplingParams, SearchHit, SecretRef, StagedImageInput,
+    StagedImageSource, SystemInfo, SystemStats, ThemePreference, TokenUsage, ToolApprovalDecision,
+    is_image_mime, is_non_loopback_plain_http, is_sensitive_custom_header,
+    looks_like_image_filename, validate_image_bytes,
 };
 use kestrel_core::events::{AppCommand, ControlEvent, ProviderSecretUpdate, StreamDelta};
 
@@ -47,6 +48,7 @@ pub enum SettingsTab {
 pub enum ActiveView {
     #[default]
     Home,
+    Projects,
     Assistants,
     Models,
     Providers,
@@ -830,6 +832,71 @@ pub enum PendingConfirmation {
         server_id: McpServerId,
         name: String,
     },
+    DeleteProject {
+        project_id: ProjectId,
+        name: String,
+    },
+}
+
+/// Editable draft state for creating or updating a workspace [`ProjectRecord`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProjectDraft {
+    pub editing_id: Option<ProjectId>,
+    pub created_at: i64,
+    pub archived: bool,
+    pub name: String,
+    pub goal: String,
+    pub instructions: String,
+    pub root_dir: String,
+    pub default_provider_id: Option<ProviderId>,
+    pub default_model_id: Option<ModelId>,
+    pub validation_error: Option<String>,
+}
+
+impl ProjectDraft {
+    #[must_use]
+    pub fn from_record(project: &ProjectRecord) -> Self {
+        Self {
+            editing_id: Some(project.id.clone()),
+            created_at: project.created_at,
+            archived: project.archived,
+            name: project.name.clone(),
+            goal: project.goal.clone(),
+            instructions: project.instructions.clone(),
+            root_dir: project.root_dir.clone().unwrap_or_default(),
+            default_provider_id: project.default_provider_id.clone(),
+            default_model_id: project.default_model_id.clone(),
+            validation_error: None,
+        }
+    }
+
+    pub fn into_record(&self, now: i64) -> Result<ProjectRecord, String> {
+        let id = self.editing_id.clone().unwrap_or_else(ProjectId::new_ulid);
+        let created_at = if self.created_at > 0 {
+            self.created_at
+        } else {
+            now
+        };
+        let root_dir = if self.root_dir.trim().is_empty() {
+            None
+        } else {
+            Some(self.root_dir.trim().to_owned())
+        };
+        let record = ProjectRecord {
+            id,
+            name: self.name.trim().to_owned(),
+            goal: self.goal.trim().to_owned(),
+            instructions: self.instructions.clone(),
+            root_dir,
+            default_provider_id: self.default_provider_id.clone(),
+            default_model_id: self.default_model_id.clone(),
+            archived: self.archived,
+            created_at,
+            updated_at: now,
+        };
+        record.validate().map_err(|e| e.to_string())?;
+        Ok(record)
+    }
 }
 
 /// Editable draft state for creating or updating a local stdio [`McpServerConfig`].
@@ -1164,6 +1231,16 @@ pub struct UiViewState {
     pub last_submitted_prompt: Option<String>,
     pub assistants: Vec<AssistantProfile>,
     pub assistant_draft: Option<AssistantDraft>,
+    pub projects: Vec<ProjectRecord>,
+    pub active_project_id: Option<ProjectId>,
+    pub show_archived_projects: bool,
+    pub show_archived_conversations: bool,
+    pub project_files: BTreeMap<ProjectId, Vec<ProjectFileRecord>>,
+    pub project_draft: Option<ProjectDraft>,
+    pub project_file_path_draft: BTreeMap<ProjectId, String>,
+    pub open_session_tabs: Vec<ConversationId>,
+    pub background_jobs: Vec<BackgroundJobRecord>,
+    pub jobs_drawer_open: bool,
     pub mcp_servers: Vec<McpServerConfig>,
     pub mcp_statuses: BTreeMap<McpServerId, McpServerStatus>,
     pub mcp_draft: Option<McpServerDraft>,
@@ -1223,6 +1300,16 @@ impl Default for UiViewState {
             last_submitted_prompt: None,
             assistants: Vec::new(),
             assistant_draft: None,
+            projects: Vec::new(),
+            active_project_id: None,
+            show_archived_projects: false,
+            show_archived_conversations: false,
+            project_files: BTreeMap::new(),
+            project_draft: None,
+            project_file_path_draft: BTreeMap::new(),
+            open_session_tabs: Vec::new(),
+            background_jobs: Vec::new(),
+            jobs_drawer_open: false,
             mcp_servers: Vec::new(),
             mcp_statuses: BTreeMap::new(),
             mcp_draft: None,
@@ -1716,19 +1803,30 @@ impl UiViewState {
                     && let Some(summary) = conversations.iter().find(|s| s.id == active.id)
                 {
                     active.title.clone_from(&summary.title);
+                    active.project_id.clone_from(&summary.project_id);
                     active.provider_id.clone_from(&summary.provider_id);
                     active.model_id.clone_from(&summary.model_id);
                     active
                         .active_leaf_message_id
                         .clone_from(&summary.active_leaf_message_id);
+                    active.archived = summary.archived;
                     active.updated_at = summary.updated_at;
                 }
+                let valid_ids: HashSet<&ConversationId> =
+                    conversations.iter().map(|c| &c.id).collect();
+                self.open_session_tabs.retain(|id| valid_ids.contains(id));
                 self.conversations = conversations;
             }
             ControlEvent::ConversationLoaded {
                 conversation,
                 messages,
             } => {
+                if !self.open_session_tabs.contains(&conversation.id) {
+                    self.open_session_tabs.push(conversation.id.clone());
+                    if self.open_session_tabs.len() > 12 {
+                        self.open_session_tabs.remove(0);
+                    }
+                }
                 self.pending_stream_deltas
                     .retain(|(cid, _), _| cid != &conversation.id);
                 let prev_conv = self.active_chat.conversation.as_ref();
@@ -1890,6 +1988,7 @@ impl UiViewState {
                 self.pending_stream_deltas
                     .retain(|(cid, _), _| cid != &conversation_id);
                 self.conversations.retain(|c| c.id != conversation_id);
+                self.open_session_tabs.retain(|id| id != &conversation_id);
                 self.quick_search
                     .hits
                     .retain(|h| h.conversation_id != conversation_id);
@@ -2223,6 +2322,22 @@ impl UiViewState {
             ControlEvent::ToolApprovalResolved { approval_id, .. } => {
                 self.pending_tool_approvals
                     .retain(|req| req.approval_id != approval_id);
+            }
+            ControlEvent::ProjectsUpdated(projects) => {
+                let valid_ids: HashSet<&ProjectId> = projects.iter().map(|p| &p.id).collect();
+                self.project_files.retain(|id, _| valid_ids.contains(id));
+                if let Some(ref active_pid) = self.active_project_id
+                    && !valid_ids.contains(active_pid)
+                {
+                    self.active_project_id = None;
+                }
+                self.projects = projects;
+            }
+            ControlEvent::ProjectFilesUpdated { project_id, files } => {
+                self.project_files.insert(project_id, files);
+            }
+            ControlEvent::BackgroundJobsUpdated(jobs) => {
+                self.background_jobs = jobs;
             }
             ControlEvent::ErrorBanner(message) => {
                 if let Some(provider) = self.active_provider_mut() {
@@ -2928,6 +3043,7 @@ impl UiViewState {
         let temp_record = ConversationRecord {
             id: ConversationId::new_ulid(),
             title: "Temporary Chat".to_owned(),
+            project_id: None,
             provider_id: provider_id.clone(),
             model_id: model_id.clone(),
             assistant_id: None,
@@ -3471,7 +3587,216 @@ impl UiViewState {
             PendingConfirmation::DeleteMcpServer { server_id, .. } => {
                 commands.push(AppCommand::DeleteMcpServer { server_id });
             }
+            PendingConfirmation::DeleteProject { project_id, .. } => {
+                commands.push(AppCommand::DeleteProject { project_id });
+            }
         }
+    }
+
+    /// Switches to the Projects workspace management view.
+    pub fn open_projects(&mut self) {
+        self.active_view = ActiveView::Projects;
+    }
+
+    /// Activates a project filter (or `None` for All Chats) and loads its shared files.
+    pub fn select_project(
+        &mut self,
+        project_id: Option<ProjectId>,
+        commands: &mut Vec<AppCommand>,
+    ) {
+        self.active_project_id = project_id.clone();
+        if let Some(pid) = project_id {
+            commands.push(AppCommand::LoadProjectFiles { project_id: pid });
+        }
+    }
+
+    /// Starts creating a new workspace project draft.
+    pub fn begin_new_project(&mut self) {
+        self.project_draft = Some(ProjectDraft::default());
+    }
+
+    /// Opens an existing workspace project for editing.
+    pub fn begin_edit_project(&mut self, project: &ProjectRecord) {
+        self.project_draft = Some(ProjectDraft::from_record(project));
+    }
+
+    /// Closes the project editor without saving.
+    pub fn cancel_project_draft(&mut self) {
+        self.project_draft = None;
+    }
+
+    /// Validates the active project draft and emits [`AppCommand::UpsertProject`].
+    pub fn submit_project_draft(&mut self, commands: &mut Vec<AppCommand>) {
+        let Some(draft) = self.project_draft.as_mut() else {
+            return;
+        };
+        let now = kestrel_core::chat_service::unix_timestamp_secs();
+        match draft.into_record(now) {
+            Ok(project) => {
+                self.project_draft = None;
+                commands.push(AppCommand::UpsertProject(project));
+            }
+            Err(err) => {
+                draft.validation_error = Some(err);
+            }
+        }
+    }
+
+    /// Opens the destructive confirmation modal for removing a workspace project.
+    pub fn request_delete_project(&mut self, project_id: ProjectId, name: String) {
+        self.pending_confirmation = Some(PendingConfirmation::DeleteProject { project_id, name });
+    }
+
+    /// Closes an open session tab; if it was active, switches to a neighboring open tab or home.
+    pub fn close_session_tab(
+        &mut self,
+        conversation_id: &ConversationId,
+        commands: &mut Vec<AppCommand>,
+    ) {
+        let Some(pos) = self
+            .open_session_tabs
+            .iter()
+            .position(|id| id == conversation_id)
+        else {
+            return;
+        };
+        self.open_session_tabs.remove(pos);
+        let was_active = self
+            .active_chat
+            .conversation
+            .as_ref()
+            .is_some_and(|c| &c.id == conversation_id);
+        if was_active {
+            if let Some(next_id) = self
+                .open_session_tabs
+                .get(pos.min(self.open_session_tabs.len().saturating_sub(1)))
+                .cloned()
+            {
+                self.select_conversation(next_id, commands);
+            } else {
+                self.active_chat = ActiveConversationState::default();
+            }
+        }
+    }
+
+    /// Returns the number of active (`queued` / `running`) background jobs.
+    #[must_use]
+    pub fn active_background_job_count(&self) -> usize {
+        self.background_jobs
+            .iter()
+            .filter(|j| j.status.is_active())
+            .count()
+    }
+
+    /// Returns sidebar conversations filtered by the active project and archive visibility toggle.
+    #[must_use]
+    pub fn visible_conversations_for_sidebar(&self) -> Vec<&ConversationSummary> {
+        self.conversations
+            .iter()
+            .filter(|c| self.show_archived_conversations || !c.archived)
+            .filter(|c| match &self.active_project_id {
+                Some(pid) => c.project_id.as_ref() == Some(pid),
+                None => true,
+            })
+            .collect()
+    }
+
+    /// Dispatches a fork of `conversation_id` from `message_id` into an independent new session.
+    pub fn fork_from_message(
+        &mut self,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        commands: &mut Vec<AppCommand>,
+    ) {
+        self.active_view = ActiveView::Home;
+        commands.push(AppCommand::ForkConversationFromMessage {
+            conversation_id,
+            message_id,
+        });
+    }
+
+    /// Returns the currently selected active [`ProjectRecord`], if any.
+    #[must_use]
+    pub fn active_project(&self) -> Option<&ProjectRecord> {
+        let pid = self.active_project_id.as_ref()?;
+        self.projects.iter().find(|p| &p.id == pid)
+    }
+
+    /// Starts a new persisted session inside `project_id`.
+    pub fn new_session_in_project(
+        &mut self,
+        project_id: Option<ProjectId>,
+        commands: &mut Vec<AppCommand>,
+    ) {
+        self.active_view = ActiveView::Home;
+        let (provider_id, model_id) = match &self.selected_model {
+            Some((p, m)) => (Some(p.clone()), Some(m.clone())),
+            None => (None, None),
+        };
+        commands.push(AppCommand::CreateConversationInProject {
+            project_id,
+            provider_id,
+            model_id,
+        });
+    }
+
+    /// Adds a local file path as a shared indexed file inside `project_id`.
+    pub fn submit_project_file_path(
+        &mut self,
+        project_id: &ProjectId,
+        commands: &mut Vec<AppCommand>,
+    ) {
+        let Some(raw) = self.project_file_path_draft.get(project_id).cloned() else {
+            return;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let path = PathBuf::from(trimmed);
+        let filename = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| trimmed.to_owned());
+        self.project_file_path_draft.remove(project_id);
+        commands.push(AppCommand::AddProjectFile {
+            project_id: project_id.clone(),
+            file: StagedImageInput {
+                filename,
+                source: StagedImageSource::FilePath(path),
+            },
+        });
+    }
+
+    /// Returns the number of persisted conversations assigned to `project_id`.
+    #[must_use]
+    pub fn conversation_count_for_project(&self, project_id: &ProjectId) -> usize {
+        self.conversations
+            .iter()
+            .filter(|c| c.project_id.as_ref() == Some(project_id))
+            .count()
+    }
+
+    /// Cancels an active background job by ID.
+    pub fn cancel_background_job(
+        &mut self,
+        job_id: BackgroundJobId,
+        commands: &mut Vec<AppCommand>,
+    ) {
+        commands.push(AppCommand::CancelBackgroundJob { job_id });
+    }
+
+    /// Deletes a shared file from a project.
+    pub fn delete_project_file(
+        &mut self,
+        project_id: ProjectId,
+        file_id: ProjectFileId,
+        commands: &mut Vec<AppCommand>,
+    ) {
+        commands.push(AppCommand::DeleteProjectFile {
+            project_id,
+            file_id,
+        });
     }
 
     /// Starts creating a new MCP server configuration draft.

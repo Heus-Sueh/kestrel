@@ -8,15 +8,17 @@ use kestrel_core::chat_service::unix_timestamp_secs;
 use kestrel_core::domain::{
     AssistantProfile, ChatMessage, ConversationId, ConversationSummary, ExportFormat,
     McpServerConfig, McpServerId, McpServerStatus, MessageId, MessageRole, ModelId, ModelInfo,
-    ModelListFilter, PendingToolApproval, ProviderConfig, ProviderId, ProviderKind, SamplingParams,
-    ToolApprovalDecision, default_assistant_profiles,
+    ModelListFilter, PendingToolApproval, ProjectId, ProjectRecord, ProviderConfig, ProviderId,
+    ProviderKind, SamplingParams, ToolApprovalDecision, default_assistant_profiles,
 };
 use kestrel_core::error::{CoreError, ProviderError, StorageError};
 use kestrel_core::events::{
     AppCommand, ControlEvent, RepaintSignal, StreamDelta, StreamDeltaCoalescer,
 };
 use kestrel_core::ports::provider::{AiProvider, ProviderFactory};
-use kestrel_core::ports::storage::{AssistantRepository, ProviderRepository};
+use kestrel_core::ports::storage::{
+    AssistantRepository, BackgroundJobRepository, ProjectRepository, ProviderRepository,
+};
 use kestrel_core::runtime::{AppCore, CoreDependencies, CoreHandle};
 use kestrel_providers::{
     LemonadeProvider, OpenAiCompatibleProvider, StdioMcpClient, default_lemonade_config,
@@ -110,6 +112,8 @@ impl HeadlessSession {
             CoreDependencies::new(settings_store, sqlite.clone(), sqlite.clone(), secret_store)
                 .with_model_settings(sqlite.clone())
                 .with_assistants(sqlite.clone())
+                .with_projects(sqlite.clone())
+                .with_jobs(sqlite.clone())
                 .with_mcp_servers(sqlite.clone())
                 .with_mcp_client(Arc::new(StdioMcpClient::new()))
                 .with_export_files(Arc::new(LocalExportFileStore::new()))
@@ -347,6 +351,15 @@ pub async fn run_cli(parsed: ParsedCli, io: &mut CliIo<'_>) -> Result<(), CliRun
         CliCommand::McpProbe { server_id } => {
             cmd_mcp_probe(&mut session, &server_id, json_mode, io).await
         }
+        CliCommand::ProjectsList { include_archived } => {
+            cmd_projects_list(&session, include_archived, json_mode, io).await
+        }
+        CliCommand::ProjectsCreate {
+            name,
+            goal,
+            instructions,
+        } => cmd_projects_create(&session, name, goal, instructions, json_mode, io).await,
+        CliCommand::JobsList { limit } => cmd_jobs_list(&session, limit, json_mode, io).await,
         CliCommand::Chat(args) => cmd_chat(&mut session, args, json_mode, io).await,
     };
 
@@ -1151,6 +1164,100 @@ fn flush_deltas(
     }
     if wrote_stderr {
         io.stderr.flush()?;
+    }
+    Ok(())
+}
+
+async fn cmd_projects_list(
+    session: &HeadlessSession,
+    include_archived: bool,
+    json_mode: bool,
+    io: &mut CliIo<'_>,
+) -> Result<(), CliRunError> {
+    let projects = session.sqlite.list_projects(include_archived).await?;
+    if json_mode {
+        writeln!(
+            io.stdout,
+            "{}",
+            serde_json::to_string_pretty(&projects).unwrap()
+        )?;
+    } else if projects.is_empty() {
+        writeln!(io.stdout, "No projects configured.")?;
+    } else {
+        for p in projects {
+            let state = if p.archived { "archived" } else { "active" };
+            writeln!(io.stdout, "{}\t{}\t[{}]\t{}", p.id, p.name, state, p.goal)?;
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_projects_create(
+    session: &HeadlessSession,
+    name: String,
+    goal: String,
+    instructions: String,
+    json_mode: bool,
+    io: &mut CliIo<'_>,
+) -> Result<(), CliRunError> {
+    let now = unix_timestamp_secs();
+    let project = ProjectRecord {
+        id: ProjectId::new_ulid(),
+        name,
+        goal,
+        instructions,
+        root_dir: None,
+        default_provider_id: None,
+        default_model_id: None,
+        archived: false,
+        created_at: now,
+        updated_at: now,
+    };
+    project.validate()?;
+    session.sqlite.upsert_project(project.clone()).await?;
+    if json_mode {
+        writeln!(
+            io.stdout,
+            "{}",
+            serde_json::to_string_pretty(&project).unwrap()
+        )?;
+    } else {
+        writeln!(
+            io.stdout,
+            "Created project '{}' ({})",
+            project.name, project.id
+        )?;
+    }
+    Ok(())
+}
+
+async fn cmd_jobs_list(
+    session: &HeadlessSession,
+    limit: usize,
+    json_mode: bool,
+    io: &mut CliIo<'_>,
+) -> Result<(), CliRunError> {
+    let jobs = session.sqlite.list_jobs(limit).await?;
+    if json_mode {
+        writeln!(
+            io.stdout,
+            "{}",
+            serde_json::to_string_pretty(&jobs).unwrap()
+        )?;
+    } else if jobs.is_empty() {
+        writeln!(io.stdout, "No background jobs recorded.")?;
+    } else {
+        for j in jobs {
+            writeln!(
+                io.stdout,
+                "{}\t[{}]\t{:.0}%\t{}\t{}",
+                j.id,
+                j.status.as_str(),
+                j.progress * 100.0,
+                j.title,
+                j.summary
+            )?;
+        }
     }
     Ok(())
 }

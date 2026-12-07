@@ -25,6 +25,7 @@ use crate::chat_view::render_chat_view;
 use crate::hardware_view::render_hardware_settings;
 use crate::markdown::MarkdownBlockCache;
 use crate::models_view::render_models_view;
+use crate::projects_view::render_projects_view;
 use crate::providers_view::render_providers_view;
 use crate::search_modal::render_quick_search_modal;
 use crate::sidebar::render_sidebar;
@@ -450,20 +451,8 @@ pub fn render_shell_with_cache(
         }
     }
 
-    if !state.pending_tool_approvals.is_empty() {
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-            let mut cmds = Vec::new();
-            state.respond_to_active_tool_approval(
-                ToolApprovalDecision::Deny {
-                    reason: Some("Denied via Escape".to_owned()),
-                },
-                &mut cmds,
-            );
-            for cmd in cmds {
-                on_command(cmd);
-            }
-        }
-        return;
+    if state.jobs_drawer_open && !state.background_jobs.is_empty() {
+        render_background_jobs_modal(&ctx, state, &tokens, on_command);
     }
 
     if state.quick_search.open {
@@ -683,7 +672,8 @@ fn render_central_workspace(
                 );
             });
         }
-        ActiveView::Assistants
+        ActiveView::Projects
+        | ActiveView::Assistants
         | ActiveView::Models
         | ActiveView::Providers
         | ActiveView::Settings(_) => {
@@ -738,6 +728,9 @@ fn render_central_workspace(
                                 }
 
                                 match state.active_view {
+                                    ActiveView::Projects => {
+                                        render_projects_view(ui, state, tokens, on_command);
+                                    }
                                     ActiveView::Assistants => {
                                         render_assistants_view(ui, state, tokens, on_command);
                                     }
@@ -1309,6 +1302,13 @@ fn render_confirmation_modal(
             "Delete MCP Server",
             "Confirm Delete MCP Server",
         ),
+        PendingConfirmation::DeleteProject { name, .. } => (
+            format!("Delete project \"{name}\"?"),
+            "This removes the project and its shared indexed files. Existing conversations are preserved and detached.".to_owned(),
+            "Cancel Delete Project",
+            "Delete Project",
+            "Confirm Delete Project",
+        ),
     };
 
     let needs_initial_focus = !ctx.data(|d| d.get_temp::<bool>(focus_key).unwrap_or(false));
@@ -1481,5 +1481,105 @@ fn render_tool_approval_modal(
             }
         }
         None => {}
+    }
+}
+
+fn render_background_jobs_modal(
+    ctx: &egui::Context,
+    state: &mut UiViewState,
+    tokens: &ThemeTokens,
+    on_command: &mut dyn FnMut(AppCommand),
+) {
+    let mut open = state.jobs_drawer_open;
+    let jobs_snapshot = state.background_jobs.clone();
+    let mut cancel_job_id = None;
+
+    let resp = Dialog::new("kestrel_background_jobs_modal")
+        .title("Background Jobs")
+        .description("Active and recent off-UI-thread tasks (project indexing and workspace jobs).")
+        .width(500.0)
+        .centered()
+        .close_button(true)
+        .overlay_closable(true)
+        .entrance(DialogEntrance::None)
+        .show(ctx, &mut open, |ui| {
+            ScrollArea::vertical()
+                .id_salt("kestrel_background_jobs_scroll")
+                .max_height(300.0)
+                .show(ui, |ui| {
+                    for job in &jobs_snapshot {
+                        Frame::NONE
+                            .fill(tokens.bg_sidebar)
+                            .stroke(Stroke::new(1.0, tokens.border_subtle))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(&job.title)
+                                            .small()
+                                            .strong()
+                                            .color(tokens.text_primary),
+                                    );
+                                    let status_color = match job.status {
+                                        kestrel_core::domain::BackgroundJobStatus::Completed => {
+                                            tokens.status_ok
+                                        }
+                                        kestrel_core::domain::BackgroundJobStatus::Failed => {
+                                            tokens.status_error
+                                        }
+                                        kestrel_core::domain::BackgroundJobStatus::Running
+                                        | kestrel_core::domain::BackgroundJobStatus::Queued => {
+                                            tokens.status_warn
+                                        }
+                                        kestrel_core::domain::BackgroundJobStatus::Cancelled => {
+                                            tokens.text_muted
+                                        }
+                                    };
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "[{} · {:.0}%]",
+                                            job.status.as_str(),
+                                            job.progress * 100.0
+                                        ))
+                                        .small()
+                                        .color(status_color),
+                                    );
+                                    if job.status.is_active() {
+                                        let cancel_btn = ui.small_button("Cancel");
+                                        cancel_btn.widget_info(|| {
+                                            WidgetInfo::labeled(
+                                                Role::Button,
+                                                true,
+                                                format!("Cancel job {}", job.title),
+                                            )
+                                        });
+                                        if cancel_btn.clicked() {
+                                            cancel_job_id = Some(job.id.clone());
+                                        }
+                                    }
+                                });
+                                if !job.summary.is_empty() {
+                                    ui.label(
+                                        RichText::new(&job.summary)
+                                            .small()
+                                            .color(tokens.text_secondary),
+                                    );
+                                }
+                            });
+                        ui.add_space(6.0);
+                    }
+                });
+        });
+
+    if resp.closed || !open {
+        state.jobs_drawer_open = false;
+    }
+    if let Some(job_id) = cancel_job_id {
+        let mut cmds = Vec::new();
+        state.cancel_background_job(job_id, &mut cmds);
+        for cmd in cmds {
+            on_command(cmd);
+        }
     }
 }

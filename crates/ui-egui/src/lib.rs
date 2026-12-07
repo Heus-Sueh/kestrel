@@ -7,6 +7,7 @@ pub mod hardware_view;
 pub mod icons;
 pub mod markdown;
 pub mod models_view;
+pub mod projects_view;
 pub mod providers_view;
 pub mod repaint;
 pub mod search_modal;
@@ -24,8 +25,9 @@ pub use repaint::EguiRepaintSignal;
 pub use state::{
     ActiveConversationState, ActiveView, AssistantDraft, HardwareUiState, McpServerDraft,
     MessageUiEntry, ModelOptionsDrawerState, ModelPullUiState, ModelsFilterTab,
-    PendingConfirmation, ProviderHealthState, ProviderPreset, ProviderSecretMode, ProviderUiState,
-    QuickSearchState, QuickStreamState, QuickStreamStatus, SettingsTab, UiViewState,
+    PendingConfirmation, ProjectDraft, ProviderHealthState, ProviderPreset, ProviderSecretMode,
+    ProviderUiState, QuickSearchState, QuickStreamState, QuickStreamStatus, SettingsTab,
+    UiViewState,
 };
 pub use theme::{ThemeTokens, apply_theme, dark_visuals, light_visuals};
 pub use virtual_list::VirtualMessageListCache;

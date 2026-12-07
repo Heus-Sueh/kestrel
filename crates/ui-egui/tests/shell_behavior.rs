@@ -42,6 +42,7 @@ fn sample_conversation(id: &str, title: &str) -> ConversationSummary {
     ConversationSummary {
         id: ConversationId::new(id),
         title: title.to_owned(),
+        project_id: None,
         provider_id: None,
         model_id: None,
         active_leaf_message_id: None,
@@ -700,7 +701,7 @@ fn fastframe_foundation_installs_inter_weights_jetbrains_mono_and_all_svg_icons(
     use fastframe_icons::IconSet;
     use kestrel_ui::icons::{Icon, icon_atom, show_icon};
 
-    assert_eq!(Icon::all().len(), 21, "expected 21 semantic icons");
+    assert_eq!(Icon::all().len(), 22, "expected 22 semantic icons");
     for &icon in Icon::all() {
         assert!(
             icon.uri().starts_with("bytes://kestrel-icon-") && icon.uri().ends_with(".svg"),
@@ -2101,6 +2102,7 @@ fn conversation_list_and_active_thread_fold_persisted_events_and_streaming_indic
         ConversationSummary {
             id: conv_a.clone(),
             title: "Thread Alpha".into(),
+            project_id: None,
             provider_id: Some(ProviderId::new("lemonade-local")),
             model_id: Some(ModelId::new("gemma-4")),
             active_leaf_message_id: Some(msg_u1.clone()),
@@ -2111,6 +2113,7 @@ fn conversation_list_and_active_thread_fold_persisted_events_and_streaming_indic
         ConversationSummary {
             id: conv_b.clone(),
             title: "Thread Beta".into(),
+            project_id: None,
             provider_id: None,
             model_id: None,
             active_leaf_message_id: None,
@@ -2125,6 +2128,7 @@ fn conversation_list_and_active_thread_fold_persisted_events_and_streaming_indic
         conversation: kestrel_core::domain::ConversationRecord {
             id: conv_a.clone(),
             title: "Thread Alpha".into(),
+            project_id: None,
             provider_id: Some(ProviderId::new("lemonade-local")),
             model_id: Some(ModelId::new("gemma-4")),
             assistant_id: None,
@@ -2206,6 +2210,7 @@ fn conversation_list_and_active_thread_fold_persisted_events_and_streaming_indic
         conversation: kestrel_core::domain::ConversationRecord {
             id: conv_b.clone(),
             title: "Thread Beta".into(),
+            project_id: None,
             provider_id: None,
             model_id: None,
             assistant_id: None,
@@ -2240,6 +2245,7 @@ fn sidebar_renders_newest_first_conversations_rename_delete_modal_and_new_chat_b
         ConversationSummary {
             id: conv_newest.clone(),
             title: "Newest Sidebar Thread".into(),
+            project_id: None,
             provider_id: Some(ProviderId::new("lemonade-local")),
             model_id: Some(ModelId::new("gemma-4")),
             active_leaf_message_id: None,
@@ -2250,6 +2256,7 @@ fn sidebar_renders_newest_first_conversations_rename_delete_modal_and_new_chat_b
         ConversationSummary {
             id: conv_older.clone(),
             title: "Older Sidebar Thread".into(),
+            project_id: None,
             provider_id: Some(ProviderId::new("lemonade-local")),
             model_id: Some(ModelId::new("gemma-4")),
             active_leaf_message_id: None,
@@ -2321,6 +2328,7 @@ fn sidebar_renders_newest_first_conversations_rename_delete_modal_and_new_chat_b
         conversation: kestrel_core::domain::ConversationRecord {
             id: conv_newest.clone(),
             title: "Newest Sidebar Thread".into(),
+            project_id: None,
             provider_id: None,
             model_id: None,
             assistant_id: None,
@@ -2413,6 +2421,7 @@ fn compact_320x240_with_open_sidebar_settles_without_idle_repaints() {
         conversations: vec![ConversationSummary {
             id: ConversationId::new("c-compact"),
             title: "Compact Thread Title".into(),
+            project_id: None,
             provider_id: Some(ProviderId::new("lemonade-local")),
             model_id: Some(ModelId::new("gemma-4")),
             active_leaf_message_id: None,

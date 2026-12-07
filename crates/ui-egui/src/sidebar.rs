@@ -169,6 +169,20 @@ fn render_sidebar_contents(
     ui.add_space(2.0);
     render_nav_item(
         ui,
+        Icon::Projects,
+        icon_sz,
+        "Projects",
+        None,
+        btn_h,
+        matches!(state.active_view, ActiveView::Projects),
+        selected_fill,
+        tokens,
+        Some("Organize conversations into projects with shared files and custom instructions"),
+        || state.open_projects(),
+    );
+    ui.add_space(2.0);
+    render_nav_item(
+        ui,
         Icon::Assistants,
         icon_sz,
         "Assistants",
@@ -250,7 +264,36 @@ fn render_sidebar_contents(
         .max_height(list_height)
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            if state.conversations.is_empty() {
+            let visible_convs: Vec<kestrel_core::domain::ConversationSummary> = state
+                .visible_conversations_for_sidebar()
+                .into_iter()
+                .cloned()
+                .collect();
+
+            if let Some(active_proj) = state.active_project().cloned() {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("Project: {}", active_proj.name))
+                            .small()
+                            .strong()
+                            .color(tokens.accent_primary),
+                    );
+                    let clear_btn = ui.small_button("×");
+                    clear_btn.widget_info(|| {
+                        WidgetInfo::labeled(Role::Button, true, "Clear active project filter")
+                    });
+                    if clear_btn.clicked() {
+                        let mut cmds = Vec::new();
+                        state.select_project(None, &mut cmds);
+                        for cmd in cmds {
+                            on_command(cmd);
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+            }
+
+            if visible_convs.is_empty() {
                 ui.label(
                     RichText::new("No chats yet.")
                         .small()
@@ -264,7 +307,7 @@ fn render_sidebar_contents(
                 .flatten();
             let renaming_id = state.sidebar_renaming.as_ref().map(|(id, _)| id.clone());
 
-            for summary in &state.conversations {
+            for summary in &visible_convs {
                 let is_selected = active_conv_id == Some(&summary.id);
                 let is_streaming = state.streaming_conversations.contains_key(&summary.id);
                 let is_renaming = renaming_id.as_ref() == Some(&summary.id);
@@ -506,7 +549,36 @@ fn render_sidebar_contents(
         footer_status_text.push_str(&format!(" · +{remote_count} remote"));
     }
 
+    let active_jobs = state.active_background_job_count();
+    let total_jobs = state.background_jobs.len();
+
     let mut render_footer = |ui: &mut Ui| {
+        if total_jobs > 0 {
+            let jobs_text = if active_jobs > 0 {
+                format!("Background Jobs ({active_jobs} running)")
+            } else {
+                format!("Background Jobs ({total_jobs})")
+            };
+            let jobs_btn = ui.add_sized(
+                [ui.available_width(), btn_h * 0.85],
+                Button::new(RichText::new(&jobs_text).small().color(if active_jobs > 0 {
+                    tokens.status_warn
+                } else {
+                    tokens.text_secondary
+                }))
+                .fill(tokens.bg_elevated)
+                .stroke(Stroke::new(1.0, tokens.border_subtle))
+                .corner_radius(CornerRadius::same(8)),
+            );
+            jobs_btn.widget_info(|| {
+                WidgetInfo::labeled(Role::Button, true, "Toggle Background Jobs Panel")
+            });
+            if jobs_btn.clicked() {
+                state.jobs_drawer_open = !state.jobs_drawer_open;
+            }
+            ui.add_space(6.0);
+        }
+
         let dot = Atom::paint(Vec2::splat(8.0), move |ui, args| {
             ui.painter()
                 .circle_filled(args.rect.center(), 3.5, footer_status_color);

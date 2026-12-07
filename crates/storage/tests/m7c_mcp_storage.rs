@@ -123,5 +123,5 @@ async fn m7c_sqlite_upgrades_v1_database_to_v2_and_persists_mcp_servers() {
         })
         .unwrap();
     assert_eq!(max_version, CURRENT_DB_SCHEMA_VERSION);
-    assert_eq!(CURRENT_DB_SCHEMA_VERSION, 2);
+    assert!(max_version >= 2);
 }

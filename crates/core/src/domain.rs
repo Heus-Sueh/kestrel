@@ -630,6 +630,8 @@ pub enum ModelListFilter {
 pub struct ConversationSummary {
     pub id: ConversationId,
     pub title: String,
+    #[serde(default)]
+    pub project_id: Option<ProjectId>,
     pub provider_id: Option<ProviderId>,
     pub model_id: Option<ModelId>,
     pub active_leaf_message_id: Option<MessageId>,
@@ -643,6 +645,8 @@ pub struct ConversationSummary {
 pub struct ConversationRecord {
     pub id: ConversationId,
     pub title: String,
+    #[serde(default)]
+    pub project_id: Option<ProjectId>,
     pub provider_id: Option<ProviderId>,
     pub model_id: Option<ModelId>,
     pub assistant_id: Option<String>,
@@ -1686,4 +1690,247 @@ pub struct ImportSummary {
     pub conversations_imported: usize,
     pub messages_imported: usize,
     pub remapped_ids: usize,
+}
+
+/// Stable identifier for a persisted workspace project (`projects` table).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ProjectId(String);
+
+impl ProjectId {
+    #[must_use]
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
+    #[must_use]
+    pub fn new_ulid() -> Self {
+        Self(ulid::Ulid::new().to_string())
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for ProjectId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Stable identifier for a shared project file (`project_files` table).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ProjectFileId(String);
+
+impl ProjectFileId {
+    #[must_use]
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
+    #[must_use]
+    pub fn new_ulid() -> Self {
+        Self(ulid::Ulid::new().to_string())
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for ProjectFileId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Stable identifier for a persisted background task (`background_jobs` table).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct BackgroundJobId(String);
+
+impl BackgroundJobId {
+    #[must_use]
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
+    #[must_use]
+    pub fn new_ulid() -> Self {
+        Self(ulid::Ulid::new().to_string())
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for BackgroundJobId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Independent workspace project with goal, custom instructions, shared files, and scoped sessions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectRecord {
+    pub id: ProjectId,
+    pub name: String,
+    #[serde(default)]
+    pub goal: String,
+    #[serde(default)]
+    pub instructions: String,
+    #[serde(default)]
+    pub root_dir: Option<String>,
+    #[serde(default)]
+    pub default_provider_id: Option<ProviderId>,
+    #[serde(default)]
+    pub default_model_id: Option<ModelId>,
+    #[serde(default)]
+    pub archived: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+impl ProjectRecord {
+    /// Validates project fields prior to persistence.
+    pub fn validate(&self) -> Result<(), StorageError> {
+        if self.id.as_str().trim().is_empty() {
+            return Err(StorageError::InvalidConfig(
+                "project id must not be empty".to_owned(),
+            ));
+        }
+        let name = self.name.trim();
+        if name.is_empty() || name.chars().count() > 120 {
+            return Err(StorageError::InvalidConfig(
+                "project name must be between 1 and 120 characters".to_owned(),
+            ));
+        }
+        if let Some(ref root) = self.root_dir
+            && root.contains('\0')
+        {
+            return Err(StorageError::InvalidConfig(
+                "project root_dir must not contain NUL bytes".to_owned(),
+            ));
+        }
+        if self.default_model_id.is_some() && self.default_provider_id.is_none() {
+            return Err(StorageError::InvalidConfig(
+                "project default_model_id requires default_provider_id".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Formats the project's goal and custom instructions into an effective system prompt section.
+    #[must_use]
+    pub fn effective_system_prompt(&self) -> String {
+        let mut parts = Vec::new();
+        let goal = self.goal.trim();
+        if !goal.is_empty() {
+            parts.push(format!("Project Goal ({}): {goal}", self.name.trim()));
+        }
+        let instructions = self.instructions.trim();
+        if !instructions.is_empty() {
+            parts.push(instructions.to_owned());
+        }
+        parts.join("\n\n")
+    }
+}
+
+/// Content-addressed file shared across all sessions of a [`ProjectRecord`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectFileRecord {
+    pub id: ProjectFileId,
+    pub project_id: ProjectId,
+    pub filename: String,
+    pub mime_type: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+    pub rel_path: String,
+    pub created_at: i64,
+}
+
+/// Ranked FTS5 document chunk returned for lexical RAG within a project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectChunkHit {
+    pub file_id: ProjectFileId,
+    pub filename: String,
+    pub chunk_index: u32,
+    pub sha256: String,
+    pub content: String,
+}
+
+/// Execution lifecycle state for a persisted [`BackgroundJobRecord`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundJobStatus {
+    Queued,
+    Running,
+    Completed,
+    Cancelled,
+    Failed,
+}
+
+impl BackgroundJobStatus {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Cancelled => "cancelled",
+            Self::Failed => "failed",
+        }
+    }
+
+    #[must_use]
+    pub const fn is_active(self) -> bool {
+        matches!(self, Self::Queued | Self::Running)
+    }
+}
+
+impl FromStr for BackgroundJobStatus {
+    type Err = StorageError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "queued" => Ok(Self::Queued),
+            "running" => Ok(Self::Running),
+            "completed" => Ok(Self::Completed),
+            "cancelled" => Ok(Self::Cancelled),
+            "failed" => Ok(Self::Failed),
+            other => Err(StorageError::Database(format!(
+                "unknown background job status '{other}'"
+            ))),
+        }
+    }
+}
+
+/// Persisted background task record with progress and structured checkpoint payload.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BackgroundJobRecord {
+    pub id: BackgroundJobId,
+    #[serde(default)]
+    pub project_id: Option<ProjectId>,
+    #[serde(default)]
+    pub conversation_id: Option<ConversationId>,
+    pub kind: String,
+    pub title: String,
+    pub status: BackgroundJobStatus,
+    pub progress: f32,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub error_message: Option<String>,
+    #[serde(default)]
+    pub checkpoint_json: serde_json::Value,
+    pub created_at: i64,
+    pub updated_at: i64,
+    #[serde(default)]
+    pub completed_at: Option<i64>,
 }

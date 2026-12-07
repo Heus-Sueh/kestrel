@@ -134,6 +134,7 @@ impl ConversationRepository for InMemoryChatRepo {
             .map(|c| ConversationSummary {
                 id: c.id.clone(),
                 title: c.title.clone(),
+                project_id: c.project_id.clone(),
                 provider_id: c.provider_id.clone(),
                 model_id: c.model_id.clone(),
                 active_leaf_message_id: c.active_leaf_message_id.clone(),
@@ -1200,6 +1201,7 @@ async fn continue_message_is_strictly_capability_gated_and_appends_to_stopped_ro
     repo.create_conversation(ConversationRecord {
         id: conv_id.clone(),
         title: "Continue Test".into(),
+        project_id: None,
         provider_id: Some(ProviderId::new("lemonade-local")),
         model_id: Some(ModelId::new("gemma-4")),
         assistant_id: None,
@@ -1604,6 +1606,7 @@ async fn continue_rejects_non_leaf_stopped_message() {
     repo.create_conversation(ConversationRecord {
         id: conv_id.clone(),
         title: "Non-leaf Continue".into(),
+        project_id: None,
         provider_id: Some(ProviderId::new("lemonade-local")),
         model_id: Some(ModelId::new("gemma-4")),
         assistant_id: None,

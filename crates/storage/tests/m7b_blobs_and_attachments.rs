@@ -97,6 +97,7 @@ async fn sqlite_attachments_round_trip_and_cascade_on_delete() {
     db.create_conversation(ConversationRecord {
         id: cid.clone(),
         title: "Vision Thread".into(),
+        project_id: None,
         provider_id: None,
         model_id: None,
         assistant_id: None,

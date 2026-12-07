@@ -16,18 +16,21 @@ use crate::chat_service::{
     build_chat_messages_with_attachments, error_code_for_provider_error,
     resolve_model_capabilities, resolve_sampling_params, unix_timestamp_secs,
 };
+use crate::context::{ContextBudgetConfig, assemble_context, chunk_document_text};
 use crate::domain::{
-    AppSettings, AssistantId, AssistantProfile, AttachmentId, AttachmentKind, CapabilitySupport,
-    ChatMessage, ChatRequest, ChatStreamEvent, ClipboardAttachment, ConversationId,
-    ConversationRecord, ConversationSummary, DocumentPart, DownloadAction, ExportFormat,
-    ExportedConversation, ImageAttachment, ImagePart, InferenceStats, LoadOptions,
-    MAX_IMAGE_ATTACHMENT_BYTES, MAX_IMAGES_PER_MESSAGE, MAX_TOOL_ROUNDS, McpServerConfig,
-    McpServerId, McpServerStatus, Message, MessageFinalize, MessageId, MessageRole, MessageStatus,
-    ModelCapabilities, ModelId, ModelInfo, ModelListFilter, ModelLoadOptions, ModelLoadState,
-    ModelUserSettings, PendingToolApproval, ProviderConfig, ProviderId, ProviderKind, PullRequest,
-    SamplingParams, SecretRef, StagedImageInput, StagedImageSource, StoredBlob, TokenUsage,
-    ToolApprovalDecision, ToolCall, ToolDefinition, ToolExecutionResult, classify_attachment_bytes,
-    is_image_mime, is_sensitive_custom_header, new_ulid, validate_image_bytes,
+    AppSettings, AssistantId, AssistantProfile, AttachmentId, AttachmentKind, BackgroundJobId,
+    BackgroundJobRecord, BackgroundJobStatus, CapabilitySupport, ChatMessage, ChatRequest,
+    ChatStreamEvent, ClipboardAttachment, ConversationId, ConversationRecord, ConversationSummary,
+    DocumentPart, DownloadAction, ExportFormat, ExportedConversation, ImageAttachment, ImagePart,
+    InferenceStats, LoadOptions, MAX_IMAGE_ATTACHMENT_BYTES, MAX_IMAGES_PER_MESSAGE,
+    MAX_TOOL_ROUNDS, McpServerConfig, McpServerId, McpServerStatus, Message, MessageFinalize,
+    MessageId, MessageRole, MessageStatus, ModelCapabilities, ModelId, ModelInfo, ModelListFilter,
+    ModelLoadOptions, ModelLoadState, ModelUserSettings, PendingToolApproval, ProjectChunkHit,
+    ProjectFileId, ProjectFileRecord, ProjectId, ProjectRecord, ProviderConfig, ProviderId,
+    ProviderKind, PullRequest, SamplingParams, SecretRef, StagedImageInput, StagedImageSource,
+    StoredBlob, TokenUsage, ToolApprovalDecision, ToolCall, ToolDefinition, ToolExecutionResult,
+    classify_attachment_bytes, is_image_mime, is_sensitive_custom_header, new_ulid,
+    validate_image_bytes,
 };
 use crate::error::{CoreError, ProviderError, StorageError};
 use crate::events::{
@@ -44,8 +47,9 @@ use crate::ports::provider::{
     AiProvider, McpClient, ProviderFactory, ProviderRegistry, UnsupportedProviderFactory,
 };
 use crate::ports::storage::{
-    AssistantRepository, BlobStore, ConversationRepository, ExportFileStore, FilePicker,
-    McpServerRepository, ModelSettingsRepository, ProviderRepository, SecretStore, SettingsStore,
+    AssistantRepository, BackgroundJobRepository, BlobStore, ConversationRepository,
+    ExportFileStore, FilePicker, McpServerRepository, ModelSettingsRepository, ProjectRepository,
+    ProviderRepository, SecretStore, SettingsStore,
 };
 
 const STATS_FETCH_TIMEOUT: Duration = Duration::from_secs(2);
@@ -256,6 +260,82 @@ impl McpClient for NoopMcpClient {
     }
 }
 
+struct NoopProjectRepository;
+
+impl ProjectRepository for NoopProjectRepository {
+    fn list_projects(
+        &self,
+        _include_archived: bool,
+    ) -> BoxFuture<'_, Result<Vec<ProjectRecord>, StorageError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn get_project<'a>(
+        &'a self,
+        _project_id: &'a ProjectId,
+    ) -> BoxFuture<'a, Result<Option<ProjectRecord>, StorageError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn upsert_project(&self, _project: ProjectRecord) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn delete_project<'a>(
+        &'a self,
+        _project_id: &'a ProjectId,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn list_project_files<'a>(
+        &'a self,
+        _project_id: &'a ProjectId,
+    ) -> BoxFuture<'a, Result<Vec<ProjectFileRecord>, StorageError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn add_project_file(
+        &self,
+        _file: ProjectFileRecord,
+        _chunks: Vec<String>,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn delete_project_file<'a>(
+        &'a self,
+        _project_id: &'a ProjectId,
+        _file_id: &'a ProjectFileId,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn search_project_chunks<'a>(
+        &'a self,
+        _project_id: &'a ProjectId,
+        _query: &'a str,
+        _limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<ProjectChunkHit>, StorageError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
+struct NoopBackgroundJobRepository;
+
+impl BackgroundJobRepository for NoopBackgroundJobRepository {
+    fn list_jobs(
+        &self,
+        _limit: usize,
+    ) -> BoxFuture<'_, Result<Vec<BackgroundJobRecord>, StorageError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn upsert_job(&self, _job: BackgroundJobRecord) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
 /// Port dependencies injected into [`AppCore::spawn`] by the composition root.
 #[derive(Clone)]
 pub struct CoreDependencies {
@@ -264,6 +344,8 @@ pub struct CoreDependencies {
     pub providers: Arc<dyn ProviderRepository>,
     pub model_settings: Arc<dyn ModelSettingsRepository>,
     pub assistants: Arc<dyn AssistantRepository>,
+    pub projects: Arc<dyn ProjectRepository>,
+    pub jobs: Arc<dyn BackgroundJobRepository>,
     pub export_files: Arc<dyn ExportFileStore>,
     pub blobs: Arc<dyn BlobStore>,
     pub file_picker: Arc<dyn FilePicker>,
@@ -290,6 +372,8 @@ impl CoreDependencies {
             providers,
             model_settings: Arc::new(NoopModelSettingsRepository),
             assistants: Arc::new(NoopAssistantRepository),
+            projects: Arc::new(NoopProjectRepository),
+            jobs: Arc::new(NoopBackgroundJobRepository),
             export_files: Arc::new(NoopExportFileStore),
             blobs: Arc::new(NoopBlobStore),
             file_picker: Arc::new(NoopFilePicker),
@@ -300,6 +384,20 @@ impl CoreDependencies {
             checkpoint_policy: CheckpointPolicy::default(),
             telemetry_poll_interval: DEFAULT_TELEMETRY_POLL_INTERVAL,
         }
+    }
+
+    /// Replaces the [`ProjectRepository`] used for workspace projects and lexical project RAG.
+    #[must_use]
+    pub fn with_projects(mut self, projects: Arc<dyn ProjectRepository>) -> Self {
+        self.projects = projects;
+        self
+    }
+
+    /// Replaces the [`BackgroundJobRepository`] used for persisted background jobs.
+    #[must_use]
+    pub fn with_jobs(mut self, jobs: Arc<dyn BackgroundJobRepository>) -> Self {
+        self.jobs = jobs;
+        self
     }
 
     /// Replaces the [`ProviderFactory`] used to build concrete [`AiProvider`] adapters.
@@ -632,6 +730,7 @@ struct RuntimeCtx {
     active_pulls: Arc<StdMutex<HashMap<(ProviderId, ModelId), ActivePullEntry>>>,
     mcp_tools: Arc<StdMutex<HashMap<McpServerId, Vec<ToolDefinition>>>>,
     pending_approvals: Arc<StdMutex<HashMap<String, oneshot::Sender<ToolApprovalDecision>>>>,
+    active_jobs: Arc<StdMutex<HashMap<BackgroundJobId, CancellationToken>>>,
     telemetry_poller: Arc<StdMutex<Option<CancellationToken>>>,
     coalescer: StreamDeltaCoalescer,
     control_tx: mpsc::Sender<ControlEvent>,
@@ -657,6 +756,7 @@ async fn run_event_loop(
         active_pulls: Arc::new(StdMutex::new(HashMap::new())),
         mcp_tools: Arc::new(StdMutex::new(HashMap::new())),
         pending_approvals: Arc::new(StdMutex::new(HashMap::new())),
+        active_jobs: Arc::new(StdMutex::new(HashMap::new())),
         telemetry_poller: Arc::new(StdMutex::new(None)),
         deps,
         coalescer,
@@ -744,6 +844,17 @@ async fn drain_active_streams_and_tasks(ctx: &RuntimeCtx, tasks: &mut JoinSet<()
         .unwrap_or_else(PoisonError::into_inner)
         .clear();
 
+    let job_tokens: Vec<CancellationToken> = {
+        let mut guard = ctx
+            .active_jobs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.drain().map(|(_, token)| token).collect()
+    };
+    for token in job_tokens {
+        token.cancel();
+    }
+
     while let Some(res) = tasks.join_next().await {
         if let Err(err) = res {
             tracing::warn!(error = %err, "background core task failed while draining shutdown");
@@ -780,6 +891,16 @@ async fn dispatch_command(
                     && !mcp_servers.is_empty()
                 {
                     emit_ignoring_closed(ctx, ControlEvent::McpServersUpdated(mcp_servers)).await;
+                }
+                if let Ok(projects) = ctx.deps.projects.list_projects(true).await
+                    && !projects.is_empty()
+                {
+                    emit_ignoring_closed(ctx, ControlEvent::ProjectsUpdated(projects)).await;
+                }
+                if let Ok(jobs) = ctx.deps.jobs.list_jobs(32).await
+                    && !jobs.is_empty()
+                {
+                    emit_ignoring_closed(ctx, ControlEvent::BackgroundJobsUpdated(jobs)).await;
                 }
                 for (provider_id, reason) in startup_issues {
                     emit_ignoring_closed(
@@ -1265,6 +1386,58 @@ async fn dispatch_command(
                 let _ = tx.send(decision);
             }
             emit_ignoring_closed(ctx, ControlEvent::ToolApprovalResolved { approval_id }).await;
+        }
+        AppCommand::UpsertProject(project) => {
+            handle_upsert_project_cmd(ctx, project).await;
+        }
+        AppCommand::ArchiveProject {
+            project_id,
+            archived,
+        } => {
+            handle_archive_project_cmd(ctx, project_id, archived).await;
+        }
+        AppCommand::DeleteProject { project_id } => {
+            handle_delete_project_cmd(ctx, project_id).await;
+        }
+        AppCommand::CreateConversationInProject {
+            project_id,
+            provider_id,
+            model_id,
+        } => {
+            handle_create_conversation_in_project_cmd(ctx, project_id, provider_id, model_id).await;
+        }
+        AppCommand::AssignConversationProject {
+            conversation_id,
+            project_id,
+        } => {
+            handle_assign_conversation_project_cmd(ctx, conversation_id, project_id).await;
+        }
+        AppCommand::ArchiveConversation {
+            conversation_id,
+            archived,
+        } => {
+            handle_archive_conversation_cmd(ctx, conversation_id, archived).await;
+        }
+        AppCommand::ForkConversationFromMessage {
+            conversation_id,
+            message_id,
+        } => {
+            handle_fork_conversation_from_message_cmd(ctx, conversation_id, message_id).await;
+        }
+        AppCommand::LoadProjectFiles { project_id } => {
+            handle_load_project_files_cmd(ctx, project_id).await;
+        }
+        AppCommand::AddProjectFile { project_id, file } => {
+            handle_add_project_file_cmd(ctx, project_id, file, tasks).await;
+        }
+        AppCommand::DeleteProjectFile {
+            project_id,
+            file_id,
+        } => {
+            handle_delete_project_file_cmd(ctx, project_id, file_id).await;
+        }
+        AppCommand::CancelBackgroundJob { job_id } => {
+            handle_cancel_background_job_cmd(ctx, job_id).await;
         }
         AppCommand::Shutdown => {}
     }
@@ -2334,6 +2507,7 @@ async fn handle_create_conversation_cmd(
     let conv = ConversationRecord {
         id: ConversationId::new_ulid(),
         title: DEFAULT_CONVERSATION_TITLE.to_owned(),
+        project_id: None,
         provider_id,
         model_id,
         assistant_id: None,
@@ -2835,6 +3009,7 @@ async fn handle_send_message_with_images_cmd(
             let new_conv = ConversationRecord {
                 id: ConversationId::new_ulid(),
                 title: auto_title_from_prompt(&title_seed),
+                project_id: None,
                 provider_id: Some(provider_id.clone()),
                 model_id: Some(model_id.clone()),
                 assistant_id: bound_assistant_id,
@@ -4777,8 +4952,20 @@ async fn run_persisted_chat_turn_inner(
         caps,
     );
 
+    let bound_project = if let Some(ref pid) = conversation.project_id {
+        ctx.deps.projects.get_project(pid).await.ok().flatten()
+    } else {
+        None
+    };
+    let project_system_prompt = bound_project
+        .as_ref()
+        .map(ProjectRecord::effective_system_prompt)
+        .unwrap_or_default();
+
     let effective_system = if !conversation.system_prompt.trim().is_empty() {
         conversation.system_prompt.as_str()
+    } else if !project_system_prompt.trim().is_empty() {
+        project_system_prompt.as_str()
     } else if let Some(a) = bound_assistant
         .as_ref()
         .filter(|a| !a.system_prompt.trim().is_empty())
@@ -4873,12 +5060,50 @@ async fn run_persisted_chat_turn_inner(
         }
     }
 
-    let messages = build_chat_messages_with_attachments(
+    let raw_messages = build_chat_messages_with_attachments(
         effective_system,
         prompt_branch,
         &images_by_message,
         &docs_by_message,
     );
+
+    let latest_user_query = prompt_branch
+        .iter()
+        .rev()
+        .find(|m| m.role == MessageRole::User && !m.content.trim().is_empty())
+        .map(|m| m.content.as_str())
+        .unwrap_or("");
+    let rag_chunks = if let Some(ref project) = bound_project
+        && !latest_user_query.trim().is_empty()
+    {
+        ctx.deps
+            .projects
+            .search_project_chunks(&project.id, latest_user_query, 4)
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let context_cfg =
+        ContextBudgetConfig::for_context_length(caps.context_length, params.max_tokens);
+    let (messages, context_report) =
+        assemble_context(raw_messages, &rag_chunks, latest_user_query, &context_cfg);
+    if context_report.pruned_tool_messages > 0
+        || context_report.compressed_messages > 0
+        || context_report.injected_rag_chunks > 0
+    {
+        tracing::debug!(
+            conversation_id = %conversation.id,
+            budget = context_report.budget_tokens,
+            est_tokens = context_report.estimated_prompt_tokens,
+            pruned_tools = context_report.pruned_tool_messages,
+            compressed = context_report.compressed_messages,
+            retrieved = context_report.retrieved_historical_messages,
+            rag_chunks = context_report.injected_rag_chunks,
+            dedup_chunks = context_report.deduplicated_chunks,
+            "context engine assembled prompt"
+        );
+    }
 
     let tools = if caps.supports_tools == CapabilitySupport::Supported {
         active_mcp_tools_for_turn(ctx).await
@@ -6340,6 +6565,7 @@ async fn handle_create_conversation_with_assistant_cmd(
     let conv = ConversationRecord {
         id: ConversationId::new_ulid(),
         title: DEFAULT_CONVERSATION_TITLE.to_owned(),
+        project_id: None,
         provider_id: eff_provider,
         model_id: eff_model,
         assistant_id: assistant.as_ref().map(|a| a.id.as_str().to_owned()),
@@ -6744,6 +6970,566 @@ async fn handle_import_backup_json_cmd(ctx: &RuntimeCtx, raw_json: String) {
     emit_assistants_list(ctx).await;
     emit_conversations_list(ctx).await;
     emit_ignoring_closed(ctx, ControlEvent::BackupImported { summary }).await;
+}
+
+async fn emit_projects_list(ctx: &RuntimeCtx) {
+    match ctx.deps.projects.list_projects(true).await {
+        Ok(projects) => {
+            emit_ignoring_closed(ctx, ControlEvent::ProjectsUpdated(projects)).await;
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to refresh projects list");
+        }
+    }
+}
+
+async fn emit_background_jobs_list(ctx: &RuntimeCtx) {
+    match ctx.deps.jobs.list_jobs(32).await {
+        Ok(jobs) => {
+            emit_ignoring_closed(ctx, ControlEvent::BackgroundJobsUpdated(jobs)).await;
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to refresh background jobs list");
+        }
+    }
+}
+
+async fn handle_upsert_project_cmd(ctx: &RuntimeCtx, project: ProjectRecord) {
+    if let Err(err) = project.validate() {
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        return;
+    }
+    if let Err(err) = ctx.deps.projects.upsert_project(project).await {
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        return;
+    }
+    emit_projects_list(ctx).await;
+}
+
+async fn handle_archive_project_cmd(ctx: &RuntimeCtx, project_id: ProjectId, archived: bool) {
+    match ctx.deps.projects.get_project(&project_id).await {
+        Ok(Some(mut project)) => {
+            project.archived = archived;
+            project.updated_at = unix_timestamp_secs();
+            if let Err(err) = ctx.deps.projects.upsert_project(project).await {
+                emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+                return;
+            }
+            emit_projects_list(ctx).await;
+        }
+        Ok(None) => {
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::ErrorBanner(format!("Project '{project_id}' not found.")),
+            )
+            .await;
+        }
+        Err(err) => {
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        }
+    }
+}
+
+async fn handle_delete_project_cmd(ctx: &RuntimeCtx, project_id: ProjectId) {
+    if let Err(err) = ctx.deps.projects.delete_project(&project_id).await {
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        return;
+    }
+    emit_projects_list(ctx).await;
+    emit_conversations_list(ctx).await;
+}
+
+async fn handle_create_conversation_in_project_cmd(
+    ctx: &RuntimeCtx,
+    project_id: Option<ProjectId>,
+    provider_id: Option<ProviderId>,
+    model_id: Option<ModelId>,
+) {
+    let settings = ctx.settings_service.load().await.unwrap_or_default();
+    let project = if let Some(ref pid) = project_id {
+        match ctx.deps.projects.get_project(pid).await {
+            Ok(Some(p)) => Some(p),
+            Ok(None) => {
+                emit_ignoring_closed(
+                    ctx,
+                    ControlEvent::ErrorBanner(format!("Project '{pid}' not found.")),
+                )
+                .await;
+                return;
+            }
+            Err(err) => {
+                emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
+    let eff_provider =
+        provider_id.or_else(|| project.as_ref().and_then(|p| p.default_provider_id.clone()));
+    let eff_model = model_id.or_else(|| project.as_ref().and_then(|p| p.default_model_id.clone()));
+    let now = unix_timestamp_secs();
+    let conv = ConversationRecord {
+        id: ConversationId::new_ulid(),
+        title: DEFAULT_CONVERSATION_TITLE.to_owned(),
+        project_id,
+        provider_id: eff_provider,
+        model_id: eff_model,
+        assistant_id: None,
+        active_leaf_message_id: None,
+        // Leave empty when bound to a project so project instructions resolve dynamically.
+        system_prompt: if project.is_some() {
+            String::new()
+        } else {
+            settings.default_system_prompt
+        },
+        params: SamplingParams::default(),
+        archived: false,
+        created_at: now,
+        updated_at: now,
+    };
+
+    if let Err(err) = ctx
+        .deps
+        .conversations
+        .create_conversation(conv.clone())
+        .await
+    {
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        return;
+    }
+
+    emit_ignoring_closed(
+        ctx,
+        ControlEvent::ConversationLoaded {
+            conversation: conv,
+            messages: Vec::new(),
+        },
+    )
+    .await;
+    emit_conversations_list(ctx).await;
+}
+
+async fn handle_assign_conversation_project_cmd(
+    ctx: &RuntimeCtx,
+    conversation_id: ConversationId,
+    project_id: Option<ProjectId>,
+) {
+    if let Some(ref pid) = project_id {
+        match ctx.deps.projects.get_project(pid).await {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                emit_ignoring_closed(
+                    ctx,
+                    ControlEvent::ErrorBanner(format!("Project '{pid}' not found.")),
+                )
+                .await;
+                return;
+            }
+            Err(err) => {
+                emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+                return;
+            }
+        }
+    }
+
+    match ctx
+        .deps
+        .conversations
+        .get_conversation(&conversation_id)
+        .await
+    {
+        Ok(Some(mut conv)) => {
+            conv.project_id = project_id;
+            conv.updated_at = unix_timestamp_secs();
+            if let Err(err) = ctx
+                .deps
+                .conversations
+                .update_conversation(conv.clone())
+                .await
+            {
+                emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+                return;
+            }
+            let messages = ctx
+                .deps
+                .conversations
+                .list_active_branch(&conversation_id)
+                .await
+                .unwrap_or_default();
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::ConversationLoaded {
+                    conversation: conv,
+                    messages,
+                },
+            )
+            .await;
+            emit_conversations_list(ctx).await;
+        }
+        Ok(None) => {
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::ErrorBanner(format!("Conversation '{conversation_id}' not found.")),
+            )
+            .await;
+        }
+        Err(err) => {
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        }
+    }
+}
+
+async fn handle_archive_conversation_cmd(
+    ctx: &RuntimeCtx,
+    conversation_id: ConversationId,
+    archived: bool,
+) {
+    match ctx
+        .deps
+        .conversations
+        .get_conversation(&conversation_id)
+        .await
+    {
+        Ok(Some(mut conv)) => {
+            conv.archived = archived;
+            conv.updated_at = unix_timestamp_secs();
+            if let Err(err) = ctx
+                .deps
+                .conversations
+                .update_conversation(conv.clone())
+                .await
+            {
+                emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+                return;
+            }
+            emit_conversations_list(ctx).await;
+        }
+        Ok(None) => {
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::ErrorBanner(format!("Conversation '{conversation_id}' not found.")),
+            )
+            .await;
+        }
+        Err(err) => {
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        }
+    }
+}
+
+async fn handle_fork_conversation_from_message_cmd(
+    ctx: &RuntimeCtx,
+    conversation_id: ConversationId,
+    message_id: MessageId,
+) {
+    let source = match ctx
+        .deps
+        .conversations
+        .get_conversation(&conversation_id)
+        .await
+    {
+        Ok(Some(conv)) => conv,
+        Ok(None) => {
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::ErrorBanner(format!("Conversation '{conversation_id}' not found.")),
+            )
+            .await;
+            return;
+        }
+        Err(err) => {
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+            return;
+        }
+    };
+
+    let branch = match ctx
+        .deps
+        .conversations
+        .list_branch_to_message(&conversation_id, &message_id)
+        .await
+    {
+        Ok(branch) if !branch.is_empty() => branch,
+        Ok(_) => {
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::ErrorBanner(format!(
+                    "Message '{message_id}' not found in conversation '{conversation_id}'."
+                )),
+            )
+            .await;
+            return;
+        }
+        Err(err) => {
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+            return;
+        }
+    };
+
+    let now = unix_timestamp_secs();
+    let forked_conv_id = ConversationId::new_ulid();
+    let fork_title = if source.title.ends_with(" (Fork)") {
+        source.title.clone()
+    } else {
+        format!("{} (Fork)", source.title)
+    };
+    let mut forked_conv = ConversationRecord {
+        id: forked_conv_id.clone(),
+        title: fork_title,
+        project_id: source.project_id.clone(),
+        provider_id: source.provider_id.clone(),
+        model_id: source.model_id.clone(),
+        assistant_id: source.assistant_id.clone(),
+        active_leaf_message_id: None,
+        system_prompt: source.system_prompt.clone(),
+        params: source.params.clone(),
+        archived: false,
+        created_at: now,
+        updated_at: now,
+    };
+
+    if let Err(err) = ctx
+        .deps
+        .conversations
+        .create_conversation(forked_conv.clone())
+        .await
+    {
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        return;
+    }
+
+    let mut cloned_messages = Vec::with_capacity(branch.len());
+    let mut prev_new_id: Option<MessageId> = None;
+    for orig in branch {
+        let new_id = MessageId::new_ulid();
+        let cloned = Message {
+            id: new_id.clone(),
+            conversation_id: forked_conv_id.clone(),
+            parent_id: prev_new_id.clone(),
+            role: orig.role,
+            content: orig.content,
+            reasoning: orig.reasoning,
+            status: orig.status,
+            provider_id: orig.provider_id,
+            model_id: orig.model_id,
+            error_code: orig.error_code,
+            error_message: orig.error_message,
+            usage: orig.usage,
+            metadata: orig.metadata,
+            created_at: orig.created_at,
+            completed_at: orig.completed_at,
+        };
+        if let Err(err) = ctx.deps.conversations.append_message(cloned.clone()).await {
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+            return;
+        }
+        prev_new_id = Some(new_id);
+        cloned_messages.push(cloned);
+    }
+
+    forked_conv.active_leaf_message_id = prev_new_id;
+    emit_ignoring_closed(
+        ctx,
+        ControlEvent::ConversationLoaded {
+            conversation: forked_conv,
+            messages: cloned_messages,
+        },
+    )
+    .await;
+    emit_conversations_list(ctx).await;
+}
+
+async fn handle_load_project_files_cmd(ctx: &RuntimeCtx, project_id: ProjectId) {
+    match ctx.deps.projects.list_project_files(&project_id).await {
+        Ok(files) => {
+            emit_ignoring_closed(ctx, ControlEvent::ProjectFilesUpdated { project_id, files })
+                .await;
+        }
+        Err(err) => {
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        }
+    }
+}
+
+async fn handle_delete_project_file_cmd(
+    ctx: &RuntimeCtx,
+    project_id: ProjectId,
+    file_id: ProjectFileId,
+) {
+    if let Err(err) = ctx
+        .deps
+        .projects
+        .delete_project_file(&project_id, &file_id)
+        .await
+    {
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        return;
+    }
+    handle_load_project_files_cmd(ctx, project_id).await;
+}
+
+async fn handle_add_project_file_cmd(
+    ctx: &RuntimeCtx,
+    project_id: ProjectId,
+    file: StagedImageInput,
+    tasks: &mut JoinSet<()>,
+) {
+    let job_id = BackgroundJobId::new_ulid();
+    let cancel = ctx.shutdown_token.child_token();
+    ctx.active_jobs
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(job_id.clone(), cancel.clone());
+
+    let now = unix_timestamp_secs();
+    let mut job = BackgroundJobRecord {
+        id: job_id.clone(),
+        project_id: Some(project_id.clone()),
+        conversation_id: None,
+        kind: "index_project_file".to_owned(),
+        title: format!("Index project file: {}", file.filename),
+        status: BackgroundJobStatus::Running,
+        progress: 0.1,
+        summary: "Reading and storing file…".to_owned(),
+        error_message: None,
+        checkpoint_json: serde_json::json!({ "filename": file.filename }),
+        created_at: now,
+        updated_at: now,
+        completed_at: None,
+    };
+    let _ = ctx.deps.jobs.upsert_job(job.clone()).await;
+    emit_background_jobs_list(ctx).await;
+
+    let ctx_clone = ctx.clone();
+    tasks.spawn(async move {
+        let outcome: Result<(ProjectFileRecord, usize), String> = async {
+            if cancel.is_cancelled() {
+                return Err("cancelled".to_owned());
+            }
+            let bytes = match &file.source {
+                StagedImageSource::Bytes(b) => b.clone(),
+                StagedImageSource::FilePath(p) => ctx_clone
+                    .deps
+                    .blobs
+                    .read_file_bounded(p, MAX_IMAGE_ATTACHMENT_BYTES)
+                    .await
+                    .map_err(|e| e.to_string())?,
+            };
+            if cancel.is_cancelled() {
+                return Err("cancelled".to_owned());
+            }
+            let stored = ctx_clone
+                .deps
+                .blobs
+                .store_attachment_bytes(file.filename.clone(), bytes.clone())
+                .await
+                .map_err(|e| e.to_string())?;
+
+            job.progress = 0.55;
+            job.summary = "Extracting text and indexing chunks…".to_owned();
+            job.updated_at = unix_timestamp_secs();
+            let _ = ctx_clone.deps.jobs.upsert_job(job.clone()).await;
+            emit_background_jobs_list(&ctx_clone).await;
+
+            if cancel.is_cancelled() {
+                return Err("cancelled".to_owned());
+            }
+
+            let chunks = if is_image_mime(&stored.mime_type) {
+                Vec::new()
+            } else {
+                let text = ctx_clone
+                    .deps
+                    .blobs
+                    .extract_document_text(stored.mime_type.clone(), bytes)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                chunk_document_text(&text, 1200, 180)
+            };
+            let chunk_count = chunks.len();
+
+            let record = ProjectFileRecord {
+                id: ProjectFileId::new_ulid(),
+                project_id: project_id.clone(),
+                filename: file.filename.clone(),
+                mime_type: stored.mime_type,
+                size_bytes: stored.size_bytes,
+                sha256: stored.sha256,
+                rel_path: stored.rel_path,
+                created_at: unix_timestamp_secs(),
+            };
+            ctx_clone
+                .deps
+                .projects
+                .add_project_file(record.clone(), chunks)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok((record, chunk_count))
+        }
+        .await;
+
+        ctx_clone
+            .active_jobs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&job_id);
+
+        let finished_at = unix_timestamp_secs();
+        job.updated_at = finished_at;
+        job.completed_at = Some(finished_at);
+        match outcome {
+            Ok((rec, chunk_count)) => {
+                job.status = BackgroundJobStatus::Completed;
+                job.progress = 1.0;
+                job.summary = format!("Indexed '{}' ({chunk_count} chunks)", rec.filename);
+                job.checkpoint_json = serde_json::json!({
+                    "file_id": rec.id.as_str(),
+                    "filename": rec.filename,
+                    "chunks": chunk_count,
+                });
+                let _ = ctx_clone.deps.jobs.upsert_job(job).await;
+                handle_load_project_files_cmd(&ctx_clone, project_id).await;
+            }
+            Err(err) if cancel.is_cancelled() || err == "cancelled" => {
+                job.status = BackgroundJobStatus::Cancelled;
+                job.summary = "Cancelled".to_owned();
+                let _ = ctx_clone.deps.jobs.upsert_job(job).await;
+            }
+            Err(err) => {
+                job.status = BackgroundJobStatus::Failed;
+                job.error_message = Some(err.clone());
+                job.summary = format!("Failed: {err}");
+                let _ = ctx_clone.deps.jobs.upsert_job(job).await;
+                emit_ignoring_closed(&ctx_clone, ControlEvent::ErrorBanner(err)).await;
+            }
+        }
+        emit_background_jobs_list(&ctx_clone).await;
+    });
+}
+
+async fn handle_cancel_background_job_cmd(ctx: &RuntimeCtx, job_id: BackgroundJobId) {
+    let token = ctx
+        .active_jobs
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&job_id);
+    if let Some(token) = token {
+        token.cancel();
+    }
+    if let Ok(jobs) = ctx.deps.jobs.list_jobs(32).await
+        && let Some(mut job) = jobs.into_iter().find(|j| j.id == job_id)
+        && job.status.is_active()
+    {
+        let now = unix_timestamp_secs();
+        job.status = BackgroundJobStatus::Cancelled;
+        job.summary = "Cancelled by user".to_owned();
+        job.updated_at = now;
+        job.completed_at = Some(now);
+        let _ = ctx.deps.jobs.upsert_job(job).await;
+        emit_background_jobs_list(ctx).await;
+    }
 }
 
 #[cfg(test)]

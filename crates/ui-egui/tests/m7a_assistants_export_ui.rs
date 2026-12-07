@@ -281,6 +281,7 @@ fn settings_backup_restore_and_clipboard_export_notice_work_without_idle_repaint
         conversation: ConversationRecord {
             id: conv_id.clone(),
             title: "Export Test".to_owned(),
+            project_id: None,
             provider_id: None,
             model_id: None,
             assistant_id: None,

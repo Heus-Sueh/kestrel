@@ -7,17 +7,18 @@ use std::sync::{Mutex, PoisonError};
 use std::thread::JoinHandle;
 
 use kestrel_core::domain::{
-    AssistantId, AssistantProfile, AttachmentId, ConversationId, ConversationRecord,
-    ConversationSummary, ImageAttachment, ImportSummary, McpServerConfig, McpServerId, Message,
-    MessageBranchInfo, MessageFinalize, MessageId, MessageRole, MessageStatus,
-    ModelCapabilityOverrides, ModelId, ModelUserSettings, ProviderConfig, ProviderId, ProviderKind,
-    SamplingParams, SearchHit, SecretRef, TokenUsage,
+    AssistantId, AssistantProfile, AttachmentId, BackgroundJobId, BackgroundJobRecord,
+    BackgroundJobStatus, ConversationId, ConversationRecord, ConversationSummary, ImageAttachment,
+    ImportSummary, McpServerConfig, McpServerId, Message, MessageBranchInfo, MessageFinalize,
+    MessageId, MessageRole, MessageStatus, ModelCapabilityOverrides, ModelId, ModelUserSettings,
+    ProjectChunkHit, ProjectFileId, ProjectFileRecord, ProjectId, ProjectRecord, ProviderConfig,
+    ProviderId, ProviderKind, SamplingParams, SearchHit, SecretRef, TokenUsage,
 };
 use kestrel_core::error::StorageError;
 use kestrel_core::ports::BoxFuture;
 use kestrel_core::ports::storage::{
-    AssistantRepository, ConversationRepository, McpServerRepository, ModelSettingsRepository,
-    ProviderRepository,
+    AssistantRepository, BackgroundJobRepository, ConversationRepository, McpServerRepository,
+    ModelSettingsRepository, ProjectRepository, ProviderRepository,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -145,6 +146,50 @@ enum DbRequest {
     },
     DeleteMcpServer {
         server_id: McpServerId,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    ListProjects {
+        include_archived: bool,
+        reply: oneshot::Sender<Result<Vec<ProjectRecord>, StorageError>>,
+    },
+    GetProject {
+        project_id: ProjectId,
+        reply: oneshot::Sender<Result<Option<ProjectRecord>, StorageError>>,
+    },
+    UpsertProject {
+        project: ProjectRecord,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    DeleteProject {
+        project_id: ProjectId,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    ListProjectFiles {
+        project_id: ProjectId,
+        reply: oneshot::Sender<Result<Vec<ProjectFileRecord>, StorageError>>,
+    },
+    AddProjectFile {
+        file: ProjectFileRecord,
+        chunks: Vec<String>,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    DeleteProjectFile {
+        project_id: ProjectId,
+        file_id: ProjectFileId,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    SearchProjectChunks {
+        project_id: ProjectId,
+        query: String,
+        limit: usize,
+        reply: oneshot::Sender<Result<Vec<ProjectChunkHit>, StorageError>>,
+    },
+    ListJobs {
+        limit: usize,
+        reply: oneshot::Sender<Result<Vec<BackgroundJobRecord>, StorageError>>,
+    },
+    UpsertJob {
+        job: BackgroundJobRecord,
         reply: oneshot::Sender<Result<(), StorageError>>,
     },
     ListProviders {
@@ -641,6 +686,128 @@ impl McpServerRepository for SqliteStore {
     }
 }
 
+impl ProjectRepository for SqliteStore {
+    fn list_projects(
+        &self,
+        include_archived: bool,
+    ) -> BoxFuture<'_, Result<Vec<ProjectRecord>, StorageError>> {
+        Box::pin(async move {
+            self.call(|reply| DbRequest::ListProjects {
+                include_archived,
+                reply,
+            })
+            .await
+        })
+    }
+
+    fn get_project<'a>(
+        &'a self,
+        project_id: &'a ProjectId,
+    ) -> BoxFuture<'a, Result<Option<ProjectRecord>, StorageError>> {
+        Box::pin(async move {
+            let project_id = project_id.clone();
+            self.call(|reply| DbRequest::GetProject { project_id, reply })
+                .await
+        })
+    }
+
+    fn upsert_project(&self, project: ProjectRecord) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async move {
+            self.call(|reply| DbRequest::UpsertProject { project, reply })
+                .await
+        })
+    }
+
+    fn delete_project<'a>(
+        &'a self,
+        project_id: &'a ProjectId,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async move {
+            let project_id = project_id.clone();
+            self.call(|reply| DbRequest::DeleteProject { project_id, reply })
+                .await
+        })
+    }
+
+    fn list_project_files<'a>(
+        &'a self,
+        project_id: &'a ProjectId,
+    ) -> BoxFuture<'a, Result<Vec<ProjectFileRecord>, StorageError>> {
+        Box::pin(async move {
+            let project_id = project_id.clone();
+            self.call(|reply| DbRequest::ListProjectFiles { project_id, reply })
+                .await
+        })
+    }
+
+    fn add_project_file(
+        &self,
+        file: ProjectFileRecord,
+        chunks: Vec<String>,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async move {
+            self.call(|reply| DbRequest::AddProjectFile {
+                file,
+                chunks,
+                reply,
+            })
+            .await
+        })
+    }
+
+    fn delete_project_file<'a>(
+        &'a self,
+        project_id: &'a ProjectId,
+        file_id: &'a ProjectFileId,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async move {
+            let project_id = project_id.clone();
+            let file_id = file_id.clone();
+            self.call(|reply| DbRequest::DeleteProjectFile {
+                project_id,
+                file_id,
+                reply,
+            })
+            .await
+        })
+    }
+
+    fn search_project_chunks<'a>(
+        &'a self,
+        project_id: &'a ProjectId,
+        query: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<ProjectChunkHit>, StorageError>> {
+        Box::pin(async move {
+            let project_id = project_id.clone();
+            let query = query.to_owned();
+            self.call(|reply| DbRequest::SearchProjectChunks {
+                project_id,
+                query,
+                limit,
+                reply,
+            })
+            .await
+        })
+    }
+}
+
+impl BackgroundJobRepository for SqliteStore {
+    fn list_jobs(
+        &self,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Vec<BackgroundJobRecord>, StorageError>> {
+        Box::pin(async move {
+            self.call(|reply| DbRequest::ListJobs { limit, reply })
+                .await
+        })
+    }
+
+    fn upsert_job(&self, job: BackgroundJobRecord) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async move { self.call(|reply| DbRequest::UpsertJob { job, reply }).await })
+    }
+}
+
 impl ProviderRepository for SqliteStore {
     fn list_providers(&self) -> BoxFuture<'_, Result<Vec<ProviderConfig>, StorageError>> {
         Box::pin(async move { self.call(|reply| DbRequest::ListProviders { reply }).await })
@@ -894,6 +1061,57 @@ fn worker_main(
             DbRequest::DeleteMcpServer { server_id, reply } => {
                 let _ = reply.send(handle_delete_mcp_server(&conn, &server_id));
             }
+            DbRequest::ListProjects {
+                include_archived,
+                reply,
+            } => {
+                let _ = reply.send(handle_list_projects(&conn, include_archived));
+            }
+            DbRequest::GetProject { project_id, reply } => {
+                let _ = reply.send(handle_get_project(&conn, &project_id));
+            }
+            DbRequest::UpsertProject { project, reply } => {
+                let _ = reply.send(handle_upsert_project(&conn, project));
+            }
+            DbRequest::DeleteProject { project_id, reply } => {
+                let _ = reply.send(handle_delete_project(&mut conn, &project_id));
+            }
+            DbRequest::ListProjectFiles { project_id, reply } => {
+                let _ = reply.send(handle_list_project_files(&conn, &project_id));
+            }
+            DbRequest::AddProjectFile {
+                file,
+                chunks,
+                reply,
+            } => {
+                let _ = reply.send(handle_add_project_file(&mut conn, file, &chunks));
+            }
+            DbRequest::DeleteProjectFile {
+                project_id,
+                file_id,
+                reply,
+            } => {
+                let _ = reply.send(handle_delete_project_file(&mut conn, &project_id, &file_id));
+            }
+            DbRequest::SearchProjectChunks {
+                project_id,
+                query,
+                limit,
+                reply,
+            } => {
+                let _ = reply.send(handle_search_project_chunks(
+                    &conn,
+                    &project_id,
+                    &query,
+                    limit,
+                ));
+            }
+            DbRequest::ListJobs { limit, reply } => {
+                let _ = reply.send(handle_list_jobs(&conn, limit));
+            }
+            DbRequest::UpsertJob { job, reply } => {
+                let _ = reply.send(handle_upsert_job(&conn, job));
+            }
             DbRequest::ListProviders { reply } => {
                 let _ = reply.send(handle_list_providers(&conn));
             }
@@ -967,12 +1185,13 @@ fn handle_create_conversation(
 
     tx.execute(
         "INSERT INTO conversations (
-            id, title, provider_id, model_id, assistant_id, active_leaf_message_id,
+            id, title, project_id, provider_id, model_id, assistant_id, active_leaf_message_id,
             system_prompt, params_json, archived, created_at, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             conv.id.as_str(),
             conv.title,
+            conv.project_id.as_ref().map(ProjectId::as_str),
             conv.provider_id.as_ref().map(ProviderId::as_str),
             conv.model_id.as_ref().map(ModelId::as_str),
             conv.assistant_id.as_deref(),
@@ -1003,7 +1222,7 @@ fn handle_get_conversation(
 ) -> Result<Option<ConversationRecord>, StorageError> {
     let row = conn
         .query_row(
-            "SELECT id, title, provider_id, model_id, assistant_id, active_leaf_message_id,
+            "SELECT id, title, project_id, provider_id, model_id, assistant_id, active_leaf_message_id,
                     system_prompt, params_json, archived, created_at, updated_at
              FROM conversations
              WHERE id = ?1",
@@ -1016,11 +1235,12 @@ fn handle_get_conversation(
                     row.get::<_, Option<String>>(3)?,
                     row.get::<_, Option<String>>(4)?,
                     row.get::<_, Option<String>>(5)?,
-                    row.get::<_, String>(6)?,
+                    row.get::<_, Option<String>>(6)?,
                     row.get::<_, String>(7)?,
-                    row.get::<_, i64>(8)?,
+                    row.get::<_, String>(8)?,
                     row.get::<_, i64>(9)?,
                     row.get::<_, i64>(10)?,
+                    row.get::<_, i64>(11)?,
                 ))
             },
         )
@@ -1030,6 +1250,7 @@ fn handle_get_conversation(
     let Some((
         id,
         title,
+        project_id,
         provider_id,
         model_id,
         assistant_id,
@@ -1048,6 +1269,7 @@ fn handle_get_conversation(
     Ok(Some(ConversationRecord {
         id: ConversationId::new(id),
         title,
+        project_id: project_id.map(ProjectId::new),
         provider_id: provider_id.map(ProviderId::new),
         model_id: model_id.map(ModelId::new),
         assistant_id,
@@ -1071,16 +1293,18 @@ fn handle_update_conversation(
         .execute(
             "UPDATE conversations
              SET title = ?1,
-                 provider_id = ?2,
-                 model_id = ?3,
-                 assistant_id = ?4,
-                 system_prompt = ?5,
-                 params_json = ?6,
-                 archived = ?7,
-                 updated_at = ?8
-             WHERE id = ?9",
+                 project_id = ?2,
+                 provider_id = ?3,
+                 model_id = ?4,
+                 assistant_id = ?5,
+                 system_prompt = ?6,
+                 params_json = ?7,
+                 archived = ?8,
+                 updated_at = ?9
+             WHERE id = ?10",
             params![
                 conv.title,
+                conv.project_id.as_ref().map(ProjectId::as_str),
                 conv.provider_id.as_ref().map(ProviderId::as_str),
                 conv.model_id.as_ref().map(ModelId::as_str),
                 conv.assistant_id.as_deref(),
@@ -1354,7 +1578,7 @@ fn handle_reopen_stopped_message(
 fn handle_list_conversations(conn: &Connection) -> Result<Vec<ConversationSummary>, StorageError> {
     let mut stmt = conn
         .prepare(
-            "SELECT id, title, provider_id, model_id, active_leaf_message_id, archived, created_at, updated_at
+            "SELECT id, title, project_id, provider_id, model_id, active_leaf_message_id, archived, created_at, updated_at
              FROM conversations
              ORDER BY updated_at DESC, created_at DESC, rowid DESC",
         )
@@ -1364,15 +1588,17 @@ fn handle_list_conversations(conn: &Connection) -> Result<Vec<ConversationSummar
         .query_map([], |row| {
             let id: String = row.get(0)?;
             let title: String = row.get(1)?;
-            let provider_id: Option<String> = row.get(2)?;
-            let model_id: Option<String> = row.get(3)?;
-            let active_leaf_message_id: Option<String> = row.get(4)?;
-            let archived: i64 = row.get(5)?;
-            let created_at: i64 = row.get(6)?;
-            let updated_at: i64 = row.get(7)?;
+            let project_id: Option<String> = row.get(2)?;
+            let provider_id: Option<String> = row.get(3)?;
+            let model_id: Option<String> = row.get(4)?;
+            let active_leaf_message_id: Option<String> = row.get(5)?;
+            let archived: i64 = row.get(6)?;
+            let created_at: i64 = row.get(7)?;
+            let updated_at: i64 = row.get(8)?;
             Ok(ConversationSummary {
                 id: ConversationId::new(id),
                 title,
+                project_id: project_id.map(ProjectId::new),
                 provider_id: provider_id.map(ProviderId::new),
                 model_id: model_id.map(ModelId::new),
                 active_leaf_message_id: active_leaf_message_id.map(MessageId::new),
@@ -2582,6 +2808,380 @@ fn handle_delete_mcp_server(
     conn.execute(
         "DELETE FROM mcp_servers WHERE id = ?1",
         [server_id.as_str()],
+    )
+    .map_err(map_db_err)?;
+    Ok(())
+}
+
+fn handle_list_projects(
+    conn: &Connection,
+    include_archived: bool,
+) -> Result<Vec<ProjectRecord>, StorageError> {
+    let sql = if include_archived {
+        "SELECT id, name, goal, instructions, root_dir, default_provider_id, default_model_id,
+                archived, created_at, updated_at
+         FROM projects
+         ORDER BY archived ASC, updated_at DESC, name COLLATE NOCASE ASC"
+    } else {
+        "SELECT id, name, goal, instructions, root_dir, default_provider_id, default_model_id,
+                archived, created_at, updated_at
+         FROM projects
+         WHERE archived = 0
+         ORDER BY updated_at DESC, name COLLATE NOCASE ASC"
+    };
+    let mut stmt = conn.prepare(sql).map_err(map_db_err)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(ProjectRecord {
+                id: ProjectId::new(row.get::<_, String>(0)?),
+                name: row.get(1)?,
+                goal: row.get(2)?,
+                instructions: row.get(3)?,
+                root_dir: row.get(4)?,
+                default_provider_id: row.get::<_, Option<String>>(5)?.map(ProviderId::new),
+                default_model_id: row.get::<_, Option<String>>(6)?.map(ModelId::new),
+                archived: row.get::<_, i64>(7)? != 0,
+                created_at: row.get(8)?,
+                updated_at: row.get(9)?,
+            })
+        })
+        .map_err(map_db_err)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(map_db_err)?);
+    }
+    Ok(out)
+}
+
+fn handle_get_project(
+    conn: &Connection,
+    project_id: &ProjectId,
+) -> Result<Option<ProjectRecord>, StorageError> {
+    conn.query_row(
+        "SELECT id, name, goal, instructions, root_dir, default_provider_id, default_model_id,
+                archived, created_at, updated_at
+         FROM projects
+         WHERE id = ?1",
+        [project_id.as_str()],
+        |row| {
+            Ok(ProjectRecord {
+                id: ProjectId::new(row.get::<_, String>(0)?),
+                name: row.get(1)?,
+                goal: row.get(2)?,
+                instructions: row.get(3)?,
+                root_dir: row.get(4)?,
+                default_provider_id: row.get::<_, Option<String>>(5)?.map(ProviderId::new),
+                default_model_id: row.get::<_, Option<String>>(6)?.map(ModelId::new),
+                archived: row.get::<_, i64>(7)? != 0,
+                created_at: row.get(8)?,
+                updated_at: row.get(9)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(map_db_err)
+}
+
+fn handle_upsert_project(conn: &Connection, project: ProjectRecord) -> Result<(), StorageError> {
+    project.validate()?;
+    conn.execute(
+        "INSERT INTO projects (
+            id, name, goal, instructions, root_dir, default_provider_id, default_model_id,
+            archived, created_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+         ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            goal = excluded.goal,
+            instructions = excluded.instructions,
+            root_dir = excluded.root_dir,
+            default_provider_id = excluded.default_provider_id,
+            default_model_id = excluded.default_model_id,
+            archived = excluded.archived,
+            updated_at = excluded.updated_at",
+        params![
+            project.id.as_str(),
+            project.name,
+            project.goal,
+            project.instructions,
+            project.root_dir,
+            project.default_provider_id.as_ref().map(ProviderId::as_str),
+            project.default_model_id.as_ref().map(ModelId::as_str),
+            i64::from(project.archived),
+            project.created_at,
+            project.updated_at,
+        ],
+    )
+    .map_err(map_db_err)?;
+    Ok(())
+}
+
+fn handle_delete_project(
+    conn: &mut Connection,
+    project_id: &ProjectId,
+) -> Result<(), StorageError> {
+    let tx = conn.transaction().map_err(map_db_err)?;
+    tx.execute(
+        "DELETE FROM project_chunks_fts WHERE project_id = ?1",
+        [project_id.as_str()],
+    )
+    .map_err(map_db_err)?;
+    tx.execute("DELETE FROM projects WHERE id = ?1", [project_id.as_str()])
+        .map_err(map_db_err)?;
+    tx.commit().map_err(map_db_err)?;
+    Ok(())
+}
+
+fn handle_list_project_files(
+    conn: &Connection,
+    project_id: &ProjectId,
+) -> Result<Vec<ProjectFileRecord>, StorageError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, project_id, filename, mime_type, size_bytes, sha256, rel_path, created_at
+             FROM project_files
+             WHERE project_id = ?1
+             ORDER BY created_at DESC, rowid DESC",
+        )
+        .map_err(map_db_err)?;
+    let rows = stmt
+        .query_map([project_id.as_str()], |row| {
+            let size_raw: i64 = row.get(4)?;
+            Ok(ProjectFileRecord {
+                id: ProjectFileId::new(row.get::<_, String>(0)?),
+                project_id: ProjectId::new(row.get::<_, String>(1)?),
+                filename: row.get(2)?,
+                mime_type: row.get(3)?,
+                size_bytes: u64::try_from(size_raw).unwrap_or(0),
+                sha256: row.get(5)?,
+                rel_path: row.get(6)?,
+                created_at: row.get(7)?,
+            })
+        })
+        .map_err(map_db_err)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(map_db_err)?);
+    }
+    Ok(out)
+}
+
+fn handle_add_project_file(
+    conn: &mut Connection,
+    file: ProjectFileRecord,
+    chunks: &[String],
+) -> Result<(), StorageError> {
+    let size_i64 = i64::try_from(file.size_bytes).map_err(|_| {
+        StorageError::InvalidConfig("project file size_bytes overflows i64".to_owned())
+    })?;
+    let tx = conn.transaction().map_err(map_db_err)?;
+    tx.execute(
+        "INSERT INTO project_files (
+            id, project_id, filename, mime_type, size_bytes, sha256, rel_path, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            file.id.as_str(),
+            file.project_id.as_str(),
+            file.filename,
+            file.mime_type,
+            size_i64,
+            file.sha256,
+            file.rel_path,
+            file.created_at,
+        ],
+    )
+    .map_err(map_db_err)?;
+
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let idx_str = idx.to_string();
+        tx.execute(
+            "INSERT INTO project_chunks_fts (
+                project_id, file_id, filename, chunk_index, sha256, content
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                file.project_id.as_str(),
+                file.id.as_str(),
+                file.filename,
+                idx_str,
+                file.sha256,
+                chunk,
+            ],
+        )
+        .map_err(map_db_err)?;
+    }
+
+    tx.commit().map_err(map_db_err)?;
+    Ok(())
+}
+
+fn handle_delete_project_file(
+    conn: &mut Connection,
+    project_id: &ProjectId,
+    file_id: &ProjectFileId,
+) -> Result<(), StorageError> {
+    let tx = conn.transaction().map_err(map_db_err)?;
+    tx.execute(
+        "DELETE FROM project_chunks_fts WHERE project_id = ?1 AND file_id = ?2",
+        params![project_id.as_str(), file_id.as_str()],
+    )
+    .map_err(map_db_err)?;
+    tx.execute(
+        "DELETE FROM project_files WHERE project_id = ?1 AND id = ?2",
+        params![project_id.as_str(), file_id.as_str()],
+    )
+    .map_err(map_db_err)?;
+    tx.commit().map_err(map_db_err)?;
+    Ok(())
+}
+
+fn handle_search_project_chunks(
+    conn: &Connection,
+    project_id: &ProjectId,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<ProjectChunkHit>, StorageError> {
+    let terms: Vec<String> = query
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|w| w.chars().count() >= 2)
+        .take(12)
+        .map(|w| format!("\"{}\"", w.replace('"', "")))
+        .collect();
+    if terms.is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let fts_query = terms.join(" OR ");
+    let limit_i64 = i64::try_from(limit).unwrap_or(16);
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT file_id, filename, chunk_index, sha256, content
+             FROM project_chunks_fts
+             WHERE project_id = ?1 AND project_chunks_fts MATCH ?2
+             ORDER BY bm25(project_chunks_fts) ASC
+             LIMIT ?3",
+        )
+        .map_err(map_db_err)?;
+    let rows = stmt
+        .query_map(params![project_id.as_str(), fts_query, limit_i64], |row| {
+            let idx_raw: String = row.get(2)?;
+            Ok(ProjectChunkHit {
+                file_id: ProjectFileId::new(row.get::<_, String>(0)?),
+                filename: row.get(1)?,
+                chunk_index: idx_raw.parse::<u32>().unwrap_or(0),
+                sha256: row.get(3)?,
+                content: row.get(4)?,
+            })
+        })
+        .map_err(map_db_err)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(map_db_err)?);
+    }
+    Ok(out)
+}
+
+fn handle_list_jobs(
+    conn: &Connection,
+    limit: usize,
+) -> Result<Vec<BackgroundJobRecord>, StorageError> {
+    let limit_i64 = i64::try_from(limit.max(1)).unwrap_or(32);
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, project_id, conversation_id, kind, title, status, progress, summary,
+                    error_message, checkpoint_json, created_at, updated_at, completed_at
+             FROM background_jobs
+             ORDER BY updated_at DESC, rowid DESC
+             LIMIT ?1",
+        )
+        .map_err(map_db_err)?;
+    let rows = stmt
+        .query_map([limit_i64], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, f64>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, Option<String>>(8)?,
+                row.get::<_, String>(9)?,
+                row.get::<_, i64>(10)?,
+                row.get::<_, i64>(11)?,
+                row.get::<_, Option<i64>>(12)?,
+            ))
+        })
+        .map_err(map_db_err)?;
+
+    let mut out = Vec::new();
+    for row in rows {
+        let (
+            id,
+            project_id,
+            conversation_id,
+            kind,
+            title,
+            status_raw,
+            progress,
+            summary,
+            error_message,
+            checkpoint_raw,
+            created_at,
+            updated_at,
+            completed_at,
+        ) = row.map_err(map_db_err)?;
+        let status: BackgroundJobStatus = status_raw.parse()?;
+        let checkpoint_json: serde_json::Value =
+            serde_json::from_str(&checkpoint_raw).unwrap_or_else(|_| serde_json::json!({}));
+        out.push(BackgroundJobRecord {
+            id: BackgroundJobId::new(id),
+            project_id: project_id.map(ProjectId::new),
+            conversation_id: conversation_id.map(ConversationId::new),
+            kind,
+            title,
+            status,
+            progress: progress as f32,
+            summary,
+            error_message,
+            checkpoint_json,
+            created_at,
+            updated_at,
+            completed_at,
+        });
+    }
+    Ok(out)
+}
+
+fn handle_upsert_job(conn: &Connection, job: BackgroundJobRecord) -> Result<(), StorageError> {
+    let checkpoint_json = serialize_json(&job.checkpoint_json)?;
+    conn.execute(
+        "INSERT INTO background_jobs (
+            id, project_id, conversation_id, kind, title, status, progress, summary,
+            error_message, checkpoint_json, created_at, updated_at, completed_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+         ON CONFLICT(id) DO UPDATE SET
+            status = excluded.status,
+            progress = excluded.progress,
+            summary = excluded.summary,
+            error_message = excluded.error_message,
+            checkpoint_json = excluded.checkpoint_json,
+            updated_at = excluded.updated_at,
+            completed_at = excluded.completed_at",
+        params![
+            job.id.as_str(),
+            job.project_id.as_ref().map(ProjectId::as_str),
+            job.conversation_id.as_ref().map(ConversationId::as_str),
+            job.kind,
+            job.title,
+            job.status.as_str(),
+            f64::from(job.progress.clamp(0.0, 1.0)),
+            job.summary,
+            job.error_message,
+            checkpoint_json,
+            job.created_at,
+            job.updated_at,
+            job.completed_at,
+        ],
     )
     .map_err(map_db_err)?;
     Ok(())

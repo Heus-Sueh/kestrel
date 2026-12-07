@@ -54,7 +54,15 @@ Commands:
   mcp list
       List configured local stdio MCP servers.
   mcp probe <SERVER_ID>
-      Connect to an MCP server over stdio and list discovered tools.";
+      Connect to an MCP server over stdio and list discovered tools.
+
+  projects list [--all]
+      List workspace projects (include archived with --all).
+  projects create <NAME> [--goal <TEXT>] [--instructions <TEXT>]
+      Create a new workspace project with independent goal and instructions.
+
+  jobs list [--limit <N>]
+      List recent and active background jobs.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ToolApprovalPolicy {
@@ -115,6 +123,17 @@ pub enum CliCommand {
     McpList,
     McpProbe {
         server_id: String,
+    },
+    ProjectsList {
+        include_archived: bool,
+    },
+    ProjectsCreate {
+        name: String,
+        goal: String,
+        instructions: String,
+    },
+    JobsList {
+        limit: usize,
     },
 }
 
@@ -245,6 +264,8 @@ where
         "conversations" => parse_conversations_args(it)?,
         "assistants" => parse_assistants_args(it)?,
         "mcp" => parse_mcp_args(it)?,
+        "projects" => parse_projects_args(it)?,
+        "jobs" => parse_jobs_args(it)?,
         other => return Err(CliParseError::UnknownArgument(other.to_owned())),
     };
 
@@ -532,6 +553,83 @@ fn parse_mcp_args(mut it: impl Iterator<Item = OsString>) -> Result<CliCommand, 
         }
         other => Err(CliParseError::UnknownArgument(format!("mcp {other}"))),
     }
+}
+
+fn parse_projects_args(
+    mut it: impl Iterator<Item = OsString>,
+) -> Result<CliCommand, CliParseError> {
+    let sub = it.next().map(|s| s.to_string_lossy().into_owned()).ok_or(
+        CliParseError::MissingArgument("projects subcommand (list | create)"),
+    )?;
+    match sub.as_str() {
+        "list" => {
+            let mut include_archived = false;
+            for arg in it {
+                let s = arg.to_string_lossy().into_owned();
+                if s == "--all" {
+                    include_archived = true;
+                } else {
+                    return Err(CliParseError::UnknownArgument(s));
+                }
+            }
+            Ok(CliCommand::ProjectsList { include_archived })
+        }
+        "create" => {
+            let mut name_parts = Vec::new();
+            let mut goal = String::new();
+            let mut instructions = String::new();
+            while let Some(arg) = it.next() {
+                let s = arg.to_string_lossy().into_owned();
+                match s.as_str() {
+                    "--goal" => goal = take_non_empty_string(&mut it, "--goal")?,
+                    "--instructions" => {
+                        instructions = take_non_empty_string(&mut it, "--instructions")?
+                    }
+                    _ if s.starts_with("--goal=") => goal = non_empty_eq(&s, "--goal")?,
+                    _ if s.starts_with("--instructions=") => {
+                        instructions = non_empty_eq(&s, "--instructions")?
+                    }
+                    _ if s.starts_with('-') => return Err(CliParseError::UnknownArgument(s)),
+                    _ => name_parts.push(s),
+                }
+            }
+            if name_parts.is_empty() {
+                return Err(CliParseError::MissingArgument("<NAME>"));
+            }
+            Ok(CliCommand::ProjectsCreate {
+                name: name_parts.join(" "),
+                goal,
+                instructions,
+            })
+        }
+        other => Err(CliParseError::UnknownArgument(format!("projects {other}"))),
+    }
+}
+
+fn parse_jobs_args(mut it: impl Iterator<Item = OsString>) -> Result<CliCommand, CliParseError> {
+    let sub = it
+        .next()
+        .map(|s| s.to_string_lossy().into_owned())
+        .ok_or(CliParseError::MissingArgument("jobs subcommand (list)"))?;
+    if sub != "list" {
+        return Err(CliParseError::UnknownArgument(format!("jobs {sub}")));
+    }
+    let mut limit = 20usize;
+    while let Some(arg) = it.next() {
+        let s = arg.to_string_lossy().into_owned();
+        match s.as_str() {
+            "--limit" => {
+                let raw = take_non_empty_string(&mut it, "--limit")?;
+                limit = parse_limit(&raw)?;
+            }
+            _ if s.starts_with("--limit=") => {
+                let raw = non_empty_eq(&s, "--limit")?;
+                limit = parse_limit(&raw)?;
+            }
+            _ => return Err(CliParseError::UnknownArgument(s)),
+        }
+    }
+    Ok(CliCommand::JobsList { limit })
 }
 
 fn take_non_empty_string(

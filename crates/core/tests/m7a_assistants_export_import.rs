@@ -39,6 +39,7 @@ fn sample_conv_and_branched_messages() -> (ConversationRecord, Vec<Message>, Vec
     let conv = ConversationRecord {
         id: conv_id.clone(),
         title: "Rust Lifetimes Review".to_owned(),
+        project_id: None,
         provider_id: Some(ProviderId::new("lemonade-local")),
         model_id: Some(ModelId::new("Gemma-4-E4B-it-GGUF")),
         assistant_id: Some("asst-rust".to_owned()),

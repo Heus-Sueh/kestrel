@@ -345,6 +345,38 @@ async fn m7d_cli_chat_persisted_search_export_and_ephemeral_zero_sqlite() {
     .await;
     let exported_raw = std::fs::read_to_string(&export_path).unwrap();
     assert!(exported_raw.contains("Quantum telemetry confirmed."));
+
+    // 4. M8 CLI projects create/list & jobs list.
+    let (created_json, _) = exec_cli(
+        &[
+            "--data-dir",
+            &data_dir,
+            "--json",
+            "projects",
+            "create",
+            "CLI Workspace",
+            "--goal",
+            "Verify M8 CLI",
+            "--instructions",
+            "Be crisp.",
+        ],
+        None,
+    )
+    .await;
+    let created_proj: Value = serde_json::from_str(&created_json).unwrap();
+    assert_eq!(created_proj["name"], "CLI Workspace");
+
+    let (proj_list_json, _) = exec_cli(
+        &["--data-dir", &data_dir, "--json", "projects", "list"],
+        None,
+    )
+    .await;
+    let proj_list: Value = serde_json::from_str(&proj_list_json).unwrap();
+    assert_eq!(proj_list.as_array().unwrap().len(), 1);
+
+    let (jobs_json, _) = exec_cli(&["--data-dir", &data_dir, "--json", "jobs", "list"], None).await;
+    let jobs_list: Value = serde_json::from_str(&jobs_json).unwrap();
+    assert!(jobs_list.is_array());
 }
 
 struct CliMcpResponder {

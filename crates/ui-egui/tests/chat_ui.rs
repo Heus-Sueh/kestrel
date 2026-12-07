@@ -58,6 +58,7 @@ fn sample_conversation(id: &str, model_id: &str) -> ConversationRecord {
     ConversationRecord {
         id: ConversationId::new(id),
         title: "Rust Async Chat".into(),
+        project_id: None,
         provider_id: Some(ProviderId::new("lemonade-local")),
         model_id: Some(ModelId::new(model_id)),
         assistant_id: None,
@@ -898,6 +899,7 @@ fn auto_title_and_mid_stream_reload_and_background_deltas_stay_consistent() {
         kestrel_core::domain::ConversationSummary {
             id: ConversationId::new("c-a"),
             title: "Explain ownership".into(),
+            project_id: None,
             provider_id: Some(ProviderId::new("lemonade-local")),
             model_id: Some(ModelId::new("gemma-4")),
             active_leaf_message_id: Some(MessageId::new("a1")),
@@ -908,6 +910,7 @@ fn auto_title_and_mid_stream_reload_and_background_deltas_stay_consistent() {
         kestrel_core::domain::ConversationSummary {
             id: ConversationId::new("c-b"),
             title: "Second Thread".into(),
+            project_id: None,
             provider_id: Some(ProviderId::new("lemonade-local")),
             model_id: Some(ModelId::new("gemma-4")),
             active_leaf_message_id: None,
