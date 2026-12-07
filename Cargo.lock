@@ -2314,6 +2314,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "kestrel-cli"
+version = "0.1.0"
+dependencies = [
+ "dirs",
+ "kestrel-core",
+ "kestrel-providers",
+ "kestrel-storage",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "wiremock",
+]
+
+[[package]]
 name = "kestrel-core"
 version = "0.1.0"
 dependencies = [
@@ -4658,6 +4677,7 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",

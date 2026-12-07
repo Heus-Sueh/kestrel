@@ -1,0 +1,1156 @@
+//! Headless `AppCore` composition and command execution for `kestrel-cli`.
+
+use std::io::Write;
+use std::sync::Arc;
+use std::time::Duration;
+
+use kestrel_core::chat_service::unix_timestamp_secs;
+use kestrel_core::domain::{
+    AssistantProfile, ChatMessage, ConversationId, ConversationSummary, ExportFormat,
+    McpServerConfig, McpServerId, McpServerStatus, MessageId, MessageRole, ModelId, ModelInfo,
+    ModelListFilter, PendingToolApproval, ProviderConfig, ProviderId, ProviderKind, SamplingParams,
+    ToolApprovalDecision, default_assistant_profiles,
+};
+use kestrel_core::error::{CoreError, ProviderError, StorageError};
+use kestrel_core::events::{
+    AppCommand, ControlEvent, RepaintSignal, StreamDelta, StreamDeltaCoalescer,
+};
+use kestrel_core::ports::provider::{AiProvider, ProviderFactory};
+use kestrel_core::ports::storage::{AssistantRepository, ProviderRepository};
+use kestrel_core::runtime::{AppCore, CoreDependencies, CoreHandle};
+use kestrel_providers::{
+    LemonadeProvider, OpenAiCompatibleProvider, StdioMcpClient, default_lemonade_config,
+};
+use kestrel_storage::{
+    LocalBlobStore, LocalExportFileStore, SqliteStore, StrictSecretStore, TomlSettingsStore,
+};
+use serde_json::{Value, json};
+use thiserror::Error;
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+use crate::args::{ChatArgs, CliCommand, ParsedCli, ToolApprovalPolicy};
+use crate::paths::AppPaths;
+
+const KEYRING_SERVICE_NAME: &str = "kestrel";
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Errors surfaced by headless CLI execution.
+#[derive(Debug, Error)]
+pub enum CliRunError {
+    #[error("failed to resolve Kestrel paths: {0}")]
+    Paths(#[from] std::io::Error),
+    #[error("failed to open SQLite store: {0}")]
+    Storage(#[from] StorageError),
+    #[error("core runtime error: {0}")]
+    Core(#[from] CoreError),
+    #[error("{0}")]
+    Usage(String),
+    #[error("{0}")]
+    CommandFailed(String),
+}
+
+/// Injectable I/O and approval hooks so every CLI subcommand is testable headlessly.
+pub struct CliIo<'a> {
+    pub stdout: &'a mut dyn Write,
+    pub stderr: &'a mut dyn Write,
+    pub stdin_prompt: Option<String>,
+    pub cancel: CancellationToken,
+    pub prompt_tool_approval: Box<dyn FnMut(&PendingToolApproval) -> bool + Send + 'a>,
+}
+
+struct NotifyRepaint(Arc<Notify>);
+
+impl RepaintSignal for NotifyRepaint {
+    fn request_repaint(&self) {
+        self.0.notify_one();
+    }
+}
+
+struct CliProviderFactory;
+
+impl ProviderFactory for CliProviderFactory {
+    fn build(
+        &self,
+        config: &ProviderConfig,
+        secret: Option<String>,
+    ) -> Result<Arc<dyn AiProvider>, ProviderError> {
+        match config.kind {
+            ProviderKind::Lemonade => Ok(Arc::new(LemonadeProvider::new(config.clone(), secret)?)),
+            ProviderKind::OpenAiCompatible => Ok(Arc::new(OpenAiCompatibleProvider::new(
+                config.clone(),
+                secret,
+            )?)),
+        }
+    }
+}
+
+struct HeadlessSession {
+    sqlite: Arc<SqliteStore>,
+    handle: CoreHandle,
+    join: JoinHandle<()>,
+    notify: Arc<Notify>,
+    providers: Vec<ProviderConfig>,
+    conversations: Vec<ConversationSummary>,
+    assistants: Vec<AssistantProfile>,
+    mcp_servers: Vec<McpServerConfig>,
+}
+
+impl HeadlessSession {
+    async fn start(paths: &AppPaths) -> Result<Self, CliRunError> {
+        let sqlite = Arc::new(SqliteStore::open(paths.db_path.clone())?);
+        seed_default_providers_if_empty(sqlite.as_ref()).await?;
+        let _ = seed_default_assistants_if_empty(sqlite.as_ref()).await;
+
+        let settings_store = Arc::new(TomlSettingsStore::new(paths.settings_path.clone()));
+        let secret_store = Arc::new(StrictSecretStore::new(KEYRING_SERVICE_NAME));
+        let deps =
+            CoreDependencies::new(settings_store, sqlite.clone(), sqlite.clone(), secret_store)
+                .with_model_settings(sqlite.clone())
+                .with_assistants(sqlite.clone())
+                .with_mcp_servers(sqlite.clone())
+                .with_mcp_client(Arc::new(StdioMcpClient::new()))
+                .with_export_files(Arc::new(LocalExportFileStore::new()))
+                .with_blobs(Arc::new(LocalBlobStore::new(paths.blobs_dir.clone())))
+                .with_provider_factory(Arc::new(CliProviderFactory));
+
+        let notify = Arc::new(Notify::new());
+        let repaint: Arc<dyn RepaintSignal> = Arc::new(NotifyRepaint(Arc::clone(&notify)));
+        let coalescer =
+            StreamDeltaCoalescer::with_repaint_interval(Arc::clone(&repaint), Duration::ZERO);
+        let (mut handle, join) = AppCore::spawn_with_coalescer(deps, repaint, coalescer);
+
+        handle.send_command(AppCommand::LoadInitialState)?;
+
+        let mut providers = Vec::new();
+        let mut conversations = Vec::new();
+        let mut assistants = Vec::new();
+        let mut mcp_servers = Vec::new();
+
+        tokio::time::timeout(COMMAND_TIMEOUT, async {
+            let mut got_initial = false;
+            loop {
+                if got_initial {
+                    // Drain any immediately queued post-init updates (assistants, mcp_servers).
+                    while let Some(ev) = handle.try_recv_control() {
+                        match ev {
+                            ControlEvent::AssistantsUpdated(list) => assistants = list,
+                            ControlEvent::McpServersUpdated(list) => mcp_servers = list,
+                            _ => {}
+                        }
+                    }
+                    break;
+                }
+                let Some(ev) = handle.recv_control().await else {
+                    return Err(CliRunError::CommandFailed(
+                        "core runtime terminated during startup".to_owned(),
+                    ));
+                };
+                match ev {
+                    ControlEvent::InitialStateLoaded {
+                        conversations: c,
+                        providers: p,
+                        ..
+                    } => {
+                        conversations = c;
+                        providers = p;
+                        got_initial = true;
+                        // Yield once so synchronously-emitted AssistantsUpdated / McpServersUpdated land.
+                        tokio::task::yield_now().await;
+                    }
+                    ControlEvent::AssistantsUpdated(list) => assistants = list,
+                    ControlEvent::McpServersUpdated(list) => mcp_servers = list,
+                    ControlEvent::ErrorBanner(msg) => {
+                        return Err(CliRunError::CommandFailed(msg));
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| CliRunError::CommandFailed("timed out loading initial state".to_owned()))??;
+
+        // Also query assistants/mcp directly if core emitted them asynchronously or empty.
+        if assistants.is_empty() {
+            assistants = sqlite.list_assistants().await.unwrap_or_default();
+        }
+        if mcp_servers.is_empty() {
+            use kestrel_core::ports::storage::McpServerRepository as _;
+            mcp_servers = sqlite.list_mcp_servers().await.unwrap_or_default();
+        }
+
+        Ok(Self {
+            sqlite,
+            handle,
+            join,
+            notify,
+            providers,
+            conversations,
+            assistants,
+            mcp_servers,
+        })
+    }
+
+    async fn shutdown(mut self) {
+        let _ = self.handle.send_command(AppCommand::Shutdown);
+        let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, async {
+            while let Some(ev) = self.handle.recv_control().await {
+                if matches!(ev, ControlEvent::ShutdownComplete) {
+                    break;
+                }
+            }
+        })
+        .await;
+        if tokio::time::timeout(SHUTDOWN_TIMEOUT, &mut self.join)
+            .await
+            .is_err()
+        {
+            self.join.abort();
+        }
+        let _ = self.sqlite.shutdown().await;
+    }
+
+    fn resolve_provider(&self, requested: Option<&str>) -> Result<ProviderId, CliRunError> {
+        if let Some(id) = requested {
+            let pid = ProviderId::new(id);
+            if self.providers.iter().any(|p| p.id == pid) {
+                return Ok(pid);
+            }
+            return Err(CliRunError::Usage(format!(
+                "provider '{id}' not found (run `kestrel providers list`)"
+            )));
+        }
+        self.providers
+            .iter()
+            .find(|p| p.enabled)
+            .or_else(|| self.providers.first())
+            .map(|p| p.id.clone())
+            .ok_or_else(|| CliRunError::CommandFailed("no providers configured".to_owned()))
+    }
+
+    async fn fetch_models(
+        &mut self,
+        provider_id: &ProviderId,
+        filter: ModelListFilter,
+    ) -> Result<Vec<ModelInfo>, CliRunError> {
+        self.handle.send_command(AppCommand::RefreshModels {
+            provider_id: provider_id.clone(),
+            filter,
+        })?;
+        tokio::time::timeout(COMMAND_TIMEOUT, async {
+            loop {
+                let Some(ev) = self.handle.recv_control().await else {
+                    return Err(CliRunError::CommandFailed(
+                        "core closed while listing models".to_owned(),
+                    ));
+                };
+                match ev {
+                    ControlEvent::ModelsListed {
+                        provider_id: pid,
+                        models,
+                    } if pid == *provider_id => return Ok(models),
+                    ControlEvent::ErrorBanner(msg) => {
+                        return Err(CliRunError::CommandFailed(msg));
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .map_err(|_| CliRunError::CommandFailed("timed out listing models".to_owned()))?
+    }
+}
+
+async fn seed_default_providers_if_empty(
+    providers: &dyn ProviderRepository,
+) -> Result<(), StorageError> {
+    if providers.list_providers().await?.is_empty() {
+        providers.upsert_provider(default_lemonade_config()).await?;
+    }
+    Ok(())
+}
+
+async fn seed_default_assistants_if_empty(
+    assistants: &dyn AssistantRepository,
+) -> Result<(), StorageError> {
+    if assistants.list_assistants().await?.is_empty() {
+        let now = unix_timestamp_secs();
+        for profile in default_assistant_profiles(now) {
+            assistants.upsert_assistant(profile).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Executes a parsed CLI command headlessly and shuts down cleanly.
+pub async fn run_cli(parsed: ParsedCli, io: &mut CliIo<'_>) -> Result<(), CliRunError> {
+    match parsed.command {
+        CliCommand::Help => {
+            writeln!(io.stdout, "{}", crate::args::HELP_TEXT)?;
+            return Ok(());
+        }
+        CliCommand::Version => {
+            if parsed.global.json {
+                writeln!(
+                    io.stdout,
+                    "{}",
+                    json!({ "name": "kestrel", "version": env!("CARGO_PKG_VERSION") })
+                )?;
+            } else {
+                writeln!(io.stdout, "kestrel {}", env!("CARGO_PKG_VERSION"))?;
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    let paths = AppPaths::resolve(parsed.global.data_dir.clone())?;
+    let mut session = HeadlessSession::start(&paths).await?;
+    let json_mode = parsed.global.json;
+
+    let result = match parsed.command {
+        CliCommand::Help | CliCommand::Version => Ok(()),
+        CliCommand::ProvidersList => cmd_providers_list(&session, json_mode, io),
+        CliCommand::ProvidersProbe { provider } => {
+            cmd_providers_probe(&mut session, provider.as_deref(), json_mode, io).await
+        }
+        CliCommand::ModelsList { provider, all } => {
+            cmd_models_list(&mut session, provider.as_deref(), all, json_mode, io).await
+        }
+        CliCommand::ConversationsList => cmd_conversations_list(&session, json_mode, io),
+        CliCommand::ConversationsShow { conversation_id } => {
+            cmd_conversations_show(&mut session, &conversation_id, json_mode, io).await
+        }
+        CliCommand::ConversationsSearch { query, limit } => {
+            cmd_conversations_search(&mut session, &query, limit, json_mode, io).await
+        }
+        CliCommand::ConversationsExport {
+            conversation_id,
+            format,
+            output,
+        } => {
+            cmd_conversations_export(
+                &mut session,
+                &conversation_id,
+                format,
+                output,
+                json_mode,
+                io,
+            )
+            .await
+        }
+        CliCommand::AssistantsList => cmd_assistants_list(&session, json_mode, io),
+        CliCommand::McpList => cmd_mcp_list(&session, json_mode, io),
+        CliCommand::McpProbe { server_id } => {
+            cmd_mcp_probe(&mut session, &server_id, json_mode, io).await
+        }
+        CliCommand::Chat(args) => cmd_chat(&mut session, args, json_mode, io).await,
+    };
+
+    session.shutdown().await;
+    result
+}
+
+fn cmd_providers_list(
+    session: &HeadlessSession,
+    json_mode: bool,
+    io: &mut CliIo<'_>,
+) -> Result<(), CliRunError> {
+    if json_mode {
+        let rows: Vec<Value> = session
+            .providers
+            .iter()
+            .map(|p| {
+                json!({
+                    "id": p.id.as_str(),
+                    "kind": format!("{:?}", p.kind),
+                    "display_name": p.display_name,
+                    "base_url": p.base_url,
+                    "api_prefix": p.api_prefix,
+                    "enabled": p.enabled,
+                    "has_api_key_ref": p.api_key_ref.is_some(),
+                    "allow_insecure_http": p.allow_insecure_http,
+                })
+            })
+            .collect();
+        writeln!(
+            io.stdout,
+            "{}",
+            serde_json::to_string_pretty(&rows).unwrap()
+        )?;
+    } else {
+        for p in &session.providers {
+            let status = if p.enabled { "enabled" } else { "disabled" };
+            writeln!(
+                io.stdout,
+                "{}\t{}\t{}{}\t[{}]",
+                p.id, p.display_name, p.base_url, p.api_prefix, status
+            )?;
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_providers_probe(
+    session: &mut HeadlessSession,
+    provider_filter: Option<&str>,
+    json_mode: bool,
+    io: &mut CliIo<'_>,
+) -> Result<(), CliRunError> {
+    let targets: Vec<ProviderId> = if let Some(req) = provider_filter {
+        vec![session.resolve_provider(Some(req))?]
+    } else {
+        session
+            .providers
+            .iter()
+            .filter(|p| p.enabled)
+            .map(|p| p.id.clone())
+            .collect()
+    };
+
+    let mut results: Vec<Value> = Vec::new();
+    for pid in targets {
+        session.handle.send_command(AppCommand::ProbeProvider {
+            provider_id: pid.clone(),
+        })?;
+        let probe_res = tokio::time::timeout(COMMAND_TIMEOUT, async {
+            loop {
+                let Some(ev) = session.handle.recv_control().await else {
+                    return Err(CliRunError::CommandFailed(
+                        "core closed while probing provider".to_owned(),
+                    ));
+                };
+                if let ControlEvent::ProviderHealthUpdated {
+                    provider_id,
+                    status,
+                    unreachable_hint,
+                } = ev
+                    && provider_id == pid
+                {
+                    return Ok((status, unreachable_hint));
+                }
+            }
+        })
+        .await
+        .map_err(|_| CliRunError::CommandFailed(format!("timed out probing provider '{pid}'")))??;
+
+        let (status, hint) = probe_res;
+        if json_mode {
+            match status {
+                Ok(st) => results.push(json!({
+                    "provider_id": pid.as_str(),
+                    "healthy": st.healthy,
+                    "version": st.version,
+                    "loaded_models": st.loaded_models.iter().map(|m| m.model_id.as_str()).collect::<Vec<_>>(),
+                })),
+                Err(err) => results.push(json!({
+                    "provider_id": pid.as_str(),
+                    "healthy": false,
+                    "error": err,
+                    "hint": hint,
+                })),
+            }
+        } else {
+            match status {
+                Ok(st) => {
+                    let ver = st.version.as_deref().unwrap_or("unknown");
+                    writeln!(
+                        io.stdout,
+                        "{pid}: online (version {ver}, {} loaded)",
+                        st.loaded_models.len()
+                    )?;
+                }
+                Err(err) => {
+                    writeln!(io.stdout, "{pid}: offline ({err})")?;
+                }
+            }
+        }
+    }
+
+    if json_mode {
+        writeln!(
+            io.stdout,
+            "{}",
+            serde_json::to_string_pretty(&results).unwrap()
+        )?;
+    }
+    Ok(())
+}
+
+async fn cmd_models_list(
+    session: &mut HeadlessSession,
+    provider_filter: Option<&str>,
+    all: bool,
+    json_mode: bool,
+    io: &mut CliIo<'_>,
+) -> Result<(), CliRunError> {
+    let pid = session.resolve_provider(provider_filter)?;
+    let filter = if all {
+        ModelListFilter::AllCatalog
+    } else {
+        ModelListFilter::InstalledOnly
+    };
+    let models = session.fetch_models(&pid, filter).await?;
+
+    if json_mode {
+        writeln!(
+            io.stdout,
+            "{}",
+            serde_json::to_string_pretty(&models).unwrap()
+        )?;
+    } else if models.is_empty() {
+        writeln!(io.stdout, "No models found for provider '{pid}'.")?;
+    } else {
+        for m in models {
+            let state = if m.loaded {
+                "loaded"
+            } else if m.downloaded {
+                "installed"
+            } else {
+                "available"
+            };
+            writeln!(io.stdout, "{}\t[{}]\t{}", m.id, state, m.display_name)?;
+        }
+    }
+    Ok(())
+}
+
+fn cmd_conversations_list(
+    session: &HeadlessSession,
+    json_mode: bool,
+    io: &mut CliIo<'_>,
+) -> Result<(), CliRunError> {
+    if json_mode {
+        writeln!(
+            io.stdout,
+            "{}",
+            serde_json::to_string_pretty(&session.conversations).unwrap()
+        )?;
+    } else if session.conversations.is_empty() {
+        writeln!(io.stdout, "No persisted conversations.")?;
+    } else {
+        for c in &session.conversations {
+            let model = c
+                .model_id
+                .as_ref()
+                .map(|m| m.as_str())
+                .unwrap_or("no-model");
+            writeln!(io.stdout, "{}\t{}\t({})", c.id, c.title, model)?;
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_conversations_show(
+    session: &mut HeadlessSession,
+    conversation_id: &str,
+    json_mode: bool,
+    io: &mut CliIo<'_>,
+) -> Result<(), CliRunError> {
+    let cid = ConversationId::new(conversation_id);
+    session.handle.send_command(AppCommand::LoadConversation {
+        conversation_id: cid.clone(),
+    })?;
+    let (conv, messages) = tokio::time::timeout(COMMAND_TIMEOUT, async {
+        loop {
+            let Some(ev) = session.handle.recv_control().await else {
+                return Err(CliRunError::CommandFailed(
+                    "core closed while loading conversation".to_owned(),
+                ));
+            };
+            match ev {
+                ControlEvent::ConversationLoaded {
+                    conversation,
+                    messages,
+                } if conversation.id == cid => return Ok((conversation, messages)),
+                ControlEvent::ErrorBanner(msg) => return Err(CliRunError::CommandFailed(msg)),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .map_err(|_| CliRunError::CommandFailed("timed out loading conversation".to_owned()))??;
+
+    if json_mode {
+        writeln!(
+            io.stdout,
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "conversation": conv,
+                "messages": messages,
+            }))
+            .unwrap()
+        )?;
+    } else {
+        writeln!(io.stdout, "# {} ({})", conv.title, conv.id)?;
+        for msg in messages {
+            writeln!(io.stdout, "\n[{}]", msg.role.as_str())?;
+            writeln!(io.stdout, "{}", msg.content)?;
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_conversations_search(
+    session: &mut HeadlessSession,
+    query: &str,
+    limit: usize,
+    json_mode: bool,
+    io: &mut CliIo<'_>,
+) -> Result<(), CliRunError> {
+    let req_id = 1u64;
+    session
+        .handle
+        .send_command(AppCommand::SearchConversations {
+            request_id: req_id,
+            query: query.to_owned(),
+            limit,
+        })?;
+    let hits = tokio::time::timeout(COMMAND_TIMEOUT, async {
+        loop {
+            let Some(ev) = session.handle.recv_control().await else {
+                return Err(CliRunError::CommandFailed(
+                    "core closed while searching".to_owned(),
+                ));
+            };
+            match ev {
+                ControlEvent::SearchResults {
+                    request_id, hits, ..
+                } if request_id == req_id => return Ok(hits),
+                ControlEvent::ErrorBanner(msg) => return Err(CliRunError::CommandFailed(msg)),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .map_err(|_| CliRunError::CommandFailed("timed out searching conversations".to_owned()))??;
+
+    if json_mode {
+        writeln!(
+            io.stdout,
+            "{}",
+            serde_json::to_string_pretty(&hits).unwrap()
+        )?;
+    } else if hits.is_empty() {
+        writeln!(io.stdout, "No matches for '{query}'.")?;
+    } else {
+        for hit in hits {
+            writeln!(
+                io.stdout,
+                "{}\t{}\t{}",
+                hit.conversation_id, hit.title, hit.snippet
+            )?;
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_conversations_export(
+    session: &mut HeadlessSession,
+    conversation_id: &str,
+    format: ExportFormat,
+    output: Option<std::path::PathBuf>,
+    json_mode: bool,
+    io: &mut CliIo<'_>,
+) -> Result<(), CliRunError> {
+    let cid = ConversationId::new(conversation_id);
+    session
+        .handle
+        .send_command(AppCommand::ExportConversation {
+            conversation_id: cid.clone(),
+            format,
+            target_path: output.clone(),
+        })?;
+    let (content, written_path) = tokio::time::timeout(COMMAND_TIMEOUT, async {
+        loop {
+            let Some(ev) = session.handle.recv_control().await else {
+                return Err(CliRunError::CommandFailed(
+                    "core closed while exporting conversation".to_owned(),
+                ));
+            };
+            match ev {
+                ControlEvent::ConversationExported {
+                    conversation_id: got,
+                    content,
+                    saved_path,
+                    ..
+                } if got == cid => return Ok((content, saved_path)),
+                ControlEvent::ErrorBanner(msg) => return Err(CliRunError::CommandFailed(msg)),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .map_err(|_| CliRunError::CommandFailed("timed out exporting conversation".to_owned()))??;
+
+    if let Some(path) = written_path {
+        if json_mode {
+            writeln!(
+                io.stdout,
+                "{}",
+                json!({
+                    "conversation_id": cid.as_str(),
+                    "format": format.extension(),
+                    "written_path": path.to_string_lossy(),
+                })
+            )?;
+        } else {
+            writeln!(io.stdout, "Exported to {}", path.display())?;
+        }
+    } else {
+        write!(io.stdout, "{content}")?;
+        if !content.ends_with('\n') {
+            writeln!(io.stdout)?;
+        }
+    }
+    Ok(())
+}
+
+fn cmd_assistants_list(
+    session: &HeadlessSession,
+    json_mode: bool,
+    io: &mut CliIo<'_>,
+) -> Result<(), CliRunError> {
+    if json_mode {
+        writeln!(
+            io.stdout,
+            "{}",
+            serde_json::to_string_pretty(&session.assistants).unwrap()
+        )?;
+    } else if session.assistants.is_empty() {
+        writeln!(io.stdout, "No assistants configured.")?;
+    } else {
+        for a in &session.assistants {
+            writeln!(io.stdout, "{}\t{}\t{}", a.id, a.name, a.description)?;
+        }
+    }
+    Ok(())
+}
+
+fn cmd_mcp_list(
+    session: &HeadlessSession,
+    json_mode: bool,
+    io: &mut CliIo<'_>,
+) -> Result<(), CliRunError> {
+    if json_mode {
+        let rows: Vec<Value> = session
+            .mcp_servers
+            .iter()
+            .map(|s| {
+                json!({
+                    "id": s.id.as_str(),
+                    "name": s.name,
+                    "command": s.command,
+                    "args": s.args,
+                    "env_keys": s.env.keys().collect::<Vec<_>>(),
+                    "enabled": s.enabled,
+                })
+            })
+            .collect();
+        writeln!(
+            io.stdout,
+            "{}",
+            serde_json::to_string_pretty(&rows).unwrap()
+        )?;
+    } else if session.mcp_servers.is_empty() {
+        writeln!(io.stdout, "No MCP servers configured.")?;
+    } else {
+        for s in &session.mcp_servers {
+            let state = if s.enabled { "enabled" } else { "disabled" };
+            writeln!(
+                io.stdout,
+                "{}\t{}\t[{}]\t{} {}",
+                s.id,
+                s.name,
+                state,
+                s.command,
+                s.args.join(" ")
+            )?;
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_mcp_probe(
+    session: &mut HeadlessSession,
+    server_id: &str,
+    json_mode: bool,
+    io: &mut CliIo<'_>,
+) -> Result<(), CliRunError> {
+    let sid = McpServerId::new(server_id);
+    if !session.mcp_servers.iter().any(|s| s.id == sid) {
+        return Err(CliRunError::Usage(format!(
+            "MCP server '{server_id}' not found (run `kestrel mcp list`)"
+        )));
+    }
+    session.handle.send_command(AppCommand::ConnectMcpServer {
+        server_id: sid.clone(),
+    })?;
+    let status = tokio::time::timeout(COMMAND_TIMEOUT, async {
+        loop {
+            let Some(ev) = session.handle.recv_control().await else {
+                return Err(CliRunError::CommandFailed(
+                    "core closed while probing MCP server".to_owned(),
+                ));
+            };
+            if let ControlEvent::McpServerStatusUpdated {
+                server_id: got,
+                status,
+            } = ev
+                && got == sid
+            {
+                if matches!(status, McpServerStatus::Connecting) {
+                    continue;
+                }
+                return Ok(status);
+            }
+        }
+    })
+    .await
+    .map_err(|_| CliRunError::CommandFailed(format!("timed out probing MCP server '{sid}'")))??;
+
+    match status {
+        McpServerStatus::Connected { tools } => {
+            if json_mode {
+                writeln!(
+                    io.stdout,
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "server_id": sid.as_str(),
+                        "connected": true,
+                        "tools": tools,
+                    }))
+                    .unwrap()
+                )?;
+            } else {
+                writeln!(
+                    io.stdout,
+                    "{sid}: connected ({} tools discovered)",
+                    tools.len()
+                )?;
+                for tool in tools {
+                    writeln!(io.stdout, "  - {}: {}", tool.name, tool.description)?;
+                }
+            }
+            Ok(())
+        }
+        McpServerStatus::Error(err) => Err(CliRunError::CommandFailed(format!(
+            "MCP server '{sid}' failed: {err}"
+        ))),
+        McpServerStatus::Disconnected | McpServerStatus::Connecting => Err(
+            CliRunError::CommandFailed(format!("MCP server '{sid}' disconnected unexpectedly")),
+        ),
+    }
+}
+
+async fn cmd_chat(
+    session: &mut HeadlessSession,
+    args: ChatArgs,
+    json_mode: bool,
+    io: &mut CliIo<'_>,
+) -> Result<(), CliRunError> {
+    let prompt = match args.prompt.as_deref() {
+        Some("-") | None => io
+            .stdin_prompt
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                CliRunError::Usage(
+                    "chat prompt is required (pass a prompt argument or pipe stdin)".to_owned(),
+                )
+            })?,
+        Some(text) if !text.trim().is_empty() => text.to_owned(),
+        Some(_) => {
+            return Err(CliRunError::Usage(
+                "chat prompt must not be empty".to_owned(),
+            ));
+        }
+    };
+
+    let provider_id = session.resolve_provider(args.provider.as_deref())?;
+    let models = session
+        .fetch_models(&provider_id, ModelListFilter::AllCatalog)
+        .await
+        .unwrap_or_default();
+
+    let model_id = if let Some(ref m) = args.model {
+        ModelId::new(m.clone())
+    } else {
+        models
+            .iter()
+            .find(|m| m.loaded)
+            .or_else(|| models.iter().find(|m| m.downloaded))
+            .or_else(|| models.first())
+            .map(|m| m.id.clone())
+            .ok_or_else(|| {
+                CliRunError::Usage(format!(
+                    "no model specified and provider '{provider_id}' returned no models (pass --model <ID>)"
+                ))
+            })?
+    };
+
+    if args.enable_mcp && !args.ephemeral {
+        let enabled_ids: Vec<McpServerId> = session
+            .mcp_servers
+            .iter()
+            .filter(|s| s.enabled)
+            .map(|s| s.id.clone())
+            .collect();
+        for sid in enabled_ids {
+            session.handle.send_command(AppCommand::ConnectMcpServer {
+                server_id: sid.clone(),
+            })?;
+            let _ = tokio::time::timeout(COMMAND_TIMEOUT, async {
+                loop {
+                    let Some(ev) = session.handle.recv_control().await else {
+                        break;
+                    };
+                    if let ControlEvent::McpServerStatusUpdated {
+                        server_id: got,
+                        status,
+                    } = ev
+                        && got == sid
+                        && !matches!(status, McpServerStatus::Connecting)
+                    {
+                        if let McpServerStatus::Error(err) = status {
+                            let _ = writeln!(io.stderr, "[mcp:{sid}] connection error: {err}");
+                        }
+                        break;
+                    }
+                }
+            })
+            .await;
+        }
+    }
+
+    let assistant_id = if let Some(ref query) = args.assistant {
+        let found = session
+            .assistants
+            .iter()
+            .find(|a| a.id.as_str() == query || a.name.eq_ignore_ascii_case(query))
+            .ok_or_else(|| {
+                CliRunError::Usage(format!(
+                    "assistant '{query}' not found (run `kestrel assistants list`)"
+                ))
+            })?;
+        Some(found.id.clone())
+    } else {
+        None
+    };
+
+    let target_conv_id = if args.ephemeral {
+        let eph_id = ConversationId::new_ulid();
+        let asst_msg_id = MessageId::new_ulid();
+        session
+            .handle
+            .send_command(AppCommand::SendEphemeralMessage {
+                conversation_id: eph_id.clone(),
+                assistant_message_id: asst_msg_id,
+                provider_id: provider_id.clone(),
+                model_id: model_id.clone(),
+                history: vec![ChatMessage::text(MessageRole::User, prompt)],
+                system_prompt: args.system.unwrap_or_default(),
+                params: SamplingParams::default(),
+            })?;
+        Some(eph_id)
+    } else {
+        let conv_opt = args.conversation.map(ConversationId::new);
+        if let Some(asst_id) = assistant_id {
+            session
+                .handle
+                .send_command(AppCommand::SendMessageWithImages {
+                    conversation_id: conv_opt.clone(),
+                    provider_id: provider_id.clone(),
+                    model_id: model_id.clone(),
+                    assistant_id: Some(asst_id),
+                    content: prompt,
+                    images: Vec::new(),
+                })?;
+        } else {
+            session.handle.send_command(AppCommand::SendMessage {
+                conversation_id: conv_opt.clone(),
+                provider_id: provider_id.clone(),
+                model_id: model_id.clone(),
+                content: prompt,
+            })?;
+        }
+        conv_opt
+    };
+
+    let mut active_conv_id = target_conv_id;
+    let mut collected_content = String::new();
+    let mut collected_reasoning = String::new();
+    let mut tool_events: Vec<Value> = Vec::new();
+    let mut usage_json: Option<Value> = None;
+    let mut cancel_sent = false;
+    let mut terminal_error: Option<String> = None;
+    let mut stopped = false;
+
+    loop {
+        tokio::select! {
+            biased;
+            () = io.cancel.cancelled(), if !cancel_sent => {
+                cancel_sent = true;
+                if let Some(ref cid) = active_conv_id {
+                    let _ = session.handle.send_command(AppCommand::CancelGeneration {
+                        conversation_id: cid.clone(),
+                    });
+                }
+            }
+            () = session.notify.notified() => {
+                let deltas = session.handle.drain_stream_deltas();
+                flush_deltas(
+                    &deltas,
+                    json_mode,
+                    args.show_reasoning,
+                    &mut collected_content,
+                    &mut collected_reasoning,
+                    io,
+                )?;
+            }
+            maybe_ev = session.handle.recv_control() => {
+                // Always flush any pending deltas before handling control events to preserve strict ordering.
+                let deltas = session.handle.drain_stream_deltas();
+                flush_deltas(
+                    &deltas,
+                    json_mode,
+                    args.show_reasoning,
+                    &mut collected_content,
+                    &mut collected_reasoning,
+                    io,
+                )?;
+
+                let Some(ev) = maybe_ev else {
+                    terminal_error = Some("core runtime closed before completion".to_owned());
+                    break;
+                };
+
+                match ev {
+                    ControlEvent::GenerationStarted { conversation_id, .. } => {
+                        active_conv_id = Some(conversation_id);
+                    }
+                    ControlEvent::ToolApprovalRequested(req) => {
+                        let decision = match args.tool_policy {
+                            ToolApprovalPolicy::Approve => ToolApprovalDecision::Approve,
+                            ToolApprovalPolicy::Deny => ToolApprovalDecision::Deny {
+                                reason: Some("Denied by CLI default --tool-policy deny".to_owned()),
+                            },
+                            ToolApprovalPolicy::Prompt => {
+                                let approved = (io.prompt_tool_approval)(&req);
+                                if approved {
+                                    ToolApprovalDecision::Approve
+                                } else {
+                                    ToolApprovalDecision::Deny {
+                                        reason: Some("Denied by user in CLI prompt".to_owned()),
+                                    }
+                                }
+                            }
+                        };
+                        let approved_flag = matches!(decision, ToolApprovalDecision::Approve);
+                        tool_events.push(json!({
+                            "server": req.server_name,
+                            "tool": req.tool_name,
+                            "approved": approved_flag,
+                        }));
+                        session.handle.send_command(AppCommand::RespondToolApproval {
+                            approval_id: req.approval_id,
+                            decision,
+                        })?;
+                    }
+                    ControlEvent::GenerationStatsUpdated { stats, .. } => {
+                        usage_json = Some(json!({
+                            "prompt_tokens": stats.prompt_tokens,
+                            "completion_tokens": stats.completion_tokens,
+                            "tokens_per_second": stats.tokens_per_second,
+                            "time_to_first_token_ms": stats.time_to_first_token_ms,
+                        }));
+                    }
+                    ControlEvent::GenerationCompleted { conversation_id, .. } => {
+                        active_conv_id = Some(conversation_id);
+                        break;
+                    }
+                    ControlEvent::GenerationStopped { conversation_id, .. } => {
+                        active_conv_id = Some(conversation_id);
+                        stopped = true;
+                        break;
+                    }
+                    ControlEvent::GenerationFailed { error, .. } => {
+                        terminal_error = Some(error);
+                        break;
+                    }
+                    ControlEvent::ErrorBanner(msg) => {
+                        terminal_error = Some(msg);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if let Some(err) = terminal_error {
+        return Err(CliRunError::CommandFailed(err));
+    }
+
+    if json_mode {
+        writeln!(
+            io.stdout,
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "conversation_id": active_conv_id.as_ref().map(|c| c.as_str()),
+                "ephemeral": args.ephemeral,
+                "provider_id": provider_id.as_str(),
+                "model_id": model_id.as_str(),
+                "stopped": stopped,
+                "content": collected_content,
+                "reasoning": if collected_reasoning.is_empty() { Value::Null } else { Value::String(collected_reasoning) },
+                "tool_approvals": tool_events,
+                "usage": usage_json,
+            }))
+            .unwrap()
+        )?;
+    } else if !collected_content.is_empty() && !collected_content.ends_with('\n') {
+        writeln!(io.stdout)?;
+    }
+    io.stdout.flush()?;
+
+    Ok(())
+}
+
+fn flush_deltas(
+    deltas: &[StreamDelta],
+    json_mode: bool,
+    show_reasoning: bool,
+    collected_content: &mut String,
+    collected_reasoning: &mut String,
+    io: &mut CliIo<'_>,
+) -> Result<(), CliRunError> {
+    let mut wrote_stdout = false;
+    let mut wrote_stderr = false;
+    for delta in deltas {
+        if !delta.reasoning_append.is_empty() {
+            collected_reasoning.push_str(&delta.reasoning_append);
+            if !json_mode && show_reasoning {
+                write!(io.stderr, "{}", delta.reasoning_append)?;
+                wrote_stderr = true;
+            }
+        }
+        if !delta.content_append.is_empty() {
+            collected_content.push_str(&delta.content_append);
+            if !json_mode {
+                write!(io.stdout, "{}", delta.content_append)?;
+                wrote_stdout = true;
+            }
+        }
+    }
+    if wrote_stdout {
+        io.stdout.flush()?;
+    }
+    if wrote_stderr {
+        io.stderr.flush()?;
+    }
+    Ok(())
+}

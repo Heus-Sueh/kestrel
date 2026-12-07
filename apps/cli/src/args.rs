@@ -1,0 +1,599 @@
+//! Zero-dependency CLI argument parser for `kestrel`.
+
+use std::ffi::OsString;
+use std::path::PathBuf;
+
+use kestrel_core::domain::ExportFormat;
+use thiserror::Error;
+
+pub const HELP_TEXT: &str = "\
+Usage: kestrel [GLOBAL OPTIONS] <COMMAND> [ARGS]
+
+Global Options:
+  --data-dir <PATH>      Override config, database, blob, and log directory
+  --log-level <FILTER>   Override tracing EnvFilter (defaults to 'warn')
+  --json                 Emit machine-readable JSON output on stdout
+  -h, --help             Print help and exit
+  -V, --version          Print version and exit
+
+Commands:
+  chat [OPTIONS] [PROMPT]
+      Stream a chat turn (use '-' or pipe stdin to provide the prompt).
+      Options:
+        --provider <ID>            Target provider ID (default: first enabled)
+        --model <ID>               Target model ID (default: first available)
+        --conversation <ID>        Continue an existing persisted conversation
+        --assistant <ID_OR_NAME>   Bind an assistant profile (new persisted chat)
+        --system <TEXT>            System prompt (ephemeral mode)
+        --ephemeral                Memory-only chat (zero SQLite/FTS5 writes)
+        --show-reasoning           Stream reasoning tokens to stderr
+        --mcp                      Connect enabled MCP servers for tool calling
+        --tool-policy <POLICY>     Tool approval policy: deny (default), prompt, approve
+        --yes-approve-tools        Alias for --tool-policy approve
+
+  models list [--provider <ID>] [--all]
+      List installed models (or full catalog with --all).
+
+  providers list
+      List configured providers (zero secrets).
+  providers probe [--provider <ID>]
+      Probe live health and loaded models for configured provider(s).
+
+  conversations list
+      List persisted conversations (newest first).
+  conversations show <ID>
+      Show the active message branch for a persisted conversation.
+  conversations search <QUERY> [--limit <N>]
+      Full-text search (SQLite FTS5) across persisted conversations.
+  conversations export <ID> [--format <md|json>] [--output <PATH>]
+      Export a conversation as Markdown or versioned Kestrel JSON.
+
+  assistants list
+      List persisted assistant profiles.
+
+  mcp list
+      List configured local stdio MCP servers.
+  mcp probe <SERVER_ID>
+      Connect to an MCP server over stdio and list discovered tools.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToolApprovalPolicy {
+    #[default]
+    Deny,
+    Prompt,
+    Approve,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlobalOptions {
+    pub data_dir: Option<PathBuf>,
+    pub log_level: Option<String>,
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatArgs {
+    pub prompt: Option<String>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub conversation: Option<String>,
+    pub assistant: Option<String>,
+    pub system: Option<String>,
+    pub ephemeral: bool,
+    pub show_reasoning: bool,
+    pub enable_mcp: bool,
+    pub tool_policy: ToolApprovalPolicy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliCommand {
+    Help,
+    Version,
+    Chat(ChatArgs),
+    ModelsList {
+        provider: Option<String>,
+        all: bool,
+    },
+    ProvidersList,
+    ProvidersProbe {
+        provider: Option<String>,
+    },
+    ConversationsList,
+    ConversationsShow {
+        conversation_id: String,
+    },
+    ConversationsSearch {
+        query: String,
+        limit: usize,
+    },
+    ConversationsExport {
+        conversation_id: String,
+        format: ExportFormat,
+        output: Option<PathBuf>,
+    },
+    AssistantsList,
+    McpList,
+    McpProbe {
+        server_id: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedCli {
+    pub global: GlobalOptions,
+    pub command: CliCommand,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum CliParseError {
+    #[error("missing value for {0}")]
+    MissingValue(&'static str),
+    #[error("empty value for {0}")]
+    EmptyValue(&'static str),
+    #[error("invalid value '{value}' for {flag}: {reason}")]
+    InvalidValue {
+        flag: &'static str,
+        value: String,
+        reason: &'static str,
+    },
+    #[error("unknown command or argument: {0}")]
+    UnknownArgument(String),
+    #[error("missing required argument: {0}")]
+    MissingArgument(&'static str),
+    #[error("conflicting flags: {0}")]
+    ConflictingFlags(&'static str),
+}
+
+/// Parses CLI arguments (excluding `argv[0]`).
+pub fn parse_args<I>(args: I) -> Result<ParsedCli, CliParseError>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    let raw: Vec<OsString> = args.into_iter().collect();
+    if raw.is_empty() {
+        return Ok(ParsedCli {
+            global: GlobalOptions {
+                data_dir: None,
+                log_level: None,
+                json: false,
+            },
+            command: CliCommand::Help,
+        });
+    }
+
+    let mut global = GlobalOptions {
+        data_dir: None,
+        log_level: None,
+        json: false,
+    };
+
+    let mut rest: Vec<OsString> = Vec::with_capacity(raw.len());
+    let mut iter = raw.into_iter();
+    let mut seen_double_dash = false;
+
+    while let Some(arg) = iter.next() {
+        if seen_double_dash {
+            rest.push(arg);
+            continue;
+        }
+        let s = arg.to_string_lossy();
+        if s == "--" {
+            seen_double_dash = true;
+            rest.push(arg);
+            continue;
+        }
+        match s.as_ref() {
+            "-h" | "--help" => {
+                return Ok(ParsedCli {
+                    global,
+                    command: CliCommand::Help,
+                });
+            }
+            "-V" | "--version" => {
+                return Ok(ParsedCli {
+                    global,
+                    command: CliCommand::Version,
+                });
+            }
+            "--json" => {
+                global.json = true;
+            }
+            "--data-dir" => {
+                let val = iter
+                    .next()
+                    .ok_or(CliParseError::MissingValue("--data-dir"))?;
+                if val.is_empty() {
+                    return Err(CliParseError::EmptyValue("--data-dir"));
+                }
+                global.data_dir = Some(PathBuf::from(val));
+            }
+            "--log-level" => {
+                let val = take_non_empty_string(&mut iter, "--log-level")?;
+                global.log_level = Some(val);
+            }
+            _ if s.starts_with("--data-dir=") => {
+                let val = &s["--data-dir=".len()..];
+                if val.is_empty() {
+                    return Err(CliParseError::EmptyValue("--data-dir"));
+                }
+                global.data_dir = Some(PathBuf::from(val));
+            }
+            _ if s.starts_with("--log-level=") => {
+                let val = &s["--log-level=".len()..];
+                if val.trim().is_empty() {
+                    return Err(CliParseError::EmptyValue("--log-level"));
+                }
+                global.log_level = Some(val.to_owned());
+            }
+            _ => rest.push(arg),
+        }
+    }
+
+    let mut it = rest.into_iter();
+    let Some(cmd_os) = it.next() else {
+        return Ok(ParsedCli {
+            global,
+            command: CliCommand::Help,
+        });
+    };
+    let cmd = cmd_os.to_string_lossy().into_owned();
+
+    let command = match cmd.as_str() {
+        "chat" => parse_chat_args(it)?,
+        "models" => parse_models_args(it)?,
+        "providers" => parse_providers_args(it)?,
+        "conversations" => parse_conversations_args(it)?,
+        "assistants" => parse_assistants_args(it)?,
+        "mcp" => parse_mcp_args(it)?,
+        other => return Err(CliParseError::UnknownArgument(other.to_owned())),
+    };
+
+    Ok(ParsedCli { global, command })
+}
+
+fn parse_chat_args(mut it: impl Iterator<Item = OsString>) -> Result<CliCommand, CliParseError> {
+    let mut args = ChatArgs {
+        prompt: None,
+        provider: None,
+        model: None,
+        conversation: None,
+        assistant: None,
+        system: None,
+        ephemeral: false,
+        show_reasoning: false,
+        enable_mcp: false,
+        tool_policy: ToolApprovalPolicy::Deny,
+    };
+    let mut positional: Vec<String> = Vec::new();
+    let mut literal = false;
+
+    while let Some(arg) = it.next() {
+        let s = arg.to_string_lossy().into_owned();
+        if literal {
+            positional.push(s);
+            continue;
+        }
+        match s.as_str() {
+            "--" => literal = true,
+            "--provider" => args.provider = Some(take_non_empty_string(&mut it, "--provider")?),
+            "--model" => args.model = Some(take_non_empty_string(&mut it, "--model")?),
+            "--conversation" => {
+                args.conversation = Some(take_non_empty_string(&mut it, "--conversation")?)
+            }
+            "--assistant" => args.assistant = Some(take_non_empty_string(&mut it, "--assistant")?),
+            "--system" => args.system = Some(take_non_empty_string(&mut it, "--system")?),
+            "--ephemeral" => args.ephemeral = true,
+            "--show-reasoning" => args.show_reasoning = true,
+            "--mcp" => args.enable_mcp = true,
+            "--yes-approve-tools" => args.tool_policy = ToolApprovalPolicy::Approve,
+            "--tool-policy" => {
+                let val = take_non_empty_string(&mut it, "--tool-policy")?;
+                args.tool_policy = parse_tool_policy(&val)?;
+            }
+            _ if s.starts_with("--provider=") => {
+                args.provider = Some(non_empty_eq(&s, "--provider")?);
+            }
+            _ if s.starts_with("--model=") => {
+                args.model = Some(non_empty_eq(&s, "--model")?);
+            }
+            _ if s.starts_with("--conversation=") => {
+                args.conversation = Some(non_empty_eq(&s, "--conversation")?);
+            }
+            _ if s.starts_with("--assistant=") => {
+                args.assistant = Some(non_empty_eq(&s, "--assistant")?);
+            }
+            _ if s.starts_with("--system=") => {
+                args.system = Some(non_empty_eq(&s, "--system")?);
+            }
+            _ if s.starts_with("--tool-policy=") => {
+                let val = non_empty_eq(&s, "--tool-policy")?;
+                args.tool_policy = parse_tool_policy(&val)?;
+            }
+            "-" => positional.push("-".to_owned()),
+            _ if s.starts_with('-') => return Err(CliParseError::UnknownArgument(s)),
+            _ => positional.push(s),
+        }
+    }
+
+    if args.ephemeral && args.conversation.is_some() {
+        return Err(CliParseError::ConflictingFlags(
+            "--ephemeral cannot be combined with --conversation",
+        ));
+    }
+    if !positional.is_empty() {
+        args.prompt = Some(positional.join(" "));
+    }
+
+    Ok(CliCommand::Chat(args))
+}
+
+fn parse_models_args(mut it: impl Iterator<Item = OsString>) -> Result<CliCommand, CliParseError> {
+    let sub = it
+        .next()
+        .map(|s| s.to_string_lossy().into_owned())
+        .ok_or(CliParseError::MissingArgument("models subcommand (list)"))?;
+    if sub != "list" {
+        return Err(CliParseError::UnknownArgument(format!("models {sub}")));
+    }
+
+    let mut provider = None;
+    let mut all = false;
+    while let Some(arg) = it.next() {
+        let s = arg.to_string_lossy().into_owned();
+        match s.as_str() {
+            "--provider" => provider = Some(take_non_empty_string(&mut it, "--provider")?),
+            "--all" => all = true,
+            _ if s.starts_with("--provider=") => provider = Some(non_empty_eq(&s, "--provider")?),
+            _ => return Err(CliParseError::UnknownArgument(s)),
+        }
+    }
+    Ok(CliCommand::ModelsList { provider, all })
+}
+
+fn parse_providers_args(
+    mut it: impl Iterator<Item = OsString>,
+) -> Result<CliCommand, CliParseError> {
+    let sub = it.next().map(|s| s.to_string_lossy().into_owned()).ok_or(
+        CliParseError::MissingArgument("providers subcommand (list | probe)"),
+    )?;
+    match sub.as_str() {
+        "list" => {
+            if let Some(extra) = it.next() {
+                return Err(CliParseError::UnknownArgument(
+                    extra.to_string_lossy().into_owned(),
+                ));
+            }
+            Ok(CliCommand::ProvidersList)
+        }
+        "probe" => {
+            let mut provider = None;
+            while let Some(arg) = it.next() {
+                let s = arg.to_string_lossy().into_owned();
+                match s.as_str() {
+                    "--provider" => provider = Some(take_non_empty_string(&mut it, "--provider")?),
+                    _ if s.starts_with("--provider=") => {
+                        provider = Some(non_empty_eq(&s, "--provider")?)
+                    }
+                    _ => return Err(CliParseError::UnknownArgument(s)),
+                }
+            }
+            Ok(CliCommand::ProvidersProbe { provider })
+        }
+        other => Err(CliParseError::UnknownArgument(format!("providers {other}"))),
+    }
+}
+
+fn parse_conversations_args(
+    mut it: impl Iterator<Item = OsString>,
+) -> Result<CliCommand, CliParseError> {
+    let sub = it.next().map(|s| s.to_string_lossy().into_owned()).ok_or(
+        CliParseError::MissingArgument("conversations subcommand (list | show | search | export)"),
+    )?;
+    match sub.as_str() {
+        "list" => {
+            if let Some(extra) = it.next() {
+                return Err(CliParseError::UnknownArgument(
+                    extra.to_string_lossy().into_owned(),
+                ));
+            }
+            Ok(CliCommand::ConversationsList)
+        }
+        "show" => {
+            let id = it
+                .next()
+                .map(|s| s.to_string_lossy().into_owned())
+                .filter(|s| !s.trim().is_empty())
+                .ok_or(CliParseError::MissingArgument("<CONVERSATION_ID>"))?;
+            if let Some(extra) = it.next() {
+                return Err(CliParseError::UnknownArgument(
+                    extra.to_string_lossy().into_owned(),
+                ));
+            }
+            Ok(CliCommand::ConversationsShow {
+                conversation_id: id,
+            })
+        }
+        "search" => {
+            let mut query_parts = Vec::new();
+            let mut limit = 20usize;
+            while let Some(arg) = it.next() {
+                let s = arg.to_string_lossy().into_owned();
+                match s.as_str() {
+                    "--limit" => {
+                        let raw = take_non_empty_string(&mut it, "--limit")?;
+                        limit = parse_limit(&raw)?;
+                    }
+                    _ if s.starts_with("--limit=") => {
+                        let raw = non_empty_eq(&s, "--limit")?;
+                        limit = parse_limit(&raw)?;
+                    }
+                    _ if s.starts_with('-') => return Err(CliParseError::UnknownArgument(s)),
+                    _ => query_parts.push(s),
+                }
+            }
+            if query_parts.is_empty() {
+                return Err(CliParseError::MissingArgument("<QUERY>"));
+            }
+            Ok(CliCommand::ConversationsSearch {
+                query: query_parts.join(" "),
+                limit,
+            })
+        }
+        "export" => {
+            let mut conv_id: Option<String> = None;
+            let mut format = ExportFormat::Markdown;
+            let mut output: Option<PathBuf> = None;
+            while let Some(arg) = it.next() {
+                let s = arg.to_string_lossy().into_owned();
+                match s.as_str() {
+                    "--format" => {
+                        let raw = take_non_empty_string(&mut it, "--format")?;
+                        format = parse_export_format(&raw)?;
+                    }
+                    "--output" => {
+                        let raw = it.next().ok_or(CliParseError::MissingValue("--output"))?;
+                        if raw.is_empty() {
+                            return Err(CliParseError::EmptyValue("--output"));
+                        }
+                        output = Some(PathBuf::from(raw));
+                    }
+                    _ if s.starts_with("--format=") => {
+                        let raw = non_empty_eq(&s, "--format")?;
+                        format = parse_export_format(&raw)?;
+                    }
+                    _ if s.starts_with("--output=") => {
+                        let raw = &s["--output=".len()..];
+                        if raw.is_empty() {
+                            return Err(CliParseError::EmptyValue("--output"));
+                        }
+                        output = Some(PathBuf::from(raw));
+                    }
+                    _ if s.starts_with('-') => return Err(CliParseError::UnknownArgument(s)),
+                    _ if conv_id.is_none() => conv_id = Some(s),
+                    _ => return Err(CliParseError::UnknownArgument(s)),
+                }
+            }
+            let conversation_id =
+                conv_id.ok_or(CliParseError::MissingArgument("<CONVERSATION_ID>"))?;
+            Ok(CliCommand::ConversationsExport {
+                conversation_id,
+                format,
+                output,
+            })
+        }
+        other => Err(CliParseError::UnknownArgument(format!(
+            "conversations {other}"
+        ))),
+    }
+}
+
+fn parse_assistants_args(
+    mut it: impl Iterator<Item = OsString>,
+) -> Result<CliCommand, CliParseError> {
+    let sub = it.next().map(|s| s.to_string_lossy().into_owned()).ok_or(
+        CliParseError::MissingArgument("assistants subcommand (list)"),
+    )?;
+    if sub != "list" {
+        return Err(CliParseError::UnknownArgument(format!("assistants {sub}")));
+    }
+    if let Some(extra) = it.next() {
+        return Err(CliParseError::UnknownArgument(
+            extra.to_string_lossy().into_owned(),
+        ));
+    }
+    Ok(CliCommand::AssistantsList)
+}
+
+fn parse_mcp_args(mut it: impl Iterator<Item = OsString>) -> Result<CliCommand, CliParseError> {
+    let sub = it.next().map(|s| s.to_string_lossy().into_owned()).ok_or(
+        CliParseError::MissingArgument("mcp subcommand (list | probe)"),
+    )?;
+    match sub.as_str() {
+        "list" => {
+            if let Some(extra) = it.next() {
+                return Err(CliParseError::UnknownArgument(
+                    extra.to_string_lossy().into_owned(),
+                ));
+            }
+            Ok(CliCommand::McpList)
+        }
+        "probe" => {
+            let server_id = it
+                .next()
+                .map(|s| s.to_string_lossy().into_owned())
+                .filter(|s| !s.trim().is_empty())
+                .ok_or(CliParseError::MissingArgument("<SERVER_ID>"))?;
+            if let Some(extra) = it.next() {
+                return Err(CliParseError::UnknownArgument(
+                    extra.to_string_lossy().into_owned(),
+                ));
+            }
+            Ok(CliCommand::McpProbe { server_id })
+        }
+        other => Err(CliParseError::UnknownArgument(format!("mcp {other}"))),
+    }
+}
+
+fn take_non_empty_string(
+    it: &mut impl Iterator<Item = OsString>,
+    flag: &'static str,
+) -> Result<String, CliParseError> {
+    let val = it.next().ok_or(CliParseError::MissingValue(flag))?;
+    let s = val.to_string_lossy().into_owned();
+    if s.trim().is_empty() {
+        return Err(CliParseError::EmptyValue(flag));
+    }
+    Ok(s)
+}
+
+fn non_empty_eq(raw: &str, flag: &'static str) -> Result<String, CliParseError> {
+    let prefix_len = flag.len() + 1;
+    let val = &raw[prefix_len..];
+    if val.trim().is_empty() {
+        return Err(CliParseError::EmptyValue(flag));
+    }
+    Ok(val.to_owned())
+}
+
+fn parse_tool_policy(raw: &str) -> Result<ToolApprovalPolicy, CliParseError> {
+    match raw.to_ascii_lowercase().as_str() {
+        "deny" => Ok(ToolApprovalPolicy::Deny),
+        "prompt" => Ok(ToolApprovalPolicy::Prompt),
+        "approve" => Ok(ToolApprovalPolicy::Approve),
+        _ => Err(CliParseError::InvalidValue {
+            flag: "--tool-policy",
+            value: raw.to_owned(),
+            reason: "expected 'deny', 'prompt', or 'approve'",
+        }),
+    }
+}
+
+fn parse_export_format(raw: &str) -> Result<ExportFormat, CliParseError> {
+    match raw.to_ascii_lowercase().as_str() {
+        "md" | "markdown" => Ok(ExportFormat::Markdown),
+        "json" => Ok(ExportFormat::Json),
+        _ => Err(CliParseError::InvalidValue {
+            flag: "--format",
+            value: raw.to_owned(),
+            reason: "expected 'md' or 'json'",
+        }),
+    }
+}
+
+fn parse_limit(raw: &str) -> Result<usize, CliParseError> {
+    let n = raw
+        .parse::<usize>()
+        .map_err(|_| CliParseError::InvalidValue {
+            flag: "--limit",
+            value: raw.to_owned(),
+            reason: "expected positive integer",
+        })?;
+    if n == 0 {
+        return Err(CliParseError::InvalidValue {
+            flag: "--limit",
+            value: raw.to_owned(),
+            reason: "limit must be >= 1",
+        });
+    }
+    Ok(n)
+}

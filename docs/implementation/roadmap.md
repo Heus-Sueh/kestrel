@@ -122,8 +122,8 @@ cargo test --workspace
 Each item requires its own mini-STUDY & design review so core stability and low footprint are never compromised:
 1. **M7a — Assistant Profiles & Export/Import *(Completed)*:** Named reusable assistants (system prompt, default model, sampler presets), curated starter presets, trait-based Markdown/JSON conversation exporters, and atomic zero-secret backup import/restore.
 2. **M7b — Multimodal & Document Attachments *(Completed)*:** Content-addressed filesystem blob store (`blobs/<sha256>`), native multi-file picker, Wayland clipboard paste, drag-and-drop styling, vision capability gating (`ModelCapabilities::supports_vision`), and text/code/PDF document context injection.
-3. **M7c — MCP Client & Tool Calling *(Completed on `feat/m7c-mcp-tool-calling`)*:** Pure-Rust stdio JSON-RPC 2.0 MCP client (`StdioMcpClient`), SQLite schema `v2` (`mcp_servers`), OpenAI/Lemonade `tools`/`tool_calls` streaming wire support, strict `ModelCapabilities::supports_tools` gating, mandatory per-call user approval dialog, collapsible `MessageRole::Tool` cards, and `Settings → Tools`.
-4. **M7d — Headless CLI (`kestrel-cli`) *(Optional before M8)*:** Thin headless CLI built directly on top of `kestrel-core` + adapters without touching `kestrel-ui` (useful for scripted chat, MCP/agent testing, and CI automation).
+3. **M7c — MCP Client & Tool Calling *(Completed)*:** Pure-Rust stdio JSON-RPC 2.0 MCP client (`StdioMcpClient`), SQLite schema `v2` (`mcp_servers`), OpenAI/Lemonade `tools`/`tool_calls` streaming wire support, strict `ModelCapabilities::supports_tools` gating, mandatory per-call user approval dialog, collapsible `MessageRole::Tool` cards, and `Settings → Tools`.
+4. **M7d — Headless CLI (`kestrel-cli`) *(Completed on `feat/m7d-headless-cli`)*:** Thin headless CLI (`apps/cli`, binary `kestrel`) built directly on top of `kestrel-core`, `kestrel-storage`, and `kestrel-providers` with zero GUI (`egui`/`eframe`) dependencies (`chat`, `models`, `providers`, `conversations`, `assistants`, `mcp`, `--json`, `--ephemeral`, safe-by-default `--tool-policy deny`).
 
 ---
 
