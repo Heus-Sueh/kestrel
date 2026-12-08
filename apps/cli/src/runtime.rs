@@ -31,6 +31,7 @@ use kestrel_storage::{
     LocalBlobStore, LocalExportFileStore, LocalSkillStore, SqliteStore, StrictSecretStore,
     TomlSettingsStore,
 };
+use kestrel_tools_coding::CodingToolProvider;
 use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::sync::Notify;
@@ -131,6 +132,7 @@ impl HeadlessSession {
         .with_skills_repo(sqlite.clone())
         .with_mcp_servers(sqlite.clone())
         .with_mcp_client(Arc::new(StdioMcpClient::new()))
+        .with_native_tool_provider(Arc::new(CodingToolProvider::new()))
         .with_export_files(Arc::new(LocalExportFileStore::new()))
         .with_blobs(Arc::new(LocalBlobStore::new(paths.blobs_dir.clone())))
         .with_provider_factory(Arc::new(CliProviderFactory));

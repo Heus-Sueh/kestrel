@@ -15,10 +15,10 @@ use kestrel_core::domain::{
     ModelLoadState, ModelServerOptions, ModelUserSettings, PendingToolApproval, ProjectFileId,
     ProjectFileRecord, ProjectId, ProjectRecord, PromptTemplateId, PromptTemplateRecord,
     ProviderConfig, ProviderId, ProviderKind, ProviderStatus, PullProgressEvent, SamplingParams,
-    SearchHit, SecretRef, SkillId, SkillRecord, SkillScope, SkillWriteRequest, StagedImageInput,
-    StagedImageSource, SystemInfo, SystemStats, ThemePreference, TokenUsage, ToolApprovalDecision,
-    is_image_mime, is_non_loopback_plain_http, is_sensitive_custom_header,
-    looks_like_image_filename, validate_image_bytes,
+    SearchHit, SecretRef, SkillId, SkillRecord, SkillScope, SkillWriteRequest, StagedEdit,
+    StagedEditId, StagedEditStatus, StagedImageInput, StagedImageSource, SystemInfo, SystemStats,
+    ThemePreference, TokenUsage, ToolApprovalDecision, is_image_mime, is_non_loopback_plain_http,
+    is_sensitive_custom_header, looks_like_image_filename, validate_image_bytes,
 };
 use kestrel_core::events::{AppCommand, ControlEvent, ProviderSecretUpdate, StreamDelta};
 use kestrel_core::skills::{
@@ -1303,6 +1303,8 @@ pub struct UiViewState {
     pub skill_reference_preview: Option<(SkillId, String, String)>,
     pub template_draft: Option<PromptTemplateDraft>,
     pub template_apply_modal: Option<TemplateApplyModalState>,
+    pub staged_edits: Vec<StagedEdit>,
+    pub staged_diffs_modal_open: bool,
     pub mcp_servers: Vec<McpServerConfig>,
     pub mcp_statuses: BTreeMap<McpServerId, McpServerStatus>,
     pub mcp_draft: Option<McpServerDraft>,
@@ -1383,6 +1385,8 @@ impl Default for UiViewState {
             skill_reference_preview: None,
             template_draft: None,
             template_apply_modal: None,
+            staged_edits: Vec::new(),
+            staged_diffs_modal_open: false,
             mcp_servers: Vec::new(),
             mcp_statuses: BTreeMap::new(),
             mcp_draft: None,
@@ -2447,6 +2451,9 @@ impl UiViewState {
             }
             ControlEvent::PromptTemplatesUpdated(templates) => {
                 self.prompt_templates = templates;
+            }
+            ControlEvent::StagedEditsUpdated(edits) => {
+                self.staged_edits = edits;
             }
             ControlEvent::ErrorBanner(message) => {
                 if let Some(provider) = self.active_provider_mut() {
@@ -3973,6 +3980,30 @@ impl UiViewState {
             self.active_chat.composer_text = format!("{token} {}", self.active_chat.composer_text);
         }
         self.active_chat.focus_composer_requested = true;
+    }
+
+    /// Number of staged Coding Agent diffs still awaiting user review.
+    #[must_use]
+    pub fn pending_staged_edit_count(&self) -> usize {
+        self.staged_edits
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.status,
+                    StagedEditStatus::Pending | StagedEditStatus::Accepted
+                )
+            })
+            .count()
+    }
+
+    /// Dispatches explicit user acceptance + disk application for a staged diff.
+    pub fn apply_staged_edit(&self, edit_id: StagedEditId, commands: &mut Vec<AppCommand>) {
+        commands.push(AppCommand::ApplyStagedEdit { edit_id });
+    }
+
+    /// Dispatches explicit user rejection for a staged diff (disk untouched).
+    pub fn reject_staged_edit(&self, edit_id: StagedEditId, commands: &mut Vec<AppCommand>) {
+        commands.push(AppCommand::RejectStagedEdit { edit_id });
     }
 
     /// Starts creating a new workspace project draft.

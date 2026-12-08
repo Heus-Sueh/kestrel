@@ -18,7 +18,8 @@ use crate::domain::{
     PendingToolApproval, ProjectFileId, ProjectFileRecord, ProjectId, ProjectRecord,
     PromptTemplateId, PromptTemplateRecord, ProviderConfig, ProviderId, ProviderStatus,
     PullProgressEvent, PullRequest, SamplingParams, SearchHit, SkillId, SkillRecord, SkillScope,
-    SkillWriteRequest, StagedImageInput, SystemInfo, SystemStats, ToolApprovalDecision,
+    SkillWriteRequest, StagedEdit, StagedEditId, StagedImageInput, SystemInfo, SystemStats,
+    ToolApprovalDecision,
 };
 use crate::error::CoreError;
 
@@ -364,6 +365,10 @@ pub enum AppCommand {
     UpsertPromptTemplate(PromptTemplateRecord),
     /// Deletes a persisted Prompt Template.
     DeletePromptTemplate { template_id: PromptTemplateId },
+    /// Accepts and applies a pending Coding Agent [`StagedEdit`] to disk after diff review.
+    ApplyStagedEdit { edit_id: StagedEditId },
+    /// Rejects a pending Coding Agent [`StagedEdit`] without modifying disk.
+    RejectStagedEdit { edit_id: StagedEditId },
     /// Cancels active background work and cleanly shuts down the core runtime.
     Shutdown,
 }
@@ -589,6 +594,8 @@ pub enum ControlEvent {
     },
     /// Updated list of persisted reusable Prompt Templates.
     PromptTemplatesUpdated(Vec<PromptTemplateRecord>),
+    /// Updated list of staged Coding Agent file edits awaiting user diff review.
+    StagedEditsUpdated(Vec<StagedEdit>),
     /// Non-fatal operational or validation error banner surfaced to the UI.
     ErrorBanner(String),
     /// Core runtime loop has cancelled child tasks and is ready to join.

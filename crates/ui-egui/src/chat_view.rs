@@ -1866,6 +1866,35 @@ fn render_floating_composer(
                 }
             }
 
+            if !state.staged_edits.is_empty() {
+                let pending = state.pending_staged_edit_count();
+                let label = if pending > 0 {
+                    format!("Diffs ({pending} pending)")
+                } else {
+                    format!("Diffs ({})", state.staged_edits.len())
+                };
+                let diff_color = if pending > 0 {
+                    tokens.status_warn
+                } else {
+                    tokens.text_secondary
+                };
+                let diff_btn = ui
+                    .add(
+                        Button::new(RichText::new(label).small().color(diff_color))
+                            .fill(tokens.bg_input)
+                            .stroke(Stroke::new(1.0, diff_color))
+                            .corner_radius(CornerRadius::same(14))
+                            .min_size(Vec2::new(0.0, 28.0)),
+                    )
+                    .on_hover_text("Review staged Coding Agent diffs (Accept & Apply or Reject)");
+                diff_btn.widget_info(|| {
+                    WidgetInfo::labeled(Role::Button, true, "Review staged diffs")
+                });
+                if diff_btn.clicked() {
+                    state.staged_diffs_modal_open = true;
+                }
+            }
+
             if is_empty_home {
                 let is_temp = state.active_chat.ephemeral;
                 let temp_fg = if is_temp {

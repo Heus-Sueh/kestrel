@@ -32,9 +32,10 @@ use crate::domain::{
     ProjectFileId, ProjectFileRecord, ProjectId, ProjectRecord, PromptTemplateId,
     PromptTemplateRecord, ProviderConfig, ProviderId, ProviderKind, PullRequest, SamplingParams,
     SecretRef, SkillId, SkillRecord, SkillReferenceCategory, SkillScope, SkillWriteRequest,
-    StagedImageInput, StagedImageSource, StoredBlob, TokenUsage, ToolApprovalDecision, ToolCall,
-    ToolDefinition, ToolExecutionResult, classify_attachment_bytes, is_image_mime,
-    is_sensitive_custom_header, new_ulid, validate_image_bytes,
+    StagedEdit, StagedEditId, StagedEditStatus, StagedImageInput, StagedImageSource, StoredBlob,
+    TokenUsage, ToolApprovalDecision, ToolCall, ToolDefinition, ToolExecutionContext,
+    ToolExecutionResult, classify_attachment_bytes, is_image_mime, is_sensitive_custom_header,
+    new_ulid, validate_image_bytes,
 };
 use crate::error::{CoreError, ProviderError, StorageError};
 use crate::events::{
@@ -58,6 +59,7 @@ use crate::ports::storage::{
 use crate::skills::{
     extract_template_variables, render_skills_system_block, select_skills_for_turn,
 };
+use crate::tools::{NativeToolProvider, ToolRegistry};
 
 const STATS_FETCH_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_TELEMETRY_POLL_INTERVAL: Duration = Duration::from_secs(5);
@@ -445,6 +447,7 @@ pub struct CoreDependencies {
     pub file_picker: Arc<dyn FilePicker>,
     pub mcp_servers: Arc<dyn McpServerRepository>,
     pub mcp_client: Arc<dyn McpClient>,
+    pub tool_registry: ToolRegistry,
     pub secrets: Arc<dyn SecretStore>,
     pub provider_factory: Arc<dyn ProviderFactory>,
     pub checkpoint_policy: CheckpointPolicy,
@@ -475,6 +478,7 @@ impl CoreDependencies {
             file_picker: Arc::new(NoopFilePicker),
             mcp_servers: Arc::new(NoopMcpServerRepository),
             mcp_client: Arc::new(NoopMcpClient),
+            tool_registry: ToolRegistry::new(),
             secrets,
             provider_factory: Arc::new(UnsupportedProviderFactory),
             checkpoint_policy: CheckpointPolicy::default(),
@@ -493,6 +497,13 @@ impl CoreDependencies {
     #[must_use]
     pub fn with_skills_repo(mut self, skills_repo: Arc<dyn SkillAndTemplateRepository>) -> Self {
         self.skills_repo = skills_repo;
+        self
+    }
+
+    /// Registers a built-in native tool provider (e.g. `CodingToolProvider`) into the unified [`ToolRegistry`].
+    #[must_use]
+    pub fn with_native_tool_provider(mut self, provider: Arc<dyn NativeToolProvider>) -> Self {
+        self.tool_registry.register(provider);
         self
     }
 
@@ -841,6 +852,7 @@ struct RuntimeCtx {
     mcp_tools: Arc<StdMutex<HashMap<McpServerId, Vec<ToolDefinition>>>>,
     pending_approvals: Arc<StdMutex<HashMap<String, oneshot::Sender<ToolApprovalDecision>>>>,
     active_jobs: Arc<StdMutex<HashMap<BackgroundJobId, CancellationToken>>>,
+    staged_edits: Arc<StdMutex<Vec<StagedEdit>>>,
     skills_cache: Arc<StdMutex<Vec<SkillRecord>>>,
     last_skills_project_id: Arc<StdMutex<Option<ProjectId>>>,
     telemetry_poller: Arc<StdMutex<Option<CancellationToken>>>,
@@ -869,6 +881,7 @@ async fn run_event_loop(
         mcp_tools: Arc::new(StdMutex::new(HashMap::new())),
         pending_approvals: Arc::new(StdMutex::new(HashMap::new())),
         active_jobs: Arc::new(StdMutex::new(HashMap::new())),
+        staged_edits: Arc::new(StdMutex::new(Vec::new())),
         skills_cache: Arc::new(StdMutex::new(Vec::new())),
         last_skills_project_id: Arc::new(StdMutex::new(None)),
         telemetry_poller: Arc::new(StdMutex::new(None)),
@@ -1590,6 +1603,12 @@ async fn dispatch_command(
         }
         AppCommand::DeletePromptTemplate { template_id } => {
             handle_delete_prompt_template_cmd(ctx, template_id).await;
+        }
+        AppCommand::ApplyStagedEdit { edit_id } => {
+            handle_apply_staged_edit_cmd(ctx, edit_id).await;
+        }
+        AppCommand::RejectStagedEdit { edit_id } => {
+            handle_reject_staged_edit_cmd(ctx, edit_id).await;
         }
         AppCommand::Shutdown => {}
     }
@@ -4788,7 +4807,8 @@ async fn run_persisted_chat_turn(
         current_branch.push(assistant_msg.clone());
         let mut chain_parent = Some(assistant_msg.id.clone());
 
-        let available_tools = active_mcp_tools_for_turn(&ctx).await;
+        let tool_ctx = resolve_tool_ctx_for_conversation(&ctx, &plan.conversation).await;
+        let available_tools = active_unified_tools_for_turn(&ctx, &tool_ctx).await;
         let server_configs: HashMap<McpServerId, McpServerConfig> = ctx
             .deps
             .mcp_servers
@@ -4877,7 +4897,50 @@ async fn run_persisted_chat_turn(
                             is_error: true,
                         },
                         ToolApprovalDecision::Approve => {
-                            if let Some(cfg) = server_configs.get(&tool_def.server_id).cloned() {
+                            if let Some(native_outcome) = ctx
+                                .deps
+                                .tool_registry
+                                .call_native(
+                                    &tool_ctx,
+                                    call.id.clone(),
+                                    &tool_def.qualified_name,
+                                    parsed_args.clone(),
+                                    plan.cancel.clone(),
+                                )
+                                .await
+                            {
+                                match native_outcome {
+                                    Ok(native_res) => {
+                                        if let Some(edit) = native_res.staged_edit {
+                                            let snapshot = {
+                                                let mut edits = ctx
+                                                    .staged_edits
+                                                    .lock()
+                                                    .unwrap_or_else(PoisonError::into_inner);
+                                                edits.push(edit);
+                                                edits.clone()
+                                            };
+                                            emit_ignoring_closed(
+                                                &ctx,
+                                                ControlEvent::StagedEditsUpdated(snapshot),
+                                            )
+                                            .await;
+                                        }
+                                        native_res.result
+                                    }
+                                    Err(ProviderError::Cancelled) => {
+                                        cancelled_during_tools = true;
+                                        break;
+                                    }
+                                    Err(err) => ToolExecutionResult {
+                                        tool_call_id: call.id.clone(),
+                                        content: format!("Native tool error: {err}"),
+                                        is_error: true,
+                                    },
+                                }
+                            } else if let Some(cfg) =
+                                server_configs.get(&tool_def.server_id).cloned()
+                            {
                                 match ctx
                                     .deps
                                     .mcp_client
@@ -5281,8 +5344,9 @@ async fn run_persisted_chat_turn_inner(
     } else {
         Vec::new()
     };
+    let tool_ctx = resolve_tool_ctx_for_conversation(ctx, conversation).await;
     let tools = if caps.supports_tools == CapabilitySupport::Supported {
-        active_mcp_tools_for_turn(ctx).await
+        active_unified_tools_for_turn(ctx, &tool_ctx).await
     } else {
         Vec::new()
     };
@@ -8004,6 +8068,100 @@ async fn handle_delete_prompt_template_cmd(ctx: &RuntimeCtx, template_id: Prompt
         return;
     }
     emit_prompt_templates_list(ctx).await;
+}
+
+async fn resolve_tool_ctx_for_conversation(
+    ctx: &RuntimeCtx,
+    conversation: &ConversationRecord,
+) -> ToolExecutionContext {
+    let project_root = if let Some(ref pid) = conversation.project_id {
+        resolve_project_root_dir(ctx, pid).await
+    } else {
+        None
+    };
+    ToolExecutionContext {
+        project_id: conversation.project_id.clone(),
+        project_root,
+        conversation_id: Some(conversation.id.clone()),
+    }
+}
+
+async fn active_unified_tools_for_turn(
+    ctx: &RuntimeCtx,
+    tool_ctx: &ToolExecutionContext,
+) -> Vec<ToolDefinition> {
+    let mcp_tools = active_mcp_tools_for_turn(ctx).await;
+    ctx.deps
+        .tool_registry
+        .list_unified_tools(tool_ctx, mcp_tools)
+}
+
+async fn handle_apply_staged_edit_cmd(ctx: &RuntimeCtx, edit_id: StagedEditId) {
+    let target = {
+        let edits = ctx
+            .staged_edits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        edits.iter().find(|e| e.id == edit_id).cloned()
+    };
+    let Some(edit) = target else {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner(format!("Staged edit '{edit_id}' not found.")),
+        )
+        .await;
+        return;
+    };
+    if edit.status != StagedEditStatus::Pending && edit.status != StagedEditStatus::Accepted {
+        return;
+    }
+    let project_root = if let Some(ref pid) = edit.project_id {
+        resolve_project_root_dir(ctx, pid).await
+    } else {
+        None
+    };
+    let tool_ctx = ToolExecutionContext {
+        project_id: edit.project_id.clone(),
+        project_root,
+        conversation_id: edit.conversation_id.clone(),
+    };
+    match ctx
+        .deps
+        .tool_registry
+        .apply_staged_edit(&tool_ctx, &edit)
+        .await
+    {
+        Ok(_) => {
+            let snapshot = {
+                let mut edits = ctx
+                    .staged_edits
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Some(slot) = edits.iter_mut().find(|e| e.id == edit_id) {
+                    slot.status = StagedEditStatus::Applied;
+                }
+                edits.clone()
+            };
+            emit_ignoring_closed(ctx, ControlEvent::StagedEditsUpdated(snapshot)).await;
+        }
+        Err(err) => {
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        }
+    }
+}
+
+async fn handle_reject_staged_edit_cmd(ctx: &RuntimeCtx, edit_id: StagedEditId) {
+    let snapshot = {
+        let mut edits = ctx
+            .staged_edits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(slot) = edits.iter_mut().find(|e| e.id == edit_id) {
+            slot.status = StagedEditStatus::Rejected;
+        }
+        edits.clone()
+    };
+    emit_ignoring_closed(ctx, ControlEvent::StagedEditsUpdated(snapshot)).await;
 }
 
 #[cfg(test)]

@@ -281,3 +281,44 @@ where
 {
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
+
+#[derive(Debug, Serialize)]
+pub(crate) struct EmbeddingsRequestDto<'a> {
+    pub(crate) model: &'a str,
+    pub(crate) input: &'a [String],
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct EmbeddingsResponseDto {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub(crate) data: Vec<EmbeddingItemDto>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct EmbeddingItemDto {
+    #[serde(default)]
+    pub(crate) index: usize,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub(crate) embedding: Vec<f32>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct RerankRequestDto<'a> {
+    pub(crate) model: &'a str,
+    pub(crate) query: &'a str,
+    pub(crate) documents: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) top_n: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct RerankResponseDto {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub(crate) results: Vec<RerankResultItemDto>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct RerankResultItemDto {
+    pub(crate) index: usize,
+    pub(crate) relevance_score: f32,
+}

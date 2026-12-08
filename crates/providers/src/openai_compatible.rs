@@ -11,11 +11,16 @@ use kestrel_core::domain::{
 };
 use kestrel_core::error::ProviderError;
 use kestrel_core::ports::BoxFuture;
-use kestrel_core::ports::provider::{AiProvider, ChatEventStream};
+use kestrel_core::ports::provider::{
+    AiProvider, ChatEventStream, EmbeddingProvider, RerankProvider, RerankScore,
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::http::{HttpTimeouts, ProviderHttpClient};
-use crate::openai_chat::{OpenAiModelsListDto, build_chat_request_dto};
+use crate::openai_chat::{
+    EmbeddingsRequestDto, EmbeddingsResponseDto, OpenAiModelsListDto, RerankRequestDto,
+    RerankResponseDto, build_chat_request_dto,
+};
 use crate::security::validate_endpoint;
 
 const DEFAULT_LOOPBACK_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -257,6 +262,70 @@ impl AiProvider for OpenAiCompatibleProvider {
             self.http
                 .post_sse_stream(url, &body, self.stream_idle_timeout(), cancel)
                 .await
+        })
+    }
+
+    fn as_embedding_provider(&self) -> Option<&dyn EmbeddingProvider> {
+        Some(self)
+    }
+
+    fn as_rerank_provider(&self) -> Option<&dyn RerankProvider> {
+        Some(self)
+    }
+}
+
+impl EmbeddingProvider for OpenAiCompatibleProvider {
+    fn embed<'a>(
+        &'a self,
+        model: &'a ModelId,
+        inputs: &'a [String],
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<Vec<Vec<f32>>, ProviderError>> {
+        Box::pin(async move {
+            let url = self.http.build_url("embeddings");
+            let body = EmbeddingsRequestDto {
+                model: model.as_str(),
+                input: inputs,
+            };
+            let mut resp: EmbeddingsResponseDto = self
+                .http
+                .post_json(url, &body, self.stream_idle_timeout(), cancel)
+                .await?;
+            resp.data.sort_by_key(|item| item.index);
+            Ok(resp.data.into_iter().map(|i| i.embedding).collect())
+        })
+    }
+}
+
+impl RerankProvider for OpenAiCompatibleProvider {
+    fn rerank<'a>(
+        &'a self,
+        model: &'a ModelId,
+        query: &'a str,
+        documents: &'a [String],
+        top_n: Option<usize>,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<Vec<RerankScore>, ProviderError>> {
+        Box::pin(async move {
+            let url = self.http.build_url("rerank");
+            let body = RerankRequestDto {
+                model: model.as_str(),
+                query,
+                documents,
+                top_n,
+            };
+            let resp: RerankResponseDto = self
+                .http
+                .post_json(url, &body, self.stream_idle_timeout(), cancel)
+                .await?;
+            Ok(resp
+                .results
+                .into_iter()
+                .map(|r| RerankScore {
+                    index: r.index,
+                    relevance_score: r.relevance_score,
+                })
+                .collect())
         })
     }
 }

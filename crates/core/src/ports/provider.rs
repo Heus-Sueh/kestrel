@@ -87,6 +87,43 @@ pub trait AiProvider: Send + Sync {
     fn as_hardware_telemetry(&self) -> Option<&dyn HardwareTelemetry> {
         None
     }
+
+    fn as_embedding_provider(&self) -> Option<&dyn EmbeddingProvider> {
+        None
+    }
+
+    fn as_rerank_provider(&self) -> Option<&dyn RerankProvider> {
+        None
+    }
+}
+
+/// Ranked document score returned by [`RerankProvider::rerank`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct RerankScore {
+    pub index: usize,
+    pub relevance_score: f32,
+}
+
+/// Optional semantic embeddings capability port (`/v1/embeddings`).
+pub trait EmbeddingProvider: Send + Sync {
+    fn embed<'a>(
+        &'a self,
+        model: &'a ModelId,
+        inputs: &'a [String],
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<Vec<Vec<f32>>, ProviderError>>;
+}
+
+/// Optional cross-encoder reranking capability port (`/v1/rerank`).
+pub trait RerankProvider: Send + Sync {
+    fn rerank<'a>(
+        &'a self,
+        model: &'a ModelId,
+        query: &'a str,
+        documents: &'a [String],
+        top_n: Option<usize>,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<Vec<RerankScore>, ProviderError>>;
 }
 
 /// Optional provider capability port for loading and unloading local models.

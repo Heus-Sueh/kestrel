@@ -464,11 +464,17 @@ pub fn render_shell_with_cache(
         render_template_apply_modal(&ctx, state, &tokens);
     }
 
-    if state.template_apply_modal.is_some()
+    if state.staged_diffs_modal_open && !state.staged_edits.is_empty() {
+        render_staged_diffs_modal(&ctx, state, &tokens, on_command);
+    }
+
+    if state.staged_diffs_modal_open
+        || state.template_apply_modal.is_some()
         || state.context_inspector_open
         || state.jobs_drawer_open
     {
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            state.staged_diffs_modal_open = false;
             state.template_apply_modal = None;
             state.context_inspector_open = false;
             state.jobs_drawer_open = false;
@@ -528,11 +534,13 @@ fn handle_global_shortcuts(
         return;
     }
 
-    if state.template_apply_modal.is_some()
+    if state.staged_diffs_modal_open
+        || state.template_apply_modal.is_some()
         || state.context_inspector_open
         || state.jobs_drawer_open
     {
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            state.staged_diffs_modal_open = false;
             state.template_apply_modal = None;
             state.context_inspector_open = false;
             state.jobs_drawer_open = false;
@@ -1887,5 +1895,149 @@ fn render_template_apply_modal(ctx: &egui::Context, state: &mut UiViewState, tok
         state.confirm_apply_template_modal();
     } else if resp.closed || !open {
         state.template_apply_modal = None;
+    }
+}
+
+fn render_staged_diffs_modal(
+    ctx: &egui::Context,
+    state: &mut UiViewState,
+    tokens: &ThemeTokens,
+    on_command: &mut dyn FnMut(AppCommand),
+) {
+    let mut open = state.staged_diffs_modal_open;
+    let edits_snapshot = state.staged_edits.clone();
+    let mut apply_id = None;
+    let mut reject_id = None;
+
+    let resp = Dialog::new("kestrel_staged_diffs_modal")
+        .title("Staged Code Diffs")
+        .description("Review proposed file changes before touching disk. Accept & Apply writes atomically with SHA-256 verification.")
+        .width(680.0)
+        .centered()
+        .close_button(true)
+        .overlay_closable(true)
+        .entrance(DialogEntrance::None)
+        .show(ctx, &mut open, |ui| {
+            ScrollArea::vertical()
+                .id_salt("kestrel_staged_diffs_scroll")
+                .max_height(420.0)
+                .show(ui, |ui| {
+                    for edit in &edits_snapshot {
+                        Frame::NONE
+                            .fill(tokens.bg_sidebar)
+                            .stroke(Stroke::new(1.0, tokens.border_subtle))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(&edit.rel_path)
+                                            .monospace()
+                                            .strong()
+                                            .color(tokens.text_primary),
+                                    );
+                                    let status_color = match edit.status {
+                                        kestrel_core::domain::StagedEditStatus::Applied => {
+                                            tokens.status_ok
+                                        }
+                                        kestrel_core::domain::StagedEditStatus::Rejected => {
+                                            tokens.status_error
+                                        }
+                                        kestrel_core::domain::StagedEditStatus::Pending
+                                        | kestrel_core::domain::StagedEditStatus::Accepted => {
+                                            tokens.status_warn
+                                        }
+                                    };
+                                    ui.label(
+                                        RichText::new(format!("[{}]", edit.status.as_str()))
+                                            .small()
+                                            .strong()
+                                            .color(status_color),
+                                    );
+                                    if matches!(
+                                        edit.status,
+                                        kestrel_core::domain::StagedEditStatus::Pending
+                                            | kestrel_core::domain::StagedEditStatus::Accepted
+                                    ) {
+                                        let apply_btn = ui.small_button("Accept & Apply");
+                                        apply_btn.widget_info(|| {
+                                            WidgetInfo::labeled(
+                                                Role::Button,
+                                                true,
+                                                format!("Apply staged edit {}", edit.rel_path),
+                                            )
+                                        });
+                                        if apply_btn.clicked() {
+                                            apply_id = Some(edit.id.clone());
+                                        }
+                                        let reject_btn = ui.small_button("Reject");
+                                        reject_btn.widget_info(|| {
+                                            WidgetInfo::labeled(
+                                                Role::Button,
+                                                true,
+                                                format!("Reject staged edit {}", edit.rel_path),
+                                            )
+                                        });
+                                        if reject_btn.clicked() {
+                                            reject_id = Some(edit.id.clone());
+                                        }
+                                    }
+                                });
+                                if !edit.description.is_empty() {
+                                    ui.label(
+                                        RichText::new(&edit.description)
+                                            .small()
+                                            .color(tokens.text_secondary),
+                                    );
+                                }
+                                ui.add_space(4.0);
+                                Frame::NONE
+                                    .fill(tokens.bg_canvas)
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(Margin::same(8))
+                                    .show(ui, |ui| {
+                                        for line in edit.unified_diff.lines().take(120) {
+                                            let line_color = if line.starts_with("+++")
+                                                || line.starts_with("---")
+                                                || line.starts_with("@@")
+                                            {
+                                                tokens.accent_primary
+                                            } else if line.starts_with('+') {
+                                                tokens.status_ok
+                                            } else if line.starts_with('-') {
+                                                tokens.status_error
+                                            } else {
+                                                tokens.text_secondary
+                                            };
+                                            ui.label(
+                                                RichText::new(line)
+                                                    .monospace()
+                                                    .small()
+                                                    .color(line_color),
+                                            );
+                                        }
+                                    });
+                            });
+                        ui.add_space(6.0);
+                    }
+                });
+        });
+
+    if resp.closed || !open {
+        state.staged_diffs_modal_open = false;
+    }
+    if let Some(id) = apply_id {
+        let mut cmds = Vec::new();
+        state.apply_staged_edit(id, &mut cmds);
+        for cmd in cmds {
+            on_command(cmd);
+        }
+    }
+    if let Some(id) = reject_id {
+        let mut cmds = Vec::new();
+        state.reject_staged_edit(id, &mut cmds);
+        for cmd in cmds {
+            on_command(cmd);
+        }
     }
 }

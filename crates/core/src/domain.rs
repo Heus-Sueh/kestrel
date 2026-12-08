@@ -69,6 +69,10 @@ macro_rules! string_id {
 }
 
 string_id!(
+    /// Unique identifier for a staged reviewable file edit proposed by the Coding Agent.
+    StagedEditId
+);
+string_id!(
     /// Unique identifier for a discovered or user-created Agent Skill.
     SkillId
 );
@@ -108,6 +112,14 @@ string_id!(
     /// Open identifier for a server-advertised inference backend (e.g. `vulkan`, `rocm`, `npu-future-v2`).
     BackendId
 );
+
+impl StagedEditId {
+    /// Creates a new ULID-backed staged edit identifier.
+    #[must_use]
+    pub fn new_ulid() -> Self {
+        Self(new_ulid())
+    }
+}
 
 impl PromptTemplateId {
     /// Creates a new ULID-backed prompt template identifier.
@@ -2113,4 +2125,92 @@ impl PromptTemplateRecord {
         }
         Ok(())
     }
+}
+
+/// Risk classification for tools registered in the unified `ToolRegistry`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolSafetyClass {
+    /// Pure inspection (list files, read file, search, AST/LSP symbols, git status/diff/log).
+    ReadOnly,
+    /// Generates a reviewable diff in memory without mutating disk (`StagedEdit`).
+    ProposeEdit,
+    /// Writes or deletes files inside `project.root_dir` (requires explicit user approval).
+    MutateWorkspace,
+    /// Runs a bounded command/test process inside `project.root_dir` (requires explicit approval).
+    ExecuteCommand,
+    /// Creates a Git commit or mutates Git history (requires explicit approval).
+    GitCommit,
+}
+
+impl ToolSafetyClass {
+    #[must_use]
+    pub const fn requires_explicit_approval(self) -> bool {
+        !matches!(self, Self::ReadOnly | Self::ProposeEdit)
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read_only",
+            Self::ProposeEdit => "propose_edit",
+            Self::MutateWorkspace => "mutate_workspace",
+            Self::ExecuteCommand => "execute_command",
+            Self::GitCommit => "git_commit",
+        }
+    }
+}
+
+/// Review lifecycle state for a Coding Agent [`StagedEdit`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StagedEditStatus {
+    Pending,
+    Accepted,
+    Applied,
+    Rejected,
+}
+
+impl StagedEditStatus {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Accepted => "accepted",
+            Self::Applied => "applied",
+            Self::Rejected => "rejected",
+        }
+    }
+}
+
+/// Proposed file modification staged for user diff review (**Accept / Reject / Apply**)
+/// prior to touching disk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StagedEdit {
+    pub id: StagedEditId,
+    #[serde(default)]
+    pub project_id: Option<ProjectId>,
+    #[serde(default)]
+    pub conversation_id: Option<ConversationId>,
+    /// Workspace-relative POSIX path inside `project.root_dir`.
+    pub rel_path: String,
+    #[serde(default)]
+    pub description: String,
+    /// SHA-256 of the file when staged (`None` if creating a brand-new file), checked on Apply.
+    #[serde(default)]
+    pub original_sha256: Option<String>,
+    pub original_content: String,
+    pub proposed_content: String,
+    /// Unified diff rendered for native UI review.
+    pub unified_diff: String,
+    pub status: StagedEditStatus,
+    pub created_at: i64,
+}
+
+/// Workspace context passed to native tool providers during tool listing and execution.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ToolExecutionContext {
+    pub project_id: Option<ProjectId>,
+    pub project_root: Option<std::path::PathBuf>,
+    pub conversation_id: Option<ConversationId>,
 }

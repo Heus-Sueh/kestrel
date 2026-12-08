@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/core", "crates/storage", "crates/providers", "crates/ui-egui", "apps/desktop", "apps/cli"]
+members = ["crates/core", "crates/storage", "crates/providers", "crates/tools-coding", "crates/ui-egui", "apps/desktop", "apps/cli"]
 resolver = "2"
 
 [workspace.package]
@@ -27,6 +27,7 @@ futures-core = "0.3"
 futures-util = "0.3"
 keyring = { version = "3", default-features = false, features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 pulldown-cmark = { version = "0.13", default-features = false }
+regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
 rusqlite = { version = "0.43", features = ["bundled", "modern_sqlite"] }
 serde = { version = "1", features = ["derive"] }
@@ -42,4 +43,5 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ulid = "1"
 url = "2"
+walkdir = "2"
 wiremock = "0.6"

@@ -27,6 +27,7 @@ use kestrel_storage::{
     LocalBlobStore, LocalExportFileStore, LocalSkillStore, SqliteStore, StrictSecretStore,
     TomlSettingsStore,
 };
+use kestrel_tools_coding::CodingToolProvider;
 use kestrel_ui::{EguiRepaintSignal, KestrelApp, UiLaunchInfo};
 use paths::AppPaths;
 use thiserror::Error;
@@ -285,6 +286,7 @@ async fn bootstrap(paths: &AppPaths) -> Result<BootstrapContext, BootstrapError>
         .with_skills_repo(sqlite.clone())
         .with_mcp_servers(sqlite.clone())
         .with_mcp_client(Arc::new(StdioMcpClient::new()))
+        .with_native_tool_provider(Arc::new(CodingToolProvider::new()))
         .with_export_files(Arc::new(LocalExportFileStore::new()))
         .with_blobs(Arc::new(LocalBlobStore::new(paths.blobs_dir.clone())))
         .with_file_picker(Arc::new(DesktopFilePicker::new()))
