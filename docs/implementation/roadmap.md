@@ -1,6 +1,6 @@
 # Implementation Roadmap
 
-**Date:** 2026-12-06 *(Expanded post-M7c to include Agentic Workspace & Post-M7 phases M8–M16)*  
+**Date:** 2026-12-07 *(Updated with Simplicity-First UX Principle and M10.5 Zero-Configuration Managed Runtime & Progressive Disclosure)*  
 **Workflow:** `STUDY → BUILD → CHECK → REFINE` per milestone. Never mark a milestone done until its real acceptance criteria and workspace checks pass.
 
 Standard verification gate for every code milestone (M1+):
@@ -10,6 +10,15 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
+
+## Simplicity-First UX Principle *(Cross-Milestone Product Contract)*
+
+Kestrel must provide a straightforward, local-first AI experience for non-technical users. Its primary experience must remain accessible without requiring knowledge of inference runtimes, context windows, RAG, tool calling, or agent orchestration.
+
+- **Zero-Configuration Startup:** Users must never need to independently install, configure, or launch an inference server. Kestrel manages the inference runtime lifecycle internally (initialization, startup, health supervision, error recovery, clean shutdown), handles backend selection automatically, and guides users through **Download Kestrel → Open → Download a model → Start chatting.**
+- **Automatic Intelligence:** Context optimization, RAG, skills, structured output repair, evaluation/verification, and routing operate automatically by default without manual tuning.
+- **Progressive Disclosure:** Technical configuration and diagnostic tools (`Providers`, `Context Inspector`, `MCP`, `Background Jobs`, advanced samplers, `Skills & Templates` authoring) remain optional and isolated behind an explicit **Advanced / Developer Mode** toggle (off by default) or revealed only when directly relevant to the user's current action.
+- **Core Principle:** **Powerful by default, simple by design.**
 
 ---
 
@@ -195,6 +204,26 @@ Architectural invariants preserved across every milestone below:
   1. Access outside `project.root_dir`, terminal/code execution, and Git commits are blocked without explicit user approval.
   2. Proposed code edits render accurate diffs and only mutate files after user acceptance.
   3. Planner + Executor + Self-Verification + Execution Recovery pass end-to-end on a real local Git test repository.
+
+---
+
+## M10.5 — Zero-Configuration Managed Runtime, First-Run Onboarding & Progressive Disclosure *(High Priority)*
+
+- **Goal:** Deliver the **Simplicity-First UX Principle** (*"Powerful by default, simple by design"*) so non-technical users go directly from **Download Kestrel → Open → Download a model → Start chatting** with zero manual server setup and an uncluttered default interface.
+- **Deliverables:**
+  - **Managed Runtime Supervisor (`kestrel-core` + `kestrel-providers` + `apps/desktop`):**
+    - `ManagedRuntimeController` port + `ManagedLemonadeRuntime` supervisor managing the local inference server lifecycle automatically: adopts an already-running local instance cleanly (`AdoptedExternal`) or spawns a managed child runtime (`<data_dir>/runtime/` or installed `lemond`/`lemonade-server`/`llama-server`) with `kill_on_drop(true)`, health readiness polling, 1-click restart/recovery on crash, and guaranteed child cleanup on app exit (never killing externally owned servers).
+    - Lightweight host hardware detection (RAM, GPU/accelerator detection, recommended backend selection) powering automatic backend defaults and starter-model sizing.
+    - Human-friendly error translator converting low-level HTTP/RPC/runtime errors into clear, actionable guidance.
+  - **Zero-Configuration First-Run Onboarding (`kestrel-core::onboarding` + `kestrel-ui`):**
+    - When no local models are installed yet, present a clean, jargon-free starter flow recommending 3 hardware-appropriate starter models (**Fast**, **Balanced**, **Quality**) with 1-click **Download & Chat** (`InstallStarterModel`: downloads with live progress, loads automatically, and transitions straight into chat).
+  - **Progressive Disclosure (`AppSettings::advanced_mode: bool`, default `false`):**
+    - **Simple Mode (default):** clean sidebar (`New Chat`, `Temporary Chat`, `Search`, `Projects`, `Models`, `Settings`) and distraction-free composer (message input, file attach, model selector, plus `Diffs` only when pending edits exist). Hides raw token gauges, `Context Inspector`, `Providers`, `MCP`, `Background Jobs`, and `Skills & Templates` authoring from the primary chat surface.
+    - **Advanced / Developer Mode (explicit opt-in in *Settings → General*):** unlocks the full power-user surface (`Providers`, `Assistants`, `Skills & Templates`, `Context Inspector`, `Background Jobs`, `MCP`, sampling parameters, and diagnostics).
+- **Acceptance Criteria:**
+  1. `ManagedLemonadeRuntime` adopts an existing healthy server without spawning duplicates, spawns & supervises a managed child server when absent, restarts cleanly on demand, and terminates only managed children on shutdown.
+  2. Starter model recommendation filters/sizes models for detected host RAM/GPU and 1-click `InstallStarterModel` completes download → load → chat readiness without manual provider setup.
+  3. Default `Simple Mode` hides technical/diagnostic surfaces (`Providers`, `Context Inspector`, `@Skill`/`Templates` authoring) while `Advanced Mode` exposes all power-user tools with 0 idle repaints and full AccessKit semantics.
 
 ---
 

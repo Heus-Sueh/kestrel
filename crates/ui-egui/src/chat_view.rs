@@ -264,11 +264,12 @@ fn render_active_chat_layout(
                 if state.active_chat.jump_to_bottom_visible {
                     ui.vertical_centered(|ui| {
                         let jump_btn = ui.add(
-                            Button::new(
-                                RichText::new("Jump to latest v")
+                            Button::new((
+                                RichText::new("Jump to latest")
                                     .small()
                                     .color(tokens.text_primary),
-                            )
+                                icon_atom(Icon::ArrowDown, 13.0, tokens.text_primary),
+                            ))
                             .fill(tokens.bg_elevated)
                             .stroke(Stroke::new(1.0, tokens.border_subtle))
                             .corner_radius(CornerRadius::same(12)),
@@ -920,11 +921,12 @@ fn render_message_stream(
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
                     let expanded = state.expanded_tool_messages.contains(&msg_id);
-                    let toggle_text = if expanded {
-                        format!("v Tool · {tool_name}")
+                    let chevron = if expanded {
+                        Icon::ChevronDown
                     } else {
-                        format!("> Tool · {tool_name}")
+                        Icon::ChevronRight
                     };
+                    let tool_title = format!("Tool · {tool_name}");
                     let border = if is_err {
                         tokens.status_error
                     } else {
@@ -940,12 +942,13 @@ fn render_message_stream(
                             ui.set_max_width(col_width);
                             ui.horizontal_wrapped(|ui| {
                                 let toggle_btn = ui.add(
-                                    Button::new(
-                                        RichText::new(&toggle_text)
+                                    Button::new((
+                                        icon_atom(chevron, 13.0, tokens.text_secondary),
+                                        RichText::new(&tool_title)
                                             .small()
                                             .strong()
                                             .color(tokens.text_primary),
-                                    )
+                                    ))
                                     .fill(Color32::TRANSPARENT)
                                     .stroke(Stroke::NONE),
                                 );
@@ -1050,23 +1053,24 @@ fn render_message_stream(
                             }
                         });
 
-                        // Collapsible reasoning disclosure (crisp ASCII chevron, zero tofu glyphs)
+                        // Collapsible reasoning disclosure with crisp Lucide chevron SVG
                         if let Some(ref reasoning_text) = reasoning
                             && !reasoning_text.is_empty()
                         {
                             ui.add_space(6.0);
                             let expanded = state.active_chat.messages[idx].reasoning_expanded;
-                            let toggle_text = if expanded {
-                                "v Reasoning"
+                            let chevron = if expanded {
+                                Icon::ChevronDown
                             } else {
-                                "> Reasoning"
+                                Icon::ChevronRight
                             };
                             let toggle_btn = ui.add(
-                                Button::new(
-                                    RichText::new(toggle_text)
+                                Button::new((
+                                    icon_atom(chevron, 12.0, tokens.text_secondary),
+                                    RichText::new("Reasoning")
                                         .small()
                                         .color(tokens.text_secondary),
-                                )
+                                ))
                                 .fill(tokens.bg_elevated)
                                 .stroke(Stroke::new(1.0, tokens.border_subtle))
                                 .corner_radius(CornerRadius::same(8)),
@@ -1149,9 +1153,45 @@ fn render_message_stream(
                                     );
                                 });
                         } else if status == MessageStatus::Streaming {
-                            ui.label(
-                                RichText::new("Thinking…").small().color(tokens.text_muted),
-                            );
+                            if let Some(loading_name) = state.active_loading_model_label() {
+                                Frame::NONE
+                                    .fill(tokens.bg_elevated)
+                                    .stroke(Stroke::new(1.0, tokens.border_subtle))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(Margin::symmetric(10, 8))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.spinner();
+                                            let lbl_text = format!(
+                                                "Loading {loading_name} into memory…"
+                                            );
+                                            let lbl = ui.label(
+                                                RichText::new(&lbl_text)
+                                                    .small()
+                                                    .strong()
+                                                    .color(tokens.text_primary),
+                                            );
+                                            lbl.widget_info(|| {
+                                                WidgetInfo::labeled(
+                                                    Role::Label,
+                                                    true,
+                                                    lbl_text.clone(),
+                                                )
+                                            });
+                                        });
+                                        ui.add_space(4.0);
+                                        ui.add(
+                                            egui::ProgressBar::new(0.35)
+                                                .desired_width(220.0)
+                                                .desired_height(6.0)
+                                                .animate(true),
+                                        );
+                                    });
+                            } else {
+                                ui.label(
+                                    RichText::new("Thinking…").small().color(tokens.text_muted),
+                                );
+                            }
                         }
 
                         // Inline error card
@@ -1798,7 +1838,7 @@ fn render_floating_composer(
                 });
             }
 
-            if !state.skills.is_empty() {
+            if state.settings.advanced_mode && !state.skills.is_empty() {
                 let enabled_skills: Vec<String> = state
                     .skills
                     .iter()
@@ -1833,7 +1873,7 @@ fn render_floating_composer(
                 }
             }
 
-            if !state.prompt_templates.is_empty() {
+            if state.settings.advanced_mode && !state.prompt_templates.is_empty() {
                 let templates_snapshot: Vec<(kestrel_core::domain::PromptTemplateId, String)> =
                     state
                         .prompt_templates
@@ -1947,7 +1987,9 @@ fn render_floating_composer(
                         on_command(cmd);
                     }
                 }
-            } else if let Some(tokens_used) = state.active_chat.last_turn_tokens {
+            } else if state.settings.advanced_mode
+                && let Some(tokens_used) = state.active_chat.last_turn_tokens
+            {
                 let gauge_text = match state.active_chat.known_context_length {
                     Some(window) => format!("Context: {tokens_used} / {window} tokens"),
                     None => format!("Context: {tokens_used} tokens"),
@@ -1982,7 +2024,9 @@ fn render_floating_composer(
                         state.context_inspector_open = true;
                     }
                 }
-            } else if let Some(last_report) = state.active_chat.context_history.last() {
+            } else if state.settings.advanced_mode
+                && let Some(last_report) = state.active_chat.context_history.last()
+            {
                 let gauge_text = format!(
                     "Context: ~{} / {} tokens",
                     last_report.estimated_prompt_tokens, last_report.max_context_tokens
@@ -2015,6 +2059,13 @@ fn render_floating_composer(
                         Some(state.active_chat.context_history.len().saturating_sub(1));
                     state.context_inspector_open = true;
                 }
+            } else if let Some(loading_name) = state.active_loading_model_label() {
+                ui.spinner();
+                ui.label(
+                    RichText::new(format!("Loading {loading_name}…"))
+                        .small()
+                        .color(tokens.accent_primary),
+                );
             } else if !has_model {
                 ui.label(
                     RichText::new("Select a model to send.")
@@ -2262,25 +2313,6 @@ fn render_empty_chat_view(
                         }
                     }
 
-                    let has_installed_models = state.has_any_installed_model();
-                    if !has_installed_models {
-                        ui.add_space(10.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                RichText::new("No installed models available yet.")
-                                    .small()
-                                    .color(tokens.text_secondary),
-                            );
-                            let providers_btn = ui.small_button("Open Providers");
-                            providers_btn.widget_info(|| {
-                                WidgetInfo::labeled(Role::Button, true, "Open Providers from Home")
-                            });
-                            if providers_btn.clicked() {
-                                state.open_providers();
-                            }
-                        });
-                    }
-
                     // Backward-compatible rendering when a legacy quick_stream state is active (M2 tests).
                     if state.quick_stream.status != QuickStreamStatus::Idle
                         || !state.quick_stream.content.is_empty()
@@ -2289,22 +2321,221 @@ fn render_empty_chat_view(
                         ui.add_space(14.0);
                         render_legacy_quick_stream_card(ui, state, tokens);
                     }
+
+                    let has_installed_models = state.has_any_installed_model();
+                    if !has_installed_models {
+                        ui.add_space(12.0);
+                        render_first_run_starter_onboarding(ui, state, tokens, on_command);
+                    }
                 });
             });
         });
 }
 
+fn render_first_run_starter_onboarding(
+    ui: &mut Ui,
+    state: &mut UiViewState,
+    tokens: &ThemeTokens,
+    on_command: &mut dyn FnMut(AppCommand),
+) {
+    card_frame(tokens).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(
+            RichText::new("Get Started in One Click")
+                .strong()
+                .color(tokens.text_primary),
+        );
+        ui.label(
+            RichText::new(format!(
+                "Download a private local AI model sized for your computer ({:.0} GB RAM · {} backend) and start chatting right away.",
+                state.host_hardware.total_ram_gib, state.host_hardware.recommended_backend
+            ))
+            .small()
+            .color(tokens.text_secondary),
+        );
+
+        if let Some(ref rt) = state.managed_runtime {
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                let color = if rt.state.is_ready() {
+                    tokens.status_ok
+                } else {
+                    tokens.status_warn
+                };
+                ui.label(
+                    RichText::new(rt.state.friendly_label())
+                        .small()
+                        .strong()
+                        .color(color),
+                );
+                if !rt.message.is_empty() && !rt.state.is_ready() {
+                    ui.label(
+                        RichText::new(&rt.message)
+                            .small()
+                            .color(tokens.text_muted),
+                    );
+                }
+                if !rt.state.is_ready() && rt.can_restart {
+                    let restart_btn = ui.small_button("Restart Engine");
+                    restart_btn.widget_info(|| {
+                        WidgetInfo::labeled(Role::Button, true, "Restart local AI engine")
+                    });
+                    if restart_btn.clicked() {
+                        let mut cmds = Vec::new();
+                        state.restart_managed_runtime(&mut cmds);
+                        for cmd in cmds {
+                            on_command(cmd);
+                        }
+                    }
+                }
+            });
+        }
+
+        ui.add_space(8.0);
+        let recs = state.starter_model_recommendations();
+        let mut chosen_model: Option<kestrel_core::domain::ModelId> = None;
+
+        for rec in &recs {
+            let active_pull = state
+                .active_pulls
+                .iter()
+                .find(|((_, mid), _)| mid == &rec.model_id)
+                .map(|(_, pull)| pull.clone());
+
+            Frame::NONE
+                .fill(tokens.bg_sidebar)
+                .stroke(Stroke::new(
+                    1.0,
+                    if rec.recommended {
+                        tokens.accent_primary
+                    } else {
+                        tokens.border_subtle
+                    },
+                ))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::same(10))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} · {}",
+                                rec.tier.label(),
+                                rec.display_name
+                            ))
+                            .strong()
+                            .color(tokens.text_primary),
+                        );
+                        ui.label(
+                            RichText::new(&rec.size_label)
+                                .small()
+                                .color(tokens.text_muted),
+                        );
+                        if rec.recommended {
+                            ui.label(
+                                RichText::new("[Recommended]")
+                                    .small()
+                                    .strong()
+                                    .color(tokens.accent_primary),
+                            );
+                        } else if !rec.fits_hardware {
+                            ui.label(
+                                RichText::new(format!("[Needs {:.0} GB+ RAM]", rec.min_ram_gib))
+                                    .small()
+                                    .color(tokens.status_warn),
+                            );
+                        }
+                    });
+                    ui.label(
+                        RichText::new(&rec.summary)
+                            .small()
+                            .color(tokens.text_secondary),
+                    );
+                    ui.add_space(4.0);
+                    if let Some(pull) = active_pull {
+                        let pct = pull.percent.unwrap_or(0.0).clamp(0.0, 100.0);
+                        ui.label(
+                            RichText::new(format!("Downloading… {:.0}% ({})", pct, pull.status))
+                                .small()
+                                .color(tokens.accent_primary),
+                        );
+                    } else {
+                        let btn = ui.small_button("Download & Chat");
+                        btn.widget_info(|| {
+                            WidgetInfo::labeled(
+                                Role::Button,
+                                true,
+                                format!("Download starter model {}", rec.tier.label()),
+                            )
+                        });
+                        if btn.clicked() {
+                            chosen_model = Some(rec.model_id.clone());
+                        }
+                    }
+                });
+            ui.add_space(6.0);
+        }
+
+        if let Some(model_id) = chosen_model {
+            let mut cmds = Vec::new();
+            state.install_starter_model(model_id, &mut cmds);
+            for cmd in cmds {
+                on_command(cmd);
+            }
+        }
+
+        if state.settings.advanced_mode {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                let providers_btn = ui.small_button("Open Providers");
+                providers_btn.widget_info(|| {
+                    WidgetInfo::labeled(Role::Button, true, "Open Providers from Home")
+                });
+                if providers_btn.clicked() {
+                    state.open_providers();
+                }
+            });
+        }
+    });
+}
+
 fn render_legacy_quick_stream_card(ui: &mut Ui, state: &mut UiViewState, tokens: &ThemeTokens) {
     card_frame(tokens).show(ui, |ui| {
+        let loading_model = state.active_loading_model_label();
         let (status_color, status_text) = match &state.quick_stream.status {
             QuickStreamStatus::Idle => (tokens.text_muted, String::new()),
-            QuickStreamStatus::Streaming => (tokens.status_warn, "Streaming…".to_owned()),
+            QuickStreamStatus::Streaming => {
+                if let Some(ref name) = loading_model {
+                    (
+                        tokens.accent_primary,
+                        format!("Loading {name} into memory…"),
+                    )
+                } else {
+                    (tokens.status_warn, "Streaming…".to_owned())
+                }
+            }
             QuickStreamStatus::Completed => (tokens.status_ok, "Completed".to_owned()),
             QuickStreamStatus::Stopped => (tokens.status_warn, "Stopped".to_owned()),
             QuickStreamStatus::Failed(err) => (tokens.status_error, format!("Failed: {err}")),
         };
         if !status_text.is_empty() {
-            ui.label(RichText::new(status_text).small().color(status_color));
+            ui.horizontal(|ui| {
+                if loading_model.is_some()
+                    && matches!(state.quick_stream.status, QuickStreamStatus::Streaming)
+                {
+                    ui.spinner();
+                }
+                ui.label(RichText::new(status_text).small().color(status_color));
+            });
+            if loading_model.is_some()
+                && matches!(state.quick_stream.status, QuickStreamStatus::Streaming)
+            {
+                ui.add(
+                    egui::ProgressBar::new(0.35)
+                        .desired_width(220.0)
+                        .desired_height(6.0)
+                        .animate(true),
+                );
+            }
         }
         if !state.quick_stream.submitted_prompt.is_empty() {
             ui.label(
@@ -2623,9 +2854,11 @@ fn render_session_tabs_bar(
                                             select_tab = Some(cid.clone());
                                         }
                                         let close_btn = ui.add(
-                                            Button::new(
-                                                RichText::new("×").small().color(tokens.text_muted),
-                                            )
+                                            Button::new(icon_atom(
+                                                Icon::Close,
+                                                11.0,
+                                                tokens.text_muted,
+                                            ))
                                             .frame(false),
                                         );
                                         close_btn.widget_info(|| {
@@ -2642,7 +2875,12 @@ fn render_session_tabs_bar(
                                 });
                         }
 
-                        let add_tab_btn = ui.small_button("+");
+                        let add_tab_btn = ui
+                            .add(
+                                Button::new(icon_atom(Icon::Plus, 13.0, tokens.text_secondary))
+                                    .small(),
+                            )
+                            .on_hover_text("New session tab");
                         add_tab_btn.widget_info(|| {
                             WidgetInfo::labeled(Role::Button, true, "New session tab")
                         });

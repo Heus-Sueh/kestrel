@@ -10,6 +10,7 @@ use fastframe_ui::{Button as FfButton, Tag};
 use kestrel_core::domain::{AssistantProfile, ModelId, ProviderId};
 use kestrel_core::events::AppCommand;
 
+use crate::icons::Icon;
 use crate::state::UiViewState;
 use crate::theme::ThemeTokens;
 
@@ -26,7 +27,11 @@ pub fn render_assistants_view(
         ui.heading(RichText::new("Assistants").color(tokens.text_primary));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let new_btn = ui
-                .add(FfButton::primary("+ New Assistant").disabled(is_editing))
+                .add(
+                    FfButton::primary("New Assistant")
+                        .icon(Icon::Plus.image(tokens.accent_text, 14.0))
+                        .disabled(is_editing),
+                )
                 .on_disabled_hover_text("Finish or cancel the current assistant form first");
             new_btn.widget_info(|| WidgetInfo::labeled(Role::Button, !is_editing, "New Assistant"));
             if new_btn.clicked() {

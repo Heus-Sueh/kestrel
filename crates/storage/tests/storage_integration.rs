@@ -623,6 +623,7 @@ async fn toml_settings_atomic_roundtrip_reset_and_rejects_corrupt_or_future_sche
             ..Default::default()
         },
         default_system_prompt: "Default concise prompt.".into(),
+        advanced_mode: true,
     };
     store.save(&custom).await.unwrap();
     assert_eq!(store.load().await.unwrap(), custom);

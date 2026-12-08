@@ -6,6 +6,7 @@ use fastframe_ui::{Button as FfButton, Tag};
 use kestrel_core::domain::{McpServerConfig, McpServerStatus};
 use kestrel_core::events::AppCommand;
 
+use crate::icons::Icon;
 use crate::state::UiViewState;
 use crate::theme::ThemeTokens;
 
@@ -49,7 +50,10 @@ pub fn render_settings_tools(
                 );
 
                 ui.add_space(8.0);
-                let add_btn = ui.add(FfButton::primary("+ Add MCP Server"));
+                let add_btn = ui.add(
+                    FfButton::primary("Add MCP Server")
+                        .icon(Icon::Plus.image(tokens.accent_text, 14.0)),
+                );
                 add_btn.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Add MCP Server"));
                 if add_btn.clicked() {
                     state.begin_new_mcp_server();
@@ -88,7 +92,7 @@ pub fn render_settings_tools(
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(
-                        "Click \"+ Add MCP Server\" to register a local stdio command (for example, npx, uvx, python3, or a native MCP binary).",
+                        "Click \"Add MCP Server\" to register a local stdio command (for example, npx, uvx, python3, or a native MCP binary).",
                     )
                     .small()
                     .color(tokens.text_secondary),

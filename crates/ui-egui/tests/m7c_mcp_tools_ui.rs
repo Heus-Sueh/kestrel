@@ -98,6 +98,10 @@ fn m7c_ui_renders_tools_settings_approval_modal_and_tool_cards_with_zero_idle_re
             labels: vec!["tools".into()],
         }],
     });
+    // Sole installed model is auto-selected as default (M10.5); clearing selection reports false.
+    assert_eq!(state.selected_model, Some((pid.clone(), mid.clone())));
+    assert!(state.active_model_supports_tools());
+    state.selected_model = None;
     assert!(!state.active_model_supports_tools());
     state.selected_model = Some((pid.clone(), mid.clone()));
     assert!(state.active_model_supports_tools());

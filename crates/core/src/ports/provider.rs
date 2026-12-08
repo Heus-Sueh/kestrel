@@ -7,11 +7,11 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 use crate::domain::{
-    ChatRequest, ChatStreamEvent, DownloadAction, DownloadInfo, InferenceStats, LoadOptions,
-    McpServerConfig, McpServerId, ModelId, ModelInfo, ModelListFilter, ModelLoadOptions,
-    ModelServerOptions, ProviderCapabilities, ProviderConfig, ProviderId, ProviderKind,
-    ProviderStatus, PullProgressEvent, PullRequest, SystemInfo, SystemStats, ToolDefinition,
-    ToolExecutionResult,
+    ChatRequest, ChatStreamEvent, DownloadAction, DownloadInfo, HostHardwareProfile,
+    InferenceStats, LoadOptions, ManagedRuntimeStatus, McpServerConfig, McpServerId, ModelId,
+    ModelInfo, ModelListFilter, ModelLoadOptions, ModelServerOptions, ProviderCapabilities,
+    ProviderConfig, ProviderId, ProviderKind, ProviderStatus, PullProgressEvent, PullRequest,
+    SystemInfo, SystemStats, ToolDefinition, ToolExecutionResult,
 };
 use crate::error::ProviderError;
 use crate::ports::{BoxFuture, BoxStream};
@@ -124,6 +124,26 @@ pub trait RerankProvider: Send + Sync {
         top_n: Option<usize>,
         cancel: CancellationToken,
     ) -> BoxFuture<'a, Result<Vec<RerankScore>, ProviderError>>;
+}
+
+/// Port for zero-configuration lifecycle management of the local inference runtime (`M10.5`).
+pub trait ManagedRuntimeController: Send + Sync {
+    /// Detects lightweight host hardware specs (RAM, GPU/VRAM, recommended backend).
+    fn detect_hardware(&self) -> BoxFuture<'_, HostHardwareProfile>;
+
+    /// Returns the most recently observed managed runtime status without blocking.
+    fn status(&self) -> ManagedRuntimeStatus;
+
+    /// Ensures the local inference server is running: adopts an already-healthy local instance
+    /// or spawns & supervises a managed child process cleanly.
+    fn ensure_started(&self, cancel: CancellationToken) -> BoxFuture<'_, ManagedRuntimeStatus>;
+
+    /// Restarts the managed child runtime (or re-probes an external runtime) for error recovery.
+    fn restart(&self, cancel: CancellationToken) -> BoxFuture<'_, ManagedRuntimeStatus>;
+
+    /// Gracefully terminates any managed child process spawned by Kestrel on exit
+    /// (never terminating externally owned servers).
+    fn shutdown(&self) -> BoxFuture<'_, ()>;
 }
 
 /// Optional provider capability port for loading and unloading local models.

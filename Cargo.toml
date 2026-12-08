@@ -10,6 +10,17 @@ rust-version = "1.98"
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
+[profile.dev]
+# Keep full file:line backtraces while cutting DWARF object & link size ~5x.
+debug = "line-tables-only"
+incremental = true
+
+[profile.dev.package."*"]
+# Strip DWARF from third-party crates so linking binaries and test targets stays fast,
+# while light opt-level=1 keeps egui/SQLite snappy during local development.
+debug = 0
+opt-level = 1
+
 [workspace.dependencies]
 base64 = "0.22"
 dirs = "6"

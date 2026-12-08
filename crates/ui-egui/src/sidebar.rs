@@ -181,40 +181,42 @@ fn render_sidebar_contents(
         || state.open_projects(),
     );
     ui.add_space(2.0);
-    render_nav_item(
-        ui,
-        Icon::Assistants,
-        icon_sz,
-        "Assistants",
-        None,
-        btn_h,
-        matches!(state.active_view, ActiveView::Assistants),
-        selected_fill,
-        tokens,
-        Some("Manage reusable assistant profiles and system prompts"),
-        || state.open_assistants(),
-    );
-    ui.add_space(2.0);
-    render_nav_item(
-        ui,
-        Icon::FileText,
-        icon_sz,
-        "Skills",
-        None,
-        btn_h,
-        matches!(state.active_view, ActiveView::Skills),
-        selected_fill,
-        tokens,
-        Some("Manage Agent Skills (SKILL.md) and reusable Prompt Templates"),
-        || {
-            let mut cmds = Vec::new();
-            state.open_skills(&mut cmds);
-            for cmd in cmds {
-                on_command(cmd);
-            }
-        },
-    );
-    ui.add_space(2.0);
+    if state.settings.advanced_mode {
+        render_nav_item(
+            ui,
+            Icon::Assistants,
+            icon_sz,
+            "Assistants",
+            None,
+            btn_h,
+            matches!(state.active_view, ActiveView::Assistants),
+            selected_fill,
+            tokens,
+            Some("Manage reusable assistant profiles and system prompts"),
+            || state.open_assistants(),
+        );
+        ui.add_space(2.0);
+        render_nav_item(
+            ui,
+            Icon::FileText,
+            icon_sz,
+            "Skills",
+            None,
+            btn_h,
+            matches!(state.active_view, ActiveView::Skills),
+            selected_fill,
+            tokens,
+            Some("Manage Agent Skills (SKILL.md) and reusable Prompt Templates"),
+            || {
+                let mut cmds = Vec::new();
+                state.open_skills(&mut cmds);
+                for cmd in cmds {
+                    on_command(cmd);
+                }
+            },
+        );
+        ui.add_space(2.0);
+    }
     render_nav_item(
         ui,
         Icon::Models,
@@ -234,20 +236,22 @@ fn render_sidebar_contents(
             }
         },
     );
-    ui.add_space(2.0);
-    render_nav_item(
-        ui,
-        Icon::Providers,
-        icon_sz,
-        "Providers",
-        None,
-        btn_h,
-        matches!(state.active_view, ActiveView::Providers),
-        selected_fill,
-        tokens,
-        Some("Configure local Lemonade and remote OpenAI-compatible providers"),
-        || state.open_providers(),
-    );
+    if state.settings.advanced_mode {
+        ui.add_space(2.0);
+        render_nav_item(
+            ui,
+            Icon::Providers,
+            icon_sz,
+            "Providers",
+            None,
+            btn_h,
+            matches!(state.active_view, ActiveView::Providers),
+            selected_fill,
+            tokens,
+            Some("Configure local Lemonade and remote OpenAI-compatible providers"),
+            || state.open_providers(),
+        );
+    }
     ui.add_space(2.0);
     render_nav_item(
         ui,
@@ -298,7 +302,9 @@ fn render_sidebar_contents(
                             .strong()
                             .color(tokens.accent_primary),
                     );
-                    let clear_btn = ui.small_button("×");
+                    let clear_btn = ui
+                        .add(Button::new(icon_atom(Icon::Close, 11.0, tokens.text_muted)).small())
+                        .on_hover_text("Clear active project filter");
                     clear_btn.widget_info(|| {
                         WidgetInfo::labeled(Role::Button, true, "Clear active project filter")
                     });

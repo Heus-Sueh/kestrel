@@ -8,6 +8,7 @@ pub mod error;
 pub mod events;
 pub mod export;
 pub mod model_service;
+pub mod onboarding;
 pub mod ports;
 pub mod runtime;
 pub mod skills;

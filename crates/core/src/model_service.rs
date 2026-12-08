@@ -102,6 +102,39 @@ impl ModelService {
         active_other_models: &[ModelId],
         cancel: CancellationToken,
     ) -> Result<ModelEnsureOutcome, ModelSwitchError> {
+        self.ensure_model_loaded_with_hook(
+            provider,
+            model_id,
+            options,
+            policy,
+            auto_unload_on_switch,
+            active_other_models,
+            cancel,
+            || {},
+        )
+        .await
+    }
+
+    /// Ensures `model_id` is ready for inference, invoking `on_load_start` immediately
+    /// before an actual runtime load begins (skipped when the model is already loaded).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Explicit policy, residency, active-stream conflict, and load-start hook preserve a clear flat service contract"
+    )]
+    pub async fn ensure_model_loaded_with_hook<F>(
+        &self,
+        provider: &Arc<dyn AiProvider>,
+        model_id: &ModelId,
+        options: LoadOptions,
+        policy: ModelLoadPolicy,
+        auto_unload_on_switch: bool,
+        active_other_models: &[ModelId],
+        cancel: CancellationToken,
+        on_load_start: F,
+    ) -> Result<ModelEnsureOutcome, ModelSwitchError>
+    where
+        F: FnOnce() + Send,
+    {
         if cancel.is_cancelled() {
             return Err(ModelSwitchError::Provider(ProviderError::Cancelled));
         }
@@ -120,6 +153,7 @@ impl ModelService {
             active_other_models,
             false,
             cancel,
+            on_load_start,
         )
         .await
     }
@@ -159,6 +193,7 @@ impl ModelService {
             active_other_models,
             true,
             cancel,
+            || {},
         )
         .await
     }
@@ -256,8 +291,11 @@ impl ModelService {
         }
     }
 
-    #[expect(clippy::too_many_arguments)]
-    async fn coordinate_load(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Internal load coordinator keeps policy, lifecycle, and load-start hook explicit"
+    )]
+    async fn coordinate_load<F>(
         &self,
         provider: &Arc<dyn AiProvider>,
         lifecycle: &dyn ModelLifecycle,
@@ -268,7 +306,11 @@ impl ModelService {
         active_other_models: &[ModelId],
         allow_manual_load: bool,
         cancel: CancellationToken,
-    ) -> Result<ModelEnsureOutcome, ModelSwitchError> {
+        on_load_start: F,
+    ) -> Result<ModelEnsureOutcome, ModelSwitchError>
+    where
+        F: FnOnce() + Send,
+    {
         let _guard = self.acquire_provider_lock(provider.id(), &cancel).await?;
 
         let status = provider.health_check(cancel.clone()).await?;
@@ -294,6 +336,8 @@ impl ModelService {
                 model_id: model_id.clone(),
             });
         }
+
+        on_load_start();
 
         let mut unloaded_models = Vec::new();
         if matches!(policy, ModelLoadPolicy::SingleActiveAutoUnload) && auto_unload_on_switch {

@@ -229,7 +229,8 @@ fn m8_ui_projects_view_session_tabs_fork_and_background_jobs_settle_zero_idle_re
         ctx.repaint_causes()
     );
 
-    // 3. Context Observability & Context Inspector modal (2 turns) + AccessKit + 0 idle repaints.
+    // 3. Context Observability & Context Inspector modal (Advanced Mode, 2 turns) + AccessKit + 0 idle repaints.
+    state.settings.advanced_mode = true;
     state.jobs_drawer_open = false;
     state.apply_control_event(ControlEvent::ContextAssembled {
         conversation_id: c1.clone(),

@@ -49,7 +49,8 @@ use crate::export::{
 use crate::model_service::{ModelEnsureOutcome, ModelService, ModelSwitchError};
 use crate::ports::BoxFuture;
 use crate::ports::provider::{
-    AiProvider, McpClient, ProviderFactory, ProviderRegistry, UnsupportedProviderFactory,
+    AiProvider, ManagedRuntimeController, McpClient, ProviderFactory, ProviderRegistry,
+    UnsupportedProviderFactory,
 };
 use crate::ports::storage::{
     AssistantRepository, BackgroundJobRepository, BlobStore, ConversationRepository,
@@ -448,6 +449,7 @@ pub struct CoreDependencies {
     pub mcp_servers: Arc<dyn McpServerRepository>,
     pub mcp_client: Arc<dyn McpClient>,
     pub tool_registry: ToolRegistry,
+    pub managed_runtime: Option<Arc<dyn ManagedRuntimeController>>,
     pub secrets: Arc<dyn SecretStore>,
     pub provider_factory: Arc<dyn ProviderFactory>,
     pub checkpoint_policy: CheckpointPolicy,
@@ -479,6 +481,7 @@ impl CoreDependencies {
             mcp_servers: Arc::new(NoopMcpServerRepository),
             mcp_client: Arc::new(NoopMcpClient),
             tool_registry: ToolRegistry::new(),
+            managed_runtime: None,
             secrets,
             provider_factory: Arc::new(UnsupportedProviderFactory),
             checkpoint_policy: CheckpointPolicy::default(),
@@ -504,6 +507,16 @@ impl CoreDependencies {
     #[must_use]
     pub fn with_native_tool_provider(mut self, provider: Arc<dyn NativeToolProvider>) -> Self {
         self.tool_registry.register(provider);
+        self
+    }
+
+    /// Attaches a [`ManagedRuntimeController`] for Zero-Configuration local runtime supervision.
+    #[must_use]
+    pub fn with_managed_runtime(
+        mut self,
+        managed_runtime: Arc<dyn ManagedRuntimeController>,
+    ) -> Self {
+        self.managed_runtime = Some(managed_runtime);
         self
     }
 
@@ -989,6 +1002,9 @@ async fn drain_active_streams_and_tasks(ctx: &RuntimeCtx, tasks: &mut JoinSet<()
     }
 
     ctx.deps.mcp_client.disconnect_all().await;
+    if let Some(ref rt) = ctx.deps.managed_runtime {
+        rt.shutdown().await;
+    }
 }
 
 async fn dispatch_command(
@@ -1610,6 +1626,18 @@ async fn dispatch_command(
         AppCommand::RejectStagedEdit { edit_id } => {
             handle_reject_staged_edit_cmd(ctx, edit_id).await;
         }
+        AppCommand::EnsureManagedRuntime => {
+            handle_managed_runtime_cmd(ctx, false, tasks).await;
+        }
+        AppCommand::RestartManagedRuntime => {
+            handle_managed_runtime_cmd(ctx, true, tasks).await;
+        }
+        AppCommand::InstallStarterModel {
+            provider_id,
+            model_id,
+        } => {
+            handle_install_starter_model_cmd(ctx, provider_id, model_id, tasks).await;
+        }
         AppCommand::Shutdown => {}
     }
 }
@@ -1620,6 +1648,25 @@ async fn emit_ignoring_closed(ctx: &RuntimeCtx, event: ControlEvent) {
         .is_err()
     {
         tracing::debug!("ControlEvent receiver closed before delivery");
+    }
+}
+
+fn notify_model_loading(ctx: &RuntimeCtx, provider_id: &ProviderId, model_id: &ModelId) {
+    let event = ControlEvent::ModelLoadStateChanged {
+        provider_id: provider_id.clone(),
+        model_id: Some(model_id.clone()),
+        state: ModelLoadState::Loading,
+    };
+    match ctx.control_tx.try_send(event) {
+        Ok(()) => ctx.repaint.request_repaint(),
+        Err(tokio::sync::mpsc::error::TrySendError::Full(ev)) => {
+            let tx = ctx.control_tx.clone();
+            let repaint = Arc::clone(&ctx.repaint);
+            tokio::spawn(async move {
+                let _ = emit_control_event(&tx, repaint.as_ref(), ev).await;
+            });
+        }
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
     }
 }
 
@@ -4213,7 +4260,7 @@ async fn run_ephemeral_chat_turn_inner(
 
     let ensure_res = ctx
         .model_service
-        .ensure_model_loaded(
+        .ensure_model_loaded_with_hook(
             provider,
             model_id,
             LoadOptions::default(),
@@ -4221,6 +4268,7 @@ async fn run_ephemeral_chat_turn_inner(
             settings.auto_unload_on_switch,
             &active_other_models,
             cancel.clone(),
+            || notify_model_loading(ctx, provider_id, model_id),
         )
         .await;
 
@@ -5102,7 +5150,7 @@ async fn run_persisted_chat_turn_inner(
 
     let ensure_res = ctx
         .model_service
-        .ensure_model_loaded(
+        .ensure_model_loaded_with_hook(
             provider,
             model_id,
             LoadOptions::default(),
@@ -5110,6 +5158,7 @@ async fn run_persisted_chat_turn_inner(
             settings.auto_unload_on_switch,
             &active_other_models,
             cancel.clone(),
+            || notify_model_loading(ctx, provider_id, model_id),
         )
         .await;
 
@@ -5683,7 +5732,7 @@ async fn run_quick_prompt_inner(
 
     let ensure_res = ctx
         .model_service
-        .ensure_model_loaded(
+        .ensure_model_loaded_with_hook(
             provider,
             model_id,
             LoadOptions::default(),
@@ -5691,6 +5740,7 @@ async fn run_quick_prompt_inner(
             settings.auto_unload_on_switch,
             &active_other_models,
             cancel.clone(),
+            || notify_model_loading(ctx, provider_id, model_id),
         )
         .await;
 
@@ -8162,6 +8212,208 @@ async fn handle_reject_staged_edit_cmd(ctx: &RuntimeCtx, edit_id: StagedEditId) 
         edits.clone()
     };
     emit_ignoring_closed(ctx, ControlEvent::StagedEditsUpdated(snapshot)).await;
+}
+
+async fn handle_managed_runtime_cmd(ctx: &RuntimeCtx, restart: bool, tasks: &mut JoinSet<()>) {
+    let Some(rt) = ctx.deps.managed_runtime.clone() else {
+        return;
+    };
+    let ctx_clone = ctx.clone();
+    tasks.spawn(async move {
+        let hw = rt.detect_hardware().await;
+        emit_ignoring_closed(&ctx_clone, ControlEvent::HostHardwareDetected(hw)).await;
+
+        let initial_status = rt.status();
+        emit_ignoring_closed(
+            &ctx_clone,
+            ControlEvent::ManagedRuntimeStatusUpdated(initial_status),
+        )
+        .await;
+
+        let cancel = ctx_clone.shutdown_token.child_token();
+        let final_status = if restart {
+            rt.restart(cancel.clone()).await
+        } else {
+            rt.ensure_started(cancel.clone()).await
+        };
+        let is_ready = final_status.state.is_ready();
+        emit_ignoring_closed(
+            &ctx_clone,
+            ControlEvent::ManagedRuntimeStatusUpdated(final_status),
+        )
+        .await;
+
+        if is_ready {
+            // Automatically probe & refresh local provider catalog once engine comes online.
+            let local_id = ProviderId::new(BUILTIN_LEMONADE_PROVIDER_ID);
+            let maybe_provider = ctx_clone.registry.read().await.get(&local_id).cloned();
+            if let Some(provider) = maybe_provider {
+                if let Ok(status) = provider.health_check(cancel.clone()).await {
+                    emit_ignoring_closed(
+                        &ctx_clone,
+                        ControlEvent::ProviderHealthUpdated {
+                            provider_id: local_id.clone(),
+                            status: Ok(status),
+                            unreachable_hint: None,
+                        },
+                    )
+                    .await;
+                }
+                if let Ok(models) = provider
+                    .list_models(ModelListFilter::AllCatalog, cancel)
+                    .await
+                {
+                    emit_ignoring_closed(
+                        &ctx_clone,
+                        ControlEvent::ModelsListed {
+                            provider_id: local_id,
+                            models,
+                        },
+                    )
+                    .await;
+                }
+            }
+        }
+    });
+}
+
+async fn handle_install_starter_model_cmd(
+    ctx: &RuntimeCtx,
+    provider_id: ProviderId,
+    model_id: ModelId,
+    tasks: &mut JoinSet<()>,
+) {
+    let Some(provider) = ctx.registry.read().await.get(&provider_id).cloned() else {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner(format!(
+                "AI engine '{provider_id}' is not ready yet. Click Restart Engine first."
+            )),
+        )
+        .await;
+        return;
+    };
+    let ctx_clone = ctx.clone();
+    tasks.spawn(async move {
+        let cancel = ctx_clone.shutdown_token.child_token();
+        // 1. Download starter model with live PullProgress events when catalog supports pulling.
+        if let Some(catalog) = provider.as_model_catalog() {
+            let pull_req = PullRequest {
+                model_id: model_id.clone(),
+                checkpoint: None,
+                recipe: None,
+            };
+            match catalog.pull_model(pull_req, cancel.clone()).await {
+                Ok(mut stream) => {
+                    while let Some(item) = stream.next().await {
+                        if cancel.is_cancelled() {
+                            return;
+                        }
+                        match item {
+                            Ok(event) => {
+                                emit_ignoring_closed(
+                                    &ctx_clone,
+                                    ControlEvent::ModelPullProgress {
+                                        provider_id: provider_id.clone(),
+                                        model_id: model_id.clone(),
+                                        event,
+                                    },
+                                )
+                                .await;
+                            }
+                            Err(err) => {
+                                emit_ignoring_closed(
+                                    &ctx_clone,
+                                    ControlEvent::ModelPullFailed {
+                                        provider_id: provider_id.clone(),
+                                        model_id: model_id.clone(),
+                                        error: err.to_string(),
+                                    },
+                                )
+                                .await;
+                                return;
+                            }
+                        }
+                    }
+                    emit_ignoring_closed(
+                        &ctx_clone,
+                        ControlEvent::ModelPullCompleted {
+                            provider_id: provider_id.clone(),
+                            model_id: model_id.clone(),
+                        },
+                    )
+                    .await;
+                }
+                Err(err) => {
+                    emit_ignoring_closed(
+                        &ctx_clone,
+                        ControlEvent::ModelPullFailed {
+                            provider_id: provider_id.clone(),
+                            model_id: model_id.clone(),
+                            error: err.to_string(),
+                        },
+                    )
+                    .await;
+                    return;
+                }
+            }
+        }
+
+        // 2. Refresh installed models so the newly downloaded starter model appears immediately.
+        if let Ok(models) = provider
+            .list_models(ModelListFilter::AllCatalog, cancel.clone())
+            .await
+        {
+            emit_ignoring_closed(
+                &ctx_clone,
+                ControlEvent::ModelsListed {
+                    provider_id: provider_id.clone(),
+                    models,
+                },
+            )
+            .await;
+        }
+
+        // 3. Automatically load the starter model so the user can start chatting immediately.
+        if let Some(lifecycle) = provider.as_model_lifecycle() {
+            emit_ignoring_closed(
+                &ctx_clone,
+                ControlEvent::ModelLoadStateChanged {
+                    provider_id: provider_id.clone(),
+                    model_id: Some(model_id.clone()),
+                    state: ModelLoadState::Loading,
+                },
+            )
+            .await;
+            match lifecycle
+                .load_model(&model_id, LoadOptions::default(), cancel)
+                .await
+            {
+                Ok(()) => {
+                    emit_ignoring_closed(
+                        &ctx_clone,
+                        ControlEvent::ModelLoadStateChanged {
+                            provider_id,
+                            model_id: Some(model_id),
+                            state: ModelLoadState::Loaded,
+                        },
+                    )
+                    .await;
+                }
+                Err(err) => {
+                    emit_ignoring_closed(
+                        &ctx_clone,
+                        ControlEvent::ModelLoadStateChanged {
+                            provider_id,
+                            model_id: Some(model_id),
+                            state: ModelLoadState::Failed(err.to_string()),
+                        },
+                    )
+                    .await;
+                }
+            }
+        }
+    });
 }
 
 #[cfg(test)]

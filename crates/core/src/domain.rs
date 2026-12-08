@@ -276,6 +276,9 @@ pub struct AppSettings {
     pub default_sampling: SamplingParams,
     #[serde(default)]
     pub default_system_prompt: String,
+    /// Progressive Disclosure toggle: `false` (default) = clean Simple Mode; `true` = Advanced / Developer Mode.
+    #[serde(default)]
+    pub advanced_mode: bool,
 }
 
 impl AppSettings {
@@ -323,6 +326,7 @@ impl Default for AppSettings {
             auto_unload_on_switch: true,
             default_sampling: SamplingParams::default(),
             default_system_prompt: String::new(),
+            advanced_mode: false,
         }
     }
 }
@@ -2213,4 +2217,110 @@ pub struct ToolExecutionContext {
     pub project_id: Option<ProjectId>,
     pub project_root: Option<std::path::PathBuf>,
     pub conversation_id: Option<ConversationId>,
+}
+
+/// Managed local inference engine lifecycle state surfaced transparently to the UI.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeLifecycleState {
+    #[default]
+    Starting,
+    /// Kestrel spawned and supervises this local runtime child process.
+    RunningManaged,
+    /// Kestrel detected and adopted an already-running healthy local runtime without duplication.
+    AdoptedExternal,
+    Restarting,
+    /// No local runtime binary was found in `<data_dir>/runtime/` or `PATH`.
+    NotInstalled,
+    Error,
+}
+
+impl RuntimeLifecycleState {
+    #[must_use]
+    pub const fn is_ready(self) -> bool {
+        matches!(self, Self::RunningManaged | Self::AdoptedExternal)
+    }
+
+    #[must_use]
+    pub const fn friendly_label(self) -> &'static str {
+        match self {
+            Self::Starting => "Starting local AI engine…",
+            Self::RunningManaged => "Local AI engine ready",
+            Self::AdoptedExternal => "Local AI engine connected",
+            Self::Restarting => "Restarting local AI engine…",
+            Self::NotInstalled => "Local AI engine not found",
+            Self::Error => "Local AI engine needs attention",
+        }
+    }
+}
+
+/// Snapshot of Kestrel's internally managed local inference runtime.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagedRuntimeStatus {
+    pub state: RuntimeLifecycleState,
+    pub endpoint_url: String,
+    #[serde(default)]
+    pub backend: String,
+    #[serde(default)]
+    pub binary_path: Option<String>,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub can_restart: bool,
+}
+
+/// Lightweight host hardware profile detected automatically at startup for backend selection
+/// and starter-model sizing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HostHardwareProfile {
+    pub total_ram_gib: f32,
+    #[serde(default)]
+    pub gpu_name: Option<String>,
+    #[serde(default)]
+    pub vram_gib: Option<f32>,
+    pub recommended_backend: String,
+}
+
+impl Default for HostHardwareProfile {
+    fn default() -> Self {
+        Self {
+            total_ram_gib: 8.0,
+            gpu_name: None,
+            vram_gib: None,
+            recommended_backend: "cpu".to_owned(),
+        }
+    }
+}
+
+/// Human-friendly starter model tier presented during First-Run Onboarding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StarterModelTier {
+    Fast,
+    Balanced,
+    Quality,
+}
+
+impl StarterModelTier {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Fast => "Fast",
+            Self::Balanced => "Balanced",
+            Self::Quality => "Quality",
+        }
+    }
+}
+
+/// Hardware-aware 1-click starter model recommendation for non-technical onboarding.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StarterModelRecommendation {
+    pub tier: StarterModelTier,
+    pub model_id: ModelId,
+    pub display_name: String,
+    pub size_label: String,
+    pub min_ram_gib: f32,
+    pub summary: String,
+    pub fits_hardware: bool,
+    pub recommended: bool,
 }

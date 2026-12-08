@@ -136,6 +136,7 @@ fn has_accesskit_role(output: &egui::FullOutput, role: egui::Role) -> bool {
 fn idle_frame_does_not_request_continuous_repaint() {
     let ctx = egui::Context::default();
     let mut state = UiViewState::default();
+    state.settings.advanced_mode = true;
     let (info, _opened) = test_launch_info();
 
     // Warm up initial layout passes on Home view.
@@ -295,6 +296,7 @@ fn ui_actions_emit_commands_without_direct_io() {
 fn keyboard_shortcuts_toggle_sidebar_and_open_settings() {
     let ctx = egui::Context::default();
     let mut state = UiViewState::default();
+    state.settings.advanced_mode = true;
     let (info, _opened) = test_launch_info();
     let mut emitted = Vec::new();
 
@@ -346,6 +348,7 @@ fn accesskit_tree_exposes_semantic_labels_for_interactive_controls() {
     let ctx = egui::Context::default();
     ctx.enable_accesskit();
     let mut state = UiViewState::default();
+    state.settings.advanced_mode = true;
     let (info, _opened) = test_launch_info();
 
     let home_output = ctx.run_ui(
@@ -701,7 +704,7 @@ fn fastframe_foundation_installs_inter_weights_jetbrains_mono_and_all_svg_icons(
     use fastframe_icons::IconSet;
     use kestrel_ui::icons::{Icon, icon_atom, show_icon};
 
-    assert_eq!(Icon::all().len(), 22, "expected 22 semantic icons");
+    assert_eq!(Icon::all().len(), 25, "expected 25 semantic icons");
     for &icon in Icon::all() {
         assert!(
             icon.uri().starts_with("bytes://kestrel-icon-") && icon.uri().ends_with(".svg"),
@@ -937,6 +940,7 @@ fn compact_viewport_with_large_font_scale_scrolls_vertically_without_idle_repain
             font_scale: 1.40,
             sidebar_collapsed: true,
             window_size: [320.0, 240.0],
+            advanced_mode: true,
             ..AppSettings::default()
         },
         conversations: Vec::new(),
@@ -965,6 +969,10 @@ fn compact_viewport_with_large_font_scale_scrolls_vertically_without_idle_repain
         "expected Open Providers button to extend past 240px before scrolling, got {home_btn_before:?}"
     );
 
+    for _ in 0..4 {
+        scroll_compact_workspace_and_settle(&ctx, &mut state, &info, &mut time_secs)
+            .drop_without_applying_deltas();
+    }
     let home_scrolled =
         scroll_compact_workspace_and_settle(&ctx, &mut state, &info, &mut time_secs);
     let home_btn_after = find_accesskit_bounds(&home_scrolled, "Open Providers from Home")
@@ -1936,6 +1944,7 @@ fn compact_viewport_providers_and_streaming_home_scroll_without_idle_repaints() 
             font_scale: 1.40,
             sidebar_collapsed: true,
             window_size: [320.0, 240.0],
+            advanced_mode: true,
             ..AppSettings::default()
         },
         conversations: Vec::new(),
@@ -2069,6 +2078,10 @@ fn compact_viewport_providers_and_streaming_home_scroll_without_idle_repaints() 
 
     scroll_compact_workspace_and_settle(&ctx, &mut state, &info, &mut time_secs)
         .drop_without_applying_deltas();
+    for _ in 0..4 {
+        scroll_compact_workspace_and_settle(&ctx, &mut state, &info, &mut time_secs)
+            .drop_without_applying_deltas();
+    }
     let home_scrolled =
         scroll_compact_workspace_and_settle(&ctx, &mut state, &info, &mut time_secs);
     let bottom_needle = "28.4 tok/s";

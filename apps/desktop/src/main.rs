@@ -21,7 +21,8 @@ use kestrel_core::ports::storage::{
 use kestrel_core::runtime::{AppCore, CoreDependencies, SettingsService};
 use kestrel_core::skills::default_prompt_templates;
 use kestrel_providers::{
-    LemonadeProvider, OpenAiCompatibleProvider, StdioMcpClient, default_lemonade_config,
+    LemonadeProvider, ManagedLemonadeRuntime, ManagedRuntimeConfig, OpenAiCompatibleProvider,
+    StdioMcpClient, default_lemonade_config,
 };
 use kestrel_storage::{
     LocalBlobStore, LocalExportFileStore, LocalSkillStore, SqliteStore, StrictSecretStore,
@@ -287,6 +288,9 @@ async fn bootstrap(paths: &AppPaths) -> Result<BootstrapContext, BootstrapError>
         .with_mcp_servers(sqlite.clone())
         .with_mcp_client(Arc::new(StdioMcpClient::new()))
         .with_native_tool_provider(Arc::new(CodingToolProvider::new()))
+        .with_managed_runtime(Arc::new(ManagedLemonadeRuntime::new(
+            ManagedRuntimeConfig::default_for_runtime_dir(paths.runtime_dir.clone()),
+        )))
         .with_export_files(Arc::new(LocalExportFileStore::new()))
         .with_blobs(Arc::new(LocalBlobStore::new(paths.blobs_dir.clone())))
         .with_file_picker(Arc::new(DesktopFilePicker::new()))
@@ -350,6 +354,9 @@ fn enqueue_startup_provider_probes(
     command_tx: &mpsc::Sender<AppCommand>,
     providers: &[ProviderConfig],
 ) {
+    if let Err(err) = command_tx.try_send(AppCommand::EnsureManagedRuntime) {
+        tracing::warn!(error = %err, "failed to enqueue startup EnsureManagedRuntime");
+    }
     for provider in providers {
         if !provider.enabled {
             continue;

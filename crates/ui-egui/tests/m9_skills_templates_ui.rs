@@ -157,7 +157,8 @@ fn m9_ui_skills_view_templates_modal_and_composer_settle_zero_idle_repaints() {
     // Clear focus request before checking zero idle repaints (focused TextEdit schedules cursor blink).
     state.active_chat.focus_composer_requested = false;
 
-    // 3. Home composer exposes '@Skill' and 'Templates' AccessKit controls with 0 idle repaints.
+    // 3. Home composer in Advanced Mode exposes '@Skill' and 'Templates' AccessKit controls with 0 idle repaints.
+    state.settings.advanced_mode = true;
     for _ in 0..3 {
         let _ = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime);
     }

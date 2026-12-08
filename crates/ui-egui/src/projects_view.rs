@@ -9,6 +9,7 @@ use fastframe_ui::{Button as FfButton, Tag};
 use kestrel_core::domain::{ModelId, ProjectRecord, ProviderId};
 use kestrel_core::events::AppCommand;
 
+use crate::icons::Icon;
 use crate::state::{ActiveView, UiViewState};
 use crate::theme::ThemeTokens;
 
@@ -25,7 +26,11 @@ pub fn render_projects_view(
         ui.heading(RichText::new("Projects").color(tokens.text_primary));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let new_btn = ui
-                .add(FfButton::primary("+ New Project").disabled(is_editing))
+                .add(
+                    FfButton::primary("New Project")
+                        .icon(Icon::Plus.image(tokens.accent_text, 14.0))
+                        .disabled(is_editing),
+                )
                 .on_disabled_hover_text("Finish or cancel the current project form first");
             new_btn.widget_info(|| WidgetInfo::labeled(Role::Button, !is_editing, "New Project"));
             if new_btn.clicked() {
@@ -453,7 +458,11 @@ fn render_project_card(
                     }
                 }
 
-                let new_sess_btn = ui.add(FfButton::new("+ New Session").small());
+                let new_sess_btn = ui.add(
+                    FfButton::new("New Session")
+                        .icon(Icon::Plus.image(tokens.text_primary, 13.0))
+                        .small(),
+                );
                 new_sess_btn.widget_info(|| {
                     WidgetInfo::labeled(
                         Role::Button,

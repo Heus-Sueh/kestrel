@@ -819,24 +819,33 @@ fn render_settings_pane(
     ui.heading(RichText::new("Settings").color(tokens.text_primary));
     ui.add_space(10.0);
 
-    const SETTINGS_TABS: [(SettingsTab, &str); 6] = [
-        (SettingsTab::General, "General"),
-        (SettingsTab::Appearance, "Appearance"),
-        (SettingsTab::Inference, "Inference"),
-        (SettingsTab::Tools, "Tools"),
-        (SettingsTab::Hardware, "Hardware"),
-        (SettingsTab::Shortcuts, "Shortcuts"),
-    ];
-    let mut selected_idx = SETTINGS_TABS
+    let visible_tabs: Vec<(SettingsTab, &str)> = if state.settings.advanced_mode {
+        vec![
+            (SettingsTab::General, "General"),
+            (SettingsTab::Appearance, "Appearance"),
+            (SettingsTab::Inference, "Inference"),
+            (SettingsTab::Tools, "Tools"),
+            (SettingsTab::Hardware, "Hardware"),
+            (SettingsTab::Shortcuts, "Shortcuts"),
+        ]
+    } else {
+        vec![
+            (SettingsTab::General, "General"),
+            (SettingsTab::Appearance, "Appearance"),
+            (SettingsTab::Hardware, "Hardware"),
+            (SettingsTab::Shortcuts, "Shortcuts"),
+        ]
+    };
+    let mut selected_idx = visible_tabs
         .iter()
         .position(|(t, _)| *t == active_tab)
         .unwrap_or(0);
     let tab_resp = TabBar::new("kestrel_settings_tabs", &mut selected_idx)
-        .tabs(SETTINGS_TABS.iter().map(|(_, label)| *label))
+        .tabs(visible_tabs.iter().map(|(_, label)| *label))
         .style(&tab_bar_styles::Underline)
         .show(ui);
     if tab_resp.changed
-        && let Some((next_tab, _)) = SETTINGS_TABS.get(selected_idx)
+        && let Some((next_tab, _)) = visible_tabs.get(selected_idx)
     {
         state.open_settings(*next_tab);
     }
@@ -1007,6 +1016,66 @@ fn render_settings_general(
     on_command: &mut dyn FnMut(AppCommand),
 ) {
     let card_frame = standard_card_frame(tokens);
+
+    card_frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(
+            RichText::new("Experience Mode")
+                .strong()
+                .color(tokens.text_primary),
+        );
+        ui.label(
+            RichText::new(
+                "Simple Mode keeps Kestrel uncluttered while context optimization, skills, and local runtime management run automatically. Enable Advanced Mode for Providers, MCP tools, Skills authoring, Context Inspector, and sampling controls.",
+            )
+            .small()
+            .color(tokens.text_secondary),
+        );
+        ui.add_space(6.0);
+        let mut adv = state.settings.advanced_mode;
+        let adv_cb = ui.checkbox(&mut adv, "Advanced / Developer Mode");
+        adv_cb.widget_info(|| {
+            WidgetInfo::selected(Role::CheckBox, true, adv, "Toggle Advanced Mode")
+        });
+        if adv_cb.changed() {
+            on_command(state.set_advanced_mode(adv));
+        }
+
+        if let Some(ref rt) = state.managed_runtime {
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                let status_color = if rt.state.is_ready() {
+                    tokens.status_ok
+                } else {
+                    tokens.status_warn
+                };
+                ui.label(
+                    RichText::new(format!(
+                        "Local AI Engine: {} ({})",
+                        rt.state.friendly_label(),
+                        rt.backend
+                    ))
+                    .small()
+                    .color(status_color),
+                );
+                if rt.can_restart {
+                    let restart_btn = ui.small_button("Restart Engine");
+                    restart_btn.widget_info(|| {
+                        WidgetInfo::labeled(Role::Button, true, "Restart local AI engine")
+                    });
+                    if restart_btn.clicked() {
+                        let mut cmds = Vec::new();
+                        state.restart_managed_runtime(&mut cmds);
+                        for cmd in cmds {
+                            on_command(cmd);
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    ui.add_space(16.0);
 
     card_frame.show(ui, |ui| {
         ui.set_width(ui.available_width());

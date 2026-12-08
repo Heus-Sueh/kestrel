@@ -11,6 +11,7 @@ use kestrel_core::domain::{
 use kestrel_core::events::AppCommand;
 
 use crate::app::UiLaunchInfo;
+use crate::icons::{Icon, icon_atom};
 use crate::state::{
     DEFAULT_LEMONADE_PROVIDER_ID, ProviderHealthState, ProviderPreset, ProviderSecretMode,
     ProviderUiState, UiViewState,
@@ -57,7 +58,11 @@ pub fn render_providers_view(
         ui.heading(RichText::new("Providers").color(tokens.text_primary));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let add_btn = ui
-                .add(fastframe_ui::Button::primary("+ Add Provider").disabled(is_adding_new))
+                .add(
+                    fastframe_ui::Button::primary("Add Provider")
+                        .icon(Icon::Plus.image(tokens.accent_text, 14.0))
+                        .disabled(is_adding_new),
+                )
                 .on_disabled_hover_text("Finish or cancel the current new provider form first");
             add_btn
                 .widget_info(|| WidgetInfo::labeled(Role::Button, !is_adding_new, "Add Provider"));
@@ -741,7 +746,15 @@ fn render_provider_form_fields(ui: &mut Ui, provider: &mut ProviderUiState, toke
                     .small()
                     .color(tokens.text_secondary),
             );
-            let add_hdr_btn = ui.small_button("+ Add Header");
+            let add_hdr_btn = ui.add(
+                Button::new((
+                    icon_atom(Icon::Plus, 12.0, tokens.text_secondary),
+                    RichText::new("Add Header")
+                        .small()
+                        .color(tokens.text_primary),
+                ))
+                .small(),
+            );
             add_hdr_btn
                 .widget_info(|| WidgetInfo::labeled(Role::Button, true, "Add custom header"));
             if add_hdr_btn.clicked() {

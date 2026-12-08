@@ -484,6 +484,7 @@ fn composer_disables_send_while_streaming_and_esc_stops_generation() {
     let mut cache = MarkdownBlockCache::new();
     let mut ime = false;
     let mut state = UiViewState::default();
+    state.settings.advanced_mode = true;
     state.apply_control_event(ControlEvent::ConversationLoaded {
         conversation: sample_conversation("c-stream", "gemma-4"),
         messages: vec![
@@ -642,6 +643,7 @@ fn context_gauge_displays_server_reported_tokens_without_fabricating_window() {
     let mut cache = MarkdownBlockCache::new();
     let mut ime = false;
     let mut state = UiViewState::default();
+    state.settings.advanced_mode = true;
     state.apply_control_event(ControlEvent::ConversationLoaded {
         conversation: sample_conversation("c-ctx", "gemma-4"),
         messages: vec![],

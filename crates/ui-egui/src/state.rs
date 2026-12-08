@@ -8,19 +8,21 @@ use kestrel_core::context::ContextAssemblyReport;
 use kestrel_core::domain::{
     AppSettings, AssistantId, AssistantProfile, BackendId, BackgroundJobId, BackgroundJobRecord,
     CapabilitySupport, ChatMessage, ConversationId, ConversationRecord, ConversationSummary,
-    DownloadInfo, ExportFormat, ImageAttachment, ImagePart, InferenceStats, LoadOptions,
-    LoadedModelInfo, MAX_IMAGES_PER_MESSAGE, McpServerConfig, McpServerId, McpServerStatus,
-    Message, MessageBranchInfo, MessageId, MessageRole, MessageStatus, ModelCapabilities,
-    ModelCapabilityOverrides, ModelId, ModelInfo, ModelListFilter, ModelLoadOptions,
-    ModelLoadState, ModelServerOptions, ModelUserSettings, PendingToolApproval, ProjectFileId,
-    ProjectFileRecord, ProjectId, ProjectRecord, PromptTemplateId, PromptTemplateRecord,
-    ProviderConfig, ProviderId, ProviderKind, ProviderStatus, PullProgressEvent, SamplingParams,
-    SearchHit, SecretRef, SkillId, SkillRecord, SkillScope, SkillWriteRequest, StagedEdit,
-    StagedEditId, StagedEditStatus, StagedImageInput, StagedImageSource, SystemInfo, SystemStats,
-    ThemePreference, TokenUsage, ToolApprovalDecision, is_image_mime, is_non_loopback_plain_http,
+    DownloadInfo, ExportFormat, HostHardwareProfile, ImageAttachment, ImagePart, InferenceStats,
+    LoadOptions, LoadedModelInfo, MAX_IMAGES_PER_MESSAGE, ManagedRuntimeStatus, McpServerConfig,
+    McpServerId, McpServerStatus, Message, MessageBranchInfo, MessageId, MessageRole,
+    MessageStatus, ModelCapabilities, ModelCapabilityOverrides, ModelId, ModelInfo,
+    ModelListFilter, ModelLoadOptions, ModelLoadState, ModelServerOptions, ModelUserSettings,
+    PendingToolApproval, ProjectFileId, ProjectFileRecord, ProjectId, ProjectRecord,
+    PromptTemplateId, PromptTemplateRecord, ProviderConfig, ProviderId, ProviderKind,
+    ProviderStatus, PullProgressEvent, SamplingParams, SearchHit, SecretRef, SkillId, SkillRecord,
+    SkillScope, SkillWriteRequest, StagedEdit, StagedEditId, StagedEditStatus, StagedImageInput,
+    StagedImageSource, StarterModelRecommendation, SystemInfo, SystemStats, ThemePreference,
+    TokenUsage, ToolApprovalDecision, is_image_mime, is_non_loopback_plain_http,
     is_sensitive_custom_header, looks_like_image_filename, validate_image_bytes,
 };
 use kestrel_core::events::{AppCommand, ControlEvent, ProviderSecretUpdate, StreamDelta};
+use kestrel_core::onboarding::{friendly_runtime_error, recommend_starter_models};
 use kestrel_core::skills::{
     extract_template_variables, normalize_skill_slug, render_prompt_template,
 };
@@ -1305,6 +1307,8 @@ pub struct UiViewState {
     pub template_apply_modal: Option<TemplateApplyModalState>,
     pub staged_edits: Vec<StagedEdit>,
     pub staged_diffs_modal_open: bool,
+    pub managed_runtime: Option<ManagedRuntimeStatus>,
+    pub host_hardware: HostHardwareProfile,
     pub mcp_servers: Vec<McpServerConfig>,
     pub mcp_statuses: BTreeMap<McpServerId, McpServerStatus>,
     pub mcp_draft: Option<McpServerDraft>,
@@ -1387,6 +1391,8 @@ impl Default for UiViewState {
             template_apply_modal: None,
             staged_edits: Vec::new(),
             staged_diffs_modal_open: false,
+            managed_runtime: None,
+            host_hardware: HostHardwareProfile::default(),
             mcp_servers: Vec::new(),
             mcp_statuses: BTreeMap::new(),
             mcp_draft: None,
@@ -1562,6 +1568,8 @@ impl UiViewState {
                 {
                     self.selected_model = None;
                 }
+
+                self.auto_select_single_installed_model_if_unselected();
             }
             ControlEvent::ModelLoadStateChanged {
                 provider_id,
@@ -2455,12 +2463,22 @@ impl UiViewState {
             ControlEvent::StagedEditsUpdated(edits) => {
                 self.staged_edits = edits;
             }
+            ControlEvent::ManagedRuntimeStatusUpdated(status) => {
+                self.managed_runtime = Some(status);
+            }
+            ControlEvent::HostHardwareDetected(hw) => {
+                self.host_hardware = hw;
+            }
             ControlEvent::ErrorBanner(message) => {
                 if let Some(provider) = self.active_provider_mut() {
                     provider.probing = false;
                 }
                 self.quick_search.loading = false;
-                self.error_banner = Some(message);
+                self.error_banner = Some(if self.settings.advanced_mode {
+                    message
+                } else {
+                    friendly_runtime_error(&message)
+                });
             }
             ControlEvent::ShutdownComplete => {
                 self.shutdown_complete = true;
@@ -2744,6 +2762,64 @@ impl UiViewState {
     /// Selects a target model for quick inference without triggering an implicit load.
     pub fn select_model(&mut self, provider_id: ProviderId, model_id: ModelId) {
         self.selected_model = Some((provider_id, model_id));
+    }
+
+    /// When no model is currently selected and exactly one installed/downloaded model exists
+    /// across enabled providers, automatically picks it as the default (lazy — loaded on first send).
+    pub fn auto_select_single_installed_model_if_unselected(&mut self) {
+        if self.selected_model.is_some() {
+            return;
+        }
+        let installed: Vec<(ProviderId, ModelId, Option<u32>)> = self
+            .installed_models()
+            .into_iter()
+            .map(|(provider, model)| {
+                (
+                    provider.config.id.clone(),
+                    model.id.clone(),
+                    model.capabilities.context_length,
+                )
+            })
+            .collect();
+        if let [(pid, mid, ctx_len)] = installed.as_slice() {
+            self.selected_model = Some((pid.clone(), mid.clone()));
+            if self.active_chat.known_context_length.is_none() {
+                self.active_chat.known_context_length = *ctx_len;
+            }
+        }
+    }
+
+    /// Returns a human-readable display name if the active conversation's or currently selected
+    /// model is actively loading into memory on its provider.
+    #[must_use]
+    pub fn active_loading_model_label(&self) -> Option<String> {
+        let pair = self
+            .active_chat
+            .conversation
+            .as_ref()
+            .and_then(|c| Some((c.provider_id.as_ref()?, c.model_id.as_ref()?)))
+            .or_else(|| self.selected_model.as_ref().map(|(pid, mid)| (pid, mid)))?;
+        let (pid, mid) = pair;
+        let provider = self.providers.get(pid)?;
+        if !matches!(
+            provider.model_load_states.get(mid),
+            Some(ModelLoadState::Loading)
+        ) {
+            return None;
+        }
+        let label = provider
+            .models
+            .iter()
+            .find(|m| &m.id == mid)
+            .map(|m| {
+                if m.display_name.trim().is_empty() {
+                    m.id.to_string()
+                } else {
+                    m.display_name.clone()
+                }
+            })
+            .unwrap_or_else(|| mid.to_string());
+        Some(label)
     }
 
     /// Returns `true` while a quick-inference generation stream is active.
@@ -4004,6 +4080,43 @@ impl UiViewState {
     /// Dispatches explicit user rejection for a staged diff (disk untouched).
     pub fn reject_staged_edit(&self, edit_id: StagedEditId, commands: &mut Vec<AppCommand>) {
         commands.push(AppCommand::RejectStagedEdit { edit_id });
+    }
+
+    /// Toggles Progressive Disclosure between Simple Mode (`false`) and Advanced / Developer Mode (`true`).
+    pub fn set_advanced_mode(&mut self, enabled: bool) -> AppCommand {
+        self.settings.advanced_mode = enabled;
+        AppCommand::UpdateSettings(self.settings.clone())
+    }
+
+    /// Computes 3 hardware-sized starter model recommendations (`Fast`, `Balanced`, `Quality`).
+    #[must_use]
+    pub fn starter_model_recommendations(&self) -> Vec<StarterModelRecommendation> {
+        let catalog: Vec<ModelInfo> = self
+            .providers
+            .values()
+            .flat_map(|p| p.models.iter().cloned())
+            .collect();
+        recommend_starter_models(&self.host_hardware, &catalog)
+    }
+
+    /// Dispatches 1-click starter model installation (`Download → Refresh → Load`) on the local engine.
+    pub fn install_starter_model(&mut self, model_id: ModelId, commands: &mut Vec<AppCommand>) {
+        let provider_id = self
+            .providers
+            .values()
+            .find(|p| p.config.kind == ProviderKind::Lemonade && p.config.enabled)
+            .map(|p| p.config.id.clone())
+            .unwrap_or_else(|| ProviderId::new(DEFAULT_LEMONADE_PROVIDER_ID));
+        self.selected_model = Some((provider_id.clone(), model_id.clone()));
+        commands.push(AppCommand::InstallStarterModel {
+            provider_id,
+            model_id,
+        });
+    }
+
+    /// Dispatches 1-click restart for the internally managed local inference engine.
+    pub fn restart_managed_runtime(&self, commands: &mut Vec<AppCommand>) {
+        commands.push(AppCommand::RestartManagedRuntime);
     }
 
     /// Starts creating a new workspace project draft.

@@ -12,14 +12,14 @@ use crate::context::ContextAssemblyReport;
 use crate::domain::{
     AppSettings, AssistantId, AssistantProfile, BackgroundJobId, BackgroundJobRecord, ChatMessage,
     ConversationId, ConversationRecord, ConversationSummary, DownloadAction, DownloadInfo,
-    ExportFormat, ImageAttachment, ImportSummary, InferenceStats, LoadOptions, McpServerConfig,
-    McpServerId, McpServerStatus, Message, MessageBranchInfo, MessageId, ModelId, ModelInfo,
-    ModelListFilter, ModelLoadOptions, ModelLoadState, ModelServerOptions, ModelUserSettings,
-    PendingToolApproval, ProjectFileId, ProjectFileRecord, ProjectId, ProjectRecord,
-    PromptTemplateId, PromptTemplateRecord, ProviderConfig, ProviderId, ProviderStatus,
-    PullProgressEvent, PullRequest, SamplingParams, SearchHit, SkillId, SkillRecord, SkillScope,
-    SkillWriteRequest, StagedEdit, StagedEditId, StagedImageInput, SystemInfo, SystemStats,
-    ToolApprovalDecision,
+    ExportFormat, HostHardwareProfile, ImageAttachment, ImportSummary, InferenceStats, LoadOptions,
+    ManagedRuntimeStatus, McpServerConfig, McpServerId, McpServerStatus, Message,
+    MessageBranchInfo, MessageId, ModelId, ModelInfo, ModelListFilter, ModelLoadOptions,
+    ModelLoadState, ModelServerOptions, ModelUserSettings, PendingToolApproval, ProjectFileId,
+    ProjectFileRecord, ProjectId, ProjectRecord, PromptTemplateId, PromptTemplateRecord,
+    ProviderConfig, ProviderId, ProviderStatus, PullProgressEvent, PullRequest, SamplingParams,
+    SearchHit, SkillId, SkillRecord, SkillScope, SkillWriteRequest, StagedEdit, StagedEditId,
+    StagedImageInput, SystemInfo, SystemStats, ToolApprovalDecision,
 };
 use crate::error::CoreError;
 
@@ -369,6 +369,15 @@ pub enum AppCommand {
     ApplyStagedEdit { edit_id: StagedEditId },
     /// Rejects a pending Coding Agent [`StagedEdit`] without modifying disk.
     RejectStagedEdit { edit_id: StagedEditId },
+    /// Ensures the internally managed local inference runtime is started and healthy (`M10.5`).
+    EnsureManagedRuntime,
+    /// Restarts the internally managed local inference runtime for error recovery (`M10.5`).
+    RestartManagedRuntime,
+    /// 1-click starter model workflow: downloads `model_id`, refreshes installed models, and loads it (`M10.5`).
+    InstallStarterModel {
+        provider_id: ProviderId,
+        model_id: ModelId,
+    },
     /// Cancels active background work and cleanly shuts down the core runtime.
     Shutdown,
 }
@@ -596,6 +605,10 @@ pub enum ControlEvent {
     PromptTemplatesUpdated(Vec<PromptTemplateRecord>),
     /// Updated list of staged Coding Agent file edits awaiting user diff review.
     StagedEditsUpdated(Vec<StagedEdit>),
+    /// Updated lifecycle snapshot of Kestrel's managed local inference runtime (`M10.5`).
+    ManagedRuntimeStatusUpdated(ManagedRuntimeStatus),
+    /// Host hardware specs detected automatically for starter-model sizing (`M10.5`).
+    HostHardwareDetected(HostHardwareProfile),
     /// Non-fatal operational or validation error banner surfaced to the UI.
     ErrorBanner(String),
     /// Core runtime loop has cancelled child tasks and is ready to join.
