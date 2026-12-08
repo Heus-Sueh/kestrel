@@ -6,10 +6,11 @@ use std::time::Duration;
 
 use kestrel_core::chat_service::unix_timestamp_secs;
 use kestrel_core::domain::{
-    AssistantProfile, ChatMessage, ConversationId, ConversationSummary, ExportFormat,
-    McpServerConfig, McpServerId, McpServerStatus, MessageId, MessageRole, ModelId, ModelInfo,
-    ModelListFilter, PendingToolApproval, ProjectId, ProjectRecord, ProviderConfig, ProviderId,
-    ProviderKind, SamplingParams, ToolApprovalDecision, default_assistant_profiles,
+    AssistantProfile, ChatMessage, ChatRequest, ConversationId, ConversationSummary, ExportFormat,
+    McpServerConfig, McpServerId, McpServerStatus, MessageId, MessageRole, ModelCapabilities,
+    ModelId, ModelInfo, ModelListFilter, PendingToolApproval, ProjectId, ProjectRecord,
+    ProviderConfig, ProviderId, ProviderKind, SamplingParams, SkillScope, ToolApprovalDecision,
+    default_assistant_profiles,
 };
 use kestrel_core::error::{CoreError, ProviderError, StorageError};
 use kestrel_core::events::{
@@ -18,13 +19,17 @@ use kestrel_core::events::{
 use kestrel_core::ports::provider::{AiProvider, ProviderFactory};
 use kestrel_core::ports::storage::{
     AssistantRepository, BackgroundJobRepository, ProjectRepository, ProviderRepository,
+    SecretStore, SkillAndTemplateRepository, SkillStore,
 };
 use kestrel_core::runtime::{AppCore, CoreDependencies, CoreHandle};
+use kestrel_core::skills::default_prompt_templates;
+use kestrel_core::structured::{StructuredOutputSpec, execute_structured_with_repair};
 use kestrel_providers::{
     LemonadeProvider, OpenAiCompatibleProvider, StdioMcpClient, default_lemonade_config,
 };
 use kestrel_storage::{
-    LocalBlobStore, LocalExportFileStore, SqliteStore, StrictSecretStore, TomlSettingsStore,
+    LocalBlobStore, LocalExportFileStore, LocalSkillStore, SqliteStore, StrictSecretStore,
+    TomlSettingsStore,
 };
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -91,6 +96,8 @@ impl ProviderFactory for CliProviderFactory {
 
 struct HeadlessSession {
     sqlite: Arc<SqliteStore>,
+    skill_store: Arc<LocalSkillStore>,
+    secret_store: Arc<StrictSecretStore>,
     handle: CoreHandle,
     join: JoinHandle<()>,
     notify: Arc<Notify>,
@@ -105,20 +112,28 @@ impl HeadlessSession {
         let sqlite = Arc::new(SqliteStore::open(paths.db_path.clone())?);
         seed_default_providers_if_empty(sqlite.as_ref()).await?;
         let _ = seed_default_assistants_if_empty(sqlite.as_ref()).await;
+        let _ = seed_default_templates_if_empty(sqlite.as_ref()).await;
 
         let settings_store = Arc::new(TomlSettingsStore::new(paths.settings_path.clone()));
         let secret_store = Arc::new(StrictSecretStore::new(KEYRING_SERVICE_NAME));
-        let deps =
-            CoreDependencies::new(settings_store, sqlite.clone(), sqlite.clone(), secret_store)
-                .with_model_settings(sqlite.clone())
-                .with_assistants(sqlite.clone())
-                .with_projects(sqlite.clone())
-                .with_jobs(sqlite.clone())
-                .with_mcp_servers(sqlite.clone())
-                .with_mcp_client(Arc::new(StdioMcpClient::new()))
-                .with_export_files(Arc::new(LocalExportFileStore::new()))
-                .with_blobs(Arc::new(LocalBlobStore::new(paths.blobs_dir.clone())))
-                .with_provider_factory(Arc::new(CliProviderFactory));
+        let skill_store = Arc::new(LocalSkillStore::new(paths.skills_dir.clone()));
+        let deps = CoreDependencies::new(
+            settings_store,
+            sqlite.clone(),
+            sqlite.clone(),
+            secret_store.clone(),
+        )
+        .with_model_settings(sqlite.clone())
+        .with_assistants(sqlite.clone())
+        .with_projects(sqlite.clone())
+        .with_jobs(sqlite.clone())
+        .with_skill_store(skill_store.clone())
+        .with_skills_repo(sqlite.clone())
+        .with_mcp_servers(sqlite.clone())
+        .with_mcp_client(Arc::new(StdioMcpClient::new()))
+        .with_export_files(Arc::new(LocalExportFileStore::new()))
+        .with_blobs(Arc::new(LocalBlobStore::new(paths.blobs_dir.clone())))
+        .with_provider_factory(Arc::new(CliProviderFactory));
 
         let notify = Arc::new(Notify::new());
         let repaint: Arc<dyn RepaintSignal> = Arc::new(NotifyRepaint(Arc::clone(&notify)));
@@ -188,6 +203,8 @@ impl HeadlessSession {
 
         Ok(Self {
             sqlite,
+            skill_store,
+            secret_store,
             handle,
             join,
             notify,
@@ -289,6 +306,18 @@ async fn seed_default_assistants_if_empty(
     Ok(())
 }
 
+async fn seed_default_templates_if_empty(
+    repo: &dyn SkillAndTemplateRepository,
+) -> Result<(), StorageError> {
+    if repo.list_prompt_templates().await?.is_empty() {
+        let now = unix_timestamp_secs();
+        for tpl in default_prompt_templates(now) {
+            repo.upsert_prompt_template(tpl).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Executes a parsed CLI command headlessly and shuts down cleanly.
 pub async fn run_cli(parsed: ParsedCli, io: &mut CliIo<'_>) -> Result<(), CliRunError> {
     match parsed.command {
@@ -360,6 +389,14 @@ pub async fn run_cli(parsed: ParsedCli, io: &mut CliIo<'_>) -> Result<(), CliRun
             instructions,
         } => cmd_projects_create(&session, name, goal, instructions, json_mode, io).await,
         CliCommand::JobsList { limit } => cmd_jobs_list(&session, limit, json_mode, io).await,
+        CliCommand::SkillsList { project_id } => {
+            cmd_skills_list(&session, project_id.as_deref(), json_mode, io).await
+        }
+        CliCommand::SkillsInstall {
+            source_dir,
+            project_id,
+        } => cmd_skills_install(&session, &source_dir, project_id.as_deref(), json_mode, io).await,
+        CliCommand::TemplatesList => cmd_templates_list(&session, json_mode, io).await,
         CliCommand::Chat(args) => cmd_chat(&mut session, args, json_mode, io).await,
     };
 
@@ -939,6 +976,21 @@ async fn cmd_chat(
         }
     }
 
+    if let Some(ref schema_path) = args.schema_path {
+        return cmd_chat_structured(
+            session,
+            &provider_id,
+            &model_id,
+            &prompt,
+            args.system.as_deref(),
+            schema_path,
+            args.max_repairs,
+            json_mode,
+            io,
+        )
+        .await;
+    }
+
     let assistant_id = if let Some(ref query) = args.assistant {
         let found = session
             .assistants
@@ -1261,6 +1313,255 @@ async fn cmd_jobs_list(
                 j.progress * 100.0,
                 j.title,
                 j.summary
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cmd_chat_structured(
+    session: &HeadlessSession,
+    provider_id: &ProviderId,
+    model_id: &ModelId,
+    prompt: &str,
+    system_prompt: Option<&str>,
+    schema_path: &std::path::Path,
+    max_repairs: usize,
+    json_mode: bool,
+    io: &mut CliIo<'_>,
+) -> Result<(), CliRunError> {
+    let schema_raw = std::fs::read_to_string(schema_path).map_err(|err| {
+        CliRunError::CommandFailed(format!(
+            "failed to read schema file '{}': {err}",
+            schema_path.display()
+        ))
+    })?;
+    let schema: Value = serde_json::from_str(&schema_raw).map_err(|err| {
+        CliRunError::CommandFailed(format!(
+            "invalid JSON Schema in '{}': {err}",
+            schema_path.display()
+        ))
+    })?;
+    let provider_cfg = session
+        .providers
+        .iter()
+        .find(|p| &p.id == provider_id)
+        .cloned()
+        .ok_or_else(|| CliRunError::CommandFailed(format!("provider '{provider_id}' not found")))?;
+    let secret = if let Some(ref secret_ref) = provider_cfg.api_key_ref {
+        session
+            .secret_store
+            .resolve(provider_id, secret_ref)
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    let provider = CliProviderFactory
+        .build(&provider_cfg, secret)
+        .map_err(|err| CliRunError::CommandFailed(err.to_string()))?;
+
+    let mut messages = Vec::new();
+    if let Some(sys) = system_prompt.filter(|s| !s.trim().is_empty()) {
+        messages.push(ChatMessage::text(MessageRole::System, sys));
+    }
+    messages.push(ChatMessage::text(MessageRole::User, prompt));
+
+    let request = ChatRequest {
+        model: model_id.clone(),
+        messages,
+        params: SamplingParams::default(),
+        assistant_prefill: None,
+        tools: Vec::new(),
+        response_format: None,
+    };
+    let schema_name = schema_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("structured_output");
+    let no_domain_validator: Option<&fn(&Value) -> Vec<kestrel_core::structured::ValidationIssue>> =
+        None;
+    let outcome = execute_structured_with_repair(
+        provider.as_ref(),
+        request,
+        ModelCapabilities::default(),
+        StructuredOutputSpec {
+            name: schema_name,
+            schema: &schema,
+            max_repair_attempts: max_repairs,
+        },
+        no_domain_validator,
+        io.cancel.clone(),
+    )
+    .await
+    .map_err(|err| CliRunError::CommandFailed(err.to_string()))?;
+
+    if json_mode {
+        writeln!(
+            io.stdout,
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "provider_id": provider_id.as_str(),
+                "model_id": model_id.as_str(),
+                "value": outcome.value,
+                "attempts": outcome.attempts,
+                "used_grammar_constraint": outcome.used_grammar_constraint,
+                "extracted_from_wrapper": outcome.extracted_from_wrapper,
+                "repair_history": outcome.repair_history,
+            }))
+            .unwrap()
+        )?;
+    } else {
+        writeln!(
+            io.stdout,
+            "{}",
+            serde_json::to_string_pretty(&outcome.value).unwrap()
+        )?;
+    }
+    io.stdout.flush()?;
+    Ok(())
+}
+
+async fn cmd_skills_list(
+    session: &HeadlessSession,
+    project_id: Option<&str>,
+    json_mode: bool,
+    io: &mut CliIo<'_>,
+) -> Result<(), CliRunError> {
+    let project_pair = if let Some(pid_str) = project_id {
+        let pid = ProjectId::new(pid_str);
+        let proj =
+            session.sqlite.get_project(&pid).await?.ok_or_else(|| {
+                CliRunError::CommandFailed(format!("project '{pid_str}' not found"))
+            })?;
+        proj.root_dir
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|r| (pid, std::path::PathBuf::from(r)))
+    } else {
+        None
+    };
+    let mut skills = session
+        .skill_store
+        .discover_skills(
+            project_pair
+                .as_ref()
+                .map(|(pid, root)| (pid, root.as_path())),
+        )
+        .await?;
+    let overrides = session
+        .sqlite
+        .list_skill_enabled_overrides()
+        .await
+        .unwrap_or_default();
+    for s in &mut skills {
+        if let Some(&enabled) = overrides.get(&s.id) {
+            s.enabled = enabled;
+        }
+    }
+    if json_mode {
+        writeln!(
+            io.stdout,
+            "{}",
+            serde_json::to_string_pretty(&skills).unwrap()
+        )?;
+    } else if skills.is_empty() {
+        writeln!(io.stdout, "No Agent Skills discovered.")?;
+    } else {
+        for s in skills {
+            let state = if s.enabled { "enabled" } else { "disabled" };
+            writeln!(
+                io.stdout,
+                "@{}\t[{} · {}]\t{}\t({} refs)",
+                s.slug,
+                s.scope.label(),
+                state,
+                s.name,
+                s.references.len()
+            )?;
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_skills_install(
+    session: &HeadlessSession,
+    source_dir: &std::path::Path,
+    project_id: Option<&str>,
+    json_mode: bool,
+    io: &mut CliIo<'_>,
+) -> Result<(), CliRunError> {
+    let (scope, project_root) = if let Some(pid_str) = project_id {
+        let pid = ProjectId::new(pid_str);
+        let proj =
+            session.sqlite.get_project(&pid).await?.ok_or_else(|| {
+                CliRunError::CommandFailed(format!("project '{pid_str}' not found"))
+            })?;
+        let root = proj
+            .root_dir
+            .filter(|s| !s.trim().is_empty())
+            .map(std::path::PathBuf::from)
+            .ok_or_else(|| {
+                CliRunError::CommandFailed(format!(
+                    "project '{pid_str}' has no root_dir configured"
+                ))
+            })?;
+        (SkillScope::Project(pid), Some(root))
+    } else {
+        (SkillScope::Global, None)
+    };
+    let installed = session
+        .skill_store
+        .install_skill_from_dir(source_dir, scope, project_root.as_deref())
+        .await?;
+    if json_mode {
+        writeln!(
+            io.stdout,
+            "{}",
+            serde_json::to_string_pretty(&installed).unwrap()
+        )?;
+    } else {
+        writeln!(
+            io.stdout,
+            "Installed skill @{} ({}) [{} · {} reference files]",
+            installed.slug,
+            installed.name,
+            installed.scope.label(),
+            installed.references.len()
+        )?;
+    }
+    Ok(())
+}
+
+async fn cmd_templates_list(
+    session: &HeadlessSession,
+    json_mode: bool,
+    io: &mut CliIo<'_>,
+) -> Result<(), CliRunError> {
+    let templates = session.sqlite.list_prompt_templates().await?;
+    if json_mode {
+        writeln!(
+            io.stdout,
+            "{}",
+            serde_json::to_string_pretty(&templates).unwrap()
+        )?;
+    } else if templates.is_empty() {
+        writeln!(io.stdout, "No prompt templates saved.")?;
+    } else {
+        for t in templates {
+            writeln!(
+                io.stdout,
+                "{}\t[{}]\t{}\tvars={}",
+                t.id,
+                if t.category.is_empty() {
+                    "General"
+                } else {
+                    t.category.as_str()
+                },
+                t.name,
+                t.variables.join(",")
             )?;
         }
     }

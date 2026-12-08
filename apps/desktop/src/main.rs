@@ -15,13 +15,17 @@ use kestrel_core::domain::{
 use kestrel_core::error::{CoreError, ProviderError, StorageError};
 use kestrel_core::events::AppCommand;
 use kestrel_core::ports::provider::{AiProvider, ProviderFactory};
-use kestrel_core::ports::storage::{AssistantRepository, ProviderRepository};
+use kestrel_core::ports::storage::{
+    AssistantRepository, ProviderRepository, SkillAndTemplateRepository,
+};
 use kestrel_core::runtime::{AppCore, CoreDependencies, SettingsService};
+use kestrel_core::skills::default_prompt_templates;
 use kestrel_providers::{
     LemonadeProvider, OpenAiCompatibleProvider, StdioMcpClient, default_lemonade_config,
 };
 use kestrel_storage::{
-    LocalBlobStore, LocalExportFileStore, SqliteStore, StrictSecretStore, TomlSettingsStore,
+    LocalBlobStore, LocalExportFileStore, LocalSkillStore, SqliteStore, StrictSecretStore,
+    TomlSettingsStore,
 };
 use kestrel_ui::{EguiRepaintSignal, KestrelApp, UiLaunchInfo};
 use paths::AppPaths;
@@ -254,6 +258,9 @@ async fn bootstrap(paths: &AppPaths) -> Result<BootstrapContext, BootstrapError>
     if let Err(err) = seed_default_assistants_if_empty(sqlite.as_ref()).await {
         tracing::warn!(error = %err, "failed to seed default starter assistants");
     }
+    if let Err(err) = seed_default_prompt_templates_if_empty(sqlite.as_ref()).await {
+        tracing::warn!(error = %err, "failed to seed default starter prompt templates");
+    }
 
     let settings_store = Arc::new(TomlSettingsStore::new(paths.settings_path.clone()));
     let settings_service = SettingsService::new(settings_store.clone());
@@ -274,6 +281,8 @@ async fn bootstrap(paths: &AppPaths) -> Result<BootstrapContext, BootstrapError>
         .with_assistants(sqlite.clone())
         .with_projects(sqlite.clone())
         .with_jobs(sqlite.clone())
+        .with_skill_store(Arc::new(LocalSkillStore::new(paths.skills_dir.clone())))
+        .with_skills_repo(sqlite.clone())
         .with_mcp_servers(sqlite.clone())
         .with_mcp_client(Arc::new(StdioMcpClient::new()))
         .with_export_files(Arc::new(LocalExportFileStore::new()))
@@ -313,6 +322,24 @@ async fn seed_default_assistants_if_empty(
             assistants.upsert_assistant(profile.clone()).await?;
         }
         tracing::info!(count = presets.len(), "seeded default starter assistants");
+    }
+    Ok(())
+}
+
+async fn seed_default_prompt_templates_if_empty(
+    repo: &dyn SkillAndTemplateRepository,
+) -> Result<(), StorageError> {
+    let existing = repo.list_prompt_templates().await?;
+    if existing.is_empty() {
+        let now = unix_timestamp_secs();
+        let presets = default_prompt_templates(now);
+        for tpl in &presets {
+            repo.upsert_prompt_template(tpl.clone()).await?;
+        }
+        tracing::info!(
+            count = presets.len(),
+            "seeded default starter prompt templates"
+        );
     }
     Ok(())
 }
@@ -780,6 +807,11 @@ mod tests {
                 assistants_evt,
                 ControlEvent::AssistantsUpdated(ref presets) if presets.len() == 5
             ));
+            let templates_evt = core_handle.recv_control().await.unwrap();
+            assert!(matches!(
+                templates_evt,
+                ControlEvent::PromptTemplatesUpdated(ref presets) if presets.len() == 3
+            ));
 
             let updated = AppSettings {
                 theme: ThemePreference::Dark,
@@ -948,8 +980,8 @@ mod tests {
 
             // Stalled Core task must have been aborted (dropping its CoreDependencies Arc clones)
             // and SqliteStore must already be shut down and WAL-checkpointed without manual cleanup.
-            // Remaining 8 refs: ctx.sqlite + ctx.deps.{conversations, providers, model_settings, assistants, projects, jobs, mcp_servers}.
-            assert_eq!(Arc::strong_count(&ctx.sqlite), 8);
+            // Remaining 9 refs: ctx.sqlite + ctx.deps.{conversations, providers, model_settings, assistants, projects, jobs, skills_repo, mcp_servers}.
+            assert_eq!(Arc::strong_count(&ctx.sqlite), 9);
             assert!(matches!(
                 ctx.sqlite.list_conversations().await,
                 Err(StorageError::WorkerUnavailable)

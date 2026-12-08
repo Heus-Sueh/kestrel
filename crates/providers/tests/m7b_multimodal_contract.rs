@@ -106,6 +106,7 @@ async fn lemonade_and_openai_encode_text_only_as_string_and_multimodal_as_image_
         params: SamplingParams::default(),
         assistant_prefill: None,
         tools: Vec::new(),
+        response_format: None,
     };
 
     for provider in [&lemonade as &dyn AiProvider, &openai as &dyn AiProvider] {

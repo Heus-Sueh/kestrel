@@ -197,5 +197,5 @@ async fn m8_sqlite_v2_to_v3_migration_projects_fts_rag_and_job_orphan_recovery()
         })
         .unwrap();
     assert_eq!(max_version, CURRENT_DB_SCHEMA_VERSION);
-    assert_eq!(CURRENT_DB_SCHEMA_VERSION, 3);
+    assert!(max_version >= 3);
 }

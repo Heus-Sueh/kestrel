@@ -10,7 +10,8 @@ use crate::domain::{
     ConversationId, ConversationRecord, ConversationSummary, ImageAttachment, ImportSummary,
     McpServerConfig, McpServerId, Message, MessageBranchInfo, MessageFinalize, MessageId, ModelId,
     ModelUserSettings, ProjectChunkHit, ProjectFileId, ProjectFileRecord, ProjectId, ProjectRecord,
-    ProviderConfig, ProviderId, SearchHit, SecretRef, StoredBlob, truncate_document_text,
+    PromptTemplateId, PromptTemplateRecord, ProviderConfig, ProviderId, SearchHit, SecretRef,
+    SkillId, SkillRecord, SkillScope, SkillWriteRequest, StoredBlob, truncate_document_text,
 };
 use crate::error::StorageError;
 use crate::ports::BoxFuture;
@@ -306,6 +307,78 @@ pub trait BackgroundJobRepository: Send + Sync {
     ) -> BoxFuture<'_, Result<Vec<BackgroundJobRecord>, StorageError>>;
 
     fn upsert_job(&self, job: BackgroundJobRecord) -> BoxFuture<'_, Result<(), StorageError>>;
+}
+
+/// Port for discovering, installing, creating/editing, and reading auxiliary files of
+/// open Agent Skills (`SKILL.md` + `references/`, `scripts/`, `assets/`).
+pub trait SkillStore: Send + Sync {
+    /// Discovers skills from global `<data_dir>/skills/` plus optional project roots
+    /// (`<project_root>/.kestrel/skills/` and `<project_root>/.agents/skills/`).
+    fn discover_skills<'a>(
+        &'a self,
+        active_project: Option<(&'a ProjectId, &'a Path)>,
+    ) -> BoxFuture<'a, Result<Vec<SkillRecord>, StorageError>>;
+
+    /// Atomically creates or updates `<scope_skills_dir>/<slug>/SKILL.md`.
+    fn save_skill<'a>(
+        &'a self,
+        request: SkillWriteRequest,
+        project_root: Option<&'a Path>,
+    ) -> BoxFuture<'a, Result<SkillRecord, StorageError>>;
+
+    /// Copies an external Agent Skill directory (containing `SKILL.md` and optional
+    /// `references/`, `scripts/`, `assets/`) into the global or active-project skills directory.
+    fn install_skill_from_dir<'a>(
+        &'a self,
+        source_dir: &'a Path,
+        scope: SkillScope,
+        project_root: Option<&'a Path>,
+    ) -> BoxFuture<'a, Result<SkillRecord, StorageError>>;
+
+    /// Deletes a skill directory on disk for the given `(scope, slug)`.
+    fn delete_skill<'a>(
+        &'a self,
+        scope: SkillScope,
+        slug: &'a str,
+        project_root: Option<&'a Path>,
+    ) -> BoxFuture<'a, Result<(), StorageError>>;
+
+    /// Reads an auxiliary UTF-8 reference file inside `source_dir` (rejecting path traversal
+    /// and bounding read size).
+    fn read_skill_reference<'a>(
+        &'a self,
+        source_dir: &'a Path,
+        rel_path: &'a str,
+        max_bytes: usize,
+    ) -> BoxFuture<'a, Result<String, StorageError>>;
+}
+
+/// Repository port for persisted skill enable/disable overrides and reusable Prompt Templates
+/// (`skill_states` and `prompt_templates` tables in SQLite v4).
+pub trait SkillAndTemplateRepository: Send + Sync {
+    fn list_skill_enabled_overrides(
+        &self,
+    ) -> BoxFuture<'_, Result<std::collections::HashMap<SkillId, bool>, StorageError>>;
+
+    fn set_skill_enabled<'a>(
+        &'a self,
+        skill_id: &'a SkillId,
+        enabled: bool,
+    ) -> BoxFuture<'a, Result<(), StorageError>>;
+
+    fn list_prompt_templates(
+        &self,
+    ) -> BoxFuture<'_, Result<Vec<PromptTemplateRecord>, StorageError>>;
+
+    fn upsert_prompt_template(
+        &self,
+        template: PromptTemplateRecord,
+    ) -> BoxFuture<'_, Result<(), StorageError>>;
+
+    fn delete_prompt_template<'a>(
+        &'a self,
+        template_id: &'a PromptTemplateId,
+    ) -> BoxFuture<'a, Result<(), StorageError>>;
 }
 
 /// Port for atomic UTF-8 export writes and size-bounded import reads outside `kestrel-core`.

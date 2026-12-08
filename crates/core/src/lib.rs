@@ -9,3 +9,5 @@ pub mod export;
 pub mod model_service;
 pub mod ports;
 pub mod runtime;
+pub mod skills;
+pub mod structured;

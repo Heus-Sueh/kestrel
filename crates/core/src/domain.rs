@@ -69,6 +69,14 @@ macro_rules! string_id {
 }
 
 string_id!(
+    /// Unique identifier for a discovered or user-created Agent Skill.
+    SkillId
+);
+string_id!(
+    /// Unique identifier for a reusable parameterized Prompt Template.
+    PromptTemplateId
+);
+string_id!(
     /// Unique identifier for a persisted image attachment.
     AttachmentId
 );
@@ -100,6 +108,14 @@ string_id!(
     /// Open identifier for a server-advertised inference backend (e.g. `vulkan`, `rocm`, `npu-future-v2`).
     BackendId
 );
+
+impl PromptTemplateId {
+    /// Creates a new ULID-backed prompt template identifier.
+    #[must_use]
+    pub fn new_ulid() -> Self {
+        Self(new_ulid())
+    }
+}
 
 impl AttachmentId {
     /// Creates a new ULID-backed attachment identifier.
@@ -162,12 +178,14 @@ pub struct ProviderCapabilities {
 
 /// Per-model capability resolution (`Provider -> Model -> Capabilities`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ModelCapabilities {
     pub supports_assistant_prefill: CapabilitySupport,
     pub supports_reasoning: CapabilitySupport,
     pub supports_extended_samplers: CapabilitySupport,
     pub supports_vision: CapabilitySupport,
     pub supports_tools: CapabilitySupport,
+    pub supports_structured_output: CapabilitySupport,
     pub context_length: Option<u32>,
 }
 
@@ -180,6 +198,7 @@ pub struct ModelCapabilityOverrides {
     pub supports_extended_samplers: Option<CapabilitySupport>,
     pub supports_vision: Option<CapabilitySupport>,
     pub supports_tools: Option<CapabilitySupport>,
+    pub supports_structured_output: Option<CapabilitySupport>,
 }
 
 /// Local model residency and eviction policy.
@@ -1279,6 +1298,31 @@ impl ChatMessage {
     }
 }
 
+/// Runtime structured output / grammar-constrained decoding format requested on a [`ChatRequest`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ResponseFormat {
+    /// Standard unconstrained text generation.
+    Text,
+    /// OpenAI-compatible JSON object mode (`{"type": "json_object"}`).
+    JsonObject,
+    /// OpenAI / Lemonade / llama.cpp JSON Schema grammar-constrained output.
+    JsonSchema {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        schema: serde_json::Value,
+        #[serde(default = "default_strict_true")]
+        strict: bool,
+    },
+    /// Raw GBNF grammar passed to llama.cpp / Lemonade compatible endpoints.
+    Grammar { gbnf: String },
+}
+
+const fn default_strict_true() -> bool {
+    true
+}
+
 /// Provider-agnostic streaming chat completion request.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatRequest {
@@ -1288,6 +1332,8 @@ pub struct ChatRequest {
     pub assistant_prefill: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<ToolDefinition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_format: Option<ResponseFormat>,
 }
 
 /// Terminal reason reported at the end of a chat stream.
@@ -1933,4 +1979,138 @@ pub struct BackgroundJobRecord {
     pub updated_at: i64,
     #[serde(default)]
     pub completed_at: Option<i64>,
+}
+
+/// Scope isolating global user skills from project-local skills.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "project_id", rename_all = "snake_case")]
+pub enum SkillScope {
+    Global,
+    Project(ProjectId),
+}
+
+impl SkillScope {
+    #[must_use]
+    pub fn label(&self) -> String {
+        match self {
+            Self::Global => "Global".to_owned(),
+            Self::Project(_) => "Project".to_owned(),
+        }
+    }
+}
+
+/// Subdirectory category for auxiliary files packaged alongside `SKILL.md`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillReferenceCategory {
+    References,
+    Scripts,
+    Assets,
+}
+
+impl SkillReferenceCategory {
+    #[must_use]
+    pub const fn dir_name(self) -> &'static str {
+        match self {
+            Self::References => "references",
+            Self::Scripts => "scripts",
+            Self::Assets => "assets",
+        }
+    }
+}
+
+/// Auxiliary file discovered inside a skill's `references/`, `scripts/`, or `assets/` folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillReferenceFile {
+    /// Relative path inside the skill directory (forward-slash normalized, e.g. `references/style.md`).
+    pub rel_path: String,
+    pub category: SkillReferenceCategory,
+    pub size_bytes: u64,
+}
+
+/// Discovered or user-created Agent Skill (`SKILL.md` + optional auxiliary files).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillRecord {
+    /// Stable scope-qualified key (e.g. `global:rust-reviewer` or `project:<id>:rust-reviewer`).
+    pub id: SkillId,
+    /// Invocation handle used in `@slug` and filesystem folder name.
+    pub slug: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub scope: SkillScope,
+    /// Absolute path to the skill directory on disk (empty for purely in-memory test records).
+    #[serde(default)]
+    pub source_dir: String,
+    /// Markdown instruction body from `SKILL.md` (frontmatter stripped).
+    pub body: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub references: Vec<SkillReferenceFile>,
+    #[serde(default = "default_strict_true")]
+    pub enabled: bool,
+    pub updated_at: i64,
+}
+
+impl SkillRecord {
+    /// Builds the deterministic scope-qualified [`SkillId`].
+    #[must_use]
+    pub fn scoped_id(scope: &SkillScope, slug: &str) -> SkillId {
+        match scope {
+            SkillScope::Global => SkillId::new(format!("global:{slug}")),
+            SkillScope::Project(pid) => SkillId::new(format!("project:{pid}:{slug}")),
+        }
+    }
+}
+
+/// Request payload to create or update a skill's `SKILL.md` on disk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillWriteRequest {
+    pub slug: String,
+    pub name: String,
+    pub description: String,
+    pub scope: SkillScope,
+    pub tags: Vec<String>,
+    pub body: String,
+}
+
+/// Reusable parameterized Prompt Template (`{{variable}}` / `{{variable|default}}`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptTemplateRecord {
+    pub id: PromptTemplateId,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub category: String,
+    pub body: String,
+    /// Extracted template variable names in declaration order.
+    #[serde(default)]
+    pub variables: Vec<String>,
+    /// Optional skill slug automatically invoked (`@slug`) when this template is applied.
+    #[serde(default)]
+    pub skill_slug: Option<String>,
+    /// Optional assistant profile associated with this template.
+    #[serde(default)]
+    pub assistant_id: Option<AssistantId>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+impl PromptTemplateRecord {
+    /// Validates required fields for a reusable prompt template.
+    pub fn validate(&self) -> Result<(), StorageError> {
+        if self.name.trim().is_empty() {
+            return Err(StorageError::InvalidConfig(
+                "prompt template name must not be empty".to_owned(),
+            ));
+        }
+        if self.body.trim().is_empty() {
+            return Err(StorageError::InvalidConfig(
+                "prompt template body must not be empty".to_owned(),
+            ));
+        }
+        Ok(())
+    }
 }

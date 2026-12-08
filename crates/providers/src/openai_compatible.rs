@@ -268,6 +268,7 @@ fn conservative_remote_capabilities(context_length: Option<u32>) -> ModelCapabil
         supports_extended_samplers: CapabilitySupport::Unsupported,
         supports_vision: CapabilitySupport::Unknown,
         supports_tools: CapabilitySupport::Unknown,
+        supports_structured_output: CapabilitySupport::Unknown,
         context_length,
     }
 }

@@ -140,6 +140,7 @@ async fn lemonade_live_server_smoke_lifecycle_stream_cancel_and_stats() {
                 },
                 assistant_prefill: None,
                 tools: Vec::new(),
+                response_format: None,
             },
             CancellationToken::new(),
         )
@@ -182,6 +183,7 @@ async fn lemonade_live_server_smoke_lifecycle_stream_cancel_and_stats() {
                 },
                 assistant_prefill: None,
                 tools: Vec::new(),
+                response_format: None,
             },
             cancel.clone(),
         )

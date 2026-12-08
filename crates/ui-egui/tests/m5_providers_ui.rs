@@ -81,6 +81,7 @@ fn remote_model(provider_id: &str, id: &str) -> ModelInfo {
             supports_extended_samplers: CapabilitySupport::Unsupported,
             supports_vision: CapabilitySupport::Unknown,
             supports_tools: CapabilitySupport::Unknown,
+            supports_structured_output: CapabilitySupport::Unknown,
             context_length: Some(128_000),
         },
     }

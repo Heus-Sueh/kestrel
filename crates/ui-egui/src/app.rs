@@ -29,6 +29,7 @@ use crate::projects_view::render_projects_view;
 use crate::providers_view::render_providers_view;
 use crate::search_modal::render_quick_search_modal;
 use crate::sidebar::render_sidebar;
+use crate::skills_view::render_skills_view;
 use crate::state::{ActiveView, PendingConfirmation, SettingsTab, UiViewState};
 use crate::theme::{
     MAX_FONT_SCALE, MIN_FONT_SCALE, ThemeTokens, apply_theme, clamp_font_scale, theme_label,
@@ -459,8 +460,16 @@ pub fn render_shell_with_cache(
         render_context_inspector_modal(&ctx, state, &tokens);
     }
 
-    if state.context_inspector_open || state.jobs_drawer_open {
+    if state.template_apply_modal.is_some() {
+        render_template_apply_modal(&ctx, state, &tokens);
+    }
+
+    if state.template_apply_modal.is_some()
+        || state.context_inspector_open
+        || state.jobs_drawer_open
+    {
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            state.template_apply_modal = None;
             state.context_inspector_open = false;
             state.jobs_drawer_open = false;
         }
@@ -519,8 +528,12 @@ fn handle_global_shortcuts(
         return;
     }
 
-    if state.context_inspector_open || state.jobs_drawer_open {
+    if state.template_apply_modal.is_some()
+        || state.context_inspector_open
+        || state.jobs_drawer_open
+    {
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            state.template_apply_modal = None;
             state.context_inspector_open = false;
             state.jobs_drawer_open = false;
         }
@@ -694,6 +707,7 @@ fn render_central_workspace(
         }
         ActiveView::Projects
         | ActiveView::Assistants
+        | ActiveView::Skills
         | ActiveView::Models
         | ActiveView::Providers
         | ActiveView::Settings(_) => {
@@ -753,6 +767,9 @@ fn render_central_workspace(
                                     }
                                     ActiveView::Assistants => {
                                         render_assistants_view(ui, state, tokens, on_command);
+                                    }
+                                    ActiveView::Skills => {
+                                        render_skills_view(ui, state, tokens, on_command);
                                     }
                                     ActiveView::Models => {
                                         render_models_view(ui, state, tokens, on_command);
@@ -1794,5 +1811,81 @@ fn render_context_inspector_modal(
     state.context_inspector_turn_index = Some(selected_idx);
     if resp.closed || !open {
         state.context_inspector_open = false;
+    }
+}
+
+fn render_template_apply_modal(ctx: &egui::Context, state: &mut UiViewState, tokens: &ThemeTokens) {
+    let Some(tpl_id) = state
+        .template_apply_modal
+        .as_ref()
+        .map(|m| m.template_id.clone())
+    else {
+        return;
+    };
+    let Some(tpl) = state
+        .prompt_templates
+        .iter()
+        .find(|t| t.id == tpl_id)
+        .cloned()
+    else {
+        state.template_apply_modal = None;
+        return;
+    };
+
+    let mut open = true;
+    let mut confirm_clicked = false;
+
+    let resp = Dialog::new("kestrel_template_apply_modal")
+        .title(&tpl.name)
+        .description("Fill template variables ({{var}}) to insert the rendered prompt into the chat composer.")
+        .width(500.0)
+        .centered()
+        .close_button(true)
+        .overlay_closable(true)
+        .entrance(DialogEntrance::None)
+        .show(ctx, &mut open, |ui| {
+            if let Some(modal) = state.template_apply_modal.as_mut() {
+                for (var_name, val) in &mut modal.values {
+                    ui.label(
+                        RichText::new(format!("{{{{{var_name}}}}}"))
+                            .small()
+                            .strong()
+                            .color(tokens.text_secondary),
+                    );
+                    let input = ui.add(
+                        TextEdit::singleline(val)
+                            .desired_width(f32::INFINITY)
+                            .hint_text(format!("Value for {var_name}")),
+                    );
+                    input.widget_info(|| {
+                        WidgetInfo::labeled(
+                            Role::TextInput,
+                            true,
+                            format!("Template variable {var_name}"),
+                        )
+                    });
+                    ui.add_space(4.0);
+                }
+                if let Some(ref err) = modal.error {
+                    ui.label(RichText::new(err).small().color(tokens.status_error));
+                    ui.add_space(4.0);
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let insert_btn = ui.button("Insert into Composer");
+                    insert_btn.widget_info(|| {
+                        WidgetInfo::labeled(Role::Button, true, "Insert into Composer")
+                    });
+                    if insert_btn.clicked() {
+                        confirm_clicked = true;
+                    }
+                });
+            }
+        });
+
+    if confirm_clicked {
+        state.confirm_apply_template_modal();
+    } else if resp.closed || !open {
+        state.template_apply_modal = None;
     }
 }

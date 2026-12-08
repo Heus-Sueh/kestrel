@@ -941,7 +941,9 @@ fn map_model_entry(
         .or_else(|| loaded_info.and_then(|info| info.backend.clone()));
 
     let size_bytes = resolve_size_bytes(entry.size_bytes, entry.size.as_ref());
+    let recipe = non_empty_trimmed(entry.recipe).map(RecipeId::new);
     let capabilities = infer_model_capabilities(
+        recipe.as_ref().map(RecipeId::as_str),
         &entry.labels,
         entry.context_length,
         entry.max_context_window,
@@ -951,7 +953,7 @@ fn map_model_entry(
         id,
         provider_id: provider_id.clone(),
         display_name,
-        recipe: non_empty_trimmed(entry.recipe).map(RecipeId::new),
+        recipe,
         backend,
         size_bytes,
         downloaded: entry.downloaded.unwrap_or(default_downloaded),
@@ -962,16 +964,23 @@ fn map_model_entry(
 }
 
 fn infer_model_capabilities(
+    recipe: Option<&str>,
     labels: &[String],
     context_length: Option<i64>,
     max_context_window: Option<i64>,
 ) -> ModelCapabilities {
     let mut caps = ModelCapabilities::default();
+    if recipe.is_some_and(|r| r.eq_ignore_ascii_case("llamacpp")) {
+        caps.supports_structured_output = CapabilitySupport::Supported;
+    }
     for label in labels {
         match label.trim().to_ascii_lowercase().as_str() {
             "reasoning" => caps.supports_reasoning = CapabilitySupport::Supported,
             "vision" => caps.supports_vision = CapabilitySupport::Supported,
             "tools" | "tool-calling" => caps.supports_tools = CapabilitySupport::Supported,
+            "structured" | "json" | "json_schema" => {
+                caps.supports_structured_output = CapabilitySupport::Supported;
+            }
             _ => {}
         }
     }

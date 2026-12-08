@@ -30,6 +30,8 @@ Commands:
         --mcp                      Connect enabled MCP servers for tool calling
         --tool-policy <POLICY>     Tool approval policy: deny (default), prompt, approve
         --yes-approve-tools        Alias for --tool-policy approve
+        --schema <PATH>            Enforce JSON Schema structured output with automatic Retry & Repair
+        --max-repairs <N>          Maximum targeted repair retries for --schema (default: 2)
 
   models list [--provider <ID>] [--all]
       List installed models (or full catalog with --all).
@@ -62,7 +64,15 @@ Commands:
       Create a new workspace project with independent goal and instructions.
 
   jobs list [--limit <N>]
-      List recent and active background jobs.";
+      List recent and active background jobs.
+
+  skills list [--project <ID>]
+      List discovered Agent Skills (global and optional project scope).
+  skills install <DIR> [--project <ID>]
+      Install an external Agent Skill directory (containing SKILL.md) into global or project scope.
+
+  templates list
+      List reusable parameterized Prompt Templates.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ToolApprovalPolicy {
@@ -91,6 +101,8 @@ pub struct ChatArgs {
     pub show_reasoning: bool,
     pub enable_mcp: bool,
     pub tool_policy: ToolApprovalPolicy,
+    pub schema_path: Option<PathBuf>,
+    pub max_repairs: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,6 +147,14 @@ pub enum CliCommand {
     JobsList {
         limit: usize,
     },
+    SkillsList {
+        project_id: Option<String>,
+    },
+    SkillsInstall {
+        source_dir: PathBuf,
+        project_id: Option<String>,
+    },
+    TemplatesList,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -266,6 +286,8 @@ where
         "mcp" => parse_mcp_args(it)?,
         "projects" => parse_projects_args(it)?,
         "jobs" => parse_jobs_args(it)?,
+        "skills" => parse_skills_args(it)?,
+        "templates" => parse_templates_args(it)?,
         other => return Err(CliParseError::UnknownArgument(other.to_owned())),
     };
 
@@ -284,6 +306,8 @@ fn parse_chat_args(mut it: impl Iterator<Item = OsString>) -> Result<CliCommand,
         show_reasoning: false,
         enable_mcp: false,
         tool_policy: ToolApprovalPolicy::Deny,
+        schema_path: None,
+        max_repairs: 2,
     };
     let mut positional: Vec<String> = Vec::new();
     let mut literal = false;
@@ -310,6 +334,33 @@ fn parse_chat_args(mut it: impl Iterator<Item = OsString>) -> Result<CliCommand,
             "--tool-policy" => {
                 let val = take_non_empty_string(&mut it, "--tool-policy")?;
                 args.tool_policy = parse_tool_policy(&val)?;
+            }
+            "--schema" => {
+                let val = take_non_empty_string(&mut it, "--schema")?;
+                args.schema_path = Some(PathBuf::from(val));
+            }
+            "--max-repairs" => {
+                let raw = take_non_empty_string(&mut it, "--max-repairs")?;
+                args.max_repairs =
+                    raw.parse::<usize>()
+                        .map_err(|_| CliParseError::InvalidValue {
+                            flag: "--max-repairs",
+                            value: raw,
+                            reason: "expected non-negative integer",
+                        })?;
+            }
+            _ if s.starts_with("--schema=") => {
+                args.schema_path = Some(PathBuf::from(non_empty_eq(&s, "--schema")?));
+            }
+            _ if s.starts_with("--max-repairs=") => {
+                let raw = non_empty_eq(&s, "--max-repairs")?;
+                args.max_repairs =
+                    raw.parse::<usize>()
+                        .map_err(|_| CliParseError::InvalidValue {
+                            flag: "--max-repairs",
+                            value: raw,
+                            reason: "expected non-negative integer",
+                        })?;
             }
             _ if s.starts_with("--provider=") => {
                 args.provider = Some(non_empty_eq(&s, "--provider")?);
@@ -630,6 +681,72 @@ fn parse_jobs_args(mut it: impl Iterator<Item = OsString>) -> Result<CliCommand,
         }
     }
     Ok(CliCommand::JobsList { limit })
+}
+
+fn parse_skills_args(mut it: impl Iterator<Item = OsString>) -> Result<CliCommand, CliParseError> {
+    let sub = it.next().map(|s| s.to_string_lossy().into_owned()).ok_or(
+        CliParseError::MissingArgument("skills subcommand (list|install)"),
+    )?;
+    match sub.as_str() {
+        "list" => {
+            let mut project_id = None;
+            while let Some(arg) = it.next() {
+                let s = arg.to_string_lossy().into_owned();
+                match s.as_str() {
+                    "--project" => project_id = Some(take_non_empty_string(&mut it, "--project")?),
+                    _ if s.starts_with("--project=") => {
+                        project_id = Some(non_empty_eq(&s, "--project")?);
+                    }
+                    _ => return Err(CliParseError::UnknownArgument(s)),
+                }
+            }
+            Ok(CliCommand::SkillsList { project_id })
+        }
+        "install" => {
+            let mut source_dir: Option<PathBuf> = None;
+            let mut project_id = None;
+            while let Some(arg) = it.next() {
+                let s = arg.to_string_lossy().into_owned();
+                match s.as_str() {
+                    "--project" => project_id = Some(take_non_empty_string(&mut it, "--project")?),
+                    _ if s.starts_with("--project=") => {
+                        project_id = Some(non_empty_eq(&s, "--project")?);
+                    }
+                    _ if s.starts_with('-') => return Err(CliParseError::UnknownArgument(s)),
+                    _ => {
+                        if source_dir.is_some() {
+                            return Err(CliParseError::UnknownArgument(s));
+                        }
+                        source_dir = Some(PathBuf::from(s));
+                    }
+                }
+            }
+            let source_dir =
+                source_dir.ok_or(CliParseError::MissingArgument("skills install <DIR>"))?;
+            Ok(CliCommand::SkillsInstall {
+                source_dir,
+                project_id,
+            })
+        }
+        other => Err(CliParseError::UnknownArgument(format!("skills {other}"))),
+    }
+}
+
+fn parse_templates_args(
+    mut it: impl Iterator<Item = OsString>,
+) -> Result<CliCommand, CliParseError> {
+    let sub = it.next().map(|s| s.to_string_lossy().into_owned()).ok_or(
+        CliParseError::MissingArgument("templates subcommand (list)"),
+    )?;
+    if sub != "list" {
+        return Err(CliParseError::UnknownArgument(format!("templates {sub}")));
+    }
+    if let Some(extra) = it.next() {
+        return Err(CliParseError::UnknownArgument(
+            extra.to_string_lossy().into_owned(),
+        ));
+    }
+    Ok(CliCommand::TemplatesList)
 }
 
 fn take_non_empty_string(

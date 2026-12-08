@@ -13,13 +13,17 @@ use kestrel_core::domain::{
     Message, MessageBranchInfo, MessageId, MessageRole, MessageStatus, ModelCapabilities,
     ModelCapabilityOverrides, ModelId, ModelInfo, ModelListFilter, ModelLoadOptions,
     ModelLoadState, ModelServerOptions, ModelUserSettings, PendingToolApproval, ProjectFileId,
-    ProjectFileRecord, ProjectId, ProjectRecord, ProviderConfig, ProviderId, ProviderKind,
-    ProviderStatus, PullProgressEvent, SamplingParams, SearchHit, SecretRef, StagedImageInput,
+    ProjectFileRecord, ProjectId, ProjectRecord, PromptTemplateId, PromptTemplateRecord,
+    ProviderConfig, ProviderId, ProviderKind, ProviderStatus, PullProgressEvent, SamplingParams,
+    SearchHit, SecretRef, SkillId, SkillRecord, SkillScope, SkillWriteRequest, StagedImageInput,
     StagedImageSource, SystemInfo, SystemStats, ThemePreference, TokenUsage, ToolApprovalDecision,
     is_image_mime, is_non_loopback_plain_http, is_sensitive_custom_header,
     looks_like_image_filename, validate_image_bytes,
 };
 use kestrel_core::events::{AppCommand, ControlEvent, ProviderSecretUpdate, StreamDelta};
+use kestrel_core::skills::{
+    extract_template_variables, normalize_skill_slug, render_prompt_template,
+};
 
 use crate::theme::clamp_font_scale;
 
@@ -51,9 +55,52 @@ pub enum ActiveView {
     Home,
     Projects,
     Assistants,
+    Skills,
     Models,
     Providers,
     Settings(SettingsTab),
+}
+
+/// Active sub-tab inside the M9 Skills & Prompt Templates view.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum SkillsViewTab {
+    #[default]
+    Skills,
+    Templates,
+}
+
+/// In-progress create/edit draft for an Agent Skill (`SKILL.md`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SkillDraft {
+    pub is_edit: bool,
+    pub slug: String,
+    pub name: String,
+    pub description: String,
+    pub scope_is_project: bool,
+    pub original_scope: Option<SkillScope>,
+    pub tags_csv: String,
+    pub body: String,
+    pub validation_error: Option<String>,
+}
+
+/// In-progress create/edit draft for a reusable Prompt Template.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PromptTemplateDraft {
+    pub id: Option<PromptTemplateId>,
+    pub name: String,
+    pub description: String,
+    pub category: String,
+    pub body: String,
+    pub skill_slug: String,
+    pub validation_error: Option<String>,
+}
+
+/// Modal state for filling `{{variable}}` placeholders before inserting a template into Chat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TemplateApplyModalState {
+    pub template_id: PromptTemplateId,
+    pub values: BTreeMap<String, String>,
+    pub error: Option<String>,
 }
 
 /// Filter tabs for the M4 Models catalog view.
@@ -1247,6 +1294,15 @@ pub struct UiViewState {
     pub jobs_drawer_open: bool,
     pub context_inspector_open: bool,
     pub context_inspector_turn_index: Option<usize>,
+    pub skills: Vec<SkillRecord>,
+    pub prompt_templates: Vec<PromptTemplateRecord>,
+    pub skills_view_tab: SkillsViewTab,
+    pub skill_draft: Option<SkillDraft>,
+    pub skill_install_path_draft: String,
+    pub skill_install_to_project: bool,
+    pub skill_reference_preview: Option<(SkillId, String, String)>,
+    pub template_draft: Option<PromptTemplateDraft>,
+    pub template_apply_modal: Option<TemplateApplyModalState>,
     pub mcp_servers: Vec<McpServerConfig>,
     pub mcp_statuses: BTreeMap<McpServerId, McpServerStatus>,
     pub mcp_draft: Option<McpServerDraft>,
@@ -1318,6 +1374,15 @@ impl Default for UiViewState {
             jobs_drawer_open: false,
             context_inspector_open: false,
             context_inspector_turn_index: None,
+            skills: Vec::new(),
+            prompt_templates: Vec::new(),
+            skills_view_tab: SkillsViewTab::default(),
+            skill_draft: None,
+            skill_install_path_draft: String::new(),
+            skill_install_to_project: false,
+            skill_reference_preview: None,
+            template_draft: None,
+            template_apply_modal: None,
             mcp_servers: Vec::new(),
             mcp_statuses: BTreeMap::new(),
             mcp_draft: None,
@@ -2369,6 +2434,19 @@ impl UiViewState {
             }
             ControlEvent::BackgroundJobsUpdated(jobs) => {
                 self.background_jobs = jobs;
+            }
+            ControlEvent::SkillsUpdated(skills) => {
+                self.skills = skills;
+            }
+            ControlEvent::SkillReferenceLoaded {
+                skill_id,
+                rel_path,
+                content,
+            } => {
+                self.skill_reference_preview = Some((skill_id, rel_path, content));
+            }
+            ControlEvent::PromptTemplatesUpdated(templates) => {
+                self.prompt_templates = templates;
             }
             ControlEvent::ErrorBanner(message) => {
                 if let Some(provider) = self.active_provider_mut() {
@@ -3629,16 +3707,272 @@ impl UiViewState {
         self.active_view = ActiveView::Projects;
     }
 
-    /// Activates a project filter (or `None` for All Chats) and loads its shared files.
+    /// Activates a project filter (or `None` for All Chats) and loads its shared files & skills.
     pub fn select_project(
         &mut self,
         project_id: Option<ProjectId>,
         commands: &mut Vec<AppCommand>,
     ) {
         self.active_project_id = project_id.clone();
-        if let Some(pid) = project_id {
+        if let Some(pid) = project_id.clone() {
             commands.push(AppCommand::LoadProjectFiles { project_id: pid });
         }
+        commands.push(AppCommand::ReloadSkills { project_id });
+    }
+
+    /// Switches to the Skills & Prompt Templates view and reloads skills for the active scope.
+    pub fn open_skills(&mut self, commands: &mut Vec<AppCommand>) {
+        self.active_view = ActiveView::Skills;
+        commands.push(AppCommand::ReloadSkills {
+            project_id: self.active_project_id.clone(),
+        });
+    }
+
+    /// Returns true if an active project is selected and has a non-empty local `root_dir`.
+    #[must_use]
+    pub fn active_project_has_root_dir(&self) -> bool {
+        let Some(ref pid) = self.active_project_id else {
+            return false;
+        };
+        self.projects
+            .iter()
+            .find(|p| &p.id == pid)
+            .and_then(|p| p.root_dir.as_deref())
+            .is_some_and(|r| !r.trim().is_empty())
+    }
+
+    /// Starts creating a new Agent Skill (`SKILL.md`).
+    pub fn begin_new_skill(&mut self) {
+        self.skill_draft = Some(SkillDraft::default());
+    }
+
+    /// Opens an existing discovered Agent Skill for in-app editing.
+    pub fn begin_edit_skill(&mut self, skill: &SkillRecord) {
+        self.skill_draft = Some(SkillDraft {
+            is_edit: true,
+            slug: skill.slug.clone(),
+            name: skill.name.clone(),
+            description: skill.description.clone(),
+            scope_is_project: matches!(skill.scope, SkillScope::Project(_)),
+            original_scope: Some(skill.scope.clone()),
+            tags_csv: skill.tags.join(", "),
+            body: skill.body.clone(),
+            validation_error: None,
+        });
+    }
+
+    /// Validates the active [`SkillDraft`] and emits [`AppCommand::SaveSkill`].
+    pub fn submit_skill_draft(&mut self, commands: &mut Vec<AppCommand>) {
+        let active_pid = self.active_project_id.clone();
+        let Some(draft) = self.skill_draft.as_mut() else {
+            return;
+        };
+        let slug = match normalize_skill_slug(&draft.slug) {
+            Ok(s) => s,
+            Err(err) => {
+                draft.validation_error = Some(err.to_string());
+                return;
+            }
+        };
+        if draft.name.trim().is_empty() {
+            draft.validation_error = Some("Skill name must not be empty.".to_owned());
+            return;
+        }
+        if draft.body.trim().is_empty() {
+            draft.validation_error = Some("Skill instructions body must not be empty.".to_owned());
+            return;
+        }
+        let scope = if let Some(orig) = draft.original_scope.clone() {
+            orig
+        } else if draft.scope_is_project {
+            match active_pid {
+                Some(pid) => SkillScope::Project(pid),
+                None => {
+                    draft.validation_error = Some(
+                        "Select an active project first for project-scoped skills.".to_owned(),
+                    );
+                    return;
+                }
+            }
+        } else {
+            SkillScope::Global
+        };
+        let tags: Vec<String> = draft
+            .tags_csv
+            .split(',')
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty())
+            .collect();
+        commands.push(AppCommand::SaveSkill(SkillWriteRequest {
+            slug,
+            name: draft.name.trim().to_owned(),
+            description: draft.description.trim().to_owned(),
+            scope,
+            tags,
+            body: draft.body.clone(),
+        }));
+        self.skill_draft = None;
+    }
+
+    /// Emits [`AppCommand::InstallSkillFromDir`] for the entered external package path.
+    pub fn submit_install_skill(&mut self, commands: &mut Vec<AppCommand>) {
+        let path_str = self.skill_install_path_draft.trim().to_owned();
+        if path_str.is_empty() {
+            return;
+        }
+        let scope = if self.skill_install_to_project {
+            match self.active_project_id.clone() {
+                Some(pid) => SkillScope::Project(pid),
+                None => SkillScope::Global,
+            }
+        } else {
+            SkillScope::Global
+        };
+        commands.push(AppCommand::InstallSkillFromDir {
+            source_dir: PathBuf::from(path_str),
+            scope,
+        });
+        self.skill_install_path_draft.clear();
+    }
+
+    /// Starts creating a new reusable Prompt Template.
+    pub fn begin_new_template(&mut self) {
+        self.template_draft = Some(PromptTemplateDraft::default());
+    }
+
+    /// Opens an existing Prompt Template for editing.
+    pub fn begin_edit_template(&mut self, tpl: &PromptTemplateRecord) {
+        self.template_draft = Some(PromptTemplateDraft {
+            id: Some(tpl.id.clone()),
+            name: tpl.name.clone(),
+            description: tpl.description.clone(),
+            category: tpl.category.clone(),
+            body: tpl.body.clone(),
+            skill_slug: tpl.skill_slug.clone().unwrap_or_default(),
+            validation_error: None,
+        });
+    }
+
+    /// Validates the active [`PromptTemplateDraft`] and emits [`AppCommand::UpsertPromptTemplate`].
+    pub fn submit_template_draft(&mut self, commands: &mut Vec<AppCommand>) {
+        let Some(draft) = self.template_draft.as_mut() else {
+            return;
+        };
+        if draft.name.trim().is_empty() {
+            draft.validation_error = Some("Template name must not be empty.".to_owned());
+            return;
+        }
+        if draft.body.trim().is_empty() {
+            draft.validation_error = Some("Template body must not be empty.".to_owned());
+            return;
+        }
+        let now = kestrel_core::chat_service::unix_timestamp_secs();
+        let vars: Vec<String> = extract_template_variables(&draft.body)
+            .into_iter()
+            .map(|v| v.name)
+            .collect();
+        let skill_slug = {
+            let trimmed = draft.skill_slug.trim().trim_start_matches('@');
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_ascii_lowercase())
+            }
+        };
+        let record = PromptTemplateRecord {
+            id: draft.id.clone().unwrap_or_else(PromptTemplateId::new_ulid),
+            name: draft.name.trim().to_owned(),
+            description: draft.description.trim().to_owned(),
+            category: draft.category.trim().to_owned(),
+            body: draft.body.clone(),
+            variables: vars,
+            skill_slug,
+            assistant_id: None,
+            created_at: now,
+            updated_at: now,
+        };
+        commands.push(AppCommand::UpsertPromptTemplate(record));
+        self.template_draft = None;
+    }
+
+    /// Opens the variable-fill modal for `template_id` (or inserts immediately if it has no variables).
+    pub fn open_apply_template(&mut self, template_id: PromptTemplateId) {
+        let Some(tpl) = self
+            .prompt_templates
+            .iter()
+            .find(|t| t.id == template_id)
+            .cloned()
+        else {
+            return;
+        };
+        let specs = extract_template_variables(&tpl.body);
+        if specs.is_empty() {
+            let mut text = tpl.body;
+            if let Some(ref slug) = tpl.skill_slug {
+                text = format!("@{slug} {text}");
+            }
+            self.active_chat.composer_text = text;
+            self.active_chat.focus_composer_requested = true;
+            self.active_view = ActiveView::Home;
+            return;
+        }
+        let mut values = BTreeMap::new();
+        for spec in specs {
+            values.insert(spec.name, spec.default_value.unwrap_or_default());
+        }
+        self.template_apply_modal = Some(TemplateApplyModalState {
+            template_id,
+            values,
+            error: None,
+        });
+    }
+
+    /// Renders the active `template_apply_modal` into `active_chat.composer_text` and switches to Home.
+    pub fn confirm_apply_template_modal(&mut self) {
+        let Some(modal) = self.template_apply_modal.clone() else {
+            return;
+        };
+        let Some(tpl) = self
+            .prompt_templates
+            .iter()
+            .find(|t| t.id == modal.template_id)
+            .cloned()
+        else {
+            self.template_apply_modal = None;
+            return;
+        };
+        let vals_map: HashMap<String, String> = modal.values.into_iter().collect();
+        match render_prompt_template(&tpl.body, &vals_map) {
+            Ok(mut rendered) => {
+                if let Some(ref slug) = tpl.skill_slug {
+                    rendered = format!("@{slug} {rendered}");
+                }
+                self.active_chat.composer_text = rendered;
+                self.active_chat.focus_composer_requested = true;
+                self.template_apply_modal = None;
+                self.active_view = ActiveView::Home;
+            }
+            Err(err) => {
+                if let Some(m) = self.template_apply_modal.as_mut() {
+                    m.error = Some(err.to_string());
+                }
+            }
+        }
+    }
+
+    /// Prepends or appends an explicit `@slug` mention in the chat composer.
+    pub fn insert_skill_mention(&mut self, slug: &str) {
+        let token = format!("@{slug}");
+        if self.active_chat.composer_text.contains(&token) {
+            self.active_chat.focus_composer_requested = true;
+            return;
+        }
+        if self.active_chat.composer_text.trim().is_empty() {
+            self.active_chat.composer_text = format!("{token} ");
+        } else {
+            self.active_chat.composer_text = format!("{token} {}", self.active_chat.composer_text);
+        }
+        self.active_chat.focus_composer_requested = true;
     }
 
     /// Starts creating a new workspace project draft.

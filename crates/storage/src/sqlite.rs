@@ -11,14 +11,15 @@ use kestrel_core::domain::{
     BackgroundJobStatus, ConversationId, ConversationRecord, ConversationSummary, ImageAttachment,
     ImportSummary, McpServerConfig, McpServerId, Message, MessageBranchInfo, MessageFinalize,
     MessageId, MessageRole, MessageStatus, ModelCapabilityOverrides, ModelId, ModelUserSettings,
-    ProjectChunkHit, ProjectFileId, ProjectFileRecord, ProjectId, ProjectRecord, ProviderConfig,
-    ProviderId, ProviderKind, SamplingParams, SearchHit, SecretRef, TokenUsage,
+    ProjectChunkHit, ProjectFileId, ProjectFileRecord, ProjectId, ProjectRecord, PromptTemplateId,
+    PromptTemplateRecord, ProviderConfig, ProviderId, ProviderKind, SamplingParams, SearchHit,
+    SecretRef, SkillId, TokenUsage,
 };
 use kestrel_core::error::StorageError;
 use kestrel_core::ports::BoxFuture;
 use kestrel_core::ports::storage::{
     AssistantRepository, BackgroundJobRepository, ConversationRepository, McpServerRepository,
-    ModelSettingsRepository, ProjectRepository, ProviderRepository,
+    ModelSettingsRepository, ProjectRepository, ProviderRepository, SkillAndTemplateRepository,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -190,6 +191,25 @@ enum DbRequest {
     },
     UpsertJob {
         job: BackgroundJobRecord,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    ListSkillEnabledOverrides {
+        reply: oneshot::Sender<Result<HashMap<SkillId, bool>, StorageError>>,
+    },
+    SetSkillEnabled {
+        skill_id: SkillId,
+        enabled: bool,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    ListPromptTemplates {
+        reply: oneshot::Sender<Result<Vec<PromptTemplateRecord>, StorageError>>,
+    },
+    UpsertPromptTemplate {
+        template: PromptTemplateRecord,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    DeletePromptTemplate {
+        template_id: PromptTemplateId,
         reply: oneshot::Sender<Result<(), StorageError>>,
     },
     ListProviders {
@@ -808,6 +828,63 @@ impl BackgroundJobRepository for SqliteStore {
     }
 }
 
+impl SkillAndTemplateRepository for SqliteStore {
+    fn list_skill_enabled_overrides(
+        &self,
+    ) -> BoxFuture<'_, Result<HashMap<SkillId, bool>, StorageError>> {
+        Box::pin(async move {
+            self.call(|reply| DbRequest::ListSkillEnabledOverrides { reply })
+                .await
+        })
+    }
+
+    fn set_skill_enabled<'a>(
+        &'a self,
+        skill_id: &'a SkillId,
+        enabled: bool,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        let skill_id = skill_id.clone();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::SetSkillEnabled {
+                skill_id,
+                enabled,
+                reply,
+            })
+            .await
+        })
+    }
+
+    fn list_prompt_templates(
+        &self,
+    ) -> BoxFuture<'_, Result<Vec<PromptTemplateRecord>, StorageError>> {
+        Box::pin(async move {
+            self.call(|reply| DbRequest::ListPromptTemplates { reply })
+                .await
+        })
+    }
+
+    fn upsert_prompt_template(
+        &self,
+        template: PromptTemplateRecord,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async move {
+            self.call(|reply| DbRequest::UpsertPromptTemplate { template, reply })
+                .await
+        })
+    }
+
+    fn delete_prompt_template<'a>(
+        &'a self,
+        template_id: &'a PromptTemplateId,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        let template_id = template_id.clone();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::DeletePromptTemplate { template_id, reply })
+                .await
+        })
+    }
+}
+
 impl ProviderRepository for SqliteStore {
     fn list_providers(&self) -> BoxFuture<'_, Result<Vec<ProviderConfig>, StorageError>> {
         Box::pin(async move { self.call(|reply| DbRequest::ListProviders { reply }).await })
@@ -1111,6 +1188,25 @@ fn worker_main(
             }
             DbRequest::UpsertJob { job, reply } => {
                 let _ = reply.send(handle_upsert_job(&conn, job));
+            }
+            DbRequest::ListSkillEnabledOverrides { reply } => {
+                let _ = reply.send(handle_list_skill_enabled_overrides(&conn));
+            }
+            DbRequest::SetSkillEnabled {
+                skill_id,
+                enabled,
+                reply,
+            } => {
+                let _ = reply.send(handle_set_skill_enabled(&conn, &skill_id, enabled));
+            }
+            DbRequest::ListPromptTemplates { reply } => {
+                let _ = reply.send(handle_list_prompt_templates(&conn));
+            }
+            DbRequest::UpsertPromptTemplate { template, reply } => {
+                let _ = reply.send(handle_upsert_prompt_template(&conn, template));
+            }
+            DbRequest::DeletePromptTemplate { template_id, reply } => {
+                let _ = reply.send(handle_delete_prompt_template(&conn, &template_id));
             }
             DbRequest::ListProviders { reply } => {
                 let _ = reply.send(handle_list_providers(&conn));
@@ -3182,6 +3278,157 @@ fn handle_upsert_job(conn: &Connection, job: BackgroundJobRecord) -> Result<(), 
             job.updated_at,
             job.completed_at,
         ],
+    )
+    .map_err(map_db_err)?;
+    Ok(())
+}
+
+fn handle_list_skill_enabled_overrides(
+    conn: &Connection,
+) -> Result<HashMap<SkillId, bool>, StorageError> {
+    let mut stmt = conn
+        .prepare("SELECT skill_id, enabled FROM skill_states")
+        .map_err(map_db_err)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? != 0))
+        })
+        .map_err(map_db_err)?;
+    let mut out = HashMap::new();
+    for row in rows {
+        let (id, enabled) = row.map_err(map_db_err)?;
+        out.insert(SkillId::new(id), enabled);
+    }
+    Ok(out)
+}
+
+fn handle_set_skill_enabled(
+    conn: &Connection,
+    skill_id: &SkillId,
+    enabled: bool,
+) -> Result<(), StorageError> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let updated_at = i64::try_from(now).unwrap_or(i64::MAX);
+    conn.execute(
+        "INSERT INTO skill_states (skill_id, enabled, updated_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(skill_id) DO UPDATE SET
+            enabled = excluded.enabled,
+            updated_at = excluded.updated_at",
+        params![skill_id.as_str(), i64::from(enabled), updated_at],
+    )
+    .map_err(map_db_err)?;
+    Ok(())
+}
+
+fn handle_list_prompt_templates(
+    conn: &Connection,
+) -> Result<Vec<PromptTemplateRecord>, StorageError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, name, description, category, body, variables_json, skill_slug,
+                    assistant_id, created_at, updated_at
+             FROM prompt_templates
+             ORDER BY category ASC, name ASC, updated_at DESC",
+        )
+        .map_err(map_db_err)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, i64>(8)?,
+                row.get::<_, i64>(9)?,
+            ))
+        })
+        .map_err(map_db_err)?;
+
+    let mut out = Vec::new();
+    for row in rows {
+        let (
+            id,
+            name,
+            description,
+            category,
+            body,
+            vars_json,
+            skill_slug,
+            assistant_id,
+            created_at,
+            updated_at,
+        ) = row.map_err(map_db_err)?;
+        let variables: Vec<String> = serde_json::from_str(&vars_json).unwrap_or_default();
+        out.push(PromptTemplateRecord {
+            id: PromptTemplateId::new(id),
+            name,
+            description,
+            category,
+            body,
+            variables,
+            skill_slug,
+            assistant_id: assistant_id.map(AssistantId::new),
+            created_at,
+            updated_at,
+        });
+    }
+    Ok(out)
+}
+
+fn handle_upsert_prompt_template(
+    conn: &Connection,
+    template: PromptTemplateRecord,
+) -> Result<(), StorageError> {
+    template
+        .validate()
+        .map_err(|err| StorageError::Database(err.to_string()))?;
+    let vars_json = serialize_json(&template.variables)?;
+    conn.execute(
+        "INSERT INTO prompt_templates (
+            id, name, description, category, body, variables_json, skill_slug,
+            assistant_id, created_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+         ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            description = excluded.description,
+            category = excluded.category,
+            body = excluded.body,
+            variables_json = excluded.variables_json,
+            skill_slug = excluded.skill_slug,
+            assistant_id = excluded.assistant_id,
+            updated_at = excluded.updated_at",
+        params![
+            template.id.as_str(),
+            template.name,
+            template.description,
+            template.category,
+            template.body,
+            vars_json,
+            template.skill_slug,
+            template.assistant_id.as_ref().map(AssistantId::as_str),
+            template.created_at,
+            template.updated_at,
+        ],
+    )
+    .map_err(map_db_err)?;
+    Ok(())
+}
+
+fn handle_delete_prompt_template(
+    conn: &Connection,
+    template_id: &PromptTemplateId,
+) -> Result<(), StorageError> {
+    conn.execute(
+        "DELETE FROM prompt_templates WHERE id = ?1",
+        [template_id.as_str()],
     )
     .map_err(map_db_err)?;
     Ok(())

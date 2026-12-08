@@ -9,6 +9,7 @@ pub struct AppPaths {
     pub settings_path: PathBuf,
     pub logs_dir: PathBuf,
     pub blobs_dir: PathBuf,
+    pub skills_dir: PathBuf,
 }
 
 impl AppPaths {
@@ -54,11 +55,13 @@ impl AppPaths {
         let settings_path = config_dir.join("settings.toml");
         let logs_dir = data_dir.join("logs");
         let blobs_dir = data_dir.join("blobs");
+        let skills_dir = data_dir.join("skills");
 
         std::fs::create_dir_all(&config_dir)?;
         std::fs::create_dir_all(&data_dir)?;
         std::fs::create_dir_all(&logs_dir)?;
         std::fs::create_dir_all(&blobs_dir)?;
+        std::fs::create_dir_all(&skills_dir)?;
 
         Ok(Self {
             data_dir,
@@ -66,6 +69,7 @@ impl AppPaths {
             settings_path,
             logs_dir,
             blobs_dir,
+            skills_dir,
         })
     }
 }

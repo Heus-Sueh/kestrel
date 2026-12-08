@@ -2,7 +2,7 @@
 //! reused across [`crate::LemonadeProvider`] and [`crate::OpenAiCompatibleProvider`].
 
 use base64::Engine as _;
-use kestrel_core::domain::{ChatRequest, MessageRole};
+use kestrel_core::domain::{ChatRequest, MessageRole, ResponseFormat};
 use serde::{Deserialize, Deserializer, Serialize};
 
 #[derive(Debug, Serialize)]
@@ -33,6 +33,28 @@ pub(crate) struct ChatCompletionRequestDto<'a> {
     pub(crate) tools: Vec<OpenAiToolDto<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) tool_choice: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) response_format: Option<ResponseFormatDto<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) grammar: Option<&'a str>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum ResponseFormatDto<'a> {
+    JsonObject,
+    JsonSchema {
+        json_schema: JsonSchemaFormatDto<'a>,
+    },
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct JsonSchemaFormatDto<'a> {
+    pub(crate) name: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) description: Option<&'a str>,
+    pub(crate) schema: &'a serde_json::Value,
+    pub(crate) strict: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -207,6 +229,27 @@ pub(crate) fn build_chat_request_dto(request: &ChatRequest) -> ChatCompletionReq
         })
         .collect();
     let tool_choice = (!tools.is_empty()).then_some("auto");
+    let (response_format, grammar) = match request.response_format.as_ref() {
+        None | Some(ResponseFormat::Text) => (None, None),
+        Some(ResponseFormat::JsonObject) => (Some(ResponseFormatDto::JsonObject), None),
+        Some(ResponseFormat::JsonSchema {
+            name,
+            description,
+            schema,
+            strict,
+        }) => (
+            Some(ResponseFormatDto::JsonSchema {
+                json_schema: JsonSchemaFormatDto {
+                    name: name.as_str(),
+                    description: description.as_deref(),
+                    schema,
+                    strict: *strict,
+                },
+            }),
+            None,
+        ),
+        Some(ResponseFormat::Grammar { gbnf }) => (None, Some(gbnf.as_str())),
+    };
 
     ChatCompletionRequestDto {
         model: request.model.as_str(),
@@ -226,6 +269,8 @@ pub(crate) fn build_chat_request_dto(request: &ChatRequest) -> ChatCompletionReq
         stop: request.params.stop.iter().map(String::as_str).collect(),
         tools,
         tool_choice,
+        response_format,
+        grammar,
     }
 }
 

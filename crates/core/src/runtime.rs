@@ -16,7 +16,10 @@ use crate::chat_service::{
     build_chat_messages_with_attachments, error_code_for_provider_error,
     resolve_model_capabilities, resolve_sampling_params, unix_timestamp_secs,
 };
-use crate::context::{ContextBudgetConfig, assemble_context_adaptive, chunk_document_text};
+use crate::context::{
+    ContextBudgetConfig, ContextItemDisposition, ContextTraceEntry, assemble_context_adaptive,
+    chunk_document_text, estimate_tokens,
+};
 use crate::domain::{
     AppSettings, AssistantId, AssistantProfile, AttachmentId, AttachmentKind, BackgroundJobId,
     BackgroundJobRecord, BackgroundJobStatus, CapabilitySupport, ChatMessage, ChatRequest,
@@ -26,11 +29,12 @@ use crate::domain::{
     MAX_TOOL_ROUNDS, McpServerConfig, McpServerId, McpServerStatus, Message, MessageFinalize,
     MessageId, MessageRole, MessageStatus, ModelCapabilities, ModelId, ModelInfo, ModelListFilter,
     ModelLoadOptions, ModelLoadState, ModelUserSettings, PendingToolApproval, ProjectChunkHit,
-    ProjectFileId, ProjectFileRecord, ProjectId, ProjectRecord, ProviderConfig, ProviderId,
-    ProviderKind, PullRequest, SamplingParams, SecretRef, StagedImageInput, StagedImageSource,
-    StoredBlob, TokenUsage, ToolApprovalDecision, ToolCall, ToolDefinition, ToolExecutionResult,
-    classify_attachment_bytes, is_image_mime, is_sensitive_custom_header, new_ulid,
-    validate_image_bytes,
+    ProjectFileId, ProjectFileRecord, ProjectId, ProjectRecord, PromptTemplateId,
+    PromptTemplateRecord, ProviderConfig, ProviderId, ProviderKind, PullRequest, SamplingParams,
+    SecretRef, SkillId, SkillRecord, SkillReferenceCategory, SkillScope, SkillWriteRequest,
+    StagedImageInput, StagedImageSource, StoredBlob, TokenUsage, ToolApprovalDecision, ToolCall,
+    ToolDefinition, ToolExecutionResult, classify_attachment_bytes, is_image_mime,
+    is_sensitive_custom_header, new_ulid, validate_image_bytes,
 };
 use crate::error::{CoreError, ProviderError, StorageError};
 use crate::events::{
@@ -49,7 +53,10 @@ use crate::ports::provider::{
 use crate::ports::storage::{
     AssistantRepository, BackgroundJobRepository, BlobStore, ConversationRepository,
     ExportFileStore, FilePicker, McpServerRepository, ModelSettingsRepository, ProjectRepository,
-    ProviderRepository, SecretStore, SettingsStore,
+    ProviderRepository, SecretStore, SettingsStore, SkillAndTemplateRepository, SkillStore,
+};
+use crate::skills::{
+    extract_template_variables, render_skills_system_block, select_skills_for_turn,
 };
 
 const STATS_FETCH_TIMEOUT: Duration = Duration::from_secs(2);
@@ -336,6 +343,91 @@ impl BackgroundJobRepository for NoopBackgroundJobRepository {
     }
 }
 
+struct NoopSkillStore;
+
+impl SkillStore for NoopSkillStore {
+    fn discover_skills<'a>(
+        &'a self,
+        _active_project: Option<(&'a ProjectId, &'a Path)>,
+    ) -> BoxFuture<'a, Result<Vec<SkillRecord>, StorageError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn save_skill<'a>(
+        &'a self,
+        _request: SkillWriteRequest,
+        _project_root: Option<&'a Path>,
+    ) -> BoxFuture<'a, Result<SkillRecord, StorageError>> {
+        Box::pin(async { Err(StorageError::Io("skill store not configured".to_owned())) })
+    }
+
+    fn install_skill_from_dir<'a>(
+        &'a self,
+        _source_dir: &'a Path,
+        _scope: SkillScope,
+        _project_root: Option<&'a Path>,
+    ) -> BoxFuture<'a, Result<SkillRecord, StorageError>> {
+        Box::pin(async { Err(StorageError::Io("skill store not configured".to_owned())) })
+    }
+
+    fn delete_skill<'a>(
+        &'a self,
+        _scope: SkillScope,
+        _slug: &'a str,
+        _project_root: Option<&'a Path>,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn read_skill_reference<'a>(
+        &'a self,
+        _source_dir: &'a Path,
+        rel_path: &'a str,
+        _max_bytes: usize,
+    ) -> BoxFuture<'a, Result<String, StorageError>> {
+        let rel = rel_path.to_owned();
+        Box::pin(async move { Err(StorageError::NotFound(rel)) })
+    }
+}
+
+struct NoopSkillAndTemplateRepository;
+
+impl SkillAndTemplateRepository for NoopSkillAndTemplateRepository {
+    fn list_skill_enabled_overrides(
+        &self,
+    ) -> BoxFuture<'_, Result<HashMap<SkillId, bool>, StorageError>> {
+        Box::pin(async { Ok(HashMap::new()) })
+    }
+
+    fn set_skill_enabled<'a>(
+        &'a self,
+        _skill_id: &'a SkillId,
+        _enabled: bool,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn list_prompt_templates(
+        &self,
+    ) -> BoxFuture<'_, Result<Vec<PromptTemplateRecord>, StorageError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn upsert_prompt_template(
+        &self,
+        _template: PromptTemplateRecord,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn delete_prompt_template<'a>(
+        &'a self,
+        _template_id: &'a PromptTemplateId,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
 /// Port dependencies injected into [`AppCore::spawn`] by the composition root.
 #[derive(Clone)]
 pub struct CoreDependencies {
@@ -346,6 +438,8 @@ pub struct CoreDependencies {
     pub assistants: Arc<dyn AssistantRepository>,
     pub projects: Arc<dyn ProjectRepository>,
     pub jobs: Arc<dyn BackgroundJobRepository>,
+    pub skill_store: Arc<dyn SkillStore>,
+    pub skills_repo: Arc<dyn SkillAndTemplateRepository>,
     pub export_files: Arc<dyn ExportFileStore>,
     pub blobs: Arc<dyn BlobStore>,
     pub file_picker: Arc<dyn FilePicker>,
@@ -374,6 +468,8 @@ impl CoreDependencies {
             assistants: Arc::new(NoopAssistantRepository),
             projects: Arc::new(NoopProjectRepository),
             jobs: Arc::new(NoopBackgroundJobRepository),
+            skill_store: Arc::new(NoopSkillStore),
+            skills_repo: Arc::new(NoopSkillAndTemplateRepository),
             export_files: Arc::new(NoopExportFileStore),
             blobs: Arc::new(NoopBlobStore),
             file_picker: Arc::new(NoopFilePicker),
@@ -384,6 +480,20 @@ impl CoreDependencies {
             checkpoint_policy: CheckpointPolicy::default(),
             telemetry_poll_interval: DEFAULT_TELEMETRY_POLL_INTERVAL,
         }
+    }
+
+    /// Replaces the [`SkillStore`] used for Agent Skills (`SKILL.md`) discovery and installation.
+    #[must_use]
+    pub fn with_skill_store(mut self, skill_store: Arc<dyn SkillStore>) -> Self {
+        self.skill_store = skill_store;
+        self
+    }
+
+    /// Replaces the [`SkillAndTemplateRepository`] used for skill toggles and Prompt Templates.
+    #[must_use]
+    pub fn with_skills_repo(mut self, skills_repo: Arc<dyn SkillAndTemplateRepository>) -> Self {
+        self.skills_repo = skills_repo;
+        self
     }
 
     /// Replaces the [`ProjectRepository`] used for workspace projects and lexical project RAG.
@@ -731,6 +841,8 @@ struct RuntimeCtx {
     mcp_tools: Arc<StdMutex<HashMap<McpServerId, Vec<ToolDefinition>>>>,
     pending_approvals: Arc<StdMutex<HashMap<String, oneshot::Sender<ToolApprovalDecision>>>>,
     active_jobs: Arc<StdMutex<HashMap<BackgroundJobId, CancellationToken>>>,
+    skills_cache: Arc<StdMutex<Vec<SkillRecord>>>,
+    last_skills_project_id: Arc<StdMutex<Option<ProjectId>>>,
     telemetry_poller: Arc<StdMutex<Option<CancellationToken>>>,
     coalescer: StreamDeltaCoalescer,
     control_tx: mpsc::Sender<ControlEvent>,
@@ -757,6 +869,8 @@ async fn run_event_loop(
         mcp_tools: Arc::new(StdMutex::new(HashMap::new())),
         pending_approvals: Arc::new(StdMutex::new(HashMap::new())),
         active_jobs: Arc::new(StdMutex::new(HashMap::new())),
+        skills_cache: Arc::new(StdMutex::new(Vec::new())),
+        last_skills_project_id: Arc::new(StdMutex::new(None)),
         telemetry_poller: Arc::new(StdMutex::new(None)),
         deps,
         coalescer,
@@ -901,6 +1015,20 @@ async fn dispatch_command(
                     && !jobs.is_empty()
                 {
                     emit_ignoring_closed(ctx, ControlEvent::BackgroundJobsUpdated(jobs)).await;
+                }
+                if let Ok(skills) = load_resolved_skills(ctx, None).await
+                    && !skills.is_empty()
+                {
+                    *ctx.skills_cache
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = skills.clone();
+                    emit_ignoring_closed(ctx, ControlEvent::SkillsUpdated(skills)).await;
+                }
+                if let Ok(templates) = ctx.deps.skills_repo.list_prompt_templates().await
+                    && !templates.is_empty()
+                {
+                    emit_ignoring_closed(ctx, ControlEvent::PromptTemplatesUpdated(templates))
+                        .await;
                 }
                 for (provider_id, reason) in startup_issues {
                     emit_ignoring_closed(
@@ -1438,6 +1566,30 @@ async fn dispatch_command(
         }
         AppCommand::CancelBackgroundJob { job_id } => {
             handle_cancel_background_job_cmd(ctx, job_id).await;
+        }
+        AppCommand::ReloadSkills { project_id } => {
+            handle_reload_skills_cmd(ctx, project_id).await;
+        }
+        AppCommand::SaveSkill(request) => {
+            handle_save_skill_cmd(ctx, request).await;
+        }
+        AppCommand::InstallSkillFromDir { source_dir, scope } => {
+            handle_install_skill_from_dir_cmd(ctx, source_dir, scope).await;
+        }
+        AppCommand::SetSkillEnabled { skill_id, enabled } => {
+            handle_set_skill_enabled_cmd(ctx, skill_id, enabled).await;
+        }
+        AppCommand::DeleteSkill { scope, slug } => {
+            handle_delete_skill_cmd(ctx, scope, slug).await;
+        }
+        AppCommand::LoadSkillReference { skill_id, rel_path } => {
+            handle_load_skill_reference_cmd(ctx, skill_id, rel_path).await;
+        }
+        AppCommand::UpsertPromptTemplate(template) => {
+            handle_upsert_prompt_template_cmd(ctx, template).await;
+        }
+        AppCommand::DeletePromptTemplate { template_id } => {
+            handle_delete_prompt_template_cmd(ctx, template_id).await;
         }
         AppCommand::Shutdown => {}
     }
@@ -4147,6 +4299,7 @@ async fn run_ephemeral_chat_turn_inner(
         params,
         assistant_prefill: None,
         tools: Vec::new(),
+        response_format: None,
     };
 
     let mut stream = match provider.chat_stream(request, cancel.clone()).await {
@@ -5060,19 +5213,63 @@ async fn run_persisted_chat_turn_inner(
         }
     }
 
-    let raw_messages = build_chat_messages_with_attachments(
-        effective_system,
-        prompt_branch,
-        &images_by_message,
-        &docs_by_message,
-    );
-
     let latest_user_query = prompt_branch
         .iter()
         .rev()
         .find(|m| m.role == MessageRole::User && !m.content.trim().is_empty())
         .map(|m| m.content.as_str())
         .unwrap_or("");
+
+    let available_skills = load_resolved_skills(ctx, bound_project.as_ref().map(|p| &p.id))
+        .await
+        .unwrap_or_default();
+    let selected_skills = select_skills_for_turn(
+        &available_skills,
+        bound_project.as_ref().map(|p| &p.id),
+        latest_user_query,
+        2,
+    );
+    let mut skill_ref_snippets: HashMap<(String, String), String> = HashMap::new();
+    for item in &selected_skills {
+        if item.explicit && !item.skill.source_dir.is_empty() {
+            let src = Path::new(&item.skill.source_dir);
+            for rf in item
+                .skill
+                .references
+                .iter()
+                .filter(|r| r.category == SkillReferenceCategory::References)
+                .take(2)
+            {
+                if let Ok(text) = ctx
+                    .deps
+                    .skill_store
+                    .read_skill_reference(src, &rf.rel_path, 4096)
+                    .await
+                {
+                    skill_ref_snippets.insert(
+                        (item.skill.id.as_str().to_owned(), rf.rel_path.clone()),
+                        text,
+                    );
+                }
+            }
+        }
+    }
+    let skills_block = render_skills_system_block(&selected_skills, &skill_ref_snippets);
+    let effective_system_with_skills = if skills_block.is_empty() {
+        effective_system.to_owned()
+    } else if effective_system.trim().is_empty() {
+        skills_block
+    } else {
+        format!("{effective_system}\n\n{skills_block}")
+    };
+
+    let raw_messages = build_chat_messages_with_attachments(
+        &effective_system_with_skills,
+        prompt_branch,
+        &images_by_message,
+        &docs_by_message,
+    );
+
     let rag_chunks = if let Some(ref project) = bound_project
         && !latest_user_query.trim().is_empty()
     {
@@ -5099,6 +5296,15 @@ async fn run_persisted_chat_turn_inner(
         latest_user_query,
         &context_cfg,
     );
+    for item in &selected_skills {
+        context_report.trace.push(ContextTraceEntry {
+            category: "skill".to_owned(),
+            label: format!("@{} ({})", item.skill.slug, item.skill.scope.label()),
+            tokens: estimate_tokens(&item.skill.body),
+            disposition: ContextItemDisposition::Included,
+            reason: item.reason.clone(),
+        });
+    }
     let user_turns = prompt_branch
         .iter()
         .filter(|m| m.role == MessageRole::User)
@@ -5115,6 +5321,7 @@ async fn run_persisted_chat_turn_inner(
         est_tokens = context_report.estimated_prompt_tokens,
         remaining = context_report.remaining_budget_tokens,
         tools_tokens = context_report.category_tokens.tools_schema,
+        active_skills = selected_skills.len(),
         pruned_tools = context_report.pruned_tool_messages,
         compressed = context_report.compressed_messages,
         retrieved = context_report.retrieved_historical_messages,
@@ -5138,6 +5345,7 @@ async fn run_persisted_chat_turn_inner(
         params,
         assistant_prefill,
         tools,
+        response_format: None,
     };
 
     let mut stream = match provider.chat_stream(request, cancel.clone()).await {
@@ -5455,6 +5663,7 @@ async fn run_quick_prompt_inner(
         params: SamplingParams::default(),
         assistant_prefill: None,
         tools: Vec::new(),
+        response_format: None,
     };
 
     let mut stream = match provider.chat_stream(request, cancel.clone()).await {
@@ -7551,6 +7760,250 @@ async fn handle_cancel_background_job_cmd(ctx: &RuntimeCtx, job_id: BackgroundJo
         let _ = ctx.deps.jobs.upsert_job(job).await;
         emit_background_jobs_list(ctx).await;
     }
+}
+
+async fn resolve_project_root_dir(ctx: &RuntimeCtx, project_id: &ProjectId) -> Option<PathBuf> {
+    ctx.deps
+        .projects
+        .get_project(project_id)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|p| p.root_dir)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
+async fn load_resolved_skills(
+    ctx: &RuntimeCtx,
+    project_id: Option<&ProjectId>,
+) -> Result<Vec<SkillRecord>, StorageError> {
+    let project_root = if let Some(pid) = project_id {
+        resolve_project_root_dir(ctx, pid)
+            .await
+            .map(|r| (pid.clone(), r))
+    } else {
+        None
+    };
+    let active_pair = project_root
+        .as_ref()
+        .map(|(pid, root)| (pid, root.as_path()));
+    let mut skills = ctx.deps.skill_store.discover_skills(active_pair).await?;
+    let overrides = ctx
+        .deps
+        .skills_repo
+        .list_skill_enabled_overrides()
+        .await
+        .unwrap_or_default();
+    for skill in &mut skills {
+        if let Some(&enabled) = overrides.get(&skill.id) {
+            skill.enabled = enabled;
+        }
+    }
+    Ok(skills)
+}
+
+async fn emit_skills_list(ctx: &RuntimeCtx, project_id: Option<&ProjectId>) {
+    match load_resolved_skills(ctx, project_id).await {
+        Ok(skills) => {
+            *ctx.skills_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = skills.clone();
+            emit_ignoring_closed(ctx, ControlEvent::SkillsUpdated(skills)).await;
+        }
+        Err(err) => {
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        }
+    }
+}
+
+async fn emit_prompt_templates_list(ctx: &RuntimeCtx) {
+    match ctx.deps.skills_repo.list_prompt_templates().await {
+        Ok(templates) => {
+            emit_ignoring_closed(ctx, ControlEvent::PromptTemplatesUpdated(templates)).await;
+        }
+        Err(err) => {
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        }
+    }
+}
+
+async fn handle_reload_skills_cmd(ctx: &RuntimeCtx, project_id: Option<ProjectId>) {
+    *ctx.last_skills_project_id
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = project_id.clone();
+    emit_skills_list(ctx, project_id.as_ref()).await;
+}
+
+async fn handle_save_skill_cmd(ctx: &RuntimeCtx, request: SkillWriteRequest) {
+    let project_id_for_reload = match &request.scope {
+        SkillScope::Global => ctx
+            .last_skills_project_id
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone(),
+        SkillScope::Project(pid) => Some(pid.clone()),
+    };
+    let project_root = match &request.scope {
+        SkillScope::Global => None,
+        SkillScope::Project(pid) => resolve_project_root_dir(ctx, pid).await,
+    };
+    if let Err(err) = ctx
+        .deps
+        .skill_store
+        .save_skill(request, project_root.as_deref())
+        .await
+    {
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        return;
+    }
+    emit_skills_list(ctx, project_id_for_reload.as_ref()).await;
+}
+
+async fn handle_install_skill_from_dir_cmd(
+    ctx: &RuntimeCtx,
+    source_dir: PathBuf,
+    scope: SkillScope,
+) {
+    let project_id_for_reload = match &scope {
+        SkillScope::Global => ctx
+            .last_skills_project_id
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone(),
+        SkillScope::Project(pid) => Some(pid.clone()),
+    };
+    let project_root = match &scope {
+        SkillScope::Global => None,
+        SkillScope::Project(pid) => resolve_project_root_dir(ctx, pid).await,
+    };
+    if let Err(err) = ctx
+        .deps
+        .skill_store
+        .install_skill_from_dir(&source_dir, scope, project_root.as_deref())
+        .await
+    {
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        return;
+    }
+    emit_skills_list(ctx, project_id_for_reload.as_ref()).await;
+}
+
+async fn handle_set_skill_enabled_cmd(ctx: &RuntimeCtx, skill_id: SkillId, enabled: bool) {
+    if let Err(err) = ctx
+        .deps
+        .skills_repo
+        .set_skill_enabled(&skill_id, enabled)
+        .await
+    {
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        return;
+    }
+    let active_pid = ctx
+        .last_skills_project_id
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    emit_skills_list(ctx, active_pid.as_ref()).await;
+}
+
+async fn handle_delete_skill_cmd(ctx: &RuntimeCtx, scope: SkillScope, slug: String) {
+    let project_id_for_reload = match &scope {
+        SkillScope::Global => ctx
+            .last_skills_project_id
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone(),
+        SkillScope::Project(pid) => Some(pid.clone()),
+    };
+    let project_root = match &scope {
+        SkillScope::Global => None,
+        SkillScope::Project(pid) => resolve_project_root_dir(ctx, pid).await,
+    };
+    if let Err(err) = ctx
+        .deps
+        .skill_store
+        .delete_skill(scope, &slug, project_root.as_deref())
+        .await
+    {
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        return;
+    }
+    emit_skills_list(ctx, project_id_for_reload.as_ref()).await;
+}
+
+async fn handle_load_skill_reference_cmd(ctx: &RuntimeCtx, skill_id: SkillId, rel_path: String) {
+    let source_dir = ctx
+        .skills_cache
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .find(|s| s.id == skill_id)
+        .map(|s| PathBuf::from(&s.source_dir));
+    let Some(dir) = source_dir.filter(|p| !p.as_os_str().is_empty()) else {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner(format!("Skill '{skill_id}' source directory not found.")),
+        )
+        .await;
+        return;
+    };
+    match ctx
+        .deps
+        .skill_store
+        .read_skill_reference(&dir, &rel_path, 65_536)
+        .await
+    {
+        Ok(content) => {
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::SkillReferenceLoaded {
+                    skill_id,
+                    rel_path,
+                    content,
+                },
+            )
+            .await;
+        }
+        Err(err) => {
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        }
+    }
+}
+
+async fn handle_upsert_prompt_template_cmd(ctx: &RuntimeCtx, mut template: PromptTemplateRecord) {
+    template.variables = extract_template_variables(&template.body)
+        .into_iter()
+        .map(|v| v.name)
+        .collect();
+    let now = unix_timestamp_secs();
+    if template.created_at == 0 {
+        template.created_at = now;
+    }
+    template.updated_at = now;
+    if let Err(err) = template.validate() {
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        return;
+    }
+    if let Err(err) = ctx.deps.skills_repo.upsert_prompt_template(template).await {
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        return;
+    }
+    emit_prompt_templates_list(ctx).await;
+}
+
+async fn handle_delete_prompt_template_cmd(ctx: &RuntimeCtx, template_id: PromptTemplateId) {
+    if let Err(err) = ctx
+        .deps
+        .skills_repo
+        .delete_prompt_template(&template_id)
+        .await
+    {
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        return;
+    }
+    emit_prompt_templates_list(ctx).await;
 }
 
 #[cfg(test)]

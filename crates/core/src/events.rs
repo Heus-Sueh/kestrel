@@ -16,8 +16,9 @@ use crate::domain::{
     McpServerId, McpServerStatus, Message, MessageBranchInfo, MessageId, ModelId, ModelInfo,
     ModelListFilter, ModelLoadOptions, ModelLoadState, ModelServerOptions, ModelUserSettings,
     PendingToolApproval, ProjectFileId, ProjectFileRecord, ProjectId, ProjectRecord,
-    ProviderConfig, ProviderId, ProviderStatus, PullProgressEvent, PullRequest, SamplingParams,
-    SearchHit, StagedImageInput, SystemInfo, SystemStats, ToolApprovalDecision,
+    PromptTemplateId, PromptTemplateRecord, ProviderConfig, ProviderId, ProviderStatus,
+    PullProgressEvent, PullRequest, SamplingParams, SearchHit, SkillId, SkillRecord, SkillScope,
+    SkillWriteRequest, StagedImageInput, SystemInfo, SystemStats, ToolApprovalDecision,
 };
 use crate::error::CoreError;
 
@@ -344,6 +345,25 @@ pub enum AppCommand {
     },
     /// Requests cancellation of an active background job.
     CancelBackgroundJob { job_id: BackgroundJobId },
+    /// Reloads discovered Agent Skills for global + optional active project scope.
+    ReloadSkills { project_id: Option<ProjectId> },
+    /// Creates or updates a `SKILL.md` file in global or active project scope.
+    SaveSkill(SkillWriteRequest),
+    /// Installs an external Agent Skill directory into global or active project scope.
+    InstallSkillFromDir {
+        source_dir: PathBuf,
+        scope: SkillScope,
+    },
+    /// Enables or disables an individual discovered skill.
+    SetSkillEnabled { skill_id: SkillId, enabled: bool },
+    /// Deletes a skill directory from global or active project scope.
+    DeleteSkill { scope: SkillScope, slug: String },
+    /// Reads an auxiliary reference file belonging to a discovered skill.
+    LoadSkillReference { skill_id: SkillId, rel_path: String },
+    /// Validates and persists a reusable parameterized Prompt Template.
+    UpsertPromptTemplate(PromptTemplateRecord),
+    /// Deletes a persisted Prompt Template.
+    DeletePromptTemplate { template_id: PromptTemplateId },
     /// Cancels active background work and cleanly shuts down the core runtime.
     Shutdown,
 }
@@ -559,6 +579,16 @@ pub enum ControlEvent {
         conversation_id: ConversationId,
         report: ContextAssemblyReport,
     },
+    /// Updated list of discovered Agent Skills (global + active project scope).
+    SkillsUpdated(Vec<SkillRecord>),
+    /// Content loaded for an auxiliary skill reference file (`references/`, `scripts/`, `assets/`).
+    SkillReferenceLoaded {
+        skill_id: SkillId,
+        rel_path: String,
+        content: String,
+    },
+    /// Updated list of persisted reusable Prompt Templates.
+    PromptTemplatesUpdated(Vec<PromptTemplateRecord>),
     /// Non-fatal operational or validation error banner surfaced to the UI.
     ErrorBanner(String),
     /// Core runtime loop has cancelled child tasks and is ready to join.

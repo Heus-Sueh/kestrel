@@ -87,6 +87,9 @@ pub fn resolve_model_capabilities(
         if let Some(tools) = ov.supports_tools {
             effective.supports_tools = tools;
         }
+        if let Some(structured) = ov.supports_structured_output {
+            effective.supports_structured_output = structured;
+        }
     }
     if let Some(ctx_len) = context_override {
         effective.context_length = Some(ctx_len);

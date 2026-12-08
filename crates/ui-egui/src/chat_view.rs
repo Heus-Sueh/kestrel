@@ -1798,6 +1798,74 @@ fn render_floating_composer(
                 });
             }
 
+            if !state.skills.is_empty() {
+                let enabled_skills: Vec<String> = state
+                    .skills
+                    .iter()
+                    .filter(|s| s.enabled)
+                    .map(|s| s.slug.clone())
+                    .collect();
+                if !enabled_skills.is_empty() {
+                    let skill_btn = ui
+                        .add(
+                            Button::new(RichText::new("@Skill").small().color(tokens.text_secondary))
+                                .fill(tokens.bg_input)
+                                .stroke(Stroke::new(1.0, tokens.border_subtle))
+                                .corner_radius(CornerRadius::same(14))
+                                .min_size(Vec2::new(0.0, 28.0)),
+                        )
+                        .on_hover_text("Insert an explicit @skill invocation into the composer");
+                    skill_btn.widget_info(|| {
+                        WidgetInfo::labeled(Role::Button, true, "Insert skill mention")
+                    });
+                    let mut picked_slug: Option<String> = None;
+                    egui::Popup::menu(&skill_btn).show(|ui| {
+                        for slug in &enabled_skills {
+                            let item = ui.button(format!("@{slug}"));
+                            if item.clicked() {
+                                picked_slug = Some(slug.clone());
+                            }
+                        }
+                    });
+                    if let Some(slug) = picked_slug {
+                        state.insert_skill_mention(&slug);
+                    }
+                }
+            }
+
+            if !state.prompt_templates.is_empty() {
+                let templates_snapshot: Vec<(kestrel_core::domain::PromptTemplateId, String)> =
+                    state
+                        .prompt_templates
+                        .iter()
+                        .map(|t| (t.id.clone(), t.name.clone()))
+                        .collect();
+                let tpl_btn = ui
+                    .add(
+                        Button::new(RichText::new("Templates").small().color(tokens.text_secondary))
+                            .fill(tokens.bg_input)
+                            .stroke(Stroke::new(1.0, tokens.border_subtle))
+                            .corner_radius(CornerRadius::same(14))
+                            .min_size(Vec2::new(0.0, 28.0)),
+                    )
+                    .on_hover_text("Apply a reusable parameterized Prompt Template");
+                tpl_btn.widget_info(|| {
+                    WidgetInfo::labeled(Role::Button, true, "Apply prompt template")
+                });
+                let mut picked_tpl: Option<kestrel_core::domain::PromptTemplateId> = None;
+                egui::Popup::menu(&tpl_btn).show(|ui| {
+                    for (tid, tname) in &templates_snapshot {
+                        let item = ui.button(tname);
+                        if item.clicked() {
+                            picked_tpl = Some(tid.clone());
+                        }
+                    }
+                });
+                if let Some(tid) = picked_tpl {
+                    state.open_apply_template(tid);
+                }
+            }
+
             if is_empty_home {
                 let is_temp = state.active_chat.ephemeral;
                 let temp_fg = if is_temp {
