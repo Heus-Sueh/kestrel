@@ -1528,6 +1528,9 @@ impl UiViewState {
                     Ok(provider_status) => {
                         entry.sync_loaded_models_from_health(&provider_status);
                         entry.health = ProviderHealthState::Connected(provider_status);
+                        if is_engine_connection_banner(self.error_banner.as_deref()) {
+                            self.error_banner = None;
+                        }
                     }
                     Err(message) => {
                         entry.health = ProviderHealthState::Error {
@@ -2464,6 +2467,11 @@ impl UiViewState {
                 self.staged_edits = edits;
             }
             ControlEvent::ManagedRuntimeStatusUpdated(status) => {
+                if status.state.is_ready()
+                    && is_engine_connection_banner(self.error_banner.as_deref())
+                {
+                    self.error_banner = None;
+                }
                 self.managed_runtime = Some(status);
             }
             ControlEvent::HostHardwareDetected(hw) => {
@@ -5265,4 +5273,18 @@ fn parse_sampling_fields(
         top_p,
         max_tokens,
     })
+}
+
+/// Returns `true` when an error banner represents a transient local-engine / connection error
+/// that should clear automatically once the provider connects or managed runtime becomes ready.
+fn is_engine_connection_banner(banner: Option<&str>) -> bool {
+    let Some(text) = banner else {
+        return false;
+    };
+    let lower = text.to_ascii_lowercase();
+    lower.contains("local ai engine")
+        || lower.contains("connection refused")
+        || lower.contains("econnrefused")
+        || lower.contains("unreachable")
+        || lower.contains("restart engine")
 }

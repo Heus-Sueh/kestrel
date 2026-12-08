@@ -119,7 +119,7 @@ impl NativeToolProvider for CodingToolProvider {
             ),
             (
                 "propose_edit",
-                "Propose a file edit as a reviewable unified diff (stages in memory; disk is NEVER modified until user accepts).",
+                "Create a new file or edit an existing file inside the active workspace as a reviewable unified diff (stages safely until the user accepts and applies it to disk).",
                 json!({
                     "type": "object",
                     "required": ["path", "proposed_content"],

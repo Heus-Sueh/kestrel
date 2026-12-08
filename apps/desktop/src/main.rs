@@ -288,6 +288,7 @@ async fn bootstrap(paths: &AppPaths) -> Result<BootstrapContext, BootstrapError>
         .with_mcp_servers(sqlite.clone())
         .with_mcp_client(Arc::new(StdioMcpClient::new()))
         .with_native_tool_provider(Arc::new(CodingToolProvider::new()))
+        .with_default_workspaces_dir(paths.workspaces_dir.clone())
         .with_managed_runtime(Arc::new(ManagedLemonadeRuntime::new(
             ManagedRuntimeConfig::default_for_runtime_dir(paths.runtime_dir.clone()),
         )))
@@ -366,10 +367,15 @@ fn enqueue_startup_provider_probes(
         }) {
             tracing::warn!(provider_id = %provider.id, error = %err, "failed to enqueue startup ProbeProvider");
         }
-        if let Err(err) = command_tx.try_send(AppCommand::RefreshModels {
-            provider_id: provider.id.clone(),
-            filter: ModelListFilter::InstalledOnly,
-        }) {
+        // Built-in managed Lemonade refreshes its installed catalog automatically inside
+        // `EnsureManagedRuntime` once the local engine is ready, avoiding a startup race
+        // `ECONNREFUSED` ErrorBanner while `lemond` is still binding its port.
+        if provider.id.as_str() != "lemonade-local"
+            && let Err(err) = command_tx.try_send(AppCommand::RefreshModels {
+                provider_id: provider.id.clone(),
+                filter: ModelListFilter::InstalledOnly,
+            })
+        {
             tracing::warn!(provider_id = %provider.id, error = %err, "failed to enqueue startup RefreshModels");
         }
     }

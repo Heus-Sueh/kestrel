@@ -110,7 +110,8 @@ fn m10_5_simple_mode_first_run_onboarding_and_progressive_disclosure_zero_idle_r
         updated_at: 1,
     }]));
 
-    // Technical socket error is translated to calm human guidance in Simple Mode.
+    // Technical socket error is translated to calm human guidance in Simple Mode,
+    // and clears automatically once the local engine connects cleanly.
     state.apply_control_event(ControlEvent::ErrorBanner(
         "ECONNREFUSED connecting to 127.0.0.1:13305".into(),
     ));
@@ -120,7 +121,20 @@ fn m10_5_simple_mode_first_run_onboarding_and_progressive_disclosure_zero_idle_r
             .as_deref()
             .is_some_and(|m| m.contains("Restart Engine"))
     );
-    state.error_banner = None;
+    state.apply_control_event(ControlEvent::ProviderHealthUpdated {
+        provider_id: kestrel_core::domain::ProviderId::new("lemonade-local"),
+        status: Ok(kestrel_core::domain::ProviderStatus {
+            healthy: true,
+            version: Some("1.0".into()),
+            loaded_models: Vec::new(),
+            max_loaded_models: None,
+        }),
+        unreachable_hint: None,
+    });
+    assert!(
+        state.error_banner.is_none(),
+        "stale local-engine connection error banner must clear automatically once provider connects"
+    );
 
     // 1. Simple Mode hides technical nav & composer clutter, and shows 1-click Starter Onboarding!
     for _ in 0..3 {

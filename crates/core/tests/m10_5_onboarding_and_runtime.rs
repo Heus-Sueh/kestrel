@@ -507,3 +507,419 @@ async fn ensure_model_loaded_with_hook_notifies_only_when_loading_unloaded_model
     assert_eq!(second, ModelEnsureOutcome::AlreadyReady);
     assert_eq!(started_second.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test]
+async fn normal_chat_gets_isolated_workspace_tools_and_loads_with_safe_ctx_size() {
+    use futures_util::stream;
+    use kestrel_core::domain::{
+        CapabilitySupport, ChatRequest, ChatStreamEvent, ConversationId, ConversationRecord,
+        FinishReason, LoadOptions, LoadedModelInfo, McpServerId, Message, ModelListFilter,
+        ProviderCapabilities, ProviderKind, ProviderStatus, ToolDefinition, ToolExecutionContext,
+        ToolExecutionResult, ToolSafetyClass,
+    };
+    use kestrel_core::error::ProviderError;
+    use kestrel_core::ports::provider::{
+        AiProvider, ChatEventStream, ModelLifecycle, ProviderFactory,
+    };
+    use kestrel_core::tools::{NativeToolCallResult, NativeToolProvider};
+
+    struct CapturingProvider {
+        id: ProviderId,
+        loaded: AtomicBool,
+        captured_load_opts: Arc<Mutex<Vec<LoadOptions>>>,
+        captured_requests: Arc<Mutex<Vec<ChatRequest>>>,
+    }
+
+    impl AiProvider for CapturingProvider {
+        fn id(&self) -> &ProviderId {
+            &self.id
+        }
+        fn kind(&self) -> ProviderKind {
+            ProviderKind::Lemonade
+        }
+        fn display_name(&self) -> &str {
+            "Lemonade Local"
+        }
+        fn provider_capabilities(&self) -> ProviderCapabilities {
+            ProviderCapabilities::default()
+        }
+        fn health_check(
+            &self,
+            _cancel: CancellationToken,
+        ) -> BoxFuture<'_, Result<ProviderStatus, ProviderError>> {
+            let is_loaded = self.loaded.load(Ordering::SeqCst);
+            Box::pin(async move {
+                Ok(ProviderStatus {
+                    healthy: true,
+                    version: Some("1.0".into()),
+                    loaded_models: if is_loaded {
+                        vec![LoadedModelInfo {
+                            model_id: ModelId::new("Gemma-4-E4B-it-GGUF"),
+                            model_type: None,
+                            device: None,
+                            recipe: None,
+                            backend: None,
+                        }]
+                    } else {
+                        Vec::new()
+                    },
+                    max_loaded_models: None,
+                })
+            })
+        }
+        fn list_models(
+            &self,
+            _filter: ModelListFilter,
+            _cancel: CancellationToken,
+        ) -> BoxFuture<'_, Result<Vec<ModelInfo>, ProviderError>> {
+            let pid = self.id.clone();
+            Box::pin(async move {
+                Ok(vec![ModelInfo {
+                    id: ModelId::new("Gemma-4-E4B-it-GGUF"),
+                    provider_id: pid,
+                    display_name: "Gemma 4 E4B".into(),
+                    recipe: None,
+                    backend: None,
+                    size_bytes: None,
+                    downloaded: true,
+                    loaded: false,
+                    labels: vec!["tools".into()],
+                    capabilities: ModelCapabilities {
+                        supports_tools: CapabilitySupport::Supported,
+                        ..ModelCapabilities::default()
+                    },
+                }])
+            })
+        }
+        fn chat_stream(
+            &self,
+            req: ChatRequest,
+            _cancel: CancellationToken,
+        ) -> BoxFuture<'_, Result<ChatEventStream, ProviderError>> {
+            self.captured_requests.lock().unwrap().push(req);
+            let s: ChatEventStream = Box::pin(stream::iter(vec![
+                Ok(ChatStreamEvent::ContentDelta("Ready!".into())),
+                Ok(ChatStreamEvent::Finished {
+                    finish_reason: FinishReason::Stop,
+                }),
+            ]));
+            Box::pin(async move { Ok(s) })
+        }
+        fn as_model_lifecycle(&self) -> Option<&dyn ModelLifecycle> {
+            Some(self)
+        }
+    }
+
+    impl ModelLifecycle for CapturingProvider {
+        fn load_model<'a>(
+            &'a self,
+            _model_id: &'a ModelId,
+            options: LoadOptions,
+            _cancel: CancellationToken,
+        ) -> BoxFuture<'a, Result<(), ProviderError>> {
+            self.captured_load_opts.lock().unwrap().push(options);
+            self.loaded.store(true, Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        }
+        fn unload_model<'a>(
+            &'a self,
+            _model_id: Option<&'a ModelId>,
+            _cancel: CancellationToken,
+        ) -> BoxFuture<'a, Result<(), ProviderError>> {
+            self.loaded.store(false, Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct DummyCodingTools;
+    impl NativeToolProvider for DummyCodingTools {
+        fn namespace(&self) -> &str {
+            "coding"
+        }
+        fn safety_class(&self, _name: &str) -> ToolSafetyClass {
+            ToolSafetyClass::ProposeEdit
+        }
+        fn list_tools(&self, ctx: &ToolExecutionContext) -> Vec<ToolDefinition> {
+            if ctx.project_root.is_none() {
+                return Vec::new();
+            }
+            vec![ToolDefinition {
+                server_id: McpServerId::new("native-coding"),
+                server_name: "Coding Agent".into(),
+                name: "propose_edit".into(),
+                qualified_name: "coding__propose_edit".into(),
+                description: "Create or edit a file".into(),
+                input_schema: serde_json::json!({"type": "object"}),
+            }]
+        }
+        fn call_tool<'a>(
+            &'a self,
+            _ctx: &'a ToolExecutionContext,
+            call_id: String,
+            _name: &'a str,
+            _args: serde_json::Value,
+            _cancel: CancellationToken,
+        ) -> BoxFuture<'a, Result<NativeToolCallResult, ProviderError>> {
+            Box::pin(async move {
+                Ok(NativeToolCallResult {
+                    result: ToolExecutionResult {
+                        tool_call_id: call_id,
+                        content: "ok".into(),
+                        is_error: false,
+                    },
+                    staged_edit: None,
+                })
+            })
+        }
+    }
+
+    struct MemConvRepo(Mutex<(Option<ConversationRecord>, Vec<Message>)>);
+    impl ConversationRepository for MemConvRepo {
+        fn create_conversation(
+            &self,
+            conv: ConversationRecord,
+        ) -> BoxFuture<'_, Result<(), StorageError>> {
+            self.0.lock().unwrap().0 = Some(conv);
+            Box::pin(async { Ok(()) })
+        }
+        fn get_conversation<'a>(
+            &'a self,
+            id: &'a ConversationId,
+        ) -> BoxFuture<'a, Result<Option<ConversationRecord>, StorageError>> {
+            let found = self.0.lock().unwrap().0.clone().filter(|c| &c.id == id);
+            Box::pin(async move { Ok(found) })
+        }
+        fn update_conversation(
+            &self,
+            conv: ConversationRecord,
+        ) -> BoxFuture<'_, Result<(), StorageError>> {
+            self.0.lock().unwrap().0 = Some(conv);
+            Box::pin(async { Ok(()) })
+        }
+        fn list_conversations(
+            &self,
+        ) -> BoxFuture<'_, Result<Vec<kestrel_core::domain::ConversationSummary>, StorageError>>
+        {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn delete_conversation<'a>(
+            &'a self,
+            _id: &'a ConversationId,
+        ) -> BoxFuture<'a, Result<(), StorageError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn append_message(&self, msg: Message) -> BoxFuture<'_, Result<(), StorageError>> {
+            self.0.lock().unwrap().1.push(msg);
+            Box::pin(async { Ok(()) })
+        }
+        fn checkpoint_message<'a>(
+            &'a self,
+            _id: &'a kestrel_core::domain::MessageId,
+            _content: &'a str,
+            _reasoning: Option<&'a str>,
+        ) -> BoxFuture<'a, Result<(), StorageError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn finalize_message(
+            &self,
+            _fin: kestrel_core::domain::MessageFinalize,
+        ) -> BoxFuture<'_, Result<(), StorageError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn reopen_stopped_message<'a>(
+            &'a self,
+            _cid: &'a ConversationId,
+            _mid: &'a kestrel_core::domain::MessageId,
+        ) -> BoxFuture<'a, Result<Message, StorageError>> {
+            Box::pin(async { Err(StorageError::NotFound("noop".into())) })
+        }
+        fn list_active_branch<'a>(
+            &'a self,
+            _id: &'a ConversationId,
+        ) -> BoxFuture<'a, Result<Vec<Message>, StorageError>> {
+            let msgs = self.0.lock().unwrap().1.clone();
+            Box::pin(async move { Ok(msgs) })
+        }
+        fn list_branch_to_message<'a>(
+            &'a self,
+            _cid: &'a ConversationId,
+            _mid: &'a kestrel_core::domain::MessageId,
+        ) -> BoxFuture<'a, Result<Vec<Message>, StorageError>> {
+            let msgs = self.0.lock().unwrap().1.clone();
+            Box::pin(async move { Ok(msgs) })
+        }
+        fn delete_message_subtree<'a>(
+            &'a self,
+            _cid: &'a ConversationId,
+            _mid: &'a kestrel_core::domain::MessageId,
+        ) -> BoxFuture<'a, Result<Option<kestrel_core::domain::MessageId>, StorageError>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn search_fts<'a>(
+            &'a self,
+            _q: &'a str,
+            _limit: usize,
+        ) -> BoxFuture<'a, Result<Vec<kestrel_core::domain::SearchHit>, StorageError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    struct SingleProvRepo(ProviderConfig);
+    impl ProviderRepository for SingleProvRepo {
+        fn list_providers(&self) -> BoxFuture<'_, Result<Vec<ProviderConfig>, StorageError>> {
+            let cfg = self.0.clone();
+            Box::pin(async move { Ok(vec![cfg]) })
+        }
+        fn upsert_provider(&self, _cfg: ProviderConfig) -> BoxFuture<'_, Result<(), StorageError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn delete_provider<'a>(
+            &'a self,
+            _id: &'a ProviderId,
+        ) -> BoxFuture<'a, Result<(), StorageError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct FixedFactory(Arc<dyn AiProvider>);
+    impl ProviderFactory for FixedFactory {
+        fn build(
+            &self,
+            _config: &ProviderConfig,
+            _api_key: Option<String>,
+        ) -> Result<Arc<dyn AiProvider>, ProviderError> {
+            Ok(Arc::clone(&self.0))
+        }
+    }
+
+    let tmp_ws = std::env::temp_dir().join(format!("kestrel-m10-5-ws-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_ws);
+    std::fs::create_dir_all(&tmp_ws).unwrap();
+
+    let captured_load_opts = Arc::new(Mutex::new(Vec::new()));
+    let captured_requests = Arc::new(Mutex::new(Vec::new()));
+    let provider: Arc<dyn AiProvider> = Arc::new(CapturingProvider {
+        id: ProviderId::new("lemonade-local"),
+        loaded: AtomicBool::new(false),
+        captured_load_opts: Arc::clone(&captured_load_opts),
+        captured_requests: Arc::clone(&captured_requests),
+    });
+
+    let prov_cfg = ProviderConfig {
+        id: ProviderId::new("lemonade-local"),
+        kind: ProviderKind::Lemonade,
+        display_name: "Lemonade Local".into(),
+        base_url: "http://127.0.0.1:13305".into(),
+        api_prefix: "/v1".into(),
+        api_key_ref: None,
+        allow_insecure_http: false,
+        custom_headers: Default::default(),
+        custom_models: Vec::new(),
+        request_timeout_secs: None,
+        enabled: true,
+        created_at: 1,
+        updated_at: 1,
+    };
+
+    let rt = Arc::new(FakeManagedRuntime {
+        starts: AtomicUsize::new(0),
+        restarts: AtomicUsize::new(0),
+        shut_down: AtomicBool::new(false),
+    });
+
+    let deps = CoreDependencies::new(
+        Arc::new(FakeSettings(Mutex::new(AppSettings::default()))),
+        Arc::new(MemConvRepo(Mutex::new((None, Vec::new())))),
+        Arc::new(SingleProvRepo(prov_cfg)),
+        Arc::new(FakeSecrets),
+    )
+    .with_provider_factory(Arc::new(FixedFactory(provider)))
+    .with_native_tool_provider(Arc::new(DummyCodingTools))
+    .with_default_workspaces_dir(tmp_ws.clone())
+    .with_managed_runtime(rt);
+
+    let (mut handle, join) = AppCore::spawn(deps, Arc::new(NoopRepaint));
+
+    // 1. EnsureManagedRuntime refreshes installed models AND hydrates model_cache!
+    handle
+        .send_command(AppCommand::EnsureManagedRuntime)
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(ControlEvent::ModelsListed { models, .. }) = handle.recv_control().await
+                && !models.is_empty()
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("EnsureManagedRuntime must emit ModelsListed for installed local models");
+
+    // 2. Send a normal chat message (project_id == None) on the unloaded model.
+    handle
+        .send_command(AppCommand::SendMessage {
+            conversation_id: None,
+            provider_id: ProviderId::new("lemonade-local"),
+            model_id: ModelId::new("Gemma-4-E4B-it-GGUF"),
+            content: "Build a hello.py script".into(),
+        })
+        .unwrap();
+
+    let mut saw_loading = false;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match handle.recv_control().await {
+                Some(ControlEvent::ModelLoadStateChanged {
+                    state: kestrel_core::domain::ModelLoadState::Loading,
+                    ..
+                }) => saw_loading = true,
+                Some(ControlEvent::GenerationCompleted { .. }) => break,
+                Some(ControlEvent::GenerationFailed { error, .. }) => {
+                    panic!("unexpected failure: {error}");
+                }
+                None => panic!("closed"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for first message completion");
+
+    assert!(
+        saw_loading,
+        "first message on unloaded model must emit ModelLoadState::Loading"
+    );
+
+    {
+        let load_opts = captured_load_opts.lock().unwrap();
+        assert_eq!(load_opts.len(), 1);
+        assert!(
+            load_opts[0].ctx_size.is_some_and(|c| c >= 8_192),
+            "auto-load must request >= 8192 ctx_size instead of Lemonade's tiny 2048 default, got {:?}",
+            load_opts[0]
+        );
+
+        let reqs = captured_requests.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert!(
+            reqs[0]
+                .tools
+                .iter()
+                .any(|t| t.qualified_name == "coding__propose_edit"),
+            "normal chat must expose coding__propose_edit in an isolated workspace: {:?}",
+            reqs[0].tools
+        );
+        assert!(
+            reqs[0]
+                .messages
+                .iter()
+                .any(|m| m.content.contains("Workspace Agent Instructions")),
+            "normal chat with coding tools must include Workspace Agent Instructions"
+        );
+    }
+
+    handle.send_command(AppCommand::Shutdown).unwrap();
+    let _ = join.await;
+    let _ = std::fs::remove_dir_all(&tmp_ws);
+}

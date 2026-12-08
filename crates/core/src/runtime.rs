@@ -449,6 +449,7 @@ pub struct CoreDependencies {
     pub mcp_servers: Arc<dyn McpServerRepository>,
     pub mcp_client: Arc<dyn McpClient>,
     pub tool_registry: ToolRegistry,
+    pub default_workspaces_dir: Option<PathBuf>,
     pub managed_runtime: Option<Arc<dyn ManagedRuntimeController>>,
     pub secrets: Arc<dyn SecretStore>,
     pub provider_factory: Arc<dyn ProviderFactory>,
@@ -481,6 +482,7 @@ impl CoreDependencies {
             mcp_servers: Arc::new(NoopMcpServerRepository),
             mcp_client: Arc::new(NoopMcpClient),
             tool_registry: ToolRegistry::new(),
+            default_workspaces_dir: None,
             managed_runtime: None,
             secrets,
             provider_factory: Arc::new(UnsupportedProviderFactory),
@@ -507,6 +509,14 @@ impl CoreDependencies {
     #[must_use]
     pub fn with_native_tool_provider(mut self, provider: Arc<dyn NativeToolProvider>) -> Self {
         self.tool_registry.register(provider);
+        self
+    }
+
+    /// Configures a root directory where per-conversation isolated agent workspaces are created
+    /// for normal chats not explicitly bound to a Project folder.
+    #[must_use]
+    pub fn with_default_workspaces_dir(mut self, dir: PathBuf) -> Self {
+        self.default_workspaces_dir = Some(dir);
         self
     }
 
@@ -1627,15 +1637,18 @@ async fn dispatch_command(
             handle_reject_staged_edit_cmd(ctx, edit_id).await;
         }
         AppCommand::EnsureManagedRuntime => {
+            ensure_registry_hydrated(ctx, registry_hydrated).await;
             handle_managed_runtime_cmd(ctx, false, tasks).await;
         }
         AppCommand::RestartManagedRuntime => {
+            ensure_registry_hydrated(ctx, registry_hydrated).await;
             handle_managed_runtime_cmd(ctx, true, tasks).await;
         }
         AppCommand::InstallStarterModel {
             provider_id,
             model_id,
         } => {
+            ensure_registry_hydrated(ctx, registry_hydrated).await;
             handle_install_starter_model_cmd(ctx, provider_id, model_id, tasks).await;
         }
         AppCommand::Shutdown => {}
@@ -2428,13 +2441,15 @@ async fn run_load_model(
     let settings = ctx.settings_service.load().await.unwrap_or_default();
     let active_other_models = active_models_for_provider(&ctx.active_streams, &provider_id, None);
     let cancel = ctx.shutdown_token.child_token();
+    let effective_options =
+        resolve_effective_load_options(&ctx, &provider_id, &provider, &model_id, options).await;
 
     let result = ctx
         .model_service
         .load_model(
             &provider,
             &model_id,
-            options,
+            effective_options,
             settings.model_load_policy,
             settings.auto_unload_on_switch,
             &active_other_models,
@@ -4258,12 +4273,21 @@ async fn run_ephemeral_chat_turn_inner(
     let active_other_models =
         active_models_for_provider(&ctx.active_streams, provider_id, Some(conversation_id));
 
+    let load_options = resolve_effective_load_options(
+        ctx,
+        provider_id,
+        provider,
+        model_id,
+        LoadOptions::default(),
+    )
+    .await;
+
     let ensure_res = ctx
         .model_service
         .ensure_model_loaded_with_hook(
             provider,
             model_id,
-            LoadOptions::default(),
+            load_options.clone(),
             settings.model_load_policy,
             settings.auto_unload_on_switch,
             &active_other_models,
@@ -4307,8 +4331,11 @@ async fn run_ephemeral_chat_turn_inner(
         return PersistedStreamOutcome::Stopped;
     }
 
-    let (caps, per_model_sampling) =
+    let (mut caps, per_model_sampling) =
         resolve_effective_model_context(ctx, provider_id, model_id).await;
+    if caps.context_length.is_none() {
+        caps.context_length = load_options.ctx_size;
+    }
 
     let has_images = history.iter().any(|m| !m.images.is_empty());
     if has_images {
@@ -5148,12 +5175,21 @@ async fn run_persisted_chat_turn_inner(
     let active_other_models =
         active_models_for_provider(&ctx.active_streams, provider_id, Some(&conversation.id));
 
+    let load_options = resolve_effective_load_options(
+        ctx,
+        provider_id,
+        provider,
+        model_id,
+        LoadOptions::default(),
+    )
+    .await;
+
     let ensure_res = ctx
         .model_service
         .ensure_model_loaded_with_hook(
             provider,
             model_id,
-            LoadOptions::default(),
+            load_options.clone(),
             settings.model_load_policy,
             settings.auto_unload_on_switch,
             &active_other_models,
@@ -5197,8 +5233,11 @@ async fn run_persisted_chat_turn_inner(
         return PersistedStreamOutcome::Stopped;
     }
 
-    let (caps, per_model_sampling) =
+    let (mut caps, per_model_sampling) =
         resolve_effective_model_context(ctx, provider_id, model_id).await;
+    if caps.context_length.is_none() {
+        caps.context_length = load_options.ctx_size;
+    }
     let bound_assistant = if let Some(ref aid) = conversation.assistant_id {
         ctx.deps
             .assistants
@@ -5375,8 +5414,37 @@ async fn run_persisted_chat_turn_inner(
         format!("{effective_system}\n\n{skills_block}")
     };
 
+    let tool_ctx = resolve_tool_ctx_for_conversation(ctx, conversation).await;
+    let tools = if caps.supports_tools == CapabilitySupport::Supported {
+        active_unified_tools_for_turn(ctx, &tool_ctx).await
+    } else {
+        Vec::new()
+    };
+
+    let has_coding_tools = tools
+        .iter()
+        .any(|t| t.qualified_name.starts_with("coding__"));
+    let agent_workspace_block = if has_coding_tools && let Some(ref root) = tool_ctx.project_root {
+        format!(
+            "Workspace Agent Instructions:\n\
+             You have direct workspace tools confined to `{}`.\n\
+             When the user asks to create, build, edit, inspect, or test files or code, call the provided tools directly (`coding__propose_edit` to create new files or edit existing files, `coding__list_dir`, `coding__read_file`, `coding__search_code`, `coding__run_command`) instead of only outputting code blocks to copy manually.",
+            root.display()
+        )
+    } else {
+        String::new()
+    };
+
+    let effective_system_final = if agent_workspace_block.is_empty() {
+        effective_system_with_skills
+    } else if effective_system_with_skills.trim().is_empty() {
+        agent_workspace_block
+    } else {
+        format!("{effective_system_with_skills}\n\n{agent_workspace_block}")
+    };
+
     let raw_messages = build_chat_messages_with_attachments(
-        &effective_system_with_skills,
+        &effective_system_final,
         prompt_branch,
         &images_by_message,
         &docs_by_message,
@@ -5390,12 +5458,6 @@ async fn run_persisted_chat_turn_inner(
             .search_project_chunks(&project.id, latest_user_query, 4)
             .await
             .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    let tool_ctx = resolve_tool_ctx_for_conversation(ctx, conversation).await;
-    let tools = if caps.supports_tools == CapabilitySupport::Supported {
-        active_unified_tools_for_turn(ctx, &tool_ctx).await
     } else {
         Vec::new()
     };
@@ -5730,12 +5792,21 @@ async fn run_quick_prompt_inner(
     let active_other_models =
         active_models_for_provider(&ctx.active_streams, provider_id, Some(conversation_id));
 
+    let load_options = resolve_effective_load_options(
+        ctx,
+        provider_id,
+        provider,
+        model_id,
+        LoadOptions::default(),
+    )
+    .await;
+
     let ensure_res = ctx
         .model_service
         .ensure_model_loaded_with_hook(
             provider,
             model_id,
-            LoadOptions::default(),
+            load_options.clone(),
             settings.model_load_policy,
             settings.auto_unload_on_switch,
             &active_other_models,
@@ -8128,12 +8199,83 @@ async fn resolve_tool_ctx_for_conversation(
         resolve_project_root_dir(ctx, pid).await
     } else {
         None
-    };
+    }
+    .or_else(|| resolve_conversation_workspace_dir(ctx, Some(&conversation.id)));
     ToolExecutionContext {
         project_id: conversation.project_id.clone(),
         project_root,
         conversation_id: Some(conversation.id.clone()),
     }
+}
+
+fn resolve_conversation_workspace_dir(
+    ctx: &RuntimeCtx,
+    conversation_id: Option<&ConversationId>,
+) -> Option<PathBuf> {
+    let base = ctx.deps.default_workspaces_dir.as_ref()?;
+    let cid = conversation_id?;
+    let safe: String = cid
+        .as_str()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if safe.is_empty() {
+        return None;
+    }
+    let dir = base.join(safe);
+    if std::fs::create_dir_all(&dir).is_ok() {
+        Some(dir)
+    } else {
+        None
+    }
+}
+
+/// Computes effective `LoadOptions` for local runtime loads so models like Gemma 4 / Qwen 3
+/// never silently default to Lemonade's tiny 2048-token slot context window and truncate mid-answer.
+async fn resolve_effective_load_options(
+    ctx: &RuntimeCtx,
+    provider_id: &ProviderId,
+    provider: &Arc<dyn AiProvider>,
+    model_id: &ModelId,
+    mut options: LoadOptions,
+) -> LoadOptions {
+    if options.ctx_size.is_some() || provider.kind() != ProviderKind::Lemonade {
+        return options;
+    }
+
+    if let Ok(Some(user_settings)) = ctx
+        .deps
+        .model_settings
+        .get_model_settings(provider_id, model_id)
+        .await
+        && let Some(ov) = user_settings.context_length_override
+        && ov >= 512
+    {
+        options.ctx_size = Some(ov);
+        return options;
+    }
+
+    let ram_gib = if let Some(ref rt) = ctx.deps.managed_runtime {
+        rt.detect_hardware().await.total_ram_gib
+    } else {
+        16.0
+    };
+    let mut default_ctx: u32 = if ram_gib < 12.0 { 8_192 } else { 16_384 };
+
+    let cached_max_ctx = ctx
+        .model_cache
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&(provider_id.clone(), model_id.clone()))
+        .and_then(|m| m.capabilities.context_length);
+    if let Some(max_ctx) = cached_max_ctx
+        && max_ctx >= 1024
+    {
+        default_ctx = default_ctx.min(max_ctx);
+    }
+
+    options.ctx_size = Some(default_ctx);
+    options
 }
 
 async fn active_unified_tools_for_turn(
@@ -8169,7 +8311,8 @@ async fn handle_apply_staged_edit_cmd(ctx: &RuntimeCtx, edit_id: StagedEditId) {
         resolve_project_root_dir(ctx, pid).await
     } else {
         None
-    };
+    }
+    .or_else(|| resolve_conversation_workspace_dir(ctx, edit.conversation_id.as_ref()));
     let tool_ctx = ToolExecutionContext {
         project_id: edit.project_id.clone(),
         project_root,
@@ -8244,34 +8387,22 @@ async fn handle_managed_runtime_cmd(ctx: &RuntimeCtx, restart: bool, tasks: &mut
         .await;
 
         if is_ready {
-            // Automatically probe & refresh local provider catalog once engine comes online.
+            // Automatically probe & refresh local installed models via `run_refresh_models`
+            // so `model_cache` and `model_settings` overrides are populated and the sole
+            // installed model auto-selects cleanly.
             let local_id = ProviderId::new(BUILTIN_LEMONADE_PROVIDER_ID);
             let maybe_provider = ctx_clone.registry.read().await.get(&local_id).cloned();
             if let Some(provider) = maybe_provider {
-                if let Ok(status) = provider.health_check(cancel.clone()).await {
-                    emit_ignoring_closed(
-                        &ctx_clone,
-                        ControlEvent::ProviderHealthUpdated {
-                            provider_id: local_id.clone(),
-                            status: Ok(status),
-                            unreachable_hint: None,
-                        },
-                    )
-                    .await;
-                }
-                if let Ok(models) = provider
-                    .list_models(ModelListFilter::AllCatalog, cancel)
-                    .await
-                {
-                    emit_ignoring_closed(
-                        &ctx_clone,
-                        ControlEvent::ModelsListed {
-                            provider_id: local_id,
-                            models,
-                        },
-                    )
-                    .await;
-                }
+                let _ =
+                    run_probe_provider(ctx_clone.clone(), local_id.clone(), Some(provider.clone()))
+                        .await;
+                run_refresh_models(
+                    ctx_clone,
+                    local_id,
+                    Some(provider),
+                    ModelListFilter::InstalledOnly,
+                )
+                .await;
             }
         }
     });
@@ -8359,23 +8490,25 @@ async fn handle_install_starter_model_cmd(
             }
         }
 
-        // 2. Refresh installed models so the newly downloaded starter model appears immediately.
-        if let Ok(models) = provider
-            .list_models(ModelListFilter::AllCatalog, cancel.clone())
-            .await
-        {
-            emit_ignoring_closed(
+        // 2. Refresh installed models via `run_refresh_models` so `model_cache` and UI stay synced.
+        run_refresh_models(
+            ctx_clone.clone(),
+            provider_id.clone(),
+            Some(provider.clone()),
+            ModelListFilter::InstalledOnly,
+        )
+        .await;
+
+        // 3. Automatically load the starter model with a safe hardware-sized context window.
+        if let Some(lifecycle) = provider.as_model_lifecycle() {
+            let load_opts = resolve_effective_load_options(
                 &ctx_clone,
-                ControlEvent::ModelsListed {
-                    provider_id: provider_id.clone(),
-                    models,
-                },
+                &provider_id,
+                &provider,
+                &model_id,
+                LoadOptions::default(),
             )
             .await;
-        }
-
-        // 3. Automatically load the starter model so the user can start chatting immediately.
-        if let Some(lifecycle) = provider.as_model_lifecycle() {
             emit_ignoring_closed(
                 &ctx_clone,
                 ControlEvent::ModelLoadStateChanged {
@@ -8385,10 +8518,7 @@ async fn handle_install_starter_model_cmd(
                 },
             )
             .await;
-            match lifecycle
-                .load_model(&model_id, LoadOptions::default(), cancel)
-                .await
-            {
+            match lifecycle.load_model(&model_id, load_opts, cancel).await {
                 Ok(()) => {
                     emit_ignoring_closed(
                         &ctx_clone,

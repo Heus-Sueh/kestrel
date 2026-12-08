@@ -11,6 +11,7 @@ pub struct AppPaths {
     pub blobs_dir: PathBuf,
     pub skills_dir: PathBuf,
     pub runtime_dir: PathBuf,
+    pub workspaces_dir: PathBuf,
 }
 
 impl AppPaths {
@@ -58,6 +59,7 @@ impl AppPaths {
         let blobs_dir = data_dir.join("blobs");
         let skills_dir = data_dir.join("skills");
         let runtime_dir = data_dir.join("runtime");
+        let workspaces_dir = data_dir.join("workspaces");
 
         std::fs::create_dir_all(&config_dir)?;
         std::fs::create_dir_all(&data_dir)?;
@@ -65,6 +67,7 @@ impl AppPaths {
         std::fs::create_dir_all(&blobs_dir)?;
         std::fs::create_dir_all(&skills_dir)?;
         std::fs::create_dir_all(&runtime_dir)?;
+        std::fs::create_dir_all(&workspaces_dir)?;
 
         Ok(Self {
             data_dir,
@@ -74,6 +77,7 @@ impl AppPaths {
             blobs_dir,
             skills_dir,
             runtime_dir,
+            workspaces_dir,
         })
     }
 }

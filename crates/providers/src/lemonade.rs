@@ -1010,6 +1010,7 @@ fn map_model_entry(
     let size_bytes = resolve_size_bytes(entry.size_bytes, entry.size.as_ref());
     let recipe = non_empty_trimmed(entry.recipe).map(RecipeId::new);
     let capabilities = infer_model_capabilities(
+        id.as_str(),
         recipe.as_ref().map(RecipeId::as_str),
         &entry.labels,
         entry.context_length,
@@ -1031,6 +1032,7 @@ fn map_model_entry(
 }
 
 fn infer_model_capabilities(
+    model_id: &str,
     recipe: Option<&str>,
     labels: &[String],
     context_length: Option<i64>,
@@ -1044,12 +1046,22 @@ fn infer_model_capabilities(
         match label.trim().to_ascii_lowercase().as_str() {
             "reasoning" => caps.supports_reasoning = CapabilitySupport::Supported,
             "vision" => caps.supports_vision = CapabilitySupport::Supported,
-            "tools" | "tool-calling" => caps.supports_tools = CapabilitySupport::Supported,
+            "tools" | "tool-calling" | "tool_calling" | "tool-use" | "tool_use"
+            | "function-calling" | "function_calling" | "coding" => {
+                caps.supports_tools = CapabilitySupport::Supported;
+            }
             "structured" | "json" | "json_schema" => {
                 caps.supports_structured_output = CapabilitySupport::Supported;
             }
             _ => {}
         }
+    }
+
+    // Modern local GGUF/llama.cpp chat families (Gemma 4, Qwen 2.5/3, Llama 3.1+, Mistral,
+    // DeepSeek, Phi-4, etc.) support OpenAI-style function calling even when a server omits
+    // explicit `"tools"` tags; users can still override to `Unsupported` per model.
+    if caps.supports_tools == CapabilitySupport::Unknown && is_known_tool_capable_model(model_id) {
+        caps.supports_tools = CapabilitySupport::Supported;
     }
 
     caps.context_length = context_length
@@ -1062,6 +1074,30 @@ fn infer_model_capabilities(
         });
 
     caps
+}
+
+fn is_known_tool_capable_model(model_id: &str) -> bool {
+    let lower = model_id.to_ascii_lowercase();
+    const FAMILIES: &[&str] = &[
+        "gemma-4",
+        "gemma4",
+        "qwen3",
+        "qwen2.5",
+        "qwen-2.5",
+        "llama-3.1",
+        "llama-3.2",
+        "llama-3.3",
+        "llama-4",
+        "mistral",
+        "devstral",
+        "ministral",
+        "deepseek",
+        "phi-4",
+        "gpt-oss",
+        "glm-4",
+        "command-r",
+    ];
+    FAMILIES.iter().any(|prefix| lower.contains(prefix))
 }
 
 fn resolve_size_bytes(size_bytes: Option<u64>, size: Option<&serde_json::Value>) -> Option<u64> {

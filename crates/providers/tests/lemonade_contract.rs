@@ -1088,3 +1088,43 @@ async fn lemonade_chat_stream_forwards_all_sampling_params_prefill_and_timeout()
         .expect("delayed server should trigger configured request_timeout_secs");
     assert!(matches!(err, ProviderError::Timeout { .. }));
 }
+
+#[tokio::test]
+async fn lemonade_infers_tool_calling_for_gemma4_even_without_tools_label() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [
+                {
+                    "id": "Gemma-4-E4B-it-GGUF",
+                    "recipe": "llamacpp",
+                    "labels": ["reasoning", "vision"]
+                },
+                {
+                    "id": "Custom-Plain-Model",
+                    "recipe": "llamacpp",
+                    "labels": []
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    let provider = LemonadeProvider::new(make_config(&server.uri(), "/v1"), None).unwrap();
+    let models = provider
+        .list_models(ModelListFilter::InstalledOnly, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(models.len(), 2);
+    assert_eq!(
+        models[0].capabilities.supports_tools,
+        CapabilitySupport::Supported,
+        "Gemma-4-E4B-it-GGUF must infer tool-calling support even when server omits 'tools' label"
+    );
+    assert_eq!(
+        models[1].capabilities.supports_tools,
+        CapabilitySupport::Unknown,
+        "unknown custom models must keep conservative Unknown default"
+    );
+}
