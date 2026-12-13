@@ -154,11 +154,52 @@ async fn searxng_tavily_and_exa_search_backends_normalize_hits() {
         None,
     )
     .unwrap();
-    let ddg_hits = ddg.search("kestrel rust", 3, cancel).await.unwrap();
+    let ddg_hits = ddg.search("kestrel rust", 3, cancel.clone()).await.unwrap();
     assert_eq!(ddg_hits.len(), 1);
     assert_eq!(ddg_hits[0].title, "Rust Programming Language");
     assert_eq!(ddg_hits[0].url, "https://www.rust-lang.org/");
     assert!(ddg_hits[0].snippet.contains("reliable and efficient"));
+
+    // 5. Keyless Exa hosted MCP endpoint (SSE JSON-RPC default backend)
+    Mock::given(method("POST"))
+        .and(path("/mcp"))
+        .and(body_partial_json(json!({
+            "jsonrpc": "2.0",
+            "method": "tools/call",
+            "params": {
+                "name": "web_search_exa",
+                "arguments": {
+                    "query": "documentação oficial python",
+                    "numResults": 2
+                }
+            }
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            "event: message\ndata: {\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Title: Python 3.15.3 documentation\\nURL: https://docs.python.org/3/index.html\\nPublished: N/A\\nAuthor: N/A\\nHighlights:\\nOfficial Python documentation.\\n\\n---\\n\\nTitle: Welcome to Python.org\\nURL: https://www.python.org/\\nPublished: 2026-01-01\\nAuthor: PSF\\nHighlights:\\nPython homepage.\"}]},\"jsonrpc\":\"2.0\",\"id\":1}\n\n",
+            "text/event-stream",
+        ))
+        .mount(&server)
+        .await;
+
+    let exa_mcp = HttpWebSearchProvider::new(
+        mock_config(WebSearchBackendKind::Exa, format!("{}/mcp", server.uri())),
+        None,
+    )
+    .unwrap();
+    let mcp_hits = exa_mcp
+        .search("documentação oficial python", 2, cancel)
+        .await
+        .unwrap();
+    assert_eq!(mcp_hits.len(), 2);
+    assert_eq!(mcp_hits[0].title, "Python 3.15.3 documentation");
+    assert_eq!(mcp_hits[0].url, "https://docs.python.org/3/index.html");
+    assert_eq!(mcp_hits[0].published_at, None);
+    assert!(
+        mcp_hits[0]
+            .snippet
+            .contains("Official Python documentation")
+    );
+    assert_eq!(mcp_hits[1].published_at.as_deref(), Some("2026-01-01"));
 }
 
 #[tokio::test]

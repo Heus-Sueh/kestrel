@@ -222,22 +222,50 @@ impl WebSearchProvider for HttpWebSearchProvider {
                 }
                 WebSearchBackendKind::Exa => {
                     let url = self.config.endpoint_url.trim_end_matches('/').to_owned();
-                    let body = json!({
-                        "query": trimmed,
-                        "numResults": limit,
-                        "contents": {
-                            "text": true
+                    let is_mcp = self.api_key.is_none() || url.ends_with("/mcp");
+                    if is_mcp {
+                        let body = json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "web_search_exa",
+                                "arguments": {
+                                    "query": trimmed,
+                                    "numResults": limit
+                                }
+                            }
+                        });
+                        let mut req = self
+                            .client
+                            .post(&url)
+                            .header(
+                                ACCEPT,
+                                HeaderValue::from_static("application/json, text/event-stream"),
+                            )
+                            .json(&body);
+                        if let Some(key) = self.api_key.as_deref() {
+                            req = req.header("x-api-key", key);
                         }
-                    });
-                    let mut req = self
-                        .client
-                        .post(&url)
-                        .header(ACCEPT, HeaderValue::from_static("application/json"))
-                        .json(&body);
-                    if let Some(key) = self.api_key.as_deref() {
-                        req = req.header("x-api-key", key);
+                        self.send_cancellable(req, &url, &cancel).await?
+                    } else {
+                        let body = json!({
+                            "query": trimmed,
+                            "numResults": limit,
+                            "contents": {
+                                "text": true
+                            }
+                        });
+                        let mut req = self
+                            .client
+                            .post(&url)
+                            .header(ACCEPT, HeaderValue::from_static("application/json"))
+                            .json(&body);
+                        if let Some(key) = self.api_key.as_deref() {
+                            req = req.header("x-api-key", key);
+                        }
+                        self.send_cancellable(req, &url, &cancel).await?
                     }
-                    self.send_cancellable(req, &url, &cancel).await?
                 }
                 WebSearchBackendKind::Custom(_) => {
                     let mut parsed = Url::parse(&self.config.endpoint_url).map_err(|err| {
@@ -274,6 +302,16 @@ impl WebSearchProvider for HttpWebSearchProvider {
             if matches!(self.config.backend, WebSearchBackendKind::DuckDuckGo) {
                 let html = String::from_utf8_lossy(&body_bytes);
                 return Ok(parse_duckduckgo_html_hits(&html, limit));
+            }
+            if matches!(self.config.backend, WebSearchBackendKind::Exa)
+                && (self.api_key.is_none()
+                    || self
+                        .config
+                        .endpoint_url
+                        .trim_end_matches('/')
+                        .ends_with("/mcp"))
+            {
+                return parse_exa_mcp_search_hits(&body_bytes, limit);
             }
             let parsed: Value = serde_json::from_slice(&body_bytes).map_err(|err| {
                 ProviderError::ProtocolError {
@@ -440,8 +478,9 @@ fn is_text_like_content_type(content_type: &str) -> bool {
         || lower.ends_with("+xml")
 }
 
-/// Builds a default [`HttpWebSearchProvider`] from environment overrides (`KESTREL_SEARXNG_URL`,
-/// `TAVILY_API_KEY`, `EXA_API_KEY`) or falls back to zero-configuration HTTPS DuckDuckGo search.
+/// Builds a default [`HttpWebSearchProvider`] using **Exa** by default (`EXA_API_KEY` REST API
+/// when set, or Exa's keyless hosted MCP endpoint `https://mcp.exa.ai/mcp`), while honoring
+/// explicit `KESTREL_SEARXNG_URL` or `TAVILY_API_KEY` environment overrides.
 pub fn default_web_search_provider() -> Result<HttpWebSearchProvider, ProviderError> {
     if let Ok(url) = std::env::var("KESTREL_SEARXNG_URL")
         && !url.trim().is_empty()
@@ -495,8 +534,8 @@ pub fn default_web_search_provider() -> Result<HttpWebSearchProvider, ProviderEr
     }
     HttpWebSearchProvider::new(
         WebSearchConfig {
-            backend: WebSearchBackendKind::DuckDuckGo,
-            endpoint_url: "https://html.duckduckgo.com/html/".to_owned(),
+            backend: WebSearchBackendKind::Exa,
+            endpoint_url: "https://mcp.exa.ai/mcp".to_owned(),
             api_key_ref: None,
             allow_insecure_http: false,
             max_results: 6,
@@ -504,6 +543,133 @@ pub fn default_web_search_provider() -> Result<HttpWebSearchProvider, ProviderEr
         },
         None,
     )
+}
+
+fn parse_exa_mcp_search_hits(
+    body_bytes: &[u8],
+    limit: usize,
+) -> Result<Vec<WebSearchHit>, ProviderError> {
+    let raw = String::from_utf8_lossy(body_bytes);
+    // Streamable HTTP MCP returns either raw JSON-RPC or SSE (`event: message\ndata: {...}`).
+    let json_payload: Value = if let Ok(v) = serde_json::from_str::<Value>(raw.trim()) {
+        v
+    } else {
+        let mut parsed_frame = None;
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if let Some(data) = trimmed.strip_prefix("data:")
+                && let Ok(v) = serde_json::from_str::<Value>(data.trim())
+            {
+                parsed_frame = Some(v);
+            }
+        }
+        parsed_frame.ok_or_else(|| ProviderError::ProtocolError {
+            status: None,
+            message: "invalid SSE/JSON-RPC response from Exa MCP endpoint".to_owned(),
+        })?
+    };
+
+    if let Some(err) = json_payload.get("error") {
+        let msg = err
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("Exa MCP tool error");
+        return Err(ProviderError::ProtocolError {
+            status: None,
+            message: msg.to_owned(),
+        });
+    }
+
+    let Some(content_arr) = json_payload
+        .get("result")
+        .and_then(|r| r.get("content"))
+        .and_then(Value::as_array)
+    else {
+        return Ok(Vec::new());
+    };
+
+    let mut combined_text = String::new();
+    for item in content_arr {
+        if let Some(text) = item.get("text").and_then(Value::as_str) {
+            if !combined_text.is_empty() {
+                combined_text.push_str("\n\n---\n\n");
+            }
+            combined_text.push_str(text);
+        }
+    }
+    if combined_text.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // If Exa returned structured JSON inside the text content, parse `results` directly.
+    if let Ok(inner_json) = serde_json::from_str::<Value>(combined_text.trim()) {
+        let direct = parse_search_hits(&inner_json, limit);
+        if !direct.is_empty() {
+            return Ok(direct);
+        }
+    }
+
+    let mut hits = Vec::new();
+    for block in combined_text.split("\n\n---\n\n") {
+        if hits.len() >= limit {
+            break;
+        }
+        let mut title = String::new();
+        let mut url = String::new();
+        let mut published_at = None;
+        let mut snippet_lines = Vec::new();
+        let mut in_body = false;
+
+        for line in block.lines() {
+            let trimmed = line.trim();
+            if !in_body {
+                if let Some(rest) = trimmed.strip_prefix("Title:") {
+                    title = rest.trim().to_owned();
+                    continue;
+                }
+                if let Some(rest) = trimmed.strip_prefix("URL:") {
+                    url = rest.trim().to_owned();
+                    continue;
+                }
+                if let Some(rest) = trimmed.strip_prefix("Published:") {
+                    let val = rest.trim();
+                    if !val.is_empty() && !val.eq_ignore_ascii_case("n/a") {
+                        published_at = Some(val.to_owned());
+                    }
+                    continue;
+                }
+                if trimmed.starts_with("Author:") {
+                    continue;
+                }
+                if let Some(rest) = trimmed
+                    .strip_prefix("Highlights:")
+                    .or_else(|| trimmed.strip_prefix("Text:"))
+                {
+                    in_body = true;
+                    if !rest.trim().is_empty() {
+                        snippet_lines.push(rest.trim().to_owned());
+                    }
+                    continue;
+                }
+            }
+            if in_body && !trimmed.is_empty() {
+                snippet_lines.push(trimmed.to_owned());
+            }
+        }
+
+        if url.is_empty() {
+            continue;
+        }
+        let snippet: String = snippet_lines.join("\n").chars().take(900).collect();
+        hits.push(WebSearchHit {
+            title: if title.is_empty() { url.clone() } else { title },
+            url,
+            snippet,
+            published_at,
+        });
+    }
+
+    Ok(hits)
 }
 
 fn parse_duckduckgo_html_hits(html: &str, limit: usize) -> Vec<WebSearchHit> {
