@@ -5,6 +5,7 @@
 //! context gauge, and IME-safe composer.
 
 use std::collections::HashSet;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use egui::{
@@ -17,12 +18,12 @@ use kestrel_core::domain::{
     CapabilitySupport, ExportFormat, InferenceStats, MessageId, MessageRole, MessageStatus,
     ModelId, ProviderId, TokenUsage,
 };
-use kestrel_core::events::AppCommand;
+use kestrel_core::events::{AppCommand, ToolActivityPhase};
 use kestrel_core::export::suggested_export_filename;
 
 use crate::icons::{Icon, icon_atom};
 use crate::markdown::{MarkdownBlockCache, MarkdownRenderStyle};
-use crate::state::{QuickStreamStatus, UiViewState};
+use crate::state::{AgentPanelTab, QuickStreamStatus, UiViewState};
 use crate::theme::ThemeTokens;
 use crate::virtual_list::VirtualLayoutKey;
 
@@ -35,6 +36,51 @@ struct PickerEntry {
     model_id: ModelId,
     display_name: String,
     loaded: bool,
+}
+
+fn user_facing_tool_summary(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        "Agent action"
+    } else {
+        trimmed
+    }
+}
+
+struct SkillMention {
+    range: Range<usize>,
+    query: String,
+}
+
+fn skill_mention_at_cursor(text: &str, cursor_char: usize) -> Option<SkillMention> {
+    let cursor_byte = text
+        .char_indices()
+        .nth(cursor_char)
+        .map_or(text.len(), |(byte, _)| byte);
+    let before_cursor = &text[..cursor_byte];
+    let mention_start = before_cursor.rfind('@')?;
+    if let Some(previous) = text[..mention_start].chars().next_back()
+        && !(previous.is_whitespace() || "([{,;".contains(previous))
+    {
+        return None;
+    }
+
+    let query = &text[mention_start + 1..cursor_byte];
+    if !query
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+    {
+        return None;
+    }
+
+    let after_cursor = &text[cursor_byte..];
+    let suffix_len = after_cursor
+        .find(char::is_whitespace)
+        .unwrap_or(after_cursor.len());
+    Some(SkillMention {
+        range: mention_start..cursor_byte + suffix_len,
+        query: query.to_ascii_lowercase(),
+    })
 }
 
 /// Renders the primary Chat workspace (active persisted thread or fresh new-chat empty state).
@@ -80,10 +126,10 @@ pub fn render_chat_view(
         && state.active_chat.conversation.is_some())
         || !state.active_chat.messages.is_empty();
 
-    if state.open_session_tabs.len() > 1
-        || (state.active_project_id.is_some() && !state.open_session_tabs.is_empty())
-    {
-        render_session_tabs_bar(ui, state, tokens, on_command);
+    let show_session_tabs = state.open_session_tabs.len() > 1;
+    let is_compact = ui.available_height() < COMPACT_HEIGHT_THRESHOLD;
+    if show_session_tabs && !is_compact {
+        render_session_tabs_panel(ui, state, tokens, on_command);
     }
 
     if show_active_thread {
@@ -95,6 +141,7 @@ pub fn render_chat_view(
             md_cache,
             ime_composing,
             ime_active_this_frame,
+            show_session_tabs && is_compact,
             on_command,
         );
     } else {
@@ -104,6 +151,7 @@ pub fn render_chat_view(
             tokens,
             ime_composing,
             ime_active_this_frame,
+            show_session_tabs && is_compact,
             on_command,
         );
     }
@@ -120,11 +168,7 @@ fn render_chat_drop_overlay(
     supports_vision: bool,
     tokens: &ThemeTokens,
 ) {
-    let scrim = if ui.visuals().dark_mode {
-        Color32::from_rgba_unmultiplied(12, 17, 24, 196)
-    } else {
-        Color32::from_rgba_unmultiplied(245, 248, 252, 208)
-    };
+    let scrim = ThemeTokens::drop_scrim(ui.visuals().dark_mode);
     let headline = if hovered_count > 1 {
         format!("Drop {hovered_count} files to attach")
     } else {
@@ -180,6 +224,7 @@ fn render_active_chat_layout(
     md_cache: &mut MarkdownBlockCache,
     ime_composing: &mut bool,
     ime_active_this_frame: bool,
+    show_compact_tabs: bool,
     on_command: &mut dyn FnMut(AppCommand),
 ) {
     let is_compact = ui.available_height() < COMPACT_HEIGHT_THRESHOLD;
@@ -195,6 +240,10 @@ fn render_active_chat_layout(
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 Frame::NONE.inner_margin(Margin::same(12)).show(ui, |ui| {
+                    if show_compact_tabs {
+                        render_session_tabs_contents(ui, state, tokens, on_command);
+                        ui.add_space(6.0);
+                    }
                     render_active_conversation_header_contents(
                         ui,
                         state,
@@ -223,7 +272,7 @@ fn render_active_chat_layout(
         return;
     }
 
-    // 1. Calm borderless floating top bar matching the Home screen (model picker + quiet actions).
+    // Calm borderless chat header with project context and conversation actions.
     let header_frame = Frame::NONE
         .fill(tokens.bg_canvas)
         .inner_margin(Margin::symmetric(16, 10));
@@ -335,11 +384,7 @@ fn render_centered_column(
 }
 
 fn card_frame(tokens: &ThemeTokens) -> Frame {
-    Frame::NONE
-        .fill(tokens.bg_elevated)
-        .stroke(Stroke::new(1.0, tokens.border_subtle))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::same(14))
+    tokens.card_frame()
 }
 
 fn render_expand_sidebar_button(
@@ -372,6 +417,38 @@ fn render_expand_sidebar_button(
     }
 }
 
+fn render_agent_panel_toggle(ui: &mut Ui, state: &mut UiViewState) {
+    let label = if state.agent_panel_open {
+        "Agent panel open"
+    } else {
+        "Agent"
+    };
+    let response = ui
+        .add(
+            fastframe_ui::Button::new(label)
+                .small()
+                .tooltip("Open agent actions and files"),
+        )
+        .on_hover_text("Show agent activity and project files");
+    response.widget_info(|| {
+        WidgetInfo::labeled(
+            Role::Button,
+            true,
+            if state.agent_panel_open {
+                "Close agent actions and files"
+            } else {
+                "Open agent actions and files"
+            },
+        )
+    });
+    if response.clicked() {
+        state.agent_panel_open = !state.agent_panel_open;
+        if state.agent_panel_open && state.agent_panel_tab == AgentPanelTab::Files {
+            state.workspace_browser_path = ".".into();
+        }
+    }
+}
+
 fn render_active_conversation_header_contents(
     ui: &mut Ui,
     state: &mut UiViewState,
@@ -384,7 +461,11 @@ fn render_active_conversation_header_contents(
             render_expand_sidebar_button(ui, state, tokens, on_command);
         }
 
-        render_model_picker_combo(ui, state, tokens, "kestrel_chat_model_picker", on_command);
+        if state.installed_models().len() > 1 || state.settings.advanced_mode {
+            render_model_picker_combo(ui, state, tokens, "kestrel_chat_model_picker", on_command);
+        }
+        render_agent_panel_toggle(ui, state);
+        render_active_project_chip(ui, state, tokens, on_command);
 
         if state.active_chat.ephemeral {
             let accent_fg = ui.visuals().hyperlink_color;
@@ -534,6 +615,49 @@ fn render_active_conversation_header_contents(
             });
         }
     });
+}
+
+fn render_active_project_chip(
+    ui: &mut Ui,
+    state: &mut UiViewState,
+    tokens: &ThemeTokens,
+    on_command: &mut dyn FnMut(AppCommand),
+) {
+    let Some(project_name) = state.active_project().map(|project| project.name.clone()) else {
+        return;
+    };
+    Frame::NONE
+        .fill(tokens.bg_input)
+        .stroke(Stroke::new(1.0, tokens.border_subtle))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(8, 3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                ui.add(Icon::Folder.image(tokens.text_secondary, 12.0));
+                let project = ui.label(
+                    RichText::new(&project_name)
+                        .small()
+                        .color(tokens.text_secondary),
+                );
+                project.widget_info(|| {
+                    WidgetInfo::labeled(Role::Label, true, format!("Project: {project_name}"))
+                });
+                let clear = ui
+                    .add(Button::new(icon_atom(Icon::Close, 10.0, tokens.text_muted)).frame(false))
+                    .on_hover_text("Remove project from this chat");
+                clear.widget_info(|| {
+                    WidgetInfo::labeled(Role::Button, true, "Remove project from this chat")
+                });
+                if clear.clicked() {
+                    let mut commands = Vec::new();
+                    state.select_project(None, &mut commands);
+                    for command in commands {
+                        on_command(command);
+                    }
+                }
+            });
+        });
 }
 
 fn render_params_drawer(
@@ -912,10 +1036,6 @@ fn render_message_stream(
                 }
 
                 if role == MessageRole::Tool {
-                    let tool_name = msg_metadata
-                        .get("tool_name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("tool");
                     let is_err = msg_metadata
                         .get("is_error")
                         .and_then(|v| v.as_bool())
@@ -926,7 +1046,19 @@ fn render_message_stream(
                     } else {
                         Icon::ChevronRight
                     };
-                    let tool_title = format!("Tool · {tool_name}");
+                    let activity = conv_id.as_ref().and_then(|conversation_id| {
+                        msg_metadata
+                            .get("tool_call_id")
+                            .and_then(|value| value.as_str())
+                            .and_then(|call_id| {
+                                state
+                                    .tool_activity
+                                    .get(&(conversation_id.clone(), call_id.to_owned()))
+                            })
+                    });
+                    let tool_title = activity
+                        .map(|item| user_facing_tool_summary(&item.action_summary).to_owned())
+                        .unwrap_or_else(|| "Agent action".to_owned());
                     let border = if is_err {
                         tokens.status_error
                     } else {
@@ -955,8 +1087,7 @@ fn render_message_stream(
                                 if toggle_btn.has_focus() {
                                     draw_focus_ring(ui, toggle_btn.rect, 6, tokens);
                                 }
-                                let toggle_label =
-                                    format!("Toggle tool output for {tool_name} ({msg_id})");
+                                let toggle_label = format!("Show details for {tool_title}");
                                 toggle_btn.widget_info(|| {
                                     WidgetInfo::selected(
                                         Role::Button,
@@ -974,7 +1105,7 @@ fn render_message_stream(
                                 } else {
                                     tokens.status_ok
                                 };
-                                let badge_text = if is_err { "Error" } else { "Result" };
+                                let badge_text = if is_err { "Failed" } else { "Done" };
                                 ui.label(RichText::new(badge_text).small().color(badge_color));
                             });
 
@@ -1130,15 +1261,6 @@ fn render_message_stream(
                             .and_then(|v| v.as_array())
                             .filter(|arr| !arr.is_empty())
                         {
-                            let names: Vec<&str> = calls
-                                .iter()
-                                .filter_map(|c| c.get("name").and_then(|n| n.as_str()))
-                                .collect();
-                            let summary = if names.is_empty() {
-                                format!("Requested {} tool call(s)", calls.len())
-                            } else {
-                                format!("Requested tool: {}", names.join(", "))
-                            };
                             Frame::NONE
                                 .fill(tokens.bg_elevated)
                                 .stroke(Stroke::new(1.0, tokens.border_subtle))
@@ -1146,11 +1268,53 @@ fn render_message_stream(
                                 .inner_margin(Margin::symmetric(10, 6))
                                 .show(ui, |ui| {
                                     ui.label(
-                                        RichText::new(summary)
-                                            .monospace()
+                                        RichText::new("Working…")
                                             .small()
                                             .color(tokens.text_secondary),
                                     );
+                                    for call in calls {
+                                        let call_id = call.get("id").and_then(|v| v.as_str());
+                                        let Some(call_id) = call_id else {
+                                            continue;
+                                        };
+                                        let activity = conv_id.as_ref().and_then(|conv_id| {
+                                            state
+                                                .tool_activity
+                                                .get(&(conv_id.clone(), call_id.to_owned()))
+                                        });
+                                        if let Some(activity) = activity {
+                                            let status = match activity.phase {
+                                                ToolActivityPhase::Requested => "Queued",
+                                                ToolActivityPhase::AwaitingApproval => {
+                                                    "Waiting for approval"
+                                                }
+                                                ToolActivityPhase::Running => "Running",
+                                                ToolActivityPhase::Completed => "Completed",
+                                                ToolActivityPhase::Denied => "Denied",
+                                                ToolActivityPhase::Failed => "Failed",
+                                            };
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.label(
+                                                RichText::new(user_facing_tool_summary(
+                                                    &activity.action_summary,
+                                                ))
+                                                    .small()
+                                                    .color(tokens.text_primary),
+                                                );
+                                                ui.label(
+                                                    RichText::new(status)
+                                                        .small()
+                                                        .color(tokens.text_secondary),
+                                                );
+                                            });
+                                        } else {
+                                            ui.label(
+                                                RichText::new("Starting…")
+                                                    .small()
+                                                    .color(tokens.text_secondary),
+                                            );
+                                        }
+                                    }
                                 });
                         } else if status == MessageStatus::Streaming {
                             if let Some(loading_name) = state.active_loading_model_label() {
@@ -1765,15 +1929,104 @@ fn render_floating_composer(
         } else {
             "Ask Kestrel… (Enter sends, Shift+Enter inserts newline)"
         };
-        let composer_resp = ui.add(
-            TextEdit::multiline(&mut state.active_chat.composer_text)
-                .id(prompt_id)
-                .frame(Frame::NONE)
-                .desired_rows(2)
-                .desired_width(f32::INFINITY)
-                .hint_text(hint),
-        );
+        let composer_output = TextEdit::multiline(&mut state.active_chat.composer_text)
+            .id(prompt_id)
+            .frame(Frame::NONE)
+            .desired_rows(2)
+            .desired_width(f32::INFINITY)
+            .hint_text(hint)
+            .show(ui);
+        let composer_resp = composer_output.response;
         composer_resp.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Prompt input"));
+        let completion_cursor = composer_output
+            .cursor_range
+            .filter(|range| range.is_empty())
+            .map(|range| range.primary.index.into())
+            .or_else(|| {
+                egui::text_edit::TextEditState::load(ui.ctx(), prompt_id)
+                    .and_then(|edit_state| edit_state.cursor.char_range())
+                    .filter(|range| range.is_empty())
+                    .map(|range| range.primary.index.into())
+            })
+            .unwrap_or_else(|| state.active_chat.composer_text.chars().count());
+        let completion = skill_mention_at_cursor(
+            &state.active_chat.composer_text,
+            completion_cursor,
+        );
+        let suggestions: Vec<_> = if let Some(mention) = completion.as_ref() {
+            state
+                .skills
+                .iter()
+                .filter(|skill| {
+                    skill.enabled
+                        && match &skill.scope {
+                            kestrel_core::domain::SkillScope::Global => true,
+                            kestrel_core::domain::SkillScope::Project(project_id) => {
+                                state.active_project_id.as_ref() == Some(project_id)
+                            }
+                        }
+                        && skill.slug.starts_with(&mention.query)
+                })
+                .take(6)
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut picked_skill: Option<String> = None;
+        if !suggestions.is_empty()
+            && ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Tab))
+        {
+            picked_skill = suggestions.first().map(|skill| skill.slug.clone());
+        }
+        if !suggestions.is_empty() {
+            Frame::NONE
+                .fill(tokens.bg_elevated)
+                .stroke(Stroke::new(1.0, tokens.border_subtle))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::same(6))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new("Add a skill")
+                            .small()
+                            .color(tokens.text_muted),
+                    );
+                    for skill in &suggestions {
+                        let suggestion = ui.add(
+                            Button::new(
+                                RichText::new(format!("@{}  ·  {}", skill.slug, skill.description))
+                                    .small()
+                                    .color(tokens.text_primary),
+                            )
+                            .frame(false)
+                            .min_size(Vec2::new(ui.available_width(), 28.0)),
+                        );
+                        suggestion.widget_info(|| {
+                            WidgetInfo::labeled(
+                                Role::Button,
+                                true,
+                                format!("Use skill @{}", skill.slug),
+                            )
+                        });
+                        if suggestion.clicked() {
+                            picked_skill = Some(skill.slug.clone());
+                        }
+                    }
+                });
+        }
+        if let (Some(mention), Some(slug)) = (completion, picked_skill) {
+            let text = &mut state.active_chat.composer_text;
+            let mut replacement = format!("@{slug}");
+            if !text[mention.range.end..]
+                .chars()
+                .next()
+                .is_some_and(char::is_whitespace)
+            {
+                replacement.push(' ');
+            }
+            text.replace_range(mention.range, &replacement);
+        }
         if composer_resp.lost_focus() {
             *ime_composing = false;
         }
@@ -2167,6 +2420,7 @@ fn render_empty_chat_view(
     tokens: &ThemeTokens,
     ime_composing: &mut bool,
     ime_active_this_frame: bool,
+    show_compact_tabs: bool,
     on_command: &mut dyn FnMut(AppCommand),
 ) {
     let available_h = ui.available_height();
@@ -2177,18 +2431,26 @@ fn render_empty_chat_view(
         .auto_shrink([false, false])
         .show(ui, |ui| {
             Frame::NONE.inner_margin(Margin::same(16)).show(ui, |ui| {
+                if show_compact_tabs {
+                    render_session_tabs_contents(ui, state, tokens, on_command);
+                    ui.add_space(6.0);
+                }
                 // Reference-inspired quiet top bar: floating model selector pill on the top-left.
                 ui.horizontal_wrapped(|ui| {
                     if state.settings.sidebar_collapsed {
                         render_expand_sidebar_button(ui, state, tokens, on_command);
                     }
-                    render_model_picker_combo(
-                        ui,
-                        state,
-                        tokens,
-                        "kestrel_empty_model_picker",
-                        on_command,
-                    );
+                    if state.installed_models().len() > 1 || state.settings.advanced_mode {
+                        render_model_picker_combo(
+                            ui,
+                            state,
+                            tokens,
+                            "kestrel_empty_model_picker",
+                            on_command,
+                        );
+                    }
+                    render_agent_panel_toggle(ui, state);
+                    render_active_project_chip(ui, state, tokens, on_command);
                     if state.active_chat.ephemeral {
                         let accent_fg = ui.visuals().hyperlink_color;
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2258,7 +2520,9 @@ fn render_empty_chat_view(
                         render_params_drawer(ui, state, tokens, on_command);
                     }
 
-                    if !state.active_chat.ephemeral && !state.assistants.is_empty() {
+                    if !state.active_chat.ephemeral
+                        && !state.assistants.is_empty()
+                    {
                         ui.add_space(12.0);
                         let mut toggled_assistant: Option<
                             Option<kestrel_core::domain::AssistantProfile>,
@@ -2767,12 +3031,40 @@ fn format_inference_stats(stats: &InferenceStats) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
-fn render_session_tabs_bar(
+fn render_session_tabs_panel(
     ui: &mut Ui,
     state: &mut UiViewState,
     tokens: &ThemeTokens,
     on_command: &mut dyn FnMut(AppCommand),
 ) {
+    let bar_frame = Frame::NONE.fill(tokens.bg_canvas).inner_margin(Margin {
+        left: 14,
+        right: 14,
+        top: 6,
+        bottom: 6,
+    });
+    let resp = Panel::top("kestrel_session_tabs_bar")
+        .frame(bar_frame)
+        .show_separator_line(false)
+        .min_size(34.0)
+        .show(ui, |ui| {
+            render_session_tabs_contents(ui, state, tokens, on_command);
+        });
+    // Quiet hairline divider strictly along the bottom edge of the tab strip.
+    let rect = resp.response.rect;
+    ui.painter().line_segment(
+        [rect.left_bottom(), rect.right_bottom()],
+        Stroke::new(1.0, tokens.border_subtle),
+    );
+}
+
+fn render_session_tabs_contents(
+    ui: &mut Ui,
+    state: &mut UiViewState,
+    tokens: &ThemeTokens,
+    on_command: &mut dyn FnMut(AppCommand),
+) {
+    let dark_mode = ui.visuals().dark_mode;
     let tabs = state.open_session_tabs.clone();
     let active_id = state
         .active_chat
@@ -2783,112 +3075,141 @@ fn render_session_tabs_bar(
     let mut close_tab = None;
     let mut new_tab = false;
 
-    Frame::NONE
-        .fill(tokens.bg_sidebar)
-        .stroke(Stroke::new(1.0, tokens.border_subtle))
-        .inner_margin(Margin::symmetric(10, 6))
+    egui::ScrollArea::horizontal()
+        .id_salt("kestrel_session_tabs_scroll")
+        .auto_shrink([false, true])
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
         .show(ui, |ui| {
-            egui::ScrollArea::horizontal()
-                .id_salt("kestrel_session_tabs_scroll")
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        for cid in &tabs {
-                            let is_active = active_id.as_ref() == Some(cid);
-                            let raw_title = state
-                                .conversations
-                                .iter()
-                                .find(|c| &c.id == cid)
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for cid in &tabs {
+                    let is_active = active_id.as_ref() == Some(cid);
+                    let is_streaming = state.streaming_conversations.contains_key(cid);
+                    let raw_title = state
+                        .conversations
+                        .iter()
+                        .find(|c| &c.id == cid)
+                        .map(|c| c.title.as_str())
+                        .or_else(|| {
+                            state
+                                .active_chat
+                                .conversation
+                                .as_ref()
+                                .filter(|c| &c.id == cid)
                                 .map(|c| c.title.as_str())
-                                .or_else(|| {
-                                    state
-                                        .active_chat
-                                        .conversation
-                                        .as_ref()
-                                        .filter(|c| &c.id == cid)
-                                        .map(|c| c.title.as_str())
-                                })
-                                .unwrap_or("Session");
-                            let short_title: String = if raw_title.chars().count() > 24 {
-                                format!("{}…", raw_title.chars().take(23).collect::<String>())
-                            } else {
-                                raw_title.to_owned()
-                            };
-                            let fill = if is_active {
-                                tokens.bg_elevated
-                            } else {
-                                Color32::TRANSPARENT
-                            };
-                            let stroke = if is_active {
-                                Stroke::new(1.0, tokens.accent_primary)
-                            } else {
-                                Stroke::new(1.0, tokens.border_subtle)
-                            };
-                            Frame::NONE
-                                .fill(fill)
-                                .stroke(stroke)
-                                .corner_radius(CornerRadius::same(8))
-                                .inner_margin(Margin::symmetric(8, 3))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 4.0;
-                                        let tab_btn = ui.add(
-                                            Button::new(RichText::new(&short_title).small().color(
-                                                if is_active {
-                                                    tokens.text_primary
-                                                } else {
-                                                    tokens.text_secondary
-                                                },
-                                            ))
-                                            .frame(false),
-                                        );
-                                        tab_btn.widget_info(|| {
-                                            WidgetInfo::selected(
-                                                Role::Tab,
-                                                true,
-                                                is_active,
-                                                format!("Session tab {raw_title}"),
-                                            )
-                                        });
-                                        if tab_btn.clicked() && !is_active {
-                                            select_tab = Some(cid.clone());
-                                        }
-                                        let close_btn = ui.add(
-                                            Button::new(icon_atom(
-                                                Icon::Close,
-                                                11.0,
-                                                tokens.text_muted,
-                                            ))
-                                            .frame(false),
-                                        );
-                                        close_btn.widget_info(|| {
-                                            WidgetInfo::labeled(
-                                                Role::Button,
-                                                true,
-                                                format!("Close session tab {raw_title}"),
-                                            )
-                                        });
-                                        if close_btn.clicked() {
-                                            close_tab = Some(cid.clone());
-                                        }
-                                    });
-                                });
-                        }
+                        })
+                        .unwrap_or("New chat");
+                    let short_title: String = if raw_title.chars().count() > 22 {
+                        format!("{}…", raw_title.chars().take(21).collect::<String>())
+                    } else {
+                        raw_title.to_owned()
+                    };
 
-                        let add_tab_btn = ui
-                            .add(
-                                Button::new(icon_atom(Icon::Plus, 13.0, tokens.text_secondary))
-                                    .small(),
-                            )
-                            .on_hover_text("New session tab");
-                        add_tab_btn.widget_info(|| {
-                            WidgetInfo::labeled(Role::Button, true, "New session tab")
+                    let fill = if is_active {
+                        ThemeTokens::surface_selected(dark_mode)
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    let stroke = if is_active {
+                        Stroke::new(1.0, tokens.border_subtle)
+                    } else {
+                        Stroke::NONE
+                    };
+
+                    Frame::NONE
+                        .fill(fill)
+                        .stroke(stroke)
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(8, 4))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                if is_streaming {
+                                    let (dot_rect, _) = ui.allocate_exact_size(
+                                        Vec2::splat(7.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().circle_filled(
+                                        dot_rect.center(),
+                                        3.0,
+                                        tokens.status_ok,
+                                    );
+                                }
+                                let tab_btn = ui
+                                    .add(
+                                        Button::new(RichText::new(&short_title).small().color(
+                                            if is_active {
+                                                tokens.text_primary
+                                            } else {
+                                                tokens.text_secondary
+                                            },
+                                        ))
+                                        .frame(false)
+                                        .min_size(Vec2::new(0.0, 20.0)),
+                                    )
+                                    .on_hover_text(raw_title);
+                                if tab_btn.has_focus() {
+                                    draw_focus_ring(ui, tab_btn.rect, 6, tokens);
+                                }
+                                tab_btn.widget_info(|| {
+                                    WidgetInfo::selected(
+                                        Role::Tab,
+                                        true,
+                                        is_active,
+                                        format!("Session tab {raw_title}"),
+                                    )
+                                });
+                                if tab_btn.clicked() && !is_active {
+                                    select_tab = Some(cid.clone());
+                                }
+                                let close_btn = ui
+                                    .add(
+                                        Button::new(icon_atom(
+                                            Icon::Close,
+                                            11.0,
+                                            if is_active {
+                                                tokens.text_secondary
+                                            } else {
+                                                tokens.text_muted
+                                            },
+                                        ))
+                                        .frame(false)
+                                        .min_size(Vec2::splat(18.0)),
+                                    )
+                                    .on_hover_text("Close tab");
+                                if close_btn.has_focus() {
+                                    draw_focus_ring(ui, close_btn.rect, 4, tokens);
+                                }
+                                close_btn.widget_info(|| {
+                                    WidgetInfo::labeled(
+                                        Role::Button,
+                                        true,
+                                        format!("Close session tab {raw_title}"),
+                                    )
+                                });
+                                if close_btn.clicked() {
+                                    close_tab = Some(cid.clone());
+                                }
+                            });
                         });
-                        if add_tab_btn.clicked() {
-                            new_tab = true;
-                        }
-                    });
-                });
+                }
+
+                let add_tab_btn = ui
+                    .add(
+                        Button::new(icon_atom(Icon::Plus, 13.0, tokens.text_secondary))
+                            .frame(false)
+                            .min_size(Vec2::splat(26.0)),
+                    )
+                    .on_hover_text("New session tab");
+                if add_tab_btn.has_focus() {
+                    draw_focus_ring(ui, add_tab_btn.rect, 6, tokens);
+                }
+                add_tab_btn
+                    .widget_info(|| WidgetInfo::labeled(Role::Button, true, "New session tab"));
+                if add_tab_btn.clicked() {
+                    new_tab = true;
+                }
+            });
         });
 
     let mut cmds = Vec::new();

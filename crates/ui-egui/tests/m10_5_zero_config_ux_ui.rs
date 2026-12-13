@@ -8,8 +8,8 @@ use std::path::PathBuf;
 
 use egui::{Context, RawInput, Rect, Vec2};
 use kestrel_core::domain::{
-    AppSettings, HostHardwareProfile, ManagedRuntimeStatus, RuntimeLifecycleState, SkillRecord,
-    SkillScope,
+    AppSettings, AssistantId, AssistantProfile, HostHardwareProfile, ManagedRuntimeStatus,
+    RuntimeLifecycleState, SamplingParams, SkillRecord, SkillScope,
 };
 use kestrel_core::events::{AppCommand, ControlEvent};
 use kestrel_ui::app::{UiLaunchInfo, render_shell_with_cache};
@@ -25,6 +25,70 @@ fn launch_info() -> UiLaunchInfo {
         lemonade_binary_detected: false,
         on_open_folder: Box::new(|_| Ok(())),
     }
+}
+
+#[test]
+fn m10_5_simple_chat_exposes_assistant_choice_and_skill_autocomplete_without_authoring_nav() {
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let mut state = UiViewState::default();
+    let info = launch_info();
+    let mut cache = MarkdownBlockCache::new();
+    let mut ime = false;
+
+    state.apply_control_event(ControlEvent::InitialStateLoaded {
+        settings: AppSettings::default(),
+        conversations: Vec::new(),
+        providers: Vec::new(),
+    });
+    state.assistants.push(AssistantProfile {
+        id: AssistantId::new("rust-reviewer"),
+        name: "Rust Reviewer".into(),
+        description: "Review Rust code".into(),
+        system_prompt: "Review Rust carefully".into(),
+        default_provider_id: None,
+        default_model_id: None,
+        params: SamplingParams::default(),
+        created_at: 1,
+        updated_at: 1,
+    });
+    state.apply_control_event(ControlEvent::SkillsUpdated(vec![SkillRecord {
+        id: SkillRecord::scoped_id(&SkillScope::Global, "rust-audit"),
+        slug: "rust-audit".into(),
+        name: "Rust Audit".into(),
+        description: "Audit Rust changes".into(),
+        scope: SkillScope::Global,
+        source_dir: String::new(),
+        body: "Check for unsafe code".into(),
+        tags: Vec::new(),
+        references: Vec::new(),
+        enabled: true,
+        updated_at: 1,
+    }]));
+    state.active_chat.composer_text = "@rust".into();
+
+    for _ in 0..3 {
+        let _ = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime);
+    }
+    let (out, _) = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime);
+    let labels = collect_labels(&out);
+
+    assert!(
+        labels
+            .iter()
+            .any(|label| label == "Start chat with assistant Rust Reviewer"),
+        "Simple Mode should let a new chat start with an assistant: {labels:?}"
+    );
+    assert!(
+        labels.iter().any(|label| label == "Use skill @rust-audit"),
+        "typing @rust should suggest enabled skills: {labels:?}"
+    );
+    assert!(
+        !labels
+            .iter()
+            .any(|label| label == "Skills" || label == "Assistants"),
+        "Simple Mode keeps skill and assistant authoring out of navigation: {labels:?}"
+    );
 }
 
 fn run_frame(

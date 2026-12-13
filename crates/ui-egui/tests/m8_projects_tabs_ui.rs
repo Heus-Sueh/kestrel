@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use egui::{Context, RawInput, Rect, Vec2};
+use egui::{Context, Event, PointerButton, RawInput, Rect, Vec2};
 use kestrel_core::context::{
     ContextAssemblyReport, ContextCategoryTokens, ContextItemDisposition, ContextTaskProfile,
     ContextTraceEntry,
@@ -33,6 +33,17 @@ fn run_frame(
     cache: &mut MarkdownBlockCache,
     ime: &mut bool,
 ) -> (egui::FullOutput, Vec<AppCommand>) {
+    run_frame_with_events(ctx, state, info, cache, ime, Vec::new())
+}
+
+fn run_frame_with_events(
+    ctx: &Context,
+    state: &mut UiViewState,
+    info: &UiLaunchInfo,
+    cache: &mut MarkdownBlockCache,
+    ime: &mut bool,
+    events: Vec<Event>,
+) -> (egui::FullOutput, Vec<AppCommand>) {
     let mut emitted = Vec::new();
     let mut out = ctx.run_ui(
         RawInput {
@@ -40,6 +51,7 @@ fn run_frame(
                 egui::Pos2::ZERO,
                 Vec2::new(1240.0, 820.0),
             )),
+            events,
             ..Default::default()
         },
         |ui| {
@@ -48,6 +60,124 @@ fn run_frame(
     );
     out.textures_delta.clear();
     (out, emitted)
+}
+
+#[test]
+fn project_folder_button_dispatches_folder_picker_command() {
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let mut state = UiViewState::default();
+    let info = launch_info();
+    let mut cache = MarkdownBlockCache::new();
+    let mut ime = false;
+    state.open_projects();
+    state.begin_new_project();
+
+    for _ in 0..3 {
+        let _ = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime);
+    }
+    let (out, _) = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime);
+    assert!(
+        out.platform_output
+            .accesskit_update
+            .as_ref()
+            .is_some_and(|update| {
+                update
+                    .nodes
+                    .iter()
+                    .any(|(_, node)| node.label() == Some("Choose a folder"))
+            })
+    );
+    let pointer = out
+        .shapes
+        .iter()
+        .find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) if text.galley.job.text == "Choose a folder" => {
+                Some(text.pos + text.galley.rect.size() * 0.5)
+            }
+            _ => None,
+        })
+        .expect("folder button label is painted");
+    let click = vec![
+        Event::PointerMoved(pointer),
+        Event::PointerButton {
+            pos: pointer,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        },
+        Event::PointerButton {
+            pos: pointer,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ];
+
+    let (_, commands) = run_frame_with_events(&ctx, &mut state, &info, &mut cache, &mut ime, click);
+    assert!(matches!(
+        commands.as_slice(),
+        [AppCommand::OpenProjectFolderPicker]
+    ));
+}
+
+#[test]
+fn project_folder_selection_infers_name_and_saves_a_short_workspace_draft() {
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let mut state = UiViewState::default();
+    let info = launch_info();
+    let mut cache = MarkdownBlockCache::new();
+    let mut ime = false;
+
+    state.apply_control_event(ControlEvent::InitialStateLoaded {
+        settings: AppSettings::default(),
+        conversations: Vec::new(),
+        providers: Vec::new(),
+    });
+    state.open_projects();
+    state.begin_new_project();
+    for _ in 0..3 {
+        let _ = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime);
+    }
+    let (out, _) = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime);
+    let labels: Vec<String> = out
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .map(|update| {
+            update
+                .nodes
+                .iter()
+                .flat_map(|(_, node)| node.label().into_iter().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(labels.iter().any(|label| label == "Choose a folder"));
+    assert!(
+        labels
+            .iter()
+            .any(|label| label == "Toggle more project options")
+    );
+    assert!(!labels.iter().any(|label| label == "Project Goal"));
+
+    let selected = PathBuf::from("/tmp/kestrel-workspaces/notes-project");
+    state.apply_control_event(ControlEvent::ProjectFolderPicked {
+        path: selected.clone(),
+    });
+    let draft = state.project_draft.as_ref().unwrap();
+    assert_eq!(draft.name, "notes-project");
+    assert_eq!(draft.root_dir, selected.display().to_string());
+    assert!(!draft.show_more_options);
+
+    let mut commands = Vec::new();
+    state.submit_project_draft(&mut commands);
+    assert!(matches!(
+        commands.as_slice(),
+        [AppCommand::UpsertProject(project)]
+            if project.name == "notes-project"
+                && project.root_dir.as_deref() == Some("/tmp/kestrel-workspaces/notes-project")
+    ));
 }
 
 #[test]

@@ -18,10 +18,12 @@ use kestrel_core::domain::{
     ProviderStatus, PullProgressEvent, SamplingParams, SearchHit, SecretRef, SkillId, SkillRecord,
     SkillScope, SkillWriteRequest, StagedEdit, StagedEditId, StagedEditStatus, StagedImageInput,
     StagedImageSource, StarterModelRecommendation, SystemInfo, SystemStats, ThemePreference,
-    TokenUsage, ToolApprovalDecision, is_image_mime, is_non_loopback_plain_http,
+    TokenUsage, ToolApprovalDecision, ToolApprovalMode, is_image_mime, is_non_loopback_plain_http,
     is_sensitive_custom_header, looks_like_image_filename, validate_image_bytes,
 };
-use kestrel_core::events::{AppCommand, ControlEvent, ProviderSecretUpdate, StreamDelta};
+use kestrel_core::events::{
+    AppCommand, ControlEvent, ProviderSecretUpdate, StreamDelta, ToolActivityPhase,
+};
 use kestrel_core::onboarding::{friendly_runtime_error, recommend_starter_models};
 use kestrel_core::skills::{
     extract_template_variables, normalize_skill_slug, render_prompt_template,
@@ -61,6 +63,14 @@ pub enum ActiveView {
     Models,
     Providers,
     Settings(SettingsTab),
+}
+
+/// On-demand agent panel destination beside the active chat.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum AgentPanelTab {
+    #[default]
+    Activity,
+    Files,
 }
 
 /// Active sub-tab inside the M9 Skills & Prompt Templates view.
@@ -900,12 +910,16 @@ pub struct ProjectDraft {
     pub root_dir: String,
     pub default_provider_id: Option<ProviderId>,
     pub default_model_id: Option<ModelId>,
+    pub show_more_options: bool,
     pub validation_error: Option<String>,
 }
 
 impl ProjectDraft {
     #[must_use]
     pub fn from_record(project: &ProjectRecord) -> Self {
+        let has_extra = !project.goal.trim().is_empty()
+            || !project.instructions.trim().is_empty()
+            || project.default_model_id.is_some();
         Self {
             editing_id: Some(project.id.clone()),
             created_at: project.created_at,
@@ -916,6 +930,7 @@ impl ProjectDraft {
             root_dir: project.root_dir.clone().unwrap_or_default(),
             default_provider_id: project.default_provider_id.clone(),
             default_model_id: project.default_model_id.clone(),
+            show_more_options: has_extra,
             validation_error: None,
         }
     }
@@ -1289,6 +1304,14 @@ pub struct UiViewState {
     pub show_archived_projects: bool,
     pub show_archived_conversations: bool,
     pub project_files: BTreeMap<ProjectId, Vec<ProjectFileRecord>>,
+    pub workspace_entries: BTreeMap<(ProjectId, String), Result<Vec<String>, String>>,
+    pub workspace_file_previews: BTreeMap<(ProjectId, String), Result<String, String>>,
+    pub workspace_directories_loading: HashSet<(ProjectId, String)>,
+    pub workspace_files_loading: HashSet<(ProjectId, String)>,
+    pub agent_panel_open: bool,
+    pub agent_panel_tab: AgentPanelTab,
+    pub workspace_browser_path: String,
+    pub workspace_selected_file: Option<(ProjectId, String)>,
     pub project_draft: Option<ProjectDraft>,
     pub project_file_path_draft: BTreeMap<ProjectId, String>,
     pub open_session_tabs: Vec<ConversationId>,
@@ -1306,6 +1329,7 @@ pub struct UiViewState {
     pub template_draft: Option<PromptTemplateDraft>,
     pub template_apply_modal: Option<TemplateApplyModalState>,
     pub staged_edits: Vec<StagedEdit>,
+    pub staged_diff_selected_edit: Option<StagedEditId>,
     pub staged_diffs_modal_open: bool,
     pub managed_runtime: Option<ManagedRuntimeStatus>,
     pub host_hardware: HostHardwareProfile,
@@ -1313,6 +1337,8 @@ pub struct UiViewState {
     pub mcp_statuses: BTreeMap<McpServerId, McpServerStatus>,
     pub mcp_draft: Option<McpServerDraft>,
     pub pending_tool_approvals: Vec<PendingToolApproval>,
+    pub tool_activity: BTreeMap<(ConversationId, String), ToolActivityView>,
+    pub tool_activity_order: Vec<(ConversationId, String)>,
     pub expanded_tool_messages: HashSet<MessageId>,
     pub pending_export_copy: Option<(ExportFormat, String)>,
     pub export_status_notice: Option<String>,
@@ -1324,6 +1350,14 @@ pub struct UiViewState {
     pending_stream_deltas: HashMap<(ConversationId, MessageId), (String, String)>,
     last_viewport_size: Option<[f32; 2]>,
     pending_window_size: Option<[f32; 2]>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolActivityView {
+    pub server_name: String,
+    pub tool_name: String,
+    pub action_summary: String,
+    pub phase: ToolActivityPhase,
 }
 
 impl Default for UiViewState {
@@ -1373,6 +1407,14 @@ impl Default for UiViewState {
             show_archived_projects: false,
             show_archived_conversations: false,
             project_files: BTreeMap::new(),
+            workspace_entries: BTreeMap::new(),
+            workspace_file_previews: BTreeMap::new(),
+            workspace_directories_loading: HashSet::new(),
+            workspace_files_loading: HashSet::new(),
+            agent_panel_open: false,
+            agent_panel_tab: AgentPanelTab::Activity,
+            workspace_browser_path: ".".into(),
+            workspace_selected_file: None,
             project_draft: None,
             project_file_path_draft: BTreeMap::new(),
             open_session_tabs: Vec::new(),
@@ -1390,6 +1432,7 @@ impl Default for UiViewState {
             template_draft: None,
             template_apply_modal: None,
             staged_edits: Vec::new(),
+            staged_diff_selected_edit: None,
             staged_diffs_modal_open: false,
             managed_runtime: None,
             host_hardware: HostHardwareProfile::default(),
@@ -1397,6 +1440,8 @@ impl Default for UiViewState {
             mcp_statuses: BTreeMap::new(),
             mcp_draft: None,
             pending_tool_approvals: Vec::new(),
+            tool_activity: BTreeMap::new(),
+            tool_activity_order: Vec::new(),
             expanded_tool_messages: HashSet::new(),
             pending_export_copy: None,
             export_status_notice: None,
@@ -2079,6 +2124,18 @@ impl UiViewState {
             ControlEvent::AttachmentsPicked { paths } => {
                 self.stage_attachment_files(paths);
             }
+            ControlEvent::ProjectFolderPicked { path } => {
+                if let Some(draft) = self.project_draft.as_mut() {
+                    if draft.name.trim().is_empty()
+                        && let Some(folder_name) = path.file_name().and_then(|n| n.to_str())
+                        && !folder_name.trim().is_empty()
+                    {
+                        draft.name = folder_name.trim().to_owned();
+                    }
+                    draft.root_dir = path.display().to_string();
+                    draft.validation_error = None;
+                }
+            }
             ControlEvent::ClipboardImagePasted { filename, bytes } => {
                 self.stage_image_bytes(filename, bytes);
             }
@@ -2434,6 +2491,32 @@ impl UiViewState {
                 self.pending_tool_approvals
                     .retain(|req| req.approval_id != approval_id);
             }
+            ControlEvent::ToolActivityUpdated {
+                conversation_id,
+                tool_call_id,
+                server_name,
+                tool_name,
+                action_summary,
+                phase,
+            } => {
+                let key = (conversation_id, tool_call_id);
+                if !self.tool_activity.contains_key(&key) {
+                    self.tool_activity_order.push(key.clone());
+                    if self.tool_activity_order.len() > 256 {
+                        let oldest = self.tool_activity_order.remove(0);
+                        self.tool_activity.remove(&oldest);
+                    }
+                }
+                self.tool_activity.insert(
+                    key,
+                    ToolActivityView {
+                        server_name,
+                        tool_name,
+                        action_summary,
+                        phase,
+                    },
+                );
+            }
             ControlEvent::ProjectsUpdated(projects) => {
                 let valid_ids: HashSet<&ProjectId> = projects.iter().map(|p| &p.id).collect();
                 self.project_files.retain(|id, _| valid_ids.contains(id));
@@ -2446,6 +2529,24 @@ impl UiViewState {
             }
             ControlEvent::ProjectFilesUpdated { project_id, files } => {
                 self.project_files.insert(project_id, files);
+            }
+            ControlEvent::WorkspaceEntriesLoaded {
+                project_id,
+                relative_path,
+                entries,
+            } => {
+                let key = (project_id, relative_path);
+                self.workspace_directories_loading.remove(&key);
+                self.workspace_entries.insert(key, entries);
+            }
+            ControlEvent::WorkspaceFileLoaded {
+                project_id,
+                relative_path,
+                content,
+            } => {
+                let key = (project_id, relative_path);
+                self.workspace_files_loading.remove(&key);
+                self.workspace_file_previews.insert(key, content);
             }
             ControlEvent::BackgroundJobsUpdated(jobs) => {
                 self.background_jobs = jobs;
@@ -2464,6 +2565,21 @@ impl UiViewState {
                 self.prompt_templates = templates;
             }
             ControlEvent::StagedEditsUpdated(edits) => {
+                if !edits
+                    .iter()
+                    .any(|edit| self.staged_diff_selected_edit.as_ref() == Some(&edit.id))
+                {
+                    self.staged_diff_selected_edit = edits
+                        .iter()
+                        .find(|edit| {
+                            matches!(
+                                edit.status,
+                                StagedEditStatus::Pending | StagedEditStatus::Accepted
+                            )
+                        })
+                        .or_else(|| edits.first())
+                        .map(|edit| edit.id.clone());
+                }
                 self.staged_edits = edits;
             }
             ControlEvent::ManagedRuntimeStatusUpdated(status) => {
@@ -4093,6 +4209,12 @@ impl UiViewState {
     /// Toggles Progressive Disclosure between Simple Mode (`false`) and Advanced / Developer Mode (`true`).
     pub fn set_advanced_mode(&mut self, enabled: bool) -> AppCommand {
         self.settings.advanced_mode = enabled;
+        AppCommand::UpdateSettings(self.settings.clone())
+    }
+
+    /// Sets the tool approval preference and persists it through the settings command.
+    pub fn set_tool_approval_mode(&mut self, mode: ToolApprovalMode) -> AppCommand {
+        self.settings.tool_approval_mode = mode;
         AppCommand::UpdateSettings(self.settings.clone())
     }
 

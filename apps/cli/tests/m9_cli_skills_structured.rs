@@ -138,7 +138,14 @@ async fn m9_cli_skills_install_templates_list_and_structured_chat_repair() {
         run_cli(parsed_list, &mut io).await.unwrap();
     }
     let skills_json: Value = serde_json::from_slice(&out).unwrap();
-    assert_eq!(skills_json.as_array().unwrap().len(), 1);
+    assert!(
+        skills_json
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|skill| skill["slug"] == "cli-demo-skill"),
+        "the installed project-data skill should be listed alongside any user skills"
+    );
 
     let parsed_tpls = parse_args(run_args(&[
         "--data-dir",

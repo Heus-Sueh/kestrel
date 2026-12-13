@@ -19,6 +19,7 @@ Kestrel must provide a straightforward, local-first AI experience for non-techni
 - **Automatic Intelligence:** Context optimization, RAG, skills, structured output repair, evaluation/verification, and routing operate automatically by default without manual tuning.
 - **Progressive Disclosure:** Technical configuration and diagnostic tools (`Providers`, `Context Inspector`, `MCP`, `Background Jobs`, advanced samplers, `Skills & Templates` authoring) remain optional and isolated behind an explicit **Advanced / Developer Mode** toggle (off by default) or revealed only when directly relevant to the user's current action.
 - **Core Principle:** **Powerful by default, simple by design.**
+- **UI/UX roadmap:** current shipped workflows, design tokens, guardrails, and prioritized follow-up work are tracked in [`ui-ux-roadmap.md`](ui-ux-roadmap.md).
 
 ---
 
@@ -218,12 +219,16 @@ Architectural invariants preserved across every milestone below:
   - **Zero-Configuration First-Run Onboarding (`kestrel-core::onboarding` + `kestrel-ui`):**
     - When no local models are installed yet, present a clean, jargon-free starter flow recommending 3 hardware-appropriate starter models (**Fast**, **Balanced**, **Quality**) with 1-click **Download & Chat** (`InstallStarterModel`: downloads with live progress, loads automatically, and transitions straight into chat).
   - **Progressive Disclosure (`AppSettings::advanced_mode: bool`, default `false`):**
-    - **Simple Mode (default):** clean sidebar (`New Chat`, `Temporary Chat`, `Search`, `Projects`, `Models`, `Settings`) and distraction-free composer (message input, file attach, model selector, plus `Diffs` only when pending edits exist). Hides raw token gauges, `Context Inspector`, `Providers`, `MCP`, `Background Jobs`, and `Skills & Templates` authoring from the primary chat surface.
+    - **Simple Mode (default):** clean sidebar (`New Chat`, `Temporary Chat`, `Search`, `Projects`, `Models`, `Settings`) and distraction-free composer (message input, file attach, model selector, saved assistant selection, `@skill` autocomplete, plus `Diffs` only when pending edits exist). Hides raw token gauges, `Context Inspector`, `Providers`, `MCP`, `Background Jobs`, and skill/assistant authoring from the primary chat surface.
     - **Advanced / Developer Mode (explicit opt-in in *Settings → General*):** unlocks the full power-user surface (`Providers`, `Assistants`, `Skills & Templates`, `Context Inspector`, `Background Jobs`, `MCP`, sampling parameters, and diagnostics).
+    - User workflow guide: [`m10.5-user-experience.md`](m10.5-user-experience.md).
+    - **Live Agent Activity and Workspace Panel:** an on-demand Activity/Files side panel with ordered, human-readable tool progress; async, project-scoped, read-only source/document previews; and explicit safe-read approval preferences. See [`m10.5-agent-activity-panel.md`](m10.5-agent-activity-panel.md).
 - **Acceptance Criteria:**
   1. `ManagedLemonadeRuntime` adopts an existing healthy server without spawning duplicates, spawns & supervises a managed child server when absent, restarts cleanly on demand, and terminates only managed children on shutdown.
   2. Starter model recommendation filters/sizes models for detected host RAM/GPU and 1-click `InstallStarterModel` completes download → load → chat readiness without manual provider setup.
-  3. Default `Simple Mode` hides technical/diagnostic surfaces (`Providers`, `Context Inspector`, `@Skill`/`Templates` authoring) while `Advanced Mode` exposes all power-user tools with 0 idle repaints and full AccessKit semantics.
+  3. Default `Simple Mode` hides technical/diagnostic surfaces and skill/assistant authoring while exposing saved assistant selection and `@skill` completion; `Advanced Mode` exposes the authoring surfaces with 0 idle repaints and full AccessKit semantics.
+  4. Users can create a project from a native folder chooser, review staged diffs in a file navigator, and see ordered live tool activity both in chat and in the on-demand Activity panel. The Files panel browses only the active project through `WorkspacePolicy`-checked tools and previews content read-only.
+  5. Tool approvals default to asking every time. The optional safe-read mode auto-approves only read-only built-in Coding Agent tools; commands, edits, commits, MCP calls, and other servers remain approval-gated. Registered staged file creation works in a plain non-Git folder while preserving workspace confinement and sensitive-path checks.
 
 ---
 

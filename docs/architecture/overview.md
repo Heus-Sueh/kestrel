@@ -104,6 +104,7 @@ workspace = true
 | **HTTP & SSE** | `reqwest` (`rustls`, `stream`, `json`), `eventsource-stream`, `futures-core` | `0.13.x` / `0.2.x` | Pure-Rust TLS (`rustls`) avoids Linux OpenSSL version mismatches; `eventsource-stream` streams SSE incrementally without buffering full responses. |
 | **Serialization** | `serde`, `serde_json`, `toml` | `1.x` / `0.8.x` | Standard serialization for provider payloads and versioned TOML settings. |
 | **SQLite Storage** | `rusqlite` (`bundled`, `modern_sqlite`) | `0.43.x` | Bundled SQLite driven by a dedicated worker thread; M1 includes an explicit runtime test proving FTS5 table creation + `MATCH` queries work in the compiled binary. |
+| **Platform Paths** | `dirs` | `6.x` | Resolves the OS home directory for optional read-only discovery of user-owned `~/.agents/skills` alongside Kestrel's own skills directory. |
 | **Secrets** | `keyring` | `3.x` | Cross-platform OS credential store (Secret Service/KWallet on Linux, Credential Manager on Windows, Keychain on macOS). |
 | **Errors** | `thiserror` | `2.x` | Structured, zero-overhead typed errors across library boundaries. |
 | **Logging** | `tracing`, `tracing-subscriber` (`env-filter`) | `0.1.x` / `0.3.x` | Structured spans and low-overhead diagnostics with runtime log-level filtering. |

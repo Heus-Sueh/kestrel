@@ -256,6 +256,17 @@ const fn default_true() -> bool {
     true
 }
 
+/// User preference for approving tools that the agent wants to run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolApprovalMode {
+    /// Ask before every tool invocation (the safe default).
+    #[default]
+    AskEveryAction,
+    /// Automatically allow only read-only built-in Coding Agent tools in a project workspace.
+    AutoApproveSafeReads,
+}
+
 /// Versioned application settings persisted in `settings.toml`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
@@ -279,6 +290,9 @@ pub struct AppSettings {
     /// Progressive Disclosure toggle: `false` (default) = clean Simple Mode; `true` = Advanced / Developer Mode.
     #[serde(default)]
     pub advanced_mode: bool,
+    /// Approval preference for agent tool calls. Missing legacy settings default to asking each time.
+    #[serde(default)]
+    pub tool_approval_mode: ToolApprovalMode,
 }
 
 impl AppSettings {
@@ -327,6 +341,7 @@ impl Default for AppSettings {
             default_sampling: SamplingParams::default(),
             default_system_prompt: String::new(),
             advanced_mode: false,
+            tool_approval_mode: ToolApprovalMode::AskEveryAction,
         }
     }
 }

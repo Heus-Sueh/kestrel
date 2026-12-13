@@ -1,17 +1,20 @@
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::stream;
-use kestrel_core::context::{ContextBudgetConfig, assemble_context, chunk_document_text};
+use kestrel_core::context::{
+    ContextBudgetConfig, assemble_context, assemble_context_adaptive, chunk_document_text,
+};
 use kestrel_core::domain::{
     AppSettings, BackgroundJobRecord, BackgroundJobStatus, ChatMessage, ChatRequest,
     ChatStreamEvent, ConversationId, ConversationRecord, ConversationSummary, FinishReason,
     Message, MessageFinalize, MessageId, MessageRole, ModelCapabilities, ModelId, ModelInfo,
     ModelListFilter, ProjectChunkHit, ProjectFileId, ProjectFileRecord, ProjectId, ProjectRecord,
     ProviderCapabilities, ProviderConfig, ProviderId, ProviderKind, ProviderStatus, SearchHit,
-    SecretRef, StagedImageInput, StagedImageSource, StoredBlob, classify_attachment_bytes,
+    SecretRef, StagedImageInput, StagedImageSource, StoredBlob, ToolDefinition,
+    ToolExecutionContext, ToolExecutionResult, ToolSafetyClass, classify_attachment_bytes,
 };
 use kestrel_core::error::{ProviderError, StorageError};
 use kestrel_core::events::{AppCommand, ControlEvent, RepaintSignal};
@@ -22,6 +25,7 @@ use kestrel_core::ports::storage::{
     ProviderRepository, SecretStore, SettingsStore,
 };
 use kestrel_core::runtime::{AppCore, CoreDependencies, CoreHandle};
+use kestrel_core::tools::{NativeToolCallResult, NativeToolProvider};
 use tokio_util::sync::CancellationToken;
 
 #[test]
@@ -114,6 +118,33 @@ fn context_engine_enforces_dynamic_budget_prunes_tools_deduplicates_rag_and_retr
 }
 
 #[test]
+fn context_engine_prunes_oversized_short_history_before_returning_a_prompt() {
+    let older = "old conversation detail ".repeat(160);
+    let latest = "Please summarize the current plan.".to_owned();
+    let messages = vec![
+        ChatMessage::text(MessageRole::System, "Follow the user's request."),
+        ChatMessage::text(MessageRole::User, older.clone()),
+        ChatMessage::text(MessageRole::Assistant, older),
+        ChatMessage::text(MessageRole::User, latest.clone()),
+    ];
+    let config = ContextBudgetConfig::for_context_length(Some(1024), Some(256));
+    let (assembled, report) = assemble_context_adaptive(messages, &[], &[], &latest, &config);
+
+    assert!(
+        report.estimated_prompt_tokens <= report.budget_tokens,
+        "short histories must not bypass the absolute context budget: {} > {}",
+        report.estimated_prompt_tokens,
+        report.budget_tokens
+    );
+    assert!(assembled.iter().any(|message| message.content == latest));
+    assert!(
+        !assembled
+            .iter()
+            .any(|message| message.content.contains("old conversation detail"))
+    );
+}
+
+#[test]
 fn chunk_document_text_respects_utf8_boundaries_and_overlap() {
     let paragraph = "Análise técnica de sistemas distribuídos com acentuação e emojis 🚀.\n\n";
     let doc = paragraph.repeat(25);
@@ -128,6 +159,60 @@ fn chunk_document_text_respects_utf8_boundaries_and_overlap() {
 struct NoopRepaint;
 impl RepaintSignal for NoopRepaint {
     fn request_repaint(&self) {}
+}
+
+struct WorkspaceBrowserProbe(Arc<Mutex<Vec<(PathBuf, String, serde_json::Value)>>>);
+impl NativeToolProvider for WorkspaceBrowserProbe {
+    fn namespace(&self) -> &str {
+        "coding"
+    }
+    fn safety_class(&self, _: &str) -> ToolSafetyClass {
+        ToolSafetyClass::ReadOnly
+    }
+    fn list_tools(&self, ctx: &ToolExecutionContext) -> Vec<ToolDefinition> {
+        if ctx.project_root.is_none() {
+            return Vec::new();
+        }
+        ["list_dir", "read_file"]
+            .into_iter()
+            .map(|name| ToolDefinition {
+                server_id: kestrel_core::domain::McpServerId::new("native-coding"),
+                server_name: "Coding Agent".into(),
+                name: name.into(),
+                qualified_name: format!("coding__{name}"),
+                description: "Workspace read".into(),
+                input_schema: serde_json::json!({"type":"object"}),
+            })
+            .collect()
+    }
+    fn call_tool<'a>(
+        &'a self,
+        ctx: &'a ToolExecutionContext,
+        call_id: String,
+        name: &'a str,
+        args: serde_json::Value,
+        _: CancellationToken,
+    ) -> BoxFuture<'a, Result<NativeToolCallResult, ProviderError>> {
+        self.0
+            .lock()
+            .unwrap()
+            .push((ctx.project_root.clone().unwrap(), name.to_owned(), args));
+        let content = if name == "list_dir" {
+            "src/\nREADME.md".to_owned()
+        } else {
+            "File: README.md\n# Hello".to_owned()
+        };
+        Box::pin(async move {
+            Ok(NativeToolCallResult {
+                result: ToolExecutionResult {
+                    tool_call_id: call_id,
+                    content,
+                    is_error: false,
+                },
+                staged_edit: None,
+            })
+        })
+    }
 }
 
 struct MemSettings(Mutex<AppSettings>);
@@ -647,6 +732,7 @@ async fn m8_core_project_instructions_shared_file_job_rag_and_fork_conversation(
     let convs = Arc::new(MemConversations::default());
     let projects = Arc::new(MemProjects::default());
     let jobs = Arc::new(MemJobs::default());
+    let browser_calls = Arc::new(Mutex::new(Vec::new()));
     let deps = CoreDependencies::new(
         Arc::new(MemSettings(Mutex::new(AppSettings::default()))),
         convs.clone(),
@@ -670,7 +756,8 @@ async fn m8_core_project_instructions_shared_file_job_rag_and_fork_conversation(
     .with_projects(projects.clone())
     .with_jobs(jobs.clone())
     .with_blobs(Arc::new(MemBlobs::default()))
-    .with_provider_factory(Arc::new(StaticFactory(provider)));
+    .with_provider_factory(Arc::new(StaticFactory(provider)))
+    .with_native_tool_provider(Arc::new(WorkspaceBrowserProbe(Arc::clone(&browser_calls))));
 
     let (mut handle, join) = AppCore::spawn(deps, Arc::new(NoopRepaint));
     handle.send_command(AppCommand::LoadInitialState).unwrap();
@@ -687,7 +774,7 @@ async fn m8_core_project_instructions_shared_file_job_rag_and_fork_conversation(
             name: "Apollo".into(),
             goal: "Ship Rust telemetry cleanly".into(),
             instructions: "Always respond with structured bullet points.".into(),
-            root_dir: None,
+            root_dir: Some("/tmp/kestrel-apollo-workspace".into()),
             default_provider_id: Some(pid.clone()),
             default_model_id: Some(mid.clone()),
             archived: false,
@@ -700,6 +787,56 @@ async fn m8_core_project_instructions_shared_file_job_rag_and_fork_conversation(
         |e| matches!(e, ControlEvent::ProjectsUpdated(list) if list.len() == 1),
     )
     .await;
+
+    handle
+        .send_command(AppCommand::BrowseWorkspace {
+            project_id: proj_id.clone(),
+            relative_path: ".".into(),
+        })
+        .unwrap();
+    assert!(matches!(
+        recv_until(&mut handle, |event| matches!(event, ControlEvent::WorkspaceEntriesLoaded { .. })).await,
+        ControlEvent::WorkspaceEntriesLoaded { ref project_id, ref relative_path, entries: Ok(ref entries) }
+            if project_id == &proj_id && relative_path == "." && entries == &["src/", "README.md"]
+    ));
+    handle
+        .send_command(AppCommand::ReadWorkspaceFile {
+            project_id: proj_id.clone(),
+            relative_path: "README.md".into(),
+        })
+        .unwrap();
+    assert!(matches!(
+        recv_until(&mut handle, |event| matches!(event, ControlEvent::WorkspaceFileLoaded { .. })).await,
+        ControlEvent::WorkspaceFileLoaded { ref project_id, ref relative_path, content: Ok(ref content) }
+            if project_id == &proj_id && relative_path == "README.md" && content == "# Hello"
+    ));
+    {
+        let calls = browser_calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(
+            calls
+                .iter()
+                .all(|(root, _, _)| root == Path::new("/tmp/kestrel-apollo-workspace"))
+        );
+        assert_eq!(calls[0].1, "list_dir");
+        assert_eq!(calls[0].2["path"], ".");
+        assert_eq!(calls[1].1, "read_file");
+        assert_eq!(calls[1].2["path"], "README.md");
+    }
+
+    let missing_project = ProjectId::new("missing-root");
+    handle
+        .send_command(AppCommand::BrowseWorkspace {
+            project_id: missing_project.clone(),
+            relative_path: ".".into(),
+        })
+        .unwrap();
+    assert!(matches!(
+        recv_until(&mut handle, |event| matches!(event, ControlEvent::WorkspaceEntriesLoaded { .. })).await,
+        ControlEvent::WorkspaceEntriesLoaded { ref project_id, entries: Err(_), .. }
+            if project_id == &missing_project
+    ));
+    assert_eq!(browser_calls.lock().unwrap().len(), 2);
 
     // 2. Add shared file -> triggers background indexing job -> completes!
     handle

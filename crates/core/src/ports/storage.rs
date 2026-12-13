@@ -218,6 +218,15 @@ pub trait FilePicker: Send + Sync {
     ) -> BoxFuture<'_, Result<ClipboardAttachment, StorageError>> {
         Box::pin(async { Ok(ClipboardAttachment::Empty) })
     }
+
+    /// Opens a native OS directory picker to choose a working folder (e.g., for a Project).
+    /// Returns `Ok(None)` when the user cancels the dialog.
+    fn pick_folder(
+        &self,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<Option<PathBuf>, StorageError>> {
+        Box::pin(async { Ok(None) })
+    }
 }
 
 /// Repository port for reusable named assistant profiles (`assistants` table).

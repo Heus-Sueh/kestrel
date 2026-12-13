@@ -30,7 +30,6 @@ pub fn render_sidebar(
     let selected_fill = ThemeTokens::surface_selected(dark_mode);
     let sidebar_frame = Frame::NONE
         .fill(tokens.bg_sidebar)
-        .stroke(Stroke::new(1.0, tokens.border_subtle))
         .inner_margin(Margin::symmetric(12, 12));
 
     let avail_w = ui.available_width();
@@ -293,31 +292,6 @@ fn render_sidebar_contents(
                 .into_iter()
                 .cloned()
                 .collect();
-
-            if let Some(active_proj) = state.active_project().cloned() {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!("Project: {}", active_proj.name))
-                            .small()
-                            .strong()
-                            .color(tokens.accent_primary),
-                    );
-                    let clear_btn = ui
-                        .add(Button::new(icon_atom(Icon::Close, 11.0, tokens.text_muted)).small())
-                        .on_hover_text("Clear active project filter");
-                    clear_btn.widget_info(|| {
-                        WidgetInfo::labeled(Role::Button, true, "Clear active project filter")
-                    });
-                    if clear_btn.clicked() {
-                        let mut cmds = Vec::new();
-                        state.select_project(None, &mut cmds);
-                        for cmd in cmds {
-                            on_command(cmd);
-                        }
-                    }
-                });
-                ui.add_space(4.0);
-            }
 
             if visible_convs.is_empty() {
                 ui.label(
@@ -621,7 +595,7 @@ fn render_sidebar_contents(
                 ))
                 .fill(tokens.bg_elevated)
                 .stroke(Stroke::new(1.0, tokens.border_subtle))
-                .corner_radius(CornerRadius::same(10))
+                .corner_radius(CornerRadius::same(8))
                 .truncate(),
             )
             .on_hover_text("Open Providers");

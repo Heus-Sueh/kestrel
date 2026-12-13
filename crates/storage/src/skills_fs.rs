@@ -24,13 +24,33 @@ const MAX_REFERENCE_WALK_DEPTH: usize = 4;
 #[derive(Debug, Clone)]
 pub struct LocalSkillStore {
     global_skills_dir: PathBuf,
+    user_agents_skills_dir: Option<PathBuf>,
 }
 
 impl LocalSkillStore {
     /// Creates a skill store rooted at `global_skills_dir` (typically `<data_dir>/skills`).
     #[must_use]
     pub fn new(global_skills_dir: PathBuf) -> Self {
-        Self { global_skills_dir }
+        Self {
+            global_skills_dir,
+            user_agents_skills_dir: None,
+        }
+    }
+
+    /// Creates a store that also discovers the current user's `~/.agents/skills` directory.
+    #[must_use]
+    pub fn for_user(global_skills_dir: PathBuf) -> Self {
+        Self {
+            global_skills_dir,
+            user_agents_skills_dir: dirs::home_dir().map(|home| home.join(".agents/skills")),
+        }
+    }
+
+    /// Adds an explicit user-level Agent Skills root (useful for isolated hosts and tests).
+    #[must_use]
+    pub fn with_user_agents_skills_dir(mut self, path: PathBuf) -> Self {
+        self.user_agents_skills_dir = Some(path);
+        self
     }
 
     /// Returns the configured global skills directory path.
@@ -46,10 +66,15 @@ impl SkillStore for LocalSkillStore {
         active_project: Option<(&'a ProjectId, &'a Path)>,
     ) -> BoxFuture<'a, Result<Vec<SkillRecord>, StorageError>> {
         let global_dir = self.global_skills_dir.clone();
+        let user_agents_dir = self.user_agents_skills_dir.clone();
         let project_pair = active_project.map(|(pid, root)| (pid.clone(), root.to_path_buf()));
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
-                discover_skills_blocking(&global_dir, project_pair.as_ref())
+                discover_skills_blocking(
+                    &global_dir,
+                    user_agents_dir.as_deref(),
+                    project_pair.as_ref(),
+                )
             })
             .await
             .map_err(|err| StorageError::Io(format!("skill discovery task failed: {err}")))?
@@ -147,15 +172,27 @@ fn target_skills_base_dir(
 
 fn discover_skills_blocking(
     global_dir: &Path,
+    user_agents_dir: Option<&Path>,
     active_project: Option<&(ProjectId, PathBuf)>,
 ) -> Result<Vec<SkillRecord>, StorageError> {
     let mut records: Vec<SkillRecord> = Vec::new();
     let mut seen_ids: BTreeMap<String, usize> = BTreeMap::new();
 
-    // 1. Global skills (`<data_dir>/skills/<slug>/SKILL.md`).
-    for rec in scan_skills_directory(global_dir, &SkillScope::Global)? {
-        seen_ids.insert(rec.id.as_str().to_owned(), records.len());
-        records.push(rec);
+    // User-owned Agent Skills are read in place. Kestrel's own global skills override
+    // duplicate slugs so edits made in Kestrel remain predictable and local to Kestrel.
+    for dir in user_agents_dir
+        .into_iter()
+        .chain(std::iter::once(global_dir))
+    {
+        for rec in scan_skills_directory(dir, &SkillScope::Global)? {
+            let key = rec.id.as_str().to_owned();
+            if let Some(&idx) = seen_ids.get(&key) {
+                records[idx] = rec;
+            } else {
+                seen_ids.insert(key, records.len());
+                records.push(rec);
+            }
+        }
     }
 
     // 2. Active project skills (`.agents/skills/` first, then `.kestrel/skills/` overriding same slug).

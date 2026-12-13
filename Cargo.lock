@@ -2394,6 +2394,7 @@ dependencies = [
 name = "kestrel-storage"
 version = "0.1.0"
 dependencies = [
+ "dirs",
  "kestrel-core",
  "keyring",
  "rusqlite",

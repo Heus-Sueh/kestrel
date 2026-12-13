@@ -8,7 +8,7 @@ use kestrel_core::domain::{
     ModelCapabilities, ModelId, ModelInfo, PendingToolApproval, ProviderConfig, ProviderId,
     ProviderKind, SamplingParams, ToolApprovalDecision, ToolDefinition, qualify_mcp_tool_name,
 };
-use kestrel_core::events::{AppCommand, ControlEvent};
+use kestrel_core::events::{AppCommand, ControlEvent, ToolActivityPhase};
 use kestrel_ui::app::{UiLaunchInfo, render_shell_with_cache};
 use kestrel_ui::markdown::MarkdownBlockCache;
 use kestrel_ui::state::{ActiveView, SettingsTab, UiViewState};
@@ -236,7 +236,22 @@ fn m7c_ui_renders_tools_settings_approval_modal_and_tool_cards_with_zero_idle_re
         ],
     });
     state.toggle_tool_message_expanded(&tool_msg_id);
-    let _ = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime, Vec::new());
+    let (tool_card, _) = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime, Vec::new());
+    let painted_text = tool_card
+        .shapes
+        .iter()
+        .flat_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) => vec![text.galley.job.text.clone()],
+            _ => Vec::new(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !painted_text.contains("Tool · read_file")
+            && !painted_text.contains("Requested tool:")
+            && !painted_text.contains("mcp__fs__read_file"),
+        "chat tool updates should use a plain-language summary, not internal tool names: {painted_text}"
+    );
 
     // 3. ToolApprovalRequested modal renders and pressing Escape denies cleanly.
     state.apply_control_event(ControlEvent::ToolApprovalRequested(PendingToolApproval {
@@ -249,7 +264,70 @@ fn m7c_ui_renders_tools_settings_approval_modal_and_tool_cards_with_zero_idle_re
         qualified_name: "mcp__fs-srv__read_file".into(),
         arguments_pretty: "{\n  \"path\": \"README.md\"\n}".into(),
     }));
-    let _ = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime, Vec::new());
+    let active_conversation_id = state.active_chat.conversation.as_ref().unwrap().id.clone();
+    state.apply_control_event(ControlEvent::ToolActivityUpdated {
+        conversation_id: active_conversation_id.clone(),
+        tool_call_id: "c1".into(),
+        server_name: "Filesystem".into(),
+        tool_name: "read_file".into(),
+        action_summary: "Read README.md".into(),
+        phase: ToolActivityPhase::AwaitingApproval,
+    });
+    state.apply_control_event(ControlEvent::ToolActivityUpdated {
+        conversation_id: active_conversation_id.clone(),
+        tool_call_id: "c1".into(),
+        server_name: "Filesystem".into(),
+        tool_name: "read_file".into(),
+        action_summary: "Read README.md".into(),
+        phase: ToolActivityPhase::Running,
+    });
+    state.apply_control_event(ControlEvent::ToolActivityUpdated {
+        conversation_id: active_conversation_id.clone(),
+        tool_call_id: "c1".into(),
+        server_name: "Filesystem".into(),
+        tool_name: "read_file".into(),
+        action_summary: "Read README.md".into(),
+        phase: ToolActivityPhase::AwaitingApproval,
+    });
+    let other_conversation_id = ConversationId::new("other-chat");
+    state.apply_control_event(ControlEvent::ToolActivityUpdated {
+        conversation_id: other_conversation_id.clone(),
+        tool_call_id: "c2".into(),
+        server_name: "Filesystem".into(),
+        tool_name: "read_file".into(),
+        action_summary: "Read another chat's file".into(),
+        phase: ToolActivityPhase::Completed,
+    });
+    assert_eq!(
+        state.tool_activity_order,
+        vec![
+            (active_conversation_id, "c1".into()),
+            (other_conversation_id, "c2".into())
+        ]
+    );
+    let (approval_out, _) = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime, Vec::new());
+    let approval_text = approval_out
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some(text.galley.job.text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    for expected in [
+        "Read README.md",
+        "Waiting for approval",
+        "Review this request",
+        "Filesystem wants to run",
+        "Allow once",
+        "Deny request",
+    ] {
+        assert!(
+            approval_text.contains(&expected),
+            "approval dialog should present {expected:?}; saw {approval_text:?}"
+        );
+    }
+    assert!(!approval_text.contains(&"Read another chat's file"));
     let (_, esc_cmds) = run_frame(
         &ctx,
         &mut state,
@@ -275,4 +353,21 @@ fn m7c_ui_renders_tools_settings_approval_modal_and_tool_cards_with_zero_idle_re
         "Escape must deny active tool approval modal cleanly"
     );
     assert!(state.pending_tool_approvals.is_empty());
+
+    state.agent_panel_open = true;
+    let (activity_out, _) = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime, Vec::new());
+    let activity_text = activity_out
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some(text.galley.job.text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(activity_text.contains(&"Read README.md"));
+    assert!(
+        activity_text.contains(&"Needs approval"),
+        "activity panel text: {activity_text:?}"
+    );
+    assert!(!activity_text.contains(&"Read another chat's file"));
 }

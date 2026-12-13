@@ -197,7 +197,7 @@ pub fn render_models_view(
             .fill(tokens.bg_elevated)
             .stroke(Stroke::new(1.0, tokens.status_warn))
             .corner_radius(CornerRadius::same(12))
-            .inner_margin(Margin::same(14))
+            .inner_margin(Margin::same(16))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(

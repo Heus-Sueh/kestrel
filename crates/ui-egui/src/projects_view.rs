@@ -1,15 +1,16 @@
 //! Passive Projects workspace management view (`ActiveView::Projects`):
-//! create, edit, archive, delete projects, manage shared indexed files, and launch scoped sessions.
+//! clean, simplified project creation modal with native OS folder picker,
+//! optional progressive-disclosure customization, and serene project cards.
 
 use egui::{
-    Align, ComboBox, CornerRadius, Frame, Layout, Margin, RichText, Role, Stroke, TextEdit, Ui,
-    WidgetInfo,
+    Align, Button, ComboBox, CornerRadius, Frame, Id, Key, Layout, Margin, Modal, RichText, Role,
+    Stroke, TextEdit, Ui, Vec2, WidgetInfo,
 };
 use fastframe_ui::{Button as FfButton, Tag};
 use kestrel_core::domain::{ModelId, ProjectRecord, ProviderId};
 use kestrel_core::events::AppCommand;
 
-use crate::icons::Icon;
+use crate::icons::{Icon, icon_atom};
 use crate::state::{ActiveView, UiViewState};
 use crate::theme::ThemeTokens;
 
@@ -31,7 +32,7 @@ pub fn render_projects_view(
                         .icon(Icon::Plus.image(tokens.accent_text, 14.0))
                         .disabled(is_editing),
                 )
-                .on_disabled_hover_text("Finish or cancel the current project form first");
+                .on_disabled_hover_text("Finish or cancel the open project dialog first");
             new_btn.widget_info(|| WidgetInfo::labeled(Role::Button, !is_editing, "New Project"));
             if new_btn.clicked() {
                 state.begin_new_project();
@@ -47,11 +48,11 @@ pub fn render_projects_view(
     ui.add_space(4.0);
     ui.label(
         RichText::new(
-            "Organize conversations into independent projects with custom instructions, goals, and shared indexed files for automatic lexical RAG.",
+            "Group related chats around a working folder with optional instructions and shared reference files.",
         )
         .color(tokens.text_secondary),
     );
-    ui.add_space(14.0);
+    ui.add_space(16.0);
 
     let model_choices: Vec<(ProviderId, ModelId, String)> = state
         .providers
@@ -60,20 +61,18 @@ pub fn render_projects_view(
         .flat_map(|p| {
             let pid = p.config.id.clone();
             let pname = p.config.display_name.clone();
-            p.models.iter().map(move |m| {
-                (
-                    pid.clone(),
-                    m.id.clone(),
-                    format!("{} · {}", m.display_name, pname),
-                )
-            })
+            p.models
+                .iter()
+                .filter(|m| m.downloaded || p.is_model_loaded(&m.id))
+                .map(move |m| {
+                    (
+                        pid.clone(),
+                        m.id.clone(),
+                        format!("{} · {}", m.display_name, pname),
+                    )
+                })
         })
         .collect();
-
-    if state.project_draft.is_some() {
-        render_project_draft_editor(ui, state, &model_choices, tokens, on_command);
-        ui.add_space(14.0);
-    }
 
     let visible_projects: Vec<ProjectRecord> = state
         .projects
@@ -86,33 +85,52 @@ pub fn render_projects_view(
         Frame::NONE
             .fill(tokens.bg_elevated)
             .stroke(Stroke::new(1.0, tokens.border_subtle))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::same(16))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin::same(20))
             .show(ui, |ui| {
-                ui.label(
-                    RichText::new("No workspace projects yet.")
-                        .strong()
-                        .color(tokens.text_primary),
-                );
-                ui.add_space(4.0);
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.add(Icon::Folder.image(tokens.text_secondary, 20.0));
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("No projects yet")
+                            .strong()
+                            .color(tokens.text_primary),
+                    );
+                });
+                ui.add_space(6.0);
                 ui.label(
                     RichText::new(
-                        "Create a project to keep goals, custom instructions, shared reference documents, and tabbed chat sessions neatly separated.",
+                        "Create a project to pick a working folder and keep related chats neatly organized.",
                     )
                     .small()
                     .color(tokens.text_secondary),
                 );
+                ui.add_space(12.0);
+                let cta = ui.add(
+                    FfButton::primary("Create project")
+                        .icon(Icon::Plus.image(tokens.accent_text, 14.0)),
+                );
+                cta.widget_info(|| {
+                    WidgetInfo::labeled(Role::Button, true, "Create first project")
+                });
+                if cta.clicked() {
+                    state.begin_new_project();
+                }
             });
-        return;
+    } else {
+        for project in visible_projects {
+            render_project_card(ui, state, &project, tokens, on_command);
+            ui.add_space(10.0);
+        }
     }
 
-    for project in visible_projects {
-        render_project_card(ui, state, &project, tokens, on_command);
-        ui.add_space(10.0);
+    if state.project_draft.is_some() {
+        render_project_draft_modal(ui, state, &model_choices, tokens, on_command);
     }
 }
 
-fn render_project_draft_editor(
+fn render_project_draft_modal(
     ui: &mut Ui,
     state: &mut UiViewState,
     model_choices: &[(ProviderId, ModelId, String)],
@@ -121,124 +139,312 @@ fn render_project_draft_editor(
 ) {
     let mut submit = false;
     let mut cancel = false;
+    let mut pick_folder = false;
+    let modal_w = (ui.ctx().content_rect().width() - 32.0).clamp(280.0, 480.0);
 
-    Frame::NONE
-        .fill(tokens.bg_elevated)
-        .stroke(Stroke::new(1.0, tokens.accent_primary))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::same(16))
-        .show(ui, |ui| {
+    let modal_resp = Modal::new(Id::unique("kestrel_project_draft_modal"))
+        .frame(
+            Frame::NONE
+                .fill(tokens.bg_elevated)
+                .stroke(Stroke::new(1.0, tokens.border_subtle))
+                .corner_radius(CornerRadius::same(14))
+                .inner_margin(Margin::same(20)),
+        )
+        .show(ui.ctx(), |ui| {
+            ui.set_width(modal_w);
             let Some(draft) = state.project_draft.as_mut() else {
                 return;
             };
-            let title = if draft.editing_id.is_some() {
-                "Edit Project"
+            let is_edit = draft.editing_id.is_some();
+            let title = if is_edit {
+                "Edit project"
             } else {
-                "New Project"
+                "Create new project"
             };
-            ui.label(RichText::new(title).strong().color(tokens.text_primary));
-            ui.add_space(8.0);
 
-            ui.label(RichText::new("Name").small().color(tokens.text_secondary));
+            // Title bar with close button
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(title)
+                        .font(fastframe_fonts::Weight::SemiBold.font_id(17.0))
+                        .color(tokens.text_primary),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let close_btn = ui
+                        .add(
+                            Button::new(icon_atom(Icon::Close, 15.0, tokens.text_secondary))
+                                .frame(false)
+                                .min_size(Vec2::splat(26.0)),
+                        )
+                        .on_hover_text("Close (Esc)");
+                    close_btn.widget_info(|| {
+                        WidgetInfo::labeled(Role::Button, true, "Close project dialog")
+                    });
+                    if close_btn.clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(12.0);
+
+            // 1. Project name (primary field)
+            ui.label(
+                RichText::new("Project name")
+                    .small()
+                    .strong()
+                    .color(tokens.text_primary),
+            );
+            ui.add_space(4.0);
             let name_edit = ui.add(
                 TextEdit::singleline(&mut draft.name)
                     .id_salt("kestrel_project_draft_name")
-                    .desired_width(340.0)
-                    .hint_text("Q4 Launch, Rust Compiler Study, Client Proposal…"),
+                    .desired_width(f32::INFINITY)
+                    .margin(Margin::symmetric(10, 8))
+                    .hint_text("Project name"),
             );
             name_edit.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Project Name"));
+            if name_edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                submit = true;
+            }
 
-            ui.add_space(6.0);
-            ui.label(RichText::new("Goal").small().color(tokens.text_secondary));
-            let goal_edit = ui.add(
-                TextEdit::singleline(&mut draft.goal)
-                    .id_salt("kestrel_project_draft_goal")
-                    .desired_width(480.0)
-                    .hint_text("Concise objective shared across every session in this project"),
-            );
-            goal_edit.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Project Goal"));
+            ui.add_space(14.0);
 
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new("Custom Instructions")
-                    .small()
-                    .color(tokens.text_secondary),
-            );
-            let instr_edit = ui.add(
-                TextEdit::multiline(&mut draft.instructions)
-                    .id_salt("kestrel_project_draft_instructions")
-                    .desired_rows(4)
-                    .desired_width(480.0)
-                    .hint_text(
-                        "Project-specific system prompt, tone, constraints, and conventions…",
-                    ),
-            );
-            instr_edit.widget_info(|| {
-                WidgetInfo::labeled(Role::TextInput, true, "Project Custom Instructions")
-            });
-
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new("Workspace Root Directory (optional)")
-                    .small()
-                    .color(tokens.text_secondary),
-            );
-            let root_edit = ui.add(
-                TextEdit::singleline(&mut draft.root_dir)
-                    .id_salt("kestrel_project_draft_root_dir")
-                    .desired_width(420.0)
-                    .hint_text("/home/user/Work/my-repo"),
-            );
-            root_edit.widget_info(|| {
-                WidgetInfo::labeled(Role::TextInput, true, "Project Root Directory")
-            });
-
-            if !model_choices.is_empty() {
-                ui.add_space(6.0);
+            // 2. Working folder (optional) — clean native picker button matching reference
+            ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("Default Model (optional)")
+                    RichText::new("Working folder")
+                        .small()
+                        .strong()
+                        .color(tokens.text_primary),
+                );
+                ui.label(
+                    RichText::new("(optional)")
+                        .small()
+                        .color(tokens.text_muted),
+                );
+            });
+            ui.add_space(4.0);
+
+            let has_folder = !draft.root_dir.trim().is_empty();
+            let folder_display = if has_folder {
+                draft.root_dir.trim().to_owned()
+            } else {
+                "Choose a folder".to_owned()
+            };
+            ui.horizontal(|ui| {
+                let row_w = if has_folder {
+                    (ui.available_width() - 34.0).max(120.0)
+                } else {
+                    ui.available_width()
+                };
+                let picker_btn = ui.add(
+                    Button::new((
+                        icon_atom(
+                            Icon::Folder,
+                            15.0,
+                            if has_folder {
+                                tokens.text_primary
+                            } else {
+                                tokens.text_secondary
+                            },
+                        ),
+                        RichText::new(&folder_display).color(if has_folder {
+                            tokens.text_primary
+                        } else {
+                            tokens.text_secondary
+                        }),
+                        egui::Atom::grow(),
+                        icon_atom(Icon::ChevronRight, 14.0, tokens.text_muted),
+                    ))
+                    .fill(tokens.bg_input)
+                    .stroke(Stroke::new(1.0, tokens.border_subtle))
+                    .corner_radius(CornerRadius::same(8))
+                    .min_size(Vec2::new(row_w, 36.0)),
+                );
+                picker_btn
+                    .widget_info(|| WidgetInfo::labeled(Role::Button, true, "Choose a folder"));
+                if picker_btn.clicked() {
+                    pick_folder = true;
+                }
+
+                if has_folder {
+                    let clear_btn = ui
+                        .add(
+                            Button::new(icon_atom(Icon::Close, 13.0, tokens.text_muted))
+                                .fill(tokens.bg_input)
+                                .stroke(Stroke::new(1.0, tokens.border_subtle))
+                                .corner_radius(CornerRadius::same(8))
+                                .min_size(Vec2::new(28.0, 36.0)),
+                        )
+                        .on_hover_text("Clear working folder");
+                    clear_btn.widget_info(|| {
+                        WidgetInfo::labeled(Role::Button, true, "Clear working folder")
+                    });
+                    if clear_btn.clicked() {
+                        draft.root_dir.clear();
+                    }
+                }
+            });
+
+            ui.add_space(12.0);
+
+            // Quiet informative callout (honest reflection of Kestrel's actual workspace confinement)
+            let callout_fill = ThemeTokens::callout_fill(ui.visuals().dark_mode);
+            Frame::NONE
+                .fill(callout_fill)
+                .stroke(Stroke::new(1.0, tokens.border_subtle))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new("Work with files and commands safely")
+                            .small()
+                            .strong()
+                            .color(tokens.text_primary),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "Tools stay confined to your folder, and every file edit or command asks for your approval.",
+                        )
+                        .small()
+                        .color(tokens.text_secondary),
+                    );
+                });
+
+            ui.add_space(10.0);
+
+            // 3. Progressive Disclosure: optional Goal, Custom Instructions, Default Model, manual path
+            let chevron = if draft.show_more_options {
+                Icon::ChevronDown
+            } else {
+                Icon::ChevronRight
+            };
+            let more_btn = ui.add(
+                Button::new((
+                    icon_atom(chevron, 13.0, tokens.text_secondary),
+                    RichText::new("More options (goal, instructions, model)")
+                        .small()
+                        .color(tokens.text_secondary),
+                ))
+                .frame(false),
+            );
+            more_btn.widget_info(|| {
+                WidgetInfo::selected(
+                    Role::Button,
+                    true,
+                    draft.show_more_options,
+                    "Toggle more project options",
+                )
+            });
+            if more_btn.clicked() {
+                draft.show_more_options = !draft.show_more_options;
+            }
+
+            if draft.show_more_options {
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("Folder path (manual override)")
                         .small()
                         .color(tokens.text_secondary),
                 );
-                let current_label = match (&draft.default_provider_id, &draft.default_model_id) {
-                    (Some(pid), Some(mid)) => model_choices
-                        .iter()
-                        .find(|(p, m, _)| p == pid && m == mid)
-                        .map(|(_, _, l)| l.clone())
-                        .unwrap_or_else(|| mid.to_string()),
-                    _ => "Inherit active model".to_owned(),
-                };
-                ComboBox::from_id_salt("kestrel_project_draft_model")
-                    .selected_text(current_label)
-                    .show_ui(ui, |ui| {
-                        let none_selected = draft.default_model_id.is_none();
-                        if ui
-                            .selectable_label(none_selected, "Inherit active model")
-                            .clicked()
-                        {
-                            draft.default_provider_id = None;
-                            draft.default_model_id = None;
-                        }
-                        for (pid, mid, label) in model_choices {
-                            let is_sel = draft.default_provider_id.as_ref() == Some(pid)
-                                && draft.default_model_id.as_ref() == Some(mid);
-                            if ui.selectable_label(is_sel, label).clicked() {
-                                draft.default_provider_id = Some(pid.clone());
-                                draft.default_model_id = Some(mid.clone());
+                let root_edit = ui.add(
+                    TextEdit::singleline(&mut draft.root_dir)
+                        .id_salt("kestrel_project_draft_root_dir")
+                        .desired_width(f32::INFINITY)
+                        .hint_text("/path/to/your-project"),
+                );
+                root_edit.widget_info(|| {
+                    WidgetInfo::labeled(Role::TextInput, true, "Project Root Directory")
+                });
+
+                ui.add_space(8.0);
+                ui.label(RichText::new("Goal").small().color(tokens.text_secondary));
+                let goal_edit = ui.add(
+                    TextEdit::singleline(&mut draft.goal)
+                        .id_salt("kestrel_project_draft_goal")
+                        .desired_width(f32::INFINITY)
+                        .hint_text("Short objective shared across every chat in this project"),
+                );
+                goal_edit
+                    .widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Project Goal"));
+
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("Custom Instructions")
+                        .small()
+                        .color(tokens.text_secondary),
+                );
+                let instr_edit = ui.add(
+                    TextEdit::multiline(&mut draft.instructions)
+                        .id_salt("kestrel_project_draft_instructions")
+                        .desired_rows(3)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("Optional tone, conventions, or system prompt for this project…"),
+                );
+                instr_edit.widget_info(|| {
+                    WidgetInfo::labeled(Role::TextInput, true, "Project Custom Instructions")
+                });
+
+                if !model_choices.is_empty() {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("Default Model")
+                            .small()
+                            .color(tokens.text_secondary),
+                    );
+                    let current_label = match (&draft.default_provider_id, &draft.default_model_id)
+                    {
+                        (Some(pid), Some(mid)) => model_choices
+                            .iter()
+                            .find(|(p, m, _)| p == pid && m == mid)
+                            .map(|(_, _, l)| l.clone())
+                            .unwrap_or_else(|| mid.to_string()),
+                        _ => "Inherit active model".to_owned(),
+                    };
+                    ComboBox::from_id_salt("kestrel_project_draft_model")
+                        .width(ui.available_width())
+                        .selected_text(current_label)
+                        .show_ui(ui, |ui| {
+                            let none_selected = draft.default_model_id.is_none();
+                            if ui
+                                .selectable_label(none_selected, "Inherit active model")
+                                .clicked()
+                            {
+                                draft.default_provider_id = None;
+                                draft.default_model_id = None;
                             }
-                        }
-                    });
+                            for (pid, mid, label) in model_choices {
+                                let is_sel = draft.default_provider_id.as_ref() == Some(pid)
+                                    && draft.default_model_id.as_ref() == Some(mid);
+                                if ui.selectable_label(is_sel, label).clicked() {
+                                    draft.default_provider_id = Some(pid.clone());
+                                    draft.default_model_id = Some(mid.clone());
+                                }
+                            }
+                        });
+                }
             }
 
             if let Some(ref err) = draft.validation_error {
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 ui.label(RichText::new(err).small().color(tokens.status_error));
             }
 
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                let save_btn = ui.add(FfButton::primary("Save Project"));
-                save_btn.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Save Project"));
+            ui.add_space(16.0);
+
+            // Right-aligned desktop dialog actions: Cancel | Create / Save
+            let can_submit = !draft.name.trim().is_empty();
+            let primary_label = if is_edit { "Save" } else { "Create" };
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let save_btn = ui
+                    .add(FfButton::primary(primary_label).disabled(!can_submit))
+                    .on_disabled_hover_text("Enter a project name first");
+                save_btn
+                    .widget_info(|| WidgetInfo::labeled(Role::Button, can_submit, "Save Project"));
                 if save_btn.clicked() {
                     submit = true;
                 }
@@ -253,6 +459,13 @@ fn render_project_draft_editor(
             });
         });
 
+    if modal_resp.should_close() {
+        cancel = true;
+    }
+
+    if pick_folder {
+        on_command(AppCommand::OpenProjectFolderPicker);
+    }
     if submit {
         let mut cmds = Vec::new();
         state.submit_project_draft(&mut cmds);
@@ -287,10 +500,19 @@ fn render_project_card(
     Frame::NONE
         .fill(tokens.bg_elevated)
         .stroke(Stroke::new(1.0, border))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::same(14))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::same(16))
         .show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
+                ui.add(Icon::Folder.image(
+                    if is_active {
+                        tokens.accent_primary
+                    } else {
+                        tokens.text_secondary
+                    },
+                    16.0,
+                ));
                 ui.label(
                     RichText::new(&project.name)
                         .strong()
@@ -320,7 +542,7 @@ fn render_project_card(
                 }
                 ui.add(
                     Tag::custom(
-                        format!("{chat_count} chats · {} files", files.len()),
+                        format!("{chat_count} chats"),
                         tokens.bg_sidebar,
                         tokens.text_secondary,
                         tokens.border_subtle,
@@ -338,67 +560,66 @@ fn render_project_card(
                 );
             }
             if let Some(ref root) = project.root_dir {
-                ui.add_space(2.0);
+                ui.add_space(4.0);
                 ui.label(
-                    RichText::new(format!("Root: {root}"))
+                    RichText::new(root)
                         .monospace()
                         .small()
                         .color(tokens.text_muted),
                 );
             }
 
-            // Shared project files (indexed for lexical RAG)
-            ui.add_space(8.0);
-            Frame::NONE
-                .fill(tokens.bg_sidebar)
-                .stroke(Stroke::new(1.0, tokens.border_subtle))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::same(10))
+            // Quiet collapsible shared project files (keeps cards uncluttered while preserving full RAG indexing)
+            if state.settings.advanced_mode || !files.is_empty() {
+                ui.add_space(8.0);
+                let files_header = if files.is_empty() {
+                    "Shared reference files".to_owned()
+                } else {
+                    format!("Shared reference files ({})", files.len())
+                };
+                egui::CollapsingHeader::new(
+                    RichText::new(files_header)
+                        .small()
+                        .color(tokens.text_secondary),
+                )
+                .id_salt(("kestrel_project_files_collapse", project.id.as_str()))
+                .default_open(false)
                 .show(ui, |ui| {
-                    ui.label(
-                        RichText::new("Shared Project Files (Indexed for RAG)")
-                            .small()
-                            .strong()
-                            .color(tokens.text_secondary),
-                    );
-                    if !files.is_empty() {
-                        ui.add_space(4.0);
-                        for f in &files {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(
-                                    RichText::new(&f.filename)
-                                        .monospace()
-                                        .small()
-                                        .color(tokens.text_primary),
-                                );
-                                ui.label(
-                                    RichText::new(format!("({} B)", f.size_bytes))
-                                        .small()
-                                        .color(tokens.text_muted),
-                                );
-                                let rm_btn = ui.small_button("Remove");
-                                rm_btn.widget_info(|| {
-                                    WidgetInfo::labeled(
-                                        Role::Button,
-                                        true,
-                                        format!("Remove project file {}", f.filename),
-                                    )
-                                });
-                                if rm_btn.clicked() {
-                                    let mut cmds = Vec::new();
-                                    state.delete_project_file(
-                                        project.id.clone(),
-                                        f.id.clone(),
-                                        &mut cmds,
-                                    );
-                                    for cmd in cmds {
-                                        on_command(cmd);
-                                    }
-                                }
+                    for f in &files {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(&f.filename)
+                                    .monospace()
+                                    .small()
+                                    .color(tokens.text_primary),
+                            );
+                            ui.label(
+                                RichText::new(format!("({} B)", f.size_bytes))
+                                    .small()
+                                    .color(tokens.text_muted),
+                            );
+                            let rm_btn = ui.small_button("Remove");
+                            rm_btn.widget_info(|| {
+                                WidgetInfo::labeled(
+                                    Role::Button,
+                                    true,
+                                    format!("Remove project file {}", f.filename),
+                                )
                             });
-                        }
+                            if rm_btn.clicked() {
+                                let mut cmds = Vec::new();
+                                state.delete_project_file(
+                                    project.id.clone(),
+                                    f.id.clone(),
+                                    &mut cmds,
+                                );
+                                for cmd in cmds {
+                                    on_command(cmd);
+                                }
+                            }
+                        });
                     }
-                    ui.add_space(6.0);
+                    ui.add_space(4.0);
                     let path_draft = state
                         .project_file_path_draft
                         .entry(project.id.clone())
@@ -408,7 +629,7 @@ fn render_project_card(
                         let edit = ui.add(
                             TextEdit::singleline(path_draft)
                                 .id_salt(format!("kestrel_proj_file_path_{}", project.id))
-                                .desired_width(260.0)
+                                .desired_width(240.0)
                                 .hint_text("/path/to/spec.md or notes.pdf"),
                         );
                         edit.widget_info(|| {
@@ -438,10 +659,11 @@ fn render_project_card(
                         }
                     }
                 });
+            }
 
-            ui.add_space(10.0);
+            ui.add_space(12.0);
             ui.horizontal_wrapped(|ui| {
-                let open_btn = ui.add(FfButton::primary("Open Workspace").small());
+                let open_btn = ui.add(FfButton::primary("Open").small());
                 open_btn.widget_info(|| {
                     WidgetInfo::labeled(
                         Role::Button,

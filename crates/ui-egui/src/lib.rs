@@ -1,5 +1,6 @@
 //! Minimal event-driven `egui`/`eframe` shell and design system for Kestrel.
 
+pub mod agent_panel;
 pub mod app;
 pub mod assistants_view;
 pub mod chat_view;
@@ -24,8 +25,8 @@ pub use markdown::{
 };
 pub use repaint::EguiRepaintSignal;
 pub use state::{
-    ActiveConversationState, ActiveView, AssistantDraft, HardwareUiState, McpServerDraft,
-    MessageUiEntry, ModelOptionsDrawerState, ModelPullUiState, ModelsFilterTab,
+    ActiveConversationState, ActiveView, AgentPanelTab, AssistantDraft, HardwareUiState,
+    McpServerDraft, MessageUiEntry, ModelOptionsDrawerState, ModelPullUiState, ModelsFilterTab,
     PendingConfirmation, ProjectDraft, PromptTemplateDraft, ProviderHealthState, ProviderPreset,
     ProviderSecretMode, ProviderUiState, QuickSearchState, QuickStreamState, QuickStreamStatus,
     SettingsTab, SkillDraft, SkillsViewTab, TemplateApplyModalState, UiViewState,

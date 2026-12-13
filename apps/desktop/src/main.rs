@@ -283,7 +283,9 @@ async fn bootstrap(paths: &AppPaths) -> Result<BootstrapContext, BootstrapError>
         .with_assistants(sqlite.clone())
         .with_projects(sqlite.clone())
         .with_jobs(sqlite.clone())
-        .with_skill_store(Arc::new(LocalSkillStore::new(paths.skills_dir.clone())))
+        .with_skill_store(Arc::new(LocalSkillStore::for_user(
+            paths.skills_dir.clone(),
+        )))
         .with_skills_repo(sqlite.clone())
         .with_mcp_servers(sqlite.clone())
         .with_mcp_client(Arc::new(StdioMcpClient::new()))
@@ -822,11 +824,15 @@ mod tests {
                 assistants_evt,
                 ControlEvent::AssistantsUpdated(ref presets) if presets.len() == 5
             ));
-            let templates_evt = core_handle.recv_control().await.unwrap();
-            assert!(matches!(
-                templates_evt,
-                ControlEvent::PromptTemplatesUpdated(ref presets) if presets.len() == 3
-            ));
+            let templates = loop {
+                match core_handle.recv_control().await.unwrap() {
+                    ControlEvent::PromptTemplatesUpdated(presets) => break presets,
+                    // User-installed skills are optional and may be emitted before templates.
+                    ControlEvent::SkillsUpdated(_) => {}
+                    other => panic!("unexpected startup event before templates: {other:?}"),
+                }
+            };
+            assert_eq!(templates.len(), 3);
 
             let updated = AppSettings {
                 theme: ThemePreference::Dark,

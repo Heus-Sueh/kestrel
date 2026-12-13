@@ -4,7 +4,7 @@
 //! filesystem, SQLite, or network I/O on the UI thread.
 
 use egui::accesskit::Role;
-use egui::{CornerRadius, Frame, Margin, RichText, Stroke, TextEdit, Ui, WidgetInfo};
+use egui::{Frame, RichText, TextEdit, Ui, WidgetInfo};
 use kestrel_core::domain::SkillScope;
 use kestrel_core::events::AppCommand;
 use kestrel_core::skills::extract_template_variables;
@@ -654,9 +654,5 @@ fn render_templates_tab(
 }
 
 fn card_frame(tokens: &ThemeTokens) -> Frame {
-    Frame::NONE
-        .fill(tokens.bg_elevated)
-        .stroke(Stroke::new(1.0, tokens.border_subtle))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::same(12))
+    tokens.card_frame()
 }

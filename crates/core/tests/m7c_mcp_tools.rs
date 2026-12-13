@@ -12,7 +12,7 @@ use kestrel_core::domain::{
     SecretRef, ToolApprovalDecision, ToolDefinition, ToolExecutionResult, qualify_mcp_tool_name,
 };
 use kestrel_core::error::{ProviderError, StorageError};
-use kestrel_core::events::{AppCommand, ControlEvent, RepaintSignal};
+use kestrel_core::events::{AppCommand, ControlEvent, RepaintSignal, ToolActivityPhase};
 use kestrel_core::ports::BoxFuture;
 use kestrel_core::ports::provider::{AiProvider, ChatEventStream, McpClient, ProviderFactory};
 use kestrel_core::ports::storage::{
@@ -483,6 +483,25 @@ where
     .expect("timed out waiting for control event")
 }
 
+async fn recv_collect_until<F>(handle: &mut CoreHandle, mut pred: F) -> Vec<ControlEvent>
+where
+    F: FnMut(&ControlEvent) -> bool,
+{
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut events = Vec::new();
+        loop {
+            let ev = handle.recv_control().await.expect("control channel open");
+            let matched = pred(&ev);
+            events.push(ev);
+            if matched {
+                return events;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for control event")
+}
+
 #[tokio::test]
 async fn m7c_tool_calling_requires_explicit_approval_and_gates_by_model_capability() {
     let pid = ProviderId::new("local-tools");
@@ -661,12 +680,36 @@ async fn m7c_tool_calling_requires_explicit_approval_and_gates_by_model_capabili
         })
         .unwrap();
 
-    let approval_req: PendingToolApproval = match recv_until(&mut handle, |e| {
+    let request_events = recv_collect_until(&mut handle, |e| {
         matches!(e, ControlEvent::ToolApprovalRequested(_))
     })
-    .await
-    {
-        ControlEvent::ToolApprovalRequested(req) => req,
+    .await;
+    let activity_phases = request_events
+        .iter()
+        .filter_map(|event| match event {
+            ControlEvent::ToolActivityUpdated { phase, .. } => Some(*phase),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        activity_phases,
+        [
+            ToolActivityPhase::Requested,
+            ToolActivityPhase::AwaitingApproval
+        ]
+    );
+    let activity_summaries = request_events
+        .iter()
+        .filter_map(|event| match event {
+            ControlEvent::ToolActivityUpdated { action_summary, .. } => {
+                Some(action_summary.as_str())
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(activity_summaries, ["Use eval", "Use eval"]);
+    let approval_req: PendingToolApproval = match request_events.last().unwrap() {
+        ControlEvent::ToolApprovalRequested(req) => req.clone(),
         _ => unreachable!(),
     };
     let conv_tools = approval_req.conversation_id.clone();
@@ -685,10 +728,26 @@ async fn m7c_tool_calling_requires_explicit_approval_and_gates_by_model_capabili
         })
         .unwrap();
 
-    recv_until(&mut handle, |e| {
+    let completion_events = recv_collect_until(&mut handle, |e| {
         matches!(e, ControlEvent::GenerationCompleted { .. })
     })
     .await;
+    let activity_index = completion_events.iter().position(|event| {
+        matches!(
+            event,
+            ControlEvent::ToolActivityUpdated {
+                phase: ToolActivityPhase::Completed,
+                ..
+            }
+        )
+    });
+    let generation_index = completion_events
+        .iter()
+        .position(|event| matches!(event, ControlEvent::GenerationCompleted { .. }));
+    assert!(
+        activity_index < generation_index,
+        "tool completion activity must be delivered before generation completion"
+    );
 
     assert_eq!(mcp_client.call_count(), 1);
     {

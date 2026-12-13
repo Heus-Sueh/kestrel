@@ -517,13 +517,43 @@ pub fn assemble_context_adaptive(
     }
 
     let system_tokens: usize = system_messages.iter().map(estimate_message_tokens).sum();
-    let turns_tokens: usize = turns.iter().map(estimate_message_tokens).sum();
+    let mut turns_tokens: usize = turns.iter().map(estimate_message_tokens).sum();
+    while turns.len() <= config.recent_verbatim_messages
+        && system_tokens
+            .saturating_add(turns_tokens)
+            .saturating_add(tools_schema_tokens)
+            > report.budget_tokens
+    {
+        let Some(latest_user_idx) = turns
+            .iter()
+            .rposition(|message| message.role == MessageRole::User)
+        else {
+            break;
+        };
+        if latest_user_idx == 0 {
+            break;
+        }
+        let remove_count = turns
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|(_, message)| message.role == MessageRole::User)
+            .map_or(latest_user_idx, |(idx, _)| idx);
+        let removed: Vec<_> = turns.drain(..remove_count).collect();
+        let removed_tokens: usize = removed.iter().map(estimate_message_tokens).sum();
+        turns_tokens = turns_tokens.saturating_sub(removed_tokens);
+        report.trace.push(ContextTraceEntry {
+            category: "history".to_owned(),
+            label: format!("Pruned {} earlier message(s)", removed.len()),
+            tokens: removed_tokens,
+            disposition: ContextItemDisposition::Pruned,
+            reason: "Removed the oldest complete conversation turn to keep the latest user request within the active context budget.".to_owned(),
+        });
+    }
     let trigger_tokens = ((budget as f32) * config.compression_trigger_ratio) as usize;
 
     // Fast path: everything fits comfortably below the compression trigger.
-    if system_tokens + turns_tokens <= trigger_tokens
-        || turns.len() <= config.recent_verbatim_messages
-    {
+    if system_tokens + turns_tokens <= trigger_tokens {
         report.category_tokens.recent_history = turns_tokens;
         if !turns.is_empty() {
             report.trace.push(ContextTraceEntry {

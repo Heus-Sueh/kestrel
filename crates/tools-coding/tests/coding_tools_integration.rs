@@ -11,6 +11,8 @@ use std::process::Command;
 
 use kestrel_core::domain::ToolExecutionContext;
 use kestrel_core::ports::provider::RerankScore;
+use kestrel_core::tools::ToolRegistry;
+use kestrel_tools_coding::CodingToolProvider;
 use kestrel_tools_coding::ast::{parse_source_symbols, summarize_file_hierarchy};
 use kestrel_tools_coding::diff::{
     apply_staged_edit_to_disk, compute_unified_diff, stage_file_edit,
@@ -24,7 +26,52 @@ use kestrel_tools_coding::search::{
     apply_rerank_scores, index_repository_files, lexical_rank_documents, reciprocal_rank_fusion,
     search_code, semantic_rank_documents,
 };
+use serde_json::json;
 use tokio_util::sync::CancellationToken;
+
+#[tokio::test]
+async fn registered_propose_edit_creates_file_in_plain_folder_without_git_metadata() {
+    let workspace = tempfile::tempdir().unwrap();
+    let ctx = ToolExecutionContext {
+        project_id: None,
+        project_root: Some(workspace.path().to_path_buf()),
+        conversation_id: None,
+    };
+    let mut registry = ToolRegistry::new();
+    registry.register(std::sync::Arc::new(CodingToolProvider::new()));
+
+    let tools = registry.list_native_tools(&ctx);
+    assert!(tools.iter().any(|tool| tool.name == "propose_edit"));
+    assert!(!workspace.path().join(".git").exists());
+
+    let outcome = registry
+        .call_native(
+            &ctx,
+            "create-note".into(),
+            "coding__propose_edit",
+            json!({
+                "path": "notes/hello.md",
+                "proposed_content": "# Hello\n",
+                "description": "Create a note"
+            }),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("registered proposal tool should be available")
+        .expect("proposal should be staged");
+
+    assert!(!outcome.result.is_error, "{}", outcome.result.content);
+    let edit = outcome.staged_edit.expect("new file should be reviewable");
+    let file = workspace.path().join("notes/hello.md");
+    assert!(
+        !file.exists(),
+        "propose_edit must not write before explicit apply"
+    );
+
+    registry.apply_staged_edit(&ctx, &edit).await.unwrap();
+    assert_eq!(fs::read_to_string(file).unwrap(), "# Hello\n");
+    assert!(!workspace.path().join(".git").exists());
+}
 
 #[test]
 fn workspace_policy_blocks_escape_sensitive_paths_and_respects_gitignore() {

@@ -48,6 +48,17 @@ impl FilePicker for DesktopFilePicker {
                 .map_err(|err| StorageError::Io(format!("clipboard reader task failed: {err}")))?
         })
     }
+
+    fn pick_folder(
+        &self,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<Option<PathBuf>, StorageError>> {
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || pick_folder_sync(&cancel))
+                .await
+                .map_err(|err| StorageError::Io(format!("folder picker task failed: {err}")))?
+        })
+    }
 }
 
 fn pick_attachments_sync(
@@ -236,6 +247,102 @@ fn pick_windows_sync(
         Err(err) => Err(StorageError::Io(format!(
             "failed to launch Windows file dialog: {err}"
         ))),
+    }
+}
+
+fn pick_folder_sync(cancel: &CancellationToken) -> Result<Option<PathBuf>, StorageError> {
+    if cancel.is_cancelled() {
+        return Ok(None);
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let mut zenity = Command::new("zenity");
+        zenity.args(["--file-selection", "--directory", "--title=Choose a folder"]);
+        match run_dialog_command(zenity, cancel) {
+            Ok((Some(0), stdout)) => {
+                let path = stdout.trim();
+                return Ok((!path.is_empty()).then(|| PathBuf::from(path)));
+            }
+            Ok((Some(1 | 5), _)) | Ok((None, _)) => return Ok(None),
+            Ok((Some(code), _)) => {
+                return Err(StorageError::Io(format!(
+                    "zenity folder dialog exited with status {code}"
+                )));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(StorageError::Io(format!(
+                    "failed to launch zenity folder dialog: {err}"
+                )));
+            }
+        }
+
+        let mut kdialog = Command::new("kdialog");
+        kdialog.args(["--getexistingdirectory", "."]);
+        match run_dialog_command(kdialog, cancel) {
+            Ok((Some(0), stdout)) => {
+                let path = stdout.trim();
+                Ok((!path.is_empty()).then(|| PathBuf::from(path)))
+            }
+            Ok((Some(1), _)) | Ok((None, _)) => Ok(None),
+            Ok((Some(code), _)) => Err(StorageError::Io(format!(
+                "kdialog folder dialog exited with status {code}"
+            ))),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err(StorageError::Io(
+                "No native folder dialog found (install 'zenity' or 'kdialog'), or enter the folder path under More options."
+                    .to_owned(),
+            )),
+            Err(err) => Err(StorageError::Io(format!(
+                "failed to launch kdialog folder dialog: {err}"
+            ))),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = Command::new("osascript");
+        cmd.args([
+            "-e",
+            "POSIX path of (choose folder with prompt \"Choose a folder\")",
+        ]);
+        match run_dialog_command(cmd, cancel) {
+            Ok((Some(0), stdout)) => {
+                let path = stdout.trim().trim_end_matches('/');
+                Ok((!path.is_empty()).then(|| PathBuf::from(path)))
+            }
+            Ok((Some(_), _)) | Ok((None, _)) => Ok(None),
+            Err(err) => Err(StorageError::Io(format!(
+                "failed to launch macOS folder dialog: {err}"
+            ))),
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let script = "Add-Type -AssemblyName System.Windows.Forms; \
+             $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
+             $d.Description = 'Choose a working folder'; \
+             if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { $d.SelectedPath }";
+        let mut cmd = Command::new("powershell");
+        cmd.args(["-NoProfile", "-STA", "-Command", script]);
+        match run_dialog_command(cmd, cancel) {
+            Ok((Some(0), stdout)) => {
+                let path = stdout.trim();
+                Ok((!path.is_empty()).then(|| PathBuf::from(path)))
+            }
+            Ok((Some(_), _)) | Ok((None, _)) => Ok(None),
+            Err(err) => Err(StorageError::Io(format!(
+                "failed to launch Windows folder dialog: {err}"
+            ))),
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        Err(StorageError::Io(
+            "Native folder picker is not supported on this platform.".to_owned(),
+        ))
     }
 }
 

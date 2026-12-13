@@ -16,6 +16,7 @@ fastframe_icons::icons! {
         TemporaryChat => lucide "clock",
         Search => lucide "search",
         Projects => "projects",
+        Folder => "folder",
         Assistants => "assistants",
         Models => "models",
         Providers => "providers",

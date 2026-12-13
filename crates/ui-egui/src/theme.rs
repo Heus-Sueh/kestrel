@@ -50,70 +50,99 @@ pub struct ThemeTokens {
 }
 
 impl ThemeTokens {
-    /// Default WCAG AA dark theme tokens (cool slate canvas + cyan-teal accent).
+    /// Default WCAG 2.2 AA Obsidian Dark theme tokens (Jan-inspired neutral charcoal + warm terracotta accent).
     #[must_use]
     pub const fn dark() -> Self {
         Self {
-            bg_canvas: Color32::from_rgb(20, 23, 28),
-            bg_sidebar: Color32::from_rgb(15, 18, 23),
-            bg_elevated: Color32::from_rgb(30, 35, 42),
-            bg_input: Color32::from_rgb(24, 28, 34),
-            text_primary: Color32::from_rgb(238, 242, 246),
-            text_secondary: Color32::from_rgb(171, 182, 196),
-            text_muted: Color32::from_rgb(152, 164, 180),
-            accent_primary: Color32::from_rgb(10, 128, 158),
+            bg_canvas: Color32::from_rgb(18, 18, 18),
+            bg_sidebar: Color32::from_rgb(23, 23, 23),
+            bg_elevated: Color32::from_rgb(30, 30, 30),
+            bg_input: Color32::from_rgb(24, 24, 24),
+            text_primary: Color32::from_rgb(240, 240, 240),
+            text_secondary: Color32::from_rgb(176, 176, 176),
+            text_muted: Color32::from_rgb(154, 154, 154),
+            accent_primary: Color32::from_rgb(184, 78, 52),
             accent_text: Color32::from_rgb(255, 255, 255),
-            status_ok: Color32::from_rgb(94, 212, 148),
-            status_warn: Color32::from_rgb(245, 194, 107),
-            status_error: Color32::from_rgb(242, 129, 129),
-            border_subtle: Color32::from_rgb(64, 74, 88),
-            border_control: Color32::from_rgb(118, 130, 146),
-            border_focus: Color32::from_rgb(10, 128, 158),
+            status_ok: Color32::from_rgb(74, 222, 128),
+            status_warn: Color32::from_rgb(245, 185, 94),
+            status_error: Color32::from_rgb(240, 120, 120),
+            border_subtle: Color32::from_rgb(46, 46, 46),
+            border_control: Color32::from_rgb(112, 112, 112),
+            border_focus: Color32::from_rgb(212, 102, 72),
             focus_ring: Color32::from_rgb(255, 255, 255),
         }
     }
 
-    /// WCAG AA light theme tokens (crisp white canvas + soft ice-cyan sidebar + cyan-teal accent).
+    /// WCAG 2.2 AA Warm Neutral Light theme tokens (studio white canvas + quiet neutral rail + warm terracotta accent).
     #[must_use]
     pub const fn light() -> Self {
         Self {
             bg_canvas: Color32::from_rgb(255, 255, 255),
-            bg_sidebar: Color32::from_rgb(234, 246, 251),
+            bg_sidebar: Color32::from_rgb(245, 245, 244),
             bg_elevated: Color32::from_rgb(255, 255, 255),
-            bg_input: Color32::from_rgb(244, 248, 251),
-            text_primary: Color32::from_rgb(18, 24, 33),
-            text_secondary: Color32::from_rgb(72, 84, 100),
-            text_muted: Color32::from_rgb(90, 102, 118),
-            accent_primary: Color32::from_rgb(8, 124, 152),
+            bg_input: Color32::from_rgb(246, 246, 245),
+            text_primary: Color32::from_rgb(23, 23, 23),
+            text_secondary: Color32::from_rgb(82, 82, 82),
+            text_muted: Color32::from_rgb(102, 102, 102),
+            accent_primary: Color32::from_rgb(176, 68, 42),
             accent_text: Color32::from_rgb(255, 255, 255),
             status_ok: Color32::from_rgb(19, 115, 68),
             status_warn: Color32::from_rgb(150, 74, 12),
             status_error: Color32::from_rgb(186, 40, 46),
-            border_subtle: Color32::from_rgb(204, 218, 226),
-            border_control: Color32::from_rgb(122, 136, 150),
-            border_focus: Color32::from_rgb(8, 124, 152),
-            focus_ring: Color32::from_rgb(18, 24, 33),
+            border_subtle: Color32::from_rgb(224, 224, 221),
+            border_control: Color32::from_rgb(138, 138, 136),
+            border_focus: Color32::from_rgb(176, 68, 42),
+            focus_ring: Color32::from_rgb(23, 23, 23),
         }
     }
 
-    /// Subtle cool fill for user chat message bubbles.
+    /// Subtle neutral surface fill for user chat message bubbles.
     #[must_use]
     pub const fn user_bubble_fill(dark_mode: bool) -> Color32 {
         if dark_mode {
-            Color32::from_rgb(34, 41, 49)
+            Color32::from_rgb(38, 38, 38)
         } else {
-            Color32::from_rgb(236, 245, 249)
+            Color32::from_rgb(242, 242, 240)
         }
     }
 
-    /// Subtle surface fill for selected sidebar rows and quiet pills.
+    /// Subtle surface fill for selected sidebar rows, active tabs, and quiet pills.
     #[must_use]
     pub const fn surface_selected(dark_mode: bool) -> Color32 {
         if dark_mode {
-            Color32::from_rgb(38, 49, 58)
+            Color32::from_rgb(42, 42, 42)
         } else {
-            Color32::from_rgb(212, 235, 245)
+            Color32::from_rgb(235, 235, 232)
         }
+    }
+
+    /// Quiet tinted callout surface for informational guidance banners inside dialogs and cards.
+    #[must_use]
+    pub const fn callout_fill(dark_mode: bool) -> Color32 {
+        if dark_mode {
+            Color32::from_rgb(36, 30, 28)
+        } else {
+            Color32::from_rgb(250, 243, 240)
+        }
+    }
+
+    /// Translucent overlay scrim used during drag-and-drop file staging.
+    #[must_use]
+    pub fn drop_scrim(dark_mode: bool) -> Color32 {
+        if dark_mode {
+            Color32::from_rgba_unmultiplied(14, 14, 14, 204)
+        } else {
+            Color32::from_rgba_unmultiplied(250, 250, 249, 212)
+        }
+    }
+
+    /// Standard Kestrel card surface (`16 pt` padding, `12 pt` corners, hairline border).
+    pub fn card_frame(&self) -> egui::Frame {
+        egui::Frame::NONE
+            .fill(self.bg_elevated)
+            .stroke(Stroke::new(1.0, self.border_subtle))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(egui::Margin::same(16))
     }
 
     /// Returns the palette matching an active resolved `egui::Theme`.
@@ -136,19 +165,19 @@ impl ThemeTokens {
 
         let (hover_bg, active_bg, open_bg, selection_bg, hyperlink) = if dark_mode {
             (
-                Color32::from_rgb(38, 46, 56),
-                Color32::from_rgb(48, 58, 70),
-                Color32::from_rgb(34, 41, 50),
-                Color32::from_rgb(21, 74, 92),
-                Color32::from_rgb(86, 204, 228),
+                Color32::from_rgb(37, 37, 37),
+                Color32::from_rgb(48, 48, 48),
+                Color32::from_rgb(34, 34, 34),
+                Color32::from_rgb(92, 43, 32),
+                Color32::from_rgb(235, 134, 108),
             )
         } else {
             (
-                Color32::from_rgb(222, 239, 247),
-                Color32::from_rgb(208, 231, 242),
-                Color32::from_rgb(232, 244, 250),
-                Color32::from_rgb(208, 238, 247),
-                Color32::from_rgb(6, 110, 136),
+                Color32::from_rgb(238, 238, 236),
+                Color32::from_rgb(228, 228, 225),
+                Color32::from_rgb(242, 242, 240),
+                Color32::from_rgb(250, 226, 219),
+                Color32::from_rgb(166, 60, 35),
             )
         };
 
@@ -250,18 +279,18 @@ pub fn kestrel_fastframe_theme() -> FastframeTheme {
             window: dark_tokens.bg_canvas,
             panel: dark_tokens.bg_sidebar,
             surface: dark_tokens.bg_input,
-            surface_hover: Color32::from_rgb(38, 46, 56),
-            surface_active: Color32::from_rgb(48, 58, 70),
+            surface_hover: Color32::from_rgb(37, 37, 37),
+            surface_active: Color32::from_rgb(48, 48, 48),
             outline: dark_tokens.border_control,
             text: dark_tokens.text_primary,
             secondary: dark_tokens.text_secondary,
             accent: dark_tokens.accent_primary,
-            accent_hover: Color32::from_rgb(13, 146, 179),
+            accent_hover: Color32::from_rgb(204, 92, 63),
             on_accent: dark_tokens.accent_text,
             danger: Color32::from_rgb(196, 54, 60),
             warning: dark_tokens.status_warn,
             popover: dark_tokens.bg_elevated,
-            scrim: Color32::from_black_alpha(150),
+            scrim: Color32::from_black_alpha(165),
         },
     );
     dark.border = dark_tokens.border_subtle;
@@ -274,13 +303,13 @@ pub fn kestrel_fastframe_theme() -> FastframeTheme {
             window: light_tokens.bg_canvas,
             panel: light_tokens.bg_sidebar,
             surface: light_tokens.bg_input,
-            surface_hover: Color32::from_rgb(222, 239, 247),
-            surface_active: Color32::from_rgb(208, 231, 242),
+            surface_hover: Color32::from_rgb(238, 238, 236),
+            surface_active: Color32::from_rgb(228, 228, 225),
             outline: light_tokens.border_control,
             text: light_tokens.text_primary,
             secondary: light_tokens.text_secondary,
             accent: light_tokens.accent_primary,
-            accent_hover: Color32::from_rgb(6, 108, 134),
+            accent_hover: Color32::from_rgb(156, 56, 32),
             on_accent: light_tokens.accent_text,
             danger: light_tokens.status_error,
             warning: light_tokens.status_warn,

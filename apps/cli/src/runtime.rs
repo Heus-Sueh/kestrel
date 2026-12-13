@@ -117,7 +117,7 @@ impl HeadlessSession {
 
         let settings_store = Arc::new(TomlSettingsStore::new(paths.settings_path.clone()));
         let secret_store = Arc::new(StrictSecretStore::new(KEYRING_SERVICE_NAME));
-        let skill_store = Arc::new(LocalSkillStore::new(paths.skills_dir.clone()));
+        let skill_store = Arc::new(LocalSkillStore::for_user(paths.skills_dir.clone()));
         let deps = CoreDependencies::new(
             settings_store,
             sqlite.clone(),

@@ -20,12 +20,8 @@ pub fn render_settings_tools(
     let server_count = state.mcp_servers.len();
     let tool_count = state.connected_mcp_tool_count();
 
-    Frame::NONE
-        .fill(tokens.bg_elevated)
-        .stroke(Stroke::new(1.0, tokens.border_subtle))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::same(16))
-        .show(ui, |ui| {
+    tokens.card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new("MCP Tools (Stdio Servers)")
@@ -78,12 +74,8 @@ pub fn render_settings_tools(
     ui.add_space(12.0);
 
     if state.mcp_servers.is_empty() {
-        Frame::NONE
-            .fill(tokens.bg_elevated)
-            .stroke(Stroke::new(1.0, tokens.border_subtle))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::same(16))
-            .show(ui, |ui| {
+        tokens.card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
                 ui.label(
                     RichText::new("No MCP servers configured yet.")
                         .strong()
@@ -125,7 +117,7 @@ fn render_mcp_draft_editor(
     Frame::NONE
         .fill(tokens.bg_elevated)
         .stroke(Stroke::new(1.0, tokens.accent_primary))
-        .corner_radius(CornerRadius::same(10))
+        .corner_radius(CornerRadius::same(12))
         .inner_margin(Margin::same(16))
         .show(ui, |ui| {
             let Some(draft) = state.mcp_draft.as_mut() else {
@@ -263,180 +255,176 @@ fn render_mcp_server_card(
         McpServerStatus::Error(_) => ("Error".to_owned(), tokens.status_error),
     };
 
-    Frame::NONE
-        .fill(tokens.bg_elevated)
-        .stroke(Stroke::new(1.0, tokens.border_subtle))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::same(14))
-        .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(&server.name)
-                        .strong()
-                        .color(tokens.text_primary),
-                );
+    tokens.card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(&server.name)
+                    .strong()
+                    .color(tokens.text_primary),
+            );
+            ui.add(
+                Tag::custom(
+                    status_label,
+                    tokens.bg_sidebar,
+                    status_color,
+                    tokens.border_subtle,
+                )
+                .small(),
+            );
+            if !server.enabled {
                 ui.add(
                     Tag::custom(
-                        status_label,
+                        "Disabled",
                         tokens.bg_sidebar,
-                        status_color,
+                        tokens.text_secondary,
                         tokens.border_subtle,
                     )
                     .small(),
                 );
-                if !server.enabled {
-                    ui.add(
-                        Tag::custom(
-                            "Disabled",
-                            tokens.bg_sidebar,
-                            tokens.text_secondary,
-                            tokens.border_subtle,
-                        )
-                        .small(),
+            }
+        });
+
+        ui.add_space(4.0);
+        let cmd_preview = if server.args.is_empty() {
+            server.command.clone()
+        } else {
+            format!("{} {}", server.command, server.args.join(" "))
+        };
+        ui.label(
+            RichText::new(cmd_preview)
+                .monospace()
+                .small()
+                .color(tokens.text_secondary),
+        );
+
+        if let McpServerStatus::Error(err) = status {
+            ui.add_space(6.0);
+            ui.label(RichText::new(err).small().color(tokens.status_error));
+        }
+
+        if let McpServerStatus::Connected { tools } = status
+            && !tools.is_empty()
+        {
+            ui.add_space(8.0);
+            Frame::NONE
+                .fill(tokens.bg_sidebar)
+                .stroke(Stroke::new(1.0, tokens.border_subtle))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::same(10))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new("Discovered Tools")
+                            .small()
+                            .strong()
+                            .color(tokens.text_secondary),
                     );
-                }
-            });
-
-            ui.add_space(4.0);
-            let cmd_preview = if server.args.is_empty() {
-                server.command.clone()
-            } else {
-                format!("{} {}", server.command, server.args.join(" "))
-            };
-            ui.label(
-                RichText::new(cmd_preview)
-                    .monospace()
-                    .small()
-                    .color(tokens.text_secondary),
-            );
-
-            if let McpServerStatus::Error(err) = status {
-                ui.add_space(6.0);
-                ui.label(RichText::new(err).small().color(tokens.status_error));
-            }
-
-            if let McpServerStatus::Connected { tools } = status
-                && !tools.is_empty()
-            {
-                ui.add_space(8.0);
-                Frame::NONE
-                    .fill(tokens.bg_sidebar)
-                    .stroke(Stroke::new(1.0, tokens.border_subtle))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::same(10))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new("Discovered Tools")
-                                .small()
-                                .strong()
-                                .color(tokens.text_secondary),
-                        );
-                        ui.add_space(4.0);
-                        for tool in tools {
-                            ui.horizontal_wrapped(|ui| {
+                    ui.add_space(4.0);
+                    for tool in tools {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(&tool.name)
+                                    .monospace()
+                                    .small()
+                                    .strong()
+                                    .color(tokens.text_primary),
+                            );
+                            if !tool.description.is_empty() {
                                 ui.label(
-                                    RichText::new(&tool.name)
-                                        .monospace()
+                                    RichText::new(format!("— {}", tool.description))
                                         .small()
-                                        .strong()
-                                        .color(tokens.text_primary),
+                                        .color(tokens.text_secondary),
                                 );
-                                if !tool.description.is_empty() {
-                                    ui.label(
-                                        RichText::new(format!("— {}", tool.description))
-                                            .small()
-                                            .color(tokens.text_secondary),
-                                    );
-                                }
-                            });
-                        }
-                    });
+                            }
+                        });
+                    }
+                });
+        }
+
+        ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
+            let connect_text = if matches!(status, McpServerStatus::Connected { .. }) {
+                "Refresh"
+            } else {
+                "Connect"
+            };
+            let can_connect = server.enabled && !matches!(status, McpServerStatus::Connecting);
+            let connect_btn = ui.add(
+                FfButton::primary(connect_text)
+                    .small()
+                    .disabled(!can_connect),
+            );
+            connect_btn.widget_info(|| {
+                WidgetInfo::labeled(
+                    Role::Button,
+                    can_connect,
+                    format!("{connect_text} MCP server {}", server.name),
+                )
+            });
+            if connect_btn.clicked() {
+                on_command(AppCommand::ConnectMcpServer {
+                    server_id: server.id.clone(),
+                });
             }
 
-            ui.add_space(10.0);
-            ui.horizontal_wrapped(|ui| {
-                let connect_text = if matches!(status, McpServerStatus::Connected { .. }) {
-                    "Refresh"
-                } else {
-                    "Connect"
-                };
-                let can_connect = server.enabled && !matches!(status, McpServerStatus::Connecting);
-                let connect_btn = ui.add(
-                    FfButton::primary(connect_text)
-                        .small()
-                        .disabled(!can_connect),
-                );
-                connect_btn.widget_info(|| {
+            if matches!(
+                status,
+                McpServerStatus::Connected { .. } | McpServerStatus::Connecting
+            ) {
+                let disc_btn = ui.add(FfButton::new("Disconnect").small());
+                disc_btn.widget_info(|| {
                     WidgetInfo::labeled(
                         Role::Button,
-                        can_connect,
-                        format!("{connect_text} MCP server {}", server.name),
+                        true,
+                        format!("Disconnect MCP server {}", server.name),
                     )
                 });
-                if connect_btn.clicked() {
-                    on_command(AppCommand::ConnectMcpServer {
+                if disc_btn.clicked() {
+                    on_command(AppCommand::DisconnectMcpServer {
                         server_id: server.id.clone(),
                     });
                 }
+            }
 
-                if matches!(
-                    status,
-                    McpServerStatus::Connected { .. } | McpServerStatus::Connecting
-                ) {
-                    let disc_btn = ui.add(FfButton::new("Disconnect").small());
-                    disc_btn.widget_info(|| {
-                        WidgetInfo::labeled(
-                            Role::Button,
-                            true,
-                            format!("Disconnect MCP server {}", server.name),
-                        )
-                    });
-                    if disc_btn.clicked() {
-                        on_command(AppCommand::DisconnectMcpServer {
-                            server_id: server.id.clone(),
-                        });
-                    }
-                }
-
-                let toggle_label = if server.enabled { "Disable" } else { "Enable" };
-                let toggle_btn = ui.add(FfButton::new(toggle_label).small());
-                toggle_btn.widget_info(|| {
-                    WidgetInfo::labeled(
-                        Role::Button,
-                        true,
-                        format!("{toggle_label} MCP server {}", server.name),
-                    )
-                });
-                if toggle_btn.clicked() {
-                    let mut updated = server.clone();
-                    updated.enabled = !updated.enabled;
-                    updated.updated_at = kestrel_core::chat_service::unix_timestamp_secs();
-                    on_command(AppCommand::UpsertMcpServer(updated));
-                }
-
-                let edit_btn = ui.add(FfButton::new("Edit").small());
-                edit_btn.widget_info(|| {
-                    WidgetInfo::labeled(
-                        Role::Button,
-                        true,
-                        format!("Edit MCP server {}", server.name),
-                    )
-                });
-                if edit_btn.clicked() {
-                    state.begin_edit_mcp_server(server);
-                }
-
-                let del_btn = ui.add(FfButton::destructive("Delete").small());
-                del_btn.widget_info(|| {
-                    WidgetInfo::labeled(
-                        Role::Button,
-                        true,
-                        format!("Delete MCP server {}", server.name),
-                    )
-                });
-                if del_btn.clicked() {
-                    state.request_delete_mcp_server(server.id.clone(), server.name.clone());
-                }
+            let toggle_label = if server.enabled { "Disable" } else { "Enable" };
+            let toggle_btn = ui.add(FfButton::new(toggle_label).small());
+            toggle_btn.widget_info(|| {
+                WidgetInfo::labeled(
+                    Role::Button,
+                    true,
+                    format!("{toggle_label} MCP server {}", server.name),
+                )
             });
+            if toggle_btn.clicked() {
+                let mut updated = server.clone();
+                updated.enabled = !updated.enabled;
+                updated.updated_at = kestrel_core::chat_service::unix_timestamp_secs();
+                on_command(AppCommand::UpsertMcpServer(updated));
+            }
+
+            let edit_btn = ui.add(FfButton::new("Edit").small());
+            edit_btn.widget_info(|| {
+                WidgetInfo::labeled(
+                    Role::Button,
+                    true,
+                    format!("Edit MCP server {}", server.name),
+                )
+            });
+            if edit_btn.clicked() {
+                state.begin_edit_mcp_server(server);
+            }
+
+            let del_btn = ui.add(FfButton::destructive("Delete").small());
+            del_btn.widget_info(|| {
+                WidgetInfo::labeled(
+                    Role::Button,
+                    true,
+                    format!("Delete MCP server {}", server.name),
+                )
+            });
+            if del_btn.clicked() {
+                state.request_delete_mcp_server(server.id.clone(), server.name.clone());
+            }
         });
+    });
 }

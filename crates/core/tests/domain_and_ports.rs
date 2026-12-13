@@ -413,6 +413,18 @@ fn settings_validate_default_sampling_and_backward_compat_toml() {
 }
 
 #[test]
+fn tool_approval_mode_defaults_to_ask_and_is_backward_compatible() {
+    use kestrel_core::domain::ToolApprovalMode;
+
+    assert_eq!(
+        AppSettings::default().tool_approval_mode,
+        ToolApprovalMode::AskEveryAction
+    );
+    let legacy: AppSettings = serde_json::from_str("{\"schema_version\":1}").unwrap();
+    assert_eq!(legacy.tool_approval_mode, ToolApprovalMode::AskEveryAction);
+}
+
+#[test]
 fn provider_registry_preserves_insertion_order_and_replaces_in_place() {
     let mut registry = ProviderRegistry::new();
     assert!(registry.is_empty());

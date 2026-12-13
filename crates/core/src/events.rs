@@ -32,6 +32,17 @@ pub const CONTROL_CHANNEL_CAPACITY: usize = 256;
 /// Maximum repaint throttle interval (~60 Hz) for coalesced streaming deltas.
 pub const DEFAULT_REPAINT_INTERVAL: Duration = Duration::from_millis(16);
 
+/// One observable step in the lifecycle of an assistant tool call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolActivityPhase {
+    Requested,
+    AwaitingApproval,
+    Running,
+    Completed,
+    Denied,
+    Failed,
+}
+
 /// Wakeup signal implemented by the UI host to schedule an event-driven repaint.
 pub trait RepaintSignal: Send + Sync {
     /// Requests the host UI to run a frame on its next event-loop tick.
@@ -334,6 +345,16 @@ pub enum AppCommand {
     },
     /// Loads the shared file list for `project_id`.
     LoadProjectFiles { project_id: ProjectId },
+    /// Lists workspace entries below `relative_path` for the selected project.
+    BrowseWorkspace {
+        project_id: ProjectId,
+        relative_path: String,
+    },
+    /// Reads one bounded UTF-8 workspace file for the selected project.
+    ReadWorkspaceFile {
+        project_id: ProjectId,
+        relative_path: String,
+    },
     /// Stores and indexes a shared file for `project_id` in a cancellable background job.
     AddProjectFile {
         project_id: ProjectId,
@@ -369,6 +390,8 @@ pub enum AppCommand {
     ApplyStagedEdit { edit_id: StagedEditId },
     /// Rejects a pending Coding Agent [`StagedEdit`] without modifying disk.
     RejectStagedEdit { edit_id: StagedEditId },
+    /// Opens the native OS folder chooser off the UI thread for selecting a Project working folder.
+    OpenProjectFolderPicker,
     /// Ensures the internally managed local inference runtime is started and healthy (`M10.5`).
     EnsureManagedRuntime,
     /// Restarts the internally managed local inference runtime for error recovery (`M10.5`).
@@ -579,12 +602,33 @@ pub enum ControlEvent {
     ToolApprovalRequested(PendingToolApproval),
     /// Pending tool approval was resolved (approved, denied, or cancelled).
     ToolApprovalResolved { approval_id: String },
+    /// Ordered agent activity update for a single tool call.
+    ToolActivityUpdated {
+        conversation_id: ConversationId,
+        tool_call_id: String,
+        server_name: String,
+        tool_name: String,
+        action_summary: String,
+        phase: ToolActivityPhase,
+    },
     /// Updated list of workspace projects persisted in SQLite.
     ProjectsUpdated(Vec<ProjectRecord>),
     /// Updated shared file list for a workspace project.
     ProjectFilesUpdated {
         project_id: ProjectId,
         files: Vec<ProjectFileRecord>,
+    },
+    /// Asynchronous direct-child workspace listing returned by the Coding Agent read tool.
+    WorkspaceEntriesLoaded {
+        project_id: ProjectId,
+        relative_path: String,
+        entries: Result<Vec<String>, String>,
+    },
+    /// Asynchronous bounded UTF-8 file preview returned by the Coding Agent read tool.
+    WorkspaceFileLoaded {
+        project_id: ProjectId,
+        relative_path: String,
+        content: Result<String, String>,
     },
     /// Updated list of recent and active background jobs.
     BackgroundJobsUpdated(Vec<BackgroundJobRecord>),
@@ -605,6 +649,8 @@ pub enum ControlEvent {
     PromptTemplatesUpdated(Vec<PromptTemplateRecord>),
     /// Updated list of staged Coding Agent file edits awaiting user diff review.
     StagedEditsUpdated(Vec<StagedEdit>),
+    /// Folder selected via the native OS directory chooser for a Project working directory.
+    ProjectFolderPicked { path: PathBuf },
     /// Updated lifecycle snapshot of Kestrel's managed local inference runtime (`M10.5`).
     ManagedRuntimeStatusUpdated(ManagedRuntimeStatus),
     /// Host hardware specs detected automatically for starter-model sizing (`M10.5`).

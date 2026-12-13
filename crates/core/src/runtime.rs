@@ -17,8 +17,8 @@ use crate::chat_service::{
     resolve_model_capabilities, resolve_sampling_params, unix_timestamp_secs,
 };
 use crate::context::{
-    ContextBudgetConfig, ContextItemDisposition, ContextTraceEntry, assemble_context_adaptive,
-    chunk_document_text, estimate_tokens,
+    ContextAssemblyReport, ContextBudgetConfig, ContextItemDisposition, ContextTraceEntry,
+    assemble_context_adaptive, chunk_document_text, estimate_tokens,
 };
 use crate::domain::{
     AppSettings, AssistantId, AssistantProfile, AttachmentId, AttachmentKind, BackgroundJobId,
@@ -33,14 +33,15 @@ use crate::domain::{
     PromptTemplateRecord, ProviderConfig, ProviderId, ProviderKind, PullRequest, SamplingParams,
     SecretRef, SkillId, SkillRecord, SkillReferenceCategory, SkillScope, SkillWriteRequest,
     StagedEdit, StagedEditId, StagedEditStatus, StagedImageInput, StagedImageSource, StoredBlob,
-    TokenUsage, ToolApprovalDecision, ToolCall, ToolDefinition, ToolExecutionContext,
-    ToolExecutionResult, classify_attachment_bytes, is_image_mime, is_sensitive_custom_header,
-    new_ulid, validate_image_bytes,
+    TokenUsage, ToolApprovalDecision, ToolApprovalMode, ToolCall, ToolDefinition,
+    ToolExecutionContext, ToolExecutionResult, ToolSafetyClass, classify_attachment_bytes,
+    is_image_mime, is_sensitive_custom_header, new_ulid, validate_image_bytes,
 };
 use crate::error::{CoreError, ProviderError, StorageError};
 use crate::events::{
     AppCommand, COMMAND_CHANNEL_CAPACITY, CONTROL_CHANNEL_CAPACITY, ControlEvent,
-    ProviderSecretUpdate, RepaintSignal, StreamDelta, StreamDeltaCoalescer, emit_control_event,
+    ProviderSecretUpdate, RepaintSignal, StreamDelta, StreamDeltaCoalescer, ToolActivityPhase,
+    emit_control_event,
 };
 use crate::export::{
     MAX_IMPORT_BYTES, exporter_for, parse_and_validate_backup, prepare_backup_for_import,
@@ -1594,6 +1595,18 @@ async fn dispatch_command(
         AppCommand::LoadProjectFiles { project_id } => {
             handle_load_project_files_cmd(ctx, project_id).await;
         }
+        AppCommand::BrowseWorkspace {
+            project_id,
+            relative_path,
+        } => {
+            handle_browse_workspace_cmd(ctx, project_id, relative_path).await;
+        }
+        AppCommand::ReadWorkspaceFile {
+            project_id,
+            relative_path,
+        } => {
+            handle_read_workspace_file_cmd(ctx, project_id, relative_path).await;
+        }
         AppCommand::AddProjectFile { project_id, file } => {
             handle_add_project_file_cmd(ctx, project_id, file, tasks).await;
         }
@@ -1635,6 +1648,23 @@ async fn dispatch_command(
         }
         AppCommand::RejectStagedEdit { edit_id } => {
             handle_reject_staged_edit_cmd(ctx, edit_id).await;
+        }
+        AppCommand::OpenProjectFolderPicker => {
+            let task_ctx = ctx.clone();
+            let cancel = ctx.shutdown_token.child_token();
+            tasks.spawn(async move {
+                match task_ctx.deps.file_picker.pick_folder(cancel).await {
+                    Ok(Some(path)) => {
+                        emit_ignoring_closed(&task_ctx, ControlEvent::ProjectFolderPicked { path })
+                            .await;
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        emit_ignoring_closed(&task_ctx, ControlEvent::ErrorBanner(err.to_string()))
+                            .await;
+                    }
+                }
+            });
         }
         AppCommand::EnsureManagedRuntime => {
             ensure_registry_hydrated(ctx, registry_hydrated).await;
@@ -4333,9 +4363,7 @@ async fn run_ephemeral_chat_turn_inner(
 
     let (mut caps, per_model_sampling) =
         resolve_effective_model_context(ctx, provider_id, model_id).await;
-    if caps.context_length.is_none() {
-        caps.context_length = load_options.ctx_size;
-    }
+    clamp_capabilities_to_loaded_context(&mut caps, load_options.ctx_size);
 
     let has_images = history.iter().any(|m| !m.images.is_empty());
     if has_images {
@@ -4365,12 +4393,24 @@ async fn run_ephemeral_chat_turn_inner(
         }
     }
 
-    let params = resolve_sampling_params(
+    let mut params = resolve_sampling_params(
         conversation_params,
         None,
         per_model_sampling.as_ref(),
         &settings.default_sampling,
         caps,
+    );
+    let output_reserve = u32::try_from(
+        ContextBudgetConfig::for_context_length(caps.context_length, params.max_tokens)
+            .output_reserve_tokens,
+    )
+    .unwrap_or(u32::MAX)
+    .max(1);
+    params.max_tokens = Some(
+        params
+            .max_tokens
+            .map_or(output_reserve, |configured| configured.min(output_reserve))
+            .max(1),
     );
 
     let effective_system = if system_prompt.trim().is_empty() {
@@ -4923,46 +4963,103 @@ async fn run_persisted_chat_turn(
                     };
                     let arguments_pretty = serde_json::to_string_pretty(&parsed_args)
                         .unwrap_or_else(|_| call.arguments_json.clone());
+                    let action_summary = tool_activity_summary(&tool_def.name, &parsed_args);
 
-                    let approval_id = new_ulid();
-                    let (tx, rx) = oneshot::channel();
-                    ctx.pending_approvals
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .insert(approval_id.clone(), tx);
-
+                    let settings = ctx.settings_service.load().await.unwrap_or_default();
+                    let auto_approved = is_auto_approved_safe_tool(
+                        settings.tool_approval_mode,
+                        &tool_def.server_id,
+                        ctx.deps
+                            .tool_registry
+                            .safety_class(&tool_ctx, &tool_def.qualified_name),
+                    );
                     emit_ignoring_closed(
                         &ctx,
-                        ControlEvent::ToolApprovalRequested(PendingToolApproval {
-                            approval_id: approval_id.clone(),
+                        ControlEvent::ToolActivityUpdated {
                             conversation_id: conversation_id.clone(),
                             tool_call_id: call.id.clone(),
-                            server_id: tool_def.server_id.clone(),
                             server_name: tool_def.server_name.clone(),
                             tool_name: tool_def.name.clone(),
-                            qualified_name: tool_def.qualified_name.clone(),
-                            arguments_pretty,
-                        }),
+                            action_summary: action_summary.clone(),
+                            phase: ToolActivityPhase::Requested,
+                        },
                     )
                     .await;
 
-                    let decision = tokio::select! {
-                        biased;
-                        () = plan.cancel.cancelled() => None,
-                        res = rx => res.ok(),
-                    };
-
-                    ctx.pending_approvals
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .remove(&approval_id);
-                    emit_ignoring_closed(&ctx, ControlEvent::ToolApprovalResolved { approval_id })
+                    let decision = if auto_approved {
+                        Some(ToolApprovalDecision::Approve)
+                    } else {
+                        emit_ignoring_closed(
+                            &ctx,
+                            ControlEvent::ToolActivityUpdated {
+                                conversation_id: conversation_id.clone(),
+                                tool_call_id: call.id.clone(),
+                                server_name: tool_def.server_name.clone(),
+                                tool_name: tool_def.name.clone(),
+                                action_summary: action_summary.clone(),
+                                phase: ToolActivityPhase::AwaitingApproval,
+                            },
+                        )
                         .await;
+                        let approval_id = new_ulid();
+                        let (tx, rx) = oneshot::channel();
+                        ctx.pending_approvals
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .insert(approval_id.clone(), tx);
+
+                        emit_ignoring_closed(
+                            &ctx,
+                            ControlEvent::ToolApprovalRequested(PendingToolApproval {
+                                approval_id: approval_id.clone(),
+                                conversation_id: conversation_id.clone(),
+                                tool_call_id: call.id.clone(),
+                                server_id: tool_def.server_id.clone(),
+                                server_name: tool_def.server_name.clone(),
+                                tool_name: tool_def.name.clone(),
+                                qualified_name: tool_def.qualified_name.clone(),
+                                arguments_pretty,
+                            }),
+                        )
+                        .await;
+
+                        let decision = tokio::select! {
+                            biased;
+                            () = plan.cancel.cancelled() => None,
+                            res = rx => res.ok(),
+                        };
+
+                        ctx.pending_approvals
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .remove(&approval_id);
+                        emit_ignoring_closed(
+                            &ctx,
+                            ControlEvent::ToolApprovalResolved { approval_id },
+                        )
+                        .await;
+                        decision
+                    };
 
                     let Some(decision) = decision else {
                         cancelled_during_tools = true;
                         break;
                     };
+                    let was_denied = matches!(&decision, ToolApprovalDecision::Deny { .. });
+                    if !was_denied {
+                        emit_ignoring_closed(
+                            &ctx,
+                            ControlEvent::ToolActivityUpdated {
+                                conversation_id: conversation_id.clone(),
+                                tool_call_id: call.id.clone(),
+                                server_name: tool_def.server_name.clone(),
+                                tool_name: tool_def.name.clone(),
+                                action_summary: action_summary.clone(),
+                                phase: ToolActivityPhase::Running,
+                            },
+                        )
+                        .await;
+                    }
 
                     let exec_res = match decision {
                         ToolApprovalDecision::Deny { reason } => ToolExecutionResult {
@@ -5051,6 +5148,24 @@ async fn run_persisted_chat_turn(
                             }
                         }
                     };
+                    emit_ignoring_closed(
+                        &ctx,
+                        ControlEvent::ToolActivityUpdated {
+                            conversation_id: conversation_id.clone(),
+                            tool_call_id: call.id.clone(),
+                            server_name: tool_def.server_name.clone(),
+                            tool_name: tool_def.name.clone(),
+                            action_summary: action_summary.clone(),
+                            phase: if was_denied {
+                                ToolActivityPhase::Denied
+                            } else if exec_res.is_error {
+                                ToolActivityPhase::Failed
+                            } else {
+                                ToolActivityPhase::Completed
+                            },
+                        },
+                    )
+                    .await;
                     (exec_res, tool_def.name, tool_def.server_name)
                 }
             };
@@ -5235,9 +5350,7 @@ async fn run_persisted_chat_turn_inner(
 
     let (mut caps, per_model_sampling) =
         resolve_effective_model_context(ctx, provider_id, model_id).await;
-    if caps.context_length.is_none() {
-        caps.context_length = load_options.ctx_size;
-    }
+    clamp_capabilities_to_loaded_context(&mut caps, load_options.ctx_size);
     let bound_assistant = if let Some(ref aid) = conversation.assistant_id {
         ctx.deps
             .assistants
@@ -5248,7 +5361,7 @@ async fn run_persisted_chat_turn_inner(
     } else {
         None
     };
-    let params = resolve_sampling_params(
+    let mut params = resolve_sampling_params(
         &conversation.params,
         bound_assistant.as_ref().map(|a| &a.params),
         per_model_sampling.as_ref(),
@@ -5471,6 +5584,15 @@ async fn run_persisted_chat_turn_inner(
         latest_user_query,
         &context_cfg,
     );
+    let output_reserve = u32::try_from(context_report.category_tokens.output_reserve)
+        .unwrap_or(u32::MAX)
+        .max(1);
+    params.max_tokens = Some(
+        params
+            .max_tokens
+            .map_or(output_reserve, |configured| configured.min(output_reserve))
+            .max(1),
+    );
     for item in &selected_skills {
         context_report.trace.push(ContextTraceEntry {
             category: "skill".to_owned(),
@@ -5487,6 +5609,7 @@ async fn run_persisted_chat_turn_inner(
         .max(1);
     context_report.turn_index = u32::try_from(user_turns).unwrap_or(u32::MAX);
     context_report.created_at = unix_timestamp_secs();
+    let context_budget_failure = context_budget_error(&context_report);
 
     tracing::debug!(
         conversation_id = %conversation.id,
@@ -5513,6 +5636,13 @@ async fn run_persisted_chat_turn_inner(
         },
     )
     .await;
+
+    if let Some(message) = context_budget_failure {
+        return PersistedStreamOutcome::Failed {
+            code: "context_limit",
+            message,
+        };
+    }
 
     let request = ChatRequest {
         model: model_id.clone(),
@@ -7768,6 +7898,150 @@ async fn handle_load_project_files_cmd(ctx: &RuntimeCtx, project_id: ProjectId) 
     }
 }
 
+async fn call_workspace_read_tool(
+    ctx: &RuntimeCtx,
+    project_id: &ProjectId,
+    tool_name: &str,
+    arguments: serde_json::Value,
+) -> Result<String, String> {
+    let root = resolve_project_root_dir(ctx, project_id)
+        .await
+        .ok_or_else(|| "Choose a project folder before browsing workspace files.".to_owned())?;
+    let tool_ctx = ToolExecutionContext {
+        project_id: Some(project_id.clone()),
+        project_root: Some(root),
+        conversation_id: None,
+    };
+    let result = ctx
+        .deps
+        .tool_registry
+        .call_native(
+            &tool_ctx,
+            new_ulid(),
+            &format!("coding__{tool_name}"),
+            arguments,
+            CancellationToken::new(),
+        )
+        .await
+        .ok_or_else(|| "Coding Agent workspace tools are unavailable.".to_owned())?
+        .map_err(|err| err.to_string())?;
+    if result.result.is_error {
+        return Err(result.result.content);
+    }
+    Ok(result.result.content)
+}
+
+async fn handle_browse_workspace_cmd(
+    ctx: &RuntimeCtx,
+    project_id: ProjectId,
+    relative_path: String,
+) {
+    let entries = call_workspace_read_tool(
+        ctx,
+        &project_id,
+        "list_dir",
+        serde_json::json!({ "path": relative_path }),
+    )
+    .await
+    .map(|text| {
+        text.lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect()
+    });
+    emit_ignoring_closed(
+        ctx,
+        ControlEvent::WorkspaceEntriesLoaded {
+            project_id,
+            relative_path,
+            entries,
+        },
+    )
+    .await;
+}
+
+async fn handle_read_workspace_file_cmd(
+    ctx: &RuntimeCtx,
+    project_id: ProjectId,
+    relative_path: String,
+) {
+    let content = call_workspace_read_tool(
+        ctx,
+        &project_id,
+        "read_file",
+        serde_json::json!({ "path": relative_path }),
+    )
+    .await
+    .and_then(|text| {
+        let prefix = format!("File: {relative_path}\n");
+        text.strip_prefix(&prefix)
+            .map(str::to_owned)
+            .ok_or_else(|| "Workspace file preview returned an unexpected response.".to_owned())
+    });
+    emit_ignoring_closed(
+        ctx,
+        ControlEvent::WorkspaceFileLoaded {
+            project_id,
+            relative_path,
+            content,
+        },
+    )
+    .await;
+}
+
+fn tool_activity_summary(tool_name: &str, arguments: &serde_json::Value) -> String {
+    let safe_value = |key: &str| {
+        arguments
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::split_whitespace)
+            .map(|parts| parts.collect::<Vec<_>>().join(" "))
+            .map(|value| value.chars().take(72).collect::<String>())
+            .filter(|value| !value.is_empty())
+    };
+    match tool_name {
+        "read_file" => safe_value("path").map_or_else(
+            || "Read a workspace file".to_owned(),
+            |path| format!("Read {path}"),
+        ),
+        "list_dir" => safe_value("path").map_or_else(
+            || "Listed workspace files".to_owned(),
+            |path| format!("Listed {path}"),
+        ),
+        "search_code" => safe_value("pattern").map_or_else(
+            || "Searched workspace files".to_owned(),
+            |pattern| format!("Searched for \"{pattern}\""),
+        ),
+        "propose_edit" => safe_value("path").map_or_else(
+            || "Proposed a workspace edit".to_owned(),
+            |path| format!("Proposed edit {path}"),
+        ),
+        "run_command" => safe_value("program").map_or_else(
+            || "Ran a workspace command".to_owned(),
+            |program| format!("Ran {program}"),
+        ),
+        "git_status" => "Checked Git status".to_owned(),
+        "git_diff" => safe_value("path").map_or_else(
+            || "Reviewed a Git diff".to_owned(),
+            |path| format!("Reviewed Git diff for {path}"),
+        ),
+        "git_log" => "Read Git history".to_owned(),
+        "git_commit" => "Created a Git commit".to_owned(),
+        _ => format!("Use {tool_name}"),
+    }
+}
+
+fn is_auto_approved_safe_tool(
+    mode: ToolApprovalMode,
+    server_id: &McpServerId,
+    safety_class: ToolSafetyClass,
+) -> bool {
+    mode == ToolApprovalMode::AutoApproveSafeReads
+        && server_id.as_str() == "native-coding"
+        && safety_class == ToolSafetyClass::ReadOnly
+}
+
 async fn handle_delete_project_file_cmd(
     ctx: &RuntimeCtx,
     project_id: ProjectId,
@@ -8278,6 +8552,26 @@ async fn resolve_effective_load_options(
     options
 }
 
+fn context_budget_error(report: &ContextAssemblyReport) -> Option<String> {
+    (report.estimated_prompt_tokens > report.budget_tokens).then(|| {
+        "This chat and its required instructions are too large for the active model's context. Shorten the message or choose a model with a larger context window.".to_owned()
+    })
+}
+
+/// Uses the context size actually requested for this loaded model instead of the provider's
+/// advertised maximum when that maximum is larger than the active runtime allocation.
+fn clamp_capabilities_to_loaded_context(
+    caps: &mut ModelCapabilities,
+    loaded_context_size: Option<u32>,
+) {
+    if let Some(loaded) = loaded_context_size.filter(|size| *size >= 512) {
+        caps.context_length = Some(
+            caps.context_length
+                .map_or(loaded, |reported| reported.min(loaded)),
+        );
+    }
+}
+
 async fn active_unified_tools_for_turn(
     ctx: &RuntimeCtx,
     tool_ctx: &ToolExecutionContext,
@@ -8616,5 +8910,50 @@ mod tests {
 
         producer.join().unwrap();
         assert_eq!(completed_count, 500);
+    }
+
+    #[test]
+    fn automatic_approval_only_covers_read_only_builtin_workspace_tools() {
+        assert!(!is_auto_approved_safe_tool(
+            ToolApprovalMode::AskEveryAction,
+            &McpServerId::new("native-coding"),
+            ToolSafetyClass::ReadOnly,
+        ));
+        assert!(is_auto_approved_safe_tool(
+            ToolApprovalMode::AutoApproveSafeReads,
+            &McpServerId::new("native-coding"),
+            ToolSafetyClass::ReadOnly,
+        ));
+        for (server, safety) in [
+            ("external-mcp", ToolSafetyClass::ReadOnly),
+            ("native-coding", ToolSafetyClass::ProposeEdit),
+            ("native-coding", ToolSafetyClass::ExecuteCommand),
+            ("native-coding", ToolSafetyClass::GitCommit),
+        ] {
+            assert!(!is_auto_approved_safe_tool(
+                ToolApprovalMode::AutoApproveSafeReads,
+                &McpServerId::new(server),
+                safety,
+            ));
+        }
+    }
+
+    #[test]
+    fn local_context_overflow_message_suggests_a_recovery_action() {
+        let report = ContextAssemblyReport {
+            budget_tokens: 768,
+            estimated_prompt_tokens: 769,
+            ..Default::default()
+        };
+        let message = context_budget_error(&report).expect("overflow is reported before request");
+        assert!(message.contains("Shorten the message"));
+        assert!(
+            context_budget_error(&ContextAssemblyReport {
+                budget_tokens: 768,
+                estimated_prompt_tokens: 768,
+                ..Default::default()
+            })
+            .is_none()
+        );
     }
 }

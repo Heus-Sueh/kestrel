@@ -8,6 +8,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+dirs = { workspace = true }
 kestrel-core = { path = "../core" }
 keyring = { workspace = true }
 rusqlite = { workspace = true }

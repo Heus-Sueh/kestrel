@@ -183,3 +183,35 @@ async fn local_skill_store_discovers_global_and_project_packages_installs_and_bl
     let after_delete = store.discover_skills(None).await.unwrap();
     assert!(after_delete.is_empty());
 }
+
+#[tokio::test]
+async fn home_agent_skills_are_discovered_without_being_copied() {
+    let temp = tempfile::tempdir().unwrap();
+    let home_skill = temp.path().join("home/.agents/skills/home-audit/SKILL.md");
+    fs::create_dir_all(home_skill.parent().unwrap()).unwrap();
+    fs::write(
+        &home_skill,
+        "---\nname: Home Audit\ndescription: Personal audit skill\n---\nCheck the work carefully.\n",
+    )
+    .unwrap();
+
+    let store = LocalSkillStore::new(temp.path().join("kestrel-skills"))
+        .with_user_agents_skills_dir(temp.path().join("home/.agents/skills"));
+    let skills = store.discover_skills(None).await.unwrap();
+    let personal = skills.iter().find(|skill| skill.slug == "home-audit");
+
+    assert!(
+        personal.is_some(),
+        "~/.agents/skills must be discovered globally"
+    );
+    assert_eq!(
+        personal.unwrap().source_dir,
+        home_skill.parent().unwrap().display().to_string(),
+        "discovery must read the user-owned skill in place"
+    );
+    assert!(
+        home_skill.is_file(),
+        "discovery must not move the source skill"
+    );
+    fs::remove_dir_all(home_skill.ancestors().nth(2).unwrap()).unwrap();
+}

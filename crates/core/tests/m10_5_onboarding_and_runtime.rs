@@ -586,6 +586,7 @@ async fn normal_chat_gets_isolated_workspace_tools_and_loads_with_safe_ctx_size(
                     labels: vec!["tools".into()],
                     capabilities: ModelCapabilities {
                         supports_tools: CapabilitySupport::Supported,
+                        context_length: Some(131_072),
                         ..ModelCapabilities::default()
                     },
                 }])
@@ -867,6 +868,8 @@ async fn normal_chat_gets_isolated_workspace_tools_and_loads_with_safe_ctx_size(
         .unwrap();
 
     let mut saw_loading = false;
+    let mut assembled_context_length = None;
+    let mut assembled_output_reserve = None;
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             match handle.recv_control().await {
@@ -877,6 +880,10 @@ async fn normal_chat_gets_isolated_workspace_tools_and_loads_with_safe_ctx_size(
                 Some(ControlEvent::GenerationCompleted { .. }) => break,
                 Some(ControlEvent::GenerationFailed { error, .. }) => {
                     panic!("unexpected failure: {error}");
+                }
+                Some(ControlEvent::ContextAssembled { report, .. }) => {
+                    assembled_context_length = Some(report.max_context_tokens);
+                    assembled_output_reserve = Some(report.category_tokens.output_reserve);
                 }
                 None => panic!("closed"),
                 _ => {}
@@ -899,9 +906,23 @@ async fn normal_chat_gets_isolated_workspace_tools_and_loads_with_safe_ctx_size(
             "auto-load must request >= 8192 ctx_size instead of Lemonade's tiny 2048 default, got {:?}",
             load_opts[0]
         );
+        assert_eq!(
+            assembled_context_length,
+            load_opts[0].ctx_size.map(|size| size as usize),
+            "prompt budget must use the effective loaded context size, not the provider's larger model maximum"
+        );
 
         let reqs = captured_requests.lock().unwrap();
         assert_eq!(reqs.len(), 1);
+        assert!(
+            reqs[0].params.max_tokens.is_some(),
+            "requests must explicitly cap output tokens to the reserved context budget"
+        );
+        assert_eq!(
+            reqs[0].params.max_tokens,
+            assembled_output_reserve.map(|reserve| u32::try_from(reserve).unwrap()),
+            "provider max_tokens must match the reserved output budget"
+        );
         assert!(
             reqs[0]
                 .tools
