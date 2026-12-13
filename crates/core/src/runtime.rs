@@ -5291,6 +5291,7 @@ async fn run_persisted_chat_turn(
     let turn_started_at = Instant::now();
     let mut activity_started = false;
     let mut total_tools_executed: usize = 0;
+    let mut auto_nudge_count: usize = 0;
     let agent_kind = if plan.conversation.project_id.is_some() {
         AgentKind::Coding
     } else {
@@ -5665,12 +5666,27 @@ async fn run_persisted_chat_turn(
         // Strict ordering barrier: flush buffered deltas before committing & emitting terminal/tool events.
         ctx.coalescer.flush_stream(&conversation_id, &message_id);
 
+        let hit_tool_round_cap = matches!(outcome, PersistedStreamOutcome::Completed)
+            && !accumulated_tool_calls.is_empty()
+            && round + 1 >= MAX_TOOL_ROUNDS;
+        if hit_tool_round_cap {
+            accumulated_content.push_str(&format!(
+                "\n\n*(Reached the maximum of {MAX_TOOL_ROUNDS} automatic tool steps for this turn. Send \"continue\" to keep going.)*"
+            ));
+        }
         let wants_tool_round = matches!(outcome, PersistedStreamOutcome::Completed)
             && !accumulated_tool_calls.is_empty()
             && round + 1 < MAX_TOOL_ROUNDS;
+        let wants_narration_nudge = matches!(outcome, PersistedStreamOutcome::Completed)
+            && accumulated_tool_calls.is_empty()
+            && total_tools_executed > 0
+            && auto_nudge_count < 2
+            && round + 1 < MAX_TOOL_ROUNDS
+            && looks_like_unfinished_tool_narration(&accumulated_content);
+        let will_continue_loop = wants_tool_round || wants_narration_nudge;
 
         let is_completed = matches!(outcome, PersistedStreamOutcome::Completed);
-        let completion_stats = if is_completed && !wants_tool_round {
+        let completion_stats = if is_completed && !will_continue_loop {
             match provider.as_ref() {
                 Some(provider) => {
                     collect_completion_stats(provider, sse_usage, &ctx.shutdown_token).await
@@ -5700,7 +5716,7 @@ async fn run_persisted_chat_turn(
             });
         }
         let mut turn_links_to_persist: Vec<MessageResourceLink> = Vec::new();
-        if !wants_tool_round && !turn_resource_refs.is_empty() {
+        if !will_continue_loop && !turn_resource_refs.is_empty() {
             let mut blocks = Vec::with_capacity(turn_resource_refs.len() + 1);
             if !accumulated_content.is_empty() {
                 blocks.push(MessageBlock::Text {
@@ -5793,6 +5809,44 @@ async fn run_persisted_chat_turn(
             },
         )
         .await;
+
+        if wants_narration_nudge {
+            auto_nudge_count += 1;
+            ctx.activity
+                .emit(
+                    &task_id,
+                    Some(&conversation_id),
+                    AgentEventPayload::StatusUpdated {
+                        status_text: "Continuing next step…".to_owned(),
+                        source: StatusSource::Runtime,
+                        state: ActivityState::Running,
+                    },
+                )
+                .await;
+            current_branch.push(assistant_msg.clone());
+            // In-memory continuation nudge (never persisted to SQLite) so small models that
+            // narrate an imminent tool call without emitting it complete their action seamlessly.
+            current_branch.push(Message {
+                id: MessageId::new_ulid(),
+                conversation_id: conversation_id.clone(),
+                parent_id: Some(assistant_msg.id.clone()),
+                role: MessageRole::User,
+                content: "You announced the next step without invoking a tool or finishing the response. Call the needed tool directly now, or provide the complete final answer."
+                    .to_owned(),
+                reasoning: None,
+                status: MessageStatus::Completed,
+                provider_id: None,
+                model_id: None,
+                error_code: None,
+                error_message: None,
+                usage: None,
+                metadata: serde_json::json!({}),
+                created_at: unix_timestamp_secs(),
+                completed_at: Some(unix_timestamp_secs()),
+            });
+            next_parent_id = Some(assistant_msg.id.clone());
+            continue;
+        }
 
         if !wants_tool_round {
             final_terminal_event = Some(terminal_event);
@@ -11375,6 +11429,57 @@ async fn handle_install_starter_model_cmd(
     });
 }
 
+/// Detects when a small local model ended a mid-workflow turn by announcing an immediate
+/// next inspection/edit action (e.g. `"Começando por db_manager.py ..."` or `"Vou inspecionar..."`)
+/// without emitting the corresponding tool call.
+fn looks_like_unfinished_tool_narration(content: &str) -> bool {
+    let trimmed = content.trim();
+    if trimmed.is_empty() || trimmed.ends_with('?') {
+        return false;
+    }
+    let last_line = trimmed
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let lower = last_line.to_ascii_lowercase();
+
+    let trailing_ellipsis = lower.ends_with("...") || lower.ends_with('…');
+    let intent_phrases = [
+        "começando por ",
+        "comecando por ",
+        "vou inspecionar ",
+        "vou verificar ",
+        "vou analisar ",
+        "vou ler ",
+        "vou listar ",
+        "vou criar ",
+        "vou editar ",
+        "vou preparar ",
+        "agora vou ",
+        "aguarde um momento",
+        "aguarde enquanto",
+        "let me inspect ",
+        "let me check ",
+        "let me read ",
+        "i will now ",
+        "i'll now ",
+        "starting with ",
+        "next, i will ",
+        "next, i'll ",
+    ];
+    let has_intent = intent_phrases.iter().any(|p| lower.contains(p));
+    if has_intent {
+        return true;
+    }
+    if trailing_ellipsis && last_line.len() <= 140 {
+        let lower_full = trimmed.to_ascii_lowercase();
+        return intent_phrases.iter().any(|p| lower_full.contains(p));
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -11536,5 +11641,24 @@ mod tests {
             )
             .contains("incomplete tool call")
         );
+    }
+
+    #[test]
+    fn unfinished_tool_narration_detector_catches_stalled_small_model_handoffs() {
+        assert!(looks_like_unfinished_tool_narration(
+            "Vou inspecionar o `db_manager.py` e o `main_app.py`.\n\nComeçando por `db_manager.py` ..."
+        ));
+        assert!(looks_like_unfinished_tool_narration(
+            "Aguarde um momento enquanto preparo os arquivos."
+        ));
+        assert!(looks_like_unfinished_tool_narration(
+            "Let me inspect `src/main.rs` next..."
+        ));
+        assert!(!looks_like_unfinished_tool_narration(
+            "Aqui está a arquitetura completa do projeto.\n\nSe precisar de mais detalhes, basta pedir!"
+        ));
+        assert!(!looks_like_unfinished_tool_narration(
+            "Qual arquitetura você prefere adotar?"
+        ));
     }
 }

@@ -1427,6 +1427,21 @@ fn render_message_stream(
                         ui.add_space(6.0);
 
                         let linked_task = conv_id.as_ref().and_then(|cid| {
+                            // Always anchor any currently active agent task to the bottom leaf
+                            // message so live progress stays visible across multi-round tool loops.
+                            let active_for_conv = state
+                                .agent_task_order
+                                .iter()
+                                .rev()
+                                .filter_map(|tid| state.agent_tasks.get(tid))
+                                .find(|task| {
+                                    task.session_id.as_ref() == Some(cid) && task.state.is_active()
+                                })
+                                .cloned();
+                            if is_leaf && active_for_conv.is_some() {
+                                return active_for_conv;
+                            }
+                            let active_id = active_for_conv.as_ref().map(|t| &t.task_id);
                             state
                                 .agent_task_order
                                 .iter()
@@ -1434,6 +1449,7 @@ fn render_message_stream(
                                 .filter_map(|tid| state.agent_tasks.get(tid))
                                 .find(|task| {
                                     task.session_id.as_ref() == Some(cid)
+                                        && active_id != Some(&task.task_id)
                                         && (task.message_id.as_ref() == Some(&msg_id)
                                             || (is_leaf && task.message_id.is_none()))
                                 })

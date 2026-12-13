@@ -1126,7 +1126,7 @@ pub fn truncate_document_text(text: &str) -> String {
 }
 
 /// Maximum number of agentic tool-calling rounds allowed within a single user turn.
-pub const MAX_TOOL_ROUNDS: usize = 8;
+pub const MAX_TOOL_ROUNDS: usize = 16;
 
 /// Maximum UTF-8 byte length captured from a single MCP tool execution output (64 KiB).
 pub const MAX_TOOL_OUTPUT_BYTES: usize = 64 * 1024;

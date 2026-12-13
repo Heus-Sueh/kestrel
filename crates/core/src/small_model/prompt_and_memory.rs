@@ -278,7 +278,7 @@ pub fn compose_adaptive_prompt(input: &AdaptivePromptInput<'_>) -> AdaptivePromp
     {
         let block = format!(
             "Workspace Agent Instructions:\n\
-             Direct workspace tools confined to `{root}`: use `coding__propose_edit`, `coding__list_dir`, `coding__read_file`, `coding__search_code`, and `coding__run_command` directly rather than pasting full manual file dumps."
+             Direct workspace tools confined to `{root}`: call `coding__propose_edit`, `coding__list_dir`, `coding__read_file`, `coding__search_code`, and `coding__run_command` directly in the same turn rather than pasting full manual file dumps or ending your message after announcing a next step without calling the tool."
         );
         let tokens = estimate_tokens_for_model(&block, input.tokenizer);
         used_tokens = used_tokens.saturating_add(tokens);
