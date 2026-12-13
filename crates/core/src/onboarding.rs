@@ -121,6 +121,12 @@ pub fn friendly_runtime_error(raw: &str) -> String {
     } else if lower.contains("not found") && lower.contains("model") {
         "That model isn't downloaded yet. Pick a model from Models to download it in one click."
             .to_owned()
+    } else if lower.contains("failed to parse tool call arguments")
+        || (lower.contains("tool call") && lower.contains("json.exception.parse_error"))
+        || (lower.contains("missing closing quote") && lower.contains("tool call"))
+    {
+        "The model produced an incomplete tool call (often because the file was too large for one edit). Try asking it to split the changes into smaller files or click Retry."
+            .to_owned()
     } else {
         raw.to_owned()
     }

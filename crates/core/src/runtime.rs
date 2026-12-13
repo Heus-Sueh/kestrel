@@ -4796,7 +4796,7 @@ async fn run_persisted_chat_turn(
             });
         }
 
-        let outcome = match provider.as_ref() {
+        let mut outcome = match provider.as_ref() {
             None => PersistedStreamOutcome::Failed {
                 code: "provider_unavailable",
                 message: format!("provider '{provider_id}' is not configured or is disabled"),
@@ -4810,7 +4810,7 @@ async fn run_persisted_chat_turn(
                     provider,
                     &model_id,
                     &current_branch,
-                    assistant_prefill,
+                    assistant_prefill.clone(),
                     &plan.cancel,
                     live_snapshot.as_ref(),
                     &mut accumulated_content,
@@ -4821,6 +4821,114 @@ async fn run_persisted_chat_turn(
                 .await
             }
         };
+
+        // Single automatic recovery retry when llama-server / Lemonade rejects truncated or
+        // malformed tool-call JSON arguments from a small model.
+        if let Some(provider) = provider.as_ref()
+            && !plan.cancel.is_cancelled()
+            && matches!(
+                &outcome,
+                PersistedStreamOutcome::Failed {
+                    code: "protocol_error",
+                    message,
+                } if is_tool_call_json_parse_error(message)
+            )
+        {
+            tracing::warn!(
+                conversation_id = %conversation_id,
+                message_id = %message_id,
+                "provider rejected malformed/truncated tool-call JSON; retrying once with split/escape repair guidance"
+            );
+            let retry_activity_id = format!("tool_json_retry_{}", message_id);
+            emit_ignoring_closed(
+                &ctx,
+                ControlEvent::ToolActivityUpdated {
+                    conversation_id: conversation_id.clone(),
+                    tool_call_id: retry_activity_id.clone(),
+                    server_name: "Agent".to_owned(),
+                    tool_name: "repair_retry".to_owned(),
+                    action_summary: "Retrying with a smaller, valid file edit…".to_owned(),
+                    phase: ToolActivityPhase::Requested,
+                },
+            )
+            .await;
+
+            // Reset partial content from the failed attempt before retrying cleanly.
+            accumulated_content.clear();
+            accumulated_reasoning.clear();
+            accumulated_tool_calls.clear();
+            sse_usage = None;
+            if let Some(ref handle) = live_snapshot {
+                *handle.lock().unwrap_or_else(PoisonError::into_inner) = Some(LiveStreamSnapshot {
+                    message_id: message_id.clone(),
+                    content: String::new(),
+                    reasoning: String::new(),
+                });
+            }
+            let mut retry_branch = current_branch.clone();
+            retry_branch.push(Message {
+                id: MessageId::new_ulid(),
+                conversation_id: conversation_id.clone(),
+                parent_id: None,
+                role: MessageRole::System,
+                content: "Your previous tool call arguments were truncated or had invalid JSON syntax. Keep the file concise or split large output across separate smaller files (e.g. index.html and styles.css), and ensure every quote and newline inside JSON strings is properly escaped.".to_owned(),
+                reasoning: None,
+                status: MessageStatus::Completed,
+                provider_id: None,
+                model_id: None,
+                error_code: None,
+                error_message: None,
+                usage: None,
+                metadata: serde_json::Value::Null,
+                created_at: unix_timestamp_secs(),
+                completed_at: Some(unix_timestamp_secs()),
+            });
+
+            outcome = run_persisted_chat_turn_inner(
+                &ctx,
+                &plan.conversation,
+                &message_id,
+                &provider_id,
+                provider,
+                &model_id,
+                &retry_branch,
+                assistant_prefill,
+                &plan.cancel,
+                live_snapshot.as_ref(),
+                &mut accumulated_content,
+                &mut accumulated_reasoning,
+                &mut accumulated_tool_calls,
+                &mut sse_usage,
+            )
+            .await;
+
+            let retry_phase = if matches!(outcome, PersistedStreamOutcome::Completed) {
+                ToolActivityPhase::Completed
+            } else {
+                ToolActivityPhase::Failed
+            };
+            emit_ignoring_closed(
+                &ctx,
+                ControlEvent::ToolActivityUpdated {
+                    conversation_id: conversation_id.clone(),
+                    tool_call_id: retry_activity_id,
+                    server_name: "Agent".to_owned(),
+                    tool_name: "repair_retry".to_owned(),
+                    action_summary: "Retried with a smaller, valid file edit".to_owned(),
+                    phase: retry_phase,
+                },
+            )
+            .await;
+        }
+
+        if let PersistedStreamOutcome::Failed {
+            code: "protocol_error",
+            message,
+        } = &mut outcome
+            && is_tool_call_json_parse_error(message)
+        {
+            *message = crate::onboarding::friendly_runtime_error(message);
+        }
 
         // Strict ordering barrier: flush buffered deltas before committing & emitting terminal/tool events.
         ctx.coalescer.flush_stream(&conversation_id, &message_id);
@@ -8031,6 +8139,13 @@ fn strip_workspace_line_numbers(body: &str) -> String {
     stripped.join("\n")
 }
 
+fn is_tool_call_json_parse_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("failed to parse tool call arguments")
+        || (lower.contains("tool call") && lower.contains("json.exception.parse_error"))
+        || (lower.contains("missing closing quote") && lower.contains("tool call"))
+}
+
 fn short_tool_name(qualified: &str) -> &str {
     qualified
         .rsplit_once("__")
@@ -9113,6 +9228,16 @@ mod tests {
         assert_eq!(
             preparing_tool_activity_summary(short_tool_name("native__coding__propose_edit")),
             "Preparing file edit…"
+        );
+        assert!(is_tool_call_json_parse_error(
+            "invalid provider response (HTTP None): Failed to parse tool call arguments as JSON: [json.exception.parse_error.101] missing closing quote"
+        ));
+        assert!(!is_tool_call_json_parse_error("connection refused"));
+        assert!(
+            crate::onboarding::friendly_runtime_error(
+                "Failed to parse tool call arguments as JSON: [json.exception.parse_error.101]"
+            )
+            .contains("incomplete tool call")
         );
     }
 }
