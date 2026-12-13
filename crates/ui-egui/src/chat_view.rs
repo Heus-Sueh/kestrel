@@ -12,7 +12,10 @@ use egui::{
     Align, Button, Color32, ComboBox, CornerRadius, Frame, Id, Key, Label, Layout, Margin,
     Modifiers, Panel, RichText, Role, Stroke, TextEdit, Ui, Vec2, WidgetInfo,
 };
-use fastframe_ui::{Attachment, DragStyle, DropConfiguration, DropState, Size, drag_styles};
+use fastframe_ui::{
+    Attachment, Disclosure, DragStyle, DropConfiguration, DropState, Size, drag_styles,
+};
+use fastframe_ui_editor::{CodeEditor, Language};
 use kestrel_core::chat_service::unix_timestamp_secs;
 use kestrel_core::domain::{
     CapabilitySupport, ExportFormat, InferenceStats, MessageId, MessageRole, MessageStatus,
@@ -24,7 +27,7 @@ use kestrel_core::export::suggested_export_filename;
 use crate::icons::{Icon, icon_atom};
 use crate::markdown::{MarkdownBlockCache, MarkdownRenderStyle};
 use crate::state::{AgentPanelTab, QuickStreamStatus, UiViewState};
-use crate::theme::ThemeTokens;
+use crate::theme::{KestrelCodeEditorStyle, ThemeTokens};
 use crate::virtual_list::VirtualLayoutKey;
 
 const MAX_CHAT_WIDTH: f32 = 760.0;
@@ -1038,12 +1041,7 @@ fn render_message_stream(
                         .get("is_error")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
-                    let expanded = state.expanded_tool_messages.contains(&msg_id);
-                    let chevron = if expanded {
-                        Icon::ChevronDown
-                    } else {
-                        Icon::ChevronRight
-                    };
+                    let mut expanded = state.expanded_tool_messages.contains(&msg_id);
                     let activity = conv_id.as_ref().and_then(|conversation_id| {
                         msg_metadata
                             .get("tool_call_id")
@@ -1070,71 +1068,89 @@ fn render_message_stream(
                         .inner_margin(Margin::symmetric(12, 8))
                         .show(ui, |ui| {
                             ui.set_max_width(col_width);
-                            ui.horizontal_wrapped(|ui| {
-                                let toggle_btn = ui.add(
-                                    Button::new((
-                                        icon_atom(chevron, 13.0, tokens.text_secondary),
-                                        RichText::new(&tool_title)
-                                            .small()
-                                            .strong()
-                                            .color(tokens.text_primary),
-                                    ))
-                                    .fill(Color32::TRANSPARENT)
-                                    .stroke(Stroke::NONE),
-                                );
-                                if toggle_btn.has_focus() {
-                                    draw_focus_ring(ui, toggle_btn.rect, 6, tokens);
-                                }
-                                let toggle_label = format!("Show details for {tool_title}");
-                                toggle_btn.widget_info(|| {
-                                    WidgetInfo::selected(
-                                        Role::Button,
-                                        true,
-                                        expanded,
-                                        toggle_label.clone(),
-                                    )
-                                });
-                                if toggle_btn.clicked() {
-                                    state.toggle_tool_message_expanded(&msg_id);
-                                }
-
-                                let badge_color = if is_err {
-                                    tokens.status_error
-                                } else {
-                                    tokens.status_ok
-                                };
-                                let badge_text = if is_err { "Failed" } else { "Done" };
-                                ui.label(RichText::new(badge_text).small().color(badge_color));
-                            });
-
-                            if state.expanded_tool_messages.contains(&msg_id) {
-                                ui.add_space(6.0);
-                                Frame::NONE
-                                    .fill(tokens.bg_sidebar)
-                                    .stroke(Stroke::new(1.0, tokens.border_subtle))
-                                    .corner_radius(CornerRadius::same(8))
-                                    .inner_margin(Margin::same(8))
-                                    .show(ui, |ui| {
-                                        egui::ScrollArea::vertical()
-                                            .id_salt(format!("kestrel_tool_out_{msg_id}"))
-                                            .max_height(240.0)
-                                            .show(ui, |ui| {
-                                                let body = if content.is_empty() {
-                                                    "(empty tool output)"
-                                                } else {
-                                                    content.as_str()
-                                                };
-                                                ui.add(
-                                                    Label::new(
-                                                        RichText::new(body)
-                                                            .monospace()
-                                                            .small()
-                                                            .color(tokens.text_primary),
-                                                    )
-                                                    .selectable(true),
-                                                );
+                            let was_expanded = expanded;
+                            Disclosure::new(&tool_title)
+                                .id_salt(("kestrel_tool_disclosure", msg_id.as_str()))
+                                .open(&mut expanded)
+                                .gap(6.0)
+                                .show_with_header(
+                                    ui,
+                                    |ui, open| {
+                                        let chevron = if *open {
+                                            Icon::ChevronDown
+                                        } else {
+                                            Icon::ChevronRight
+                                        };
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 8.0;
+                                            let toggle_btn = ui.add(
+                                                Button::new((
+                                                    icon_atom(chevron, 13.0, tokens.text_secondary),
+                                                    RichText::new(&tool_title)
+                                                        .small()
+                                                        .strong()
+                                                        .color(tokens.text_primary),
+                                                ))
+                                                .fill(Color32::TRANSPARENT)
+                                                .stroke(Stroke::NONE),
+                                            );
+                                            if toggle_btn.has_focus() {
+                                                draw_focus_ring(ui, toggle_btn.rect, 6, tokens);
+                                            }
+                                            let toggle_label =
+                                                format!("Show details for {tool_title}");
+                                            let is_open = *open;
+                                            toggle_btn.widget_info(|| {
+                                                WidgetInfo::selected(
+                                                    Role::Button,
+                                                    true,
+                                                    is_open,
+                                                    toggle_label.clone(),
+                                                )
                                             });
-                                    });
+                                            if toggle_btn.clicked() {
+                                                *open = !*open;
+                                            }
+
+                                            let badge_color = if is_err {
+                                                tokens.status_error
+                                            } else {
+                                                tokens.status_ok
+                                            };
+                                            let badge_text = if is_err { "Failed" } else { "Done" };
+                                            ui.add(
+                                                fastframe_ui::Tag::custom(
+                                                    badge_text,
+                                                    tokens.bg_sidebar,
+                                                    badge_color,
+                                                    tokens.border_subtle,
+                                                )
+                                                .small(),
+                                            );
+                                        });
+                                    },
+                                    |ui| {
+                                        let mut body = if content.is_empty() {
+                                            "(empty tool output)".to_owned()
+                                        } else {
+                                            content.clone()
+                                        };
+                                        let lines = body.lines().count().clamp(1, 14);
+                                        CodeEditor::new(&mut body)
+                                            .language(Language::Plain)
+                                            .style(&KestrelCodeEditorStyle)
+                                            .readonly(true)
+                                            .line_numbers(false)
+                                            .find(true)
+                                            .rows(lines)
+                                            .max_height(240.0)
+                                            .font(egui::FontId::monospace(12.5 * font_scale))
+                                            .id_salt(("kestrel_tool_out_editor", msg_id.as_str()))
+                                            .show(ui);
+                                    },
+                                );
+                            if expanded != was_expanded {
+                                state.toggle_tool_message_expanded(&msg_id);
                             }
                         });
                     ui.add_space(12.0);
@@ -1193,61 +1209,72 @@ fn render_message_stream(
                             }
                         });
 
-                        // Collapsible reasoning disclosure with crisp Lucide chevron SVG
+                        // Collapsible reasoning disclosure powered by fastframe-ui Disclosure
                         if let Some(ref reasoning_text) = reasoning
                             && !reasoning_text.is_empty()
                         {
                             ui.add_space(6.0);
-                            let expanded = state.active_chat.messages[idx].reasoning_expanded;
-                            let chevron = if expanded {
-                                Icon::ChevronDown
-                            } else {
-                                Icon::ChevronRight
-                            };
-                            let toggle_btn = ui.add(
-                                Button::new((
-                                    icon_atom(chevron, 12.0, tokens.text_secondary),
-                                    RichText::new("Reasoning")
-                                        .small()
-                                        .color(tokens.text_secondary),
-                                ))
-                                .fill(tokens.bg_elevated)
-                                .stroke(Stroke::new(1.0, tokens.border_subtle))
-                                .corner_radius(CornerRadius::same(8)),
-                            );
-                            let toggle_label = format!("Toggle reasoning for message {msg_id}");
-                            if toggle_btn.has_focus() {
-                                draw_focus_ring(ui, toggle_btn.rect, 8, tokens);
-                            }
-                            toggle_btn.widget_info(|| {
-                                WidgetInfo::selected(
-                                    Role::Button,
-                                    true,
-                                    expanded,
-                                    toggle_label.clone(),
-                                )
-                            });
-                            if toggle_btn.clicked() {
-                                state.active_chat.messages[idx].reasoning_expanded = !expanded;
-                            }
-                            if state.active_chat.messages[idx].reasoning_expanded {
-                                ui.add_space(4.0);
-                                Frame::NONE
-                                    .fill(tokens.bg_sidebar)
-                                    .stroke(Stroke::new(1.0, tokens.border_subtle))
-                                    .corner_radius(CornerRadius::same(10))
-                                    .inner_margin(Margin::symmetric(12, 10))
-                                    .show(ui, |ui| {
-                                        ui.add(
-                                            Label::new(
-                                                RichText::new(reasoning_text)
+                            let mut expanded = state.active_chat.messages[idx].reasoning_expanded;
+                            Disclosure::new("Reasoning")
+                                .id_salt(("kestrel_reasoning_disclosure", msg_id.as_str()))
+                                .open(&mut expanded)
+                                .gap(6.0)
+                                .show_with_header(
+                                    ui,
+                                    |ui, open| {
+                                        let chevron = if *open {
+                                            Icon::ChevronDown
+                                        } else {
+                                            Icon::ChevronRight
+                                        };
+                                        let toggle_btn = ui.add(
+                                            Button::new((
+                                                icon_atom(chevron, 12.0, tokens.text_secondary),
+                                                RichText::new("Reasoning")
                                                     .small()
                                                     .color(tokens.text_secondary),
-                                            )
-                                            .selectable(true),
+                                            ))
+                                            .fill(tokens.bg_elevated)
+                                            .stroke(Stroke::new(1.0, tokens.border_subtle))
+                                            .corner_radius(CornerRadius::same(8)),
                                         );
-                                    });
-                            }
+                                        let toggle_label =
+                                            format!("Toggle reasoning for message {msg_id}");
+                                        if toggle_btn.has_focus() {
+                                            draw_focus_ring(ui, toggle_btn.rect, 8, tokens);
+                                        }
+                                        let is_open = *open;
+                                        toggle_btn.widget_info(|| {
+                                            WidgetInfo::selected(
+                                                Role::Button,
+                                                true,
+                                                is_open,
+                                                toggle_label.clone(),
+                                            )
+                                        });
+                                        if toggle_btn.clicked() {
+                                            *open = !*open;
+                                        }
+                                    },
+                                    |ui| {
+                                        Frame::NONE
+                                            .fill(tokens.bg_sidebar)
+                                            .stroke(Stroke::new(1.0, tokens.border_subtle))
+                                            .corner_radius(CornerRadius::same(10))
+                                            .inner_margin(Margin::symmetric(12, 10))
+                                            .show(ui, |ui| {
+                                                ui.add(
+                                                    Label::new(
+                                                        RichText::new(reasoning_text)
+                                                            .small()
+                                                            .color(tokens.text_secondary),
+                                                    )
+                                                    .selectable(true),
+                                                );
+                                            });
+                                    },
+                                );
+                            state.active_chat.messages[idx].reasoning_expanded = expanded;
                         }
 
                         ui.add_space(6.0);

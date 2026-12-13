@@ -2,17 +2,20 @@
 
 use std::cell::Cell;
 use std::fmt;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use egui::{
-    Button, CentralPanel, CornerRadius, Frame, Id, Key, KeyboardShortcut, Label, Margin, Modifiers,
-    Panel, Popup, RichText, Role, ScrollArea, Stroke, TextEdit, Ui, WidgetInfo,
+    Button, CentralPanel, CornerRadius, FontId, Frame, Id, Key, KeyboardShortcut, Label, Margin,
+    Modifiers, Panel, Popup, RichText, Role, ScrollArea, Stroke, TextEdit, Ui, WidgetInfo,
 };
 use fastframe_ui::{
-    Alert, Button as FfButton, ButtonRole, Dialog, DialogEntrance, Kbd, Slider as FfSlider, TabBar,
-    alert_styles, tab_bar_styles,
+    Alert, Button as FfButton, ButtonRole, Dialog, DialogEntrance, Kbd, Slider as FfSlider, Tab,
+    TabBar, alert_styles, tab_bar_styles,
 };
+use fastframe_ui_diff::{Diff, DiffDocument, DiffLayout};
 use kestrel_core::domain::{
     ConversationId, MessageId, ModelId, PendingToolApproval, ProviderId, ThemePreference,
     ToolApprovalDecision,
@@ -713,7 +716,7 @@ fn render_central_workspace(
                             .inner_margin(Margin::symmetric(14, 12)),
                     )
                     .show(ui, |ui| {
-                        render_agent_panel(ui, state, tokens, md_cache, on_command);
+                        render_agent_panel(ui, state, tokens, on_command);
                     });
             } else if state.agent_panel_open {
                 let response = egui::Modal::new(Id::unique("kestrel_agent_workspace_compact"))
@@ -721,7 +724,7 @@ fn render_central_workspace(
                         ui.set_max_width(
                             (ui.ctx().content_rect().width() - 48.0).clamp(280.0, 560.0),
                         );
-                        render_agent_panel(ui, state, tokens, md_cache, on_command);
+                        render_agent_panel(ui, state, tokens, on_command);
                     });
                 if response.should_close() {
                     state.agent_panel_open = false;
@@ -2138,6 +2141,7 @@ fn render_staged_diffs_modal(
                         ui,
                         edit,
                         tokens,
+                        state.settings.font_scale,
                         content_height - 48.0,
                         &mut apply_id,
                         &mut reject_id,
@@ -2206,6 +2210,7 @@ fn render_staged_diffs_modal(
                                     ui,
                                     edit,
                                     tokens,
+                                    state.settings.font_scale,
                                     content_height,
                                     &mut apply_id,
                                     &mut reject_id,
@@ -2255,10 +2260,19 @@ fn render_staged_diff_detail(
     ui: &mut Ui,
     edit: &kestrel_core::domain::StagedEdit,
     tokens: &ThemeTokens,
+    font_scale: f32,
     max_height: f32,
     apply_id: &mut Option<kestrel_core::domain::StagedEditId>,
     reject_id: &mut Option<kestrel_core::domain::StagedEditId>,
 ) {
+    let scale = font_scale.clamp(0.85, 1.60);
+    let allow_side_by_side = ui.available_width() >= 560.0;
+    let layout_id = Id::unique("kestrel_staged_diff_layout");
+    let mut layout_idx = ui.data(|d| d.get_temp::<usize>(layout_id).unwrap_or(0));
+    if !allow_side_by_side {
+        layout_idx = 0;
+    }
+
     Frame::NONE
         .fill(tokens.bg_elevated)
         .stroke(Stroke::new(1.0, tokens.border_subtle))
@@ -2310,6 +2324,17 @@ fn render_staged_diff_detail(
                         *reject_id = Some(edit.id.clone());
                     }
                 }
+                if allow_side_by_side {
+                    let tabs = TabBar::new("kestrel_staged_diff_mode_tabs", &mut layout_idx)
+                        .style(&tab_bar_styles::Segmented)
+                        .small()
+                        .tab(Tab::new("Unified"))
+                        .tab(Tab::new("Side by side"))
+                        .show(ui);
+                    if tabs.changed {
+                        ui.data_mut(|d| d.insert_temp(layout_id, layout_idx));
+                    }
+                }
             });
             if !edit.description.is_empty() {
                 ui.label(
@@ -2319,36 +2344,39 @@ fn render_staged_diff_detail(
                 );
             }
             ui.add_space(8.0);
+            let mut hasher = DefaultHasher::new();
+            edit.original_content.hash(&mut hasher);
+            edit.proposed_content.hash(&mut hasher);
+            let doc_id = Id::unique(("kestrel_staged_diff_doc", edit.id.as_str(), hasher.finish()));
+            let cached_doc = ui.data_mut(|d| {
+                d.get_temp_mut_or_insert_with(doc_id, || {
+                    Arc::new(Mutex::new(DiffDocument::new(
+                        &edit.original_content,
+                        &edit.proposed_content,
+                    )))
+                })
+                .clone()
+            });
+            let layout = if layout_idx == 1 && allow_side_by_side {
+                DiffLayout::SideBySide
+            } else {
+                DiffLayout::Unified
+            };
             Frame::NONE
                 .fill(tokens.bg_canvas)
+                .stroke(Stroke::new(1.0, tokens.border_subtle))
                 .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::same(8))
+                .inner_margin(Margin::same(4))
                 .show(ui, |ui| {
-                    ScrollArea::vertical()
-                        .id_salt(("kestrel_staged_diff_content", edit.id.as_str()))
-                        .max_height(max_height.max(120.0))
-                        .show(ui, |ui| {
-                            for line in edit.unified_diff.lines() {
-                                let color = if line.starts_with("+++")
-                                    || line.starts_with("---")
-                                    || line.starts_with("@@")
-                                {
-                                    tokens.accent_primary
-                                } else if line.starts_with('+') {
-                                    tokens.status_ok
-                                } else if line.starts_with('-') {
-                                    tokens.status_error
-                                } else {
-                                    tokens.text_secondary
-                                };
-                                ui.add(
-                                    Label::new(
-                                        RichText::new(line).monospace().small().color(color),
-                                    )
-                                    .selectable(true),
-                                );
-                            }
-                        });
+                    if let Ok(mut doc) = cached_doc.lock() {
+                        Diff::new(&mut doc)
+                            .layout(layout)
+                            .line_numbers(true)
+                            .max_height((max_height - 96.0).max(120.0))
+                            .font(FontId::monospace(13.0 * scale))
+                            .id_salt(("kestrel_staged_diff_view", edit.id.as_str(), layout_idx))
+                            .show(ui);
+                    }
                 });
         });
 }

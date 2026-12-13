@@ -534,3 +534,112 @@ fn m10_5_agent_panel_does_not_clip_and_renders_code_editor_with_zero_idle_repain
         ctx.repaint_causes()
     );
 }
+
+#[test]
+fn m10_5_agent_panel_renders_markdown_via_text_view_with_resizable_split_and_source_toggle() {
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let mut state = UiViewState::default();
+    let project_id = ProjectId::new("md-workspace");
+    state.projects.push(ProjectRecord {
+        id: project_id.clone(),
+        name: "docs".into(),
+        goal: String::new(),
+        instructions: String::new(),
+        root_dir: Some("/tmp/docs-project".into()),
+        default_provider_id: None,
+        default_model_id: None,
+        archived: false,
+        created_at: 1,
+        updated_at: 1,
+    });
+    state.active_project_id = Some(project_id.clone());
+    state.agent_panel_open = true;
+    state.agent_panel_tab = kestrel_ui::state::AgentPanelTab::Files;
+    state.apply_control_event(ControlEvent::WorkspaceEntriesLoaded {
+        project_id: project_id.clone(),
+        relative_path: ".".into(),
+        entries: Ok(vec!["guide.md".into(), "main.py".into()]),
+    });
+    state.workspace_selected_file = Some((project_id.clone(), "guide.md".into()));
+    state.apply_control_event(ControlEvent::WorkspaceFileLoaded {
+        project_id: project_id.clone(),
+        relative_path: "guide.md".into(),
+        content: Ok(
+            "# Guia do Projeto\n\n- Primeiro passo\n- Segundo passo\n\n| Arquivo | Uso |\n| --- | --- |\n| `main.py` | Entrada |\n"
+                .into(),
+        ),
+    });
+
+    let info = UiLaunchInfo {
+        data_dir: PathBuf::from("/tmp/kestrel-agent-panel-ui-test"),
+        config_path: PathBuf::from("/tmp/kestrel-agent-panel-ui-test/settings.toml"),
+        measure_startup_origin: None,
+        measure_frames: false,
+        lemonade_binary_detected: false,
+        on_open_folder: Box::new(|_| Ok(())),
+    };
+    let mut cache = MarkdownBlockCache::new();
+    let mut ime = false;
+    let viewport = Vec2::new(1280.0, 800.0);
+
+    let mut out = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime, viewport);
+    for _ in 0..4 {
+        out = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime, viewport);
+    }
+
+    let painted: Vec<String> = out
+        .shapes
+        .iter()
+        .flat_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) => vec![text.galley.job.text.clone()],
+            _ => Vec::new(),
+        })
+        .collect();
+    assert!(
+        painted.iter().any(|t| t.contains("Guia do Projeto")),
+        "TextView should render Markdown heading: {painted:?}"
+    );
+    assert!(
+        painted.iter().any(|t| t.contains("Primeiro passo")),
+        "TextView should render Markdown list item: {painted:?}"
+    );
+    assert!(
+        painted.iter().any(|t| t.contains("Entrada")),
+        "TextView should render Markdown table cell: {painted:?}"
+    );
+
+    let a11y = labels(&out);
+    assert!(
+        a11y.iter().any(|l| l == "Resize"),
+        "ResizablePanelGroup splitter should be exposed in AccessKit: {a11y:?}"
+    );
+    assert!(
+        a11y.iter().any(|l| l == "Switch guide.md to Source"),
+        "Markdown preview should expose Source toggle: {a11y:?}"
+    );
+    assert!(
+        !ctx.has_requested_repaint(),
+        "Settled TextView + ResizablePanelGroup requested repaint: {:?}",
+        ctx.repaint_causes()
+    );
+
+    // Clicking "Source" switches guide.md to CodeEditor source view cleanly.
+    let (source_out, _) = run_frame_with_events(
+        &ctx,
+        &mut state,
+        &info,
+        &mut cache,
+        &mut ime,
+        viewport,
+        click_text(&ctx, &out, "Source"),
+    );
+    let _ = source_out;
+    let settled_source = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime, viewport);
+    assert!(
+        labels(&settled_source)
+            .iter()
+            .any(|l| l == "Switch guide.md to Preview"),
+        "Source mode should expose Preview toggle"
+    );
+}

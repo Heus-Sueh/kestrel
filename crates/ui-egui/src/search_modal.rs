@@ -3,14 +3,14 @@
 use std::time::Duration;
 
 use egui::{
-    Align, Atom, Button, Color32, Context, CornerRadius, Frame, Id, Key, Layout, Modal, Modifiers,
-    RichText, Role, ScrollArea, Stroke, TextEdit, Ui, Vec2, WidgetInfo,
+    Align, Atom, Button, Color32, Context, CornerRadius, Id, Key, Layout, Modifiers, RichText,
+    Role, ScrollArea, Stroke, Ui, Vec2, WidgetInfo,
 };
-use fastframe_ui::{Button as FfButton, Kbd};
+use fastframe_ui::{Button as FfButton, Dialog, DialogEntrance, Empty, Input, Kbd};
 use kestrel_core::domain::ConversationId;
 use kestrel_core::events::AppCommand;
 
-use crate::icons::{Icon, icon_atom, show_icon};
+use crate::icons::{Icon, icon_atom};
 use crate::state::UiViewState;
 use crate::theme::ThemeTokens;
 
@@ -117,7 +117,11 @@ pub fn render_quick_search_modal(
     // Gate Up/Down/Enter interception on the search input holding focus so Tab-focused
     // buttons (e.g. "Close" or a specific result row) respond naturally to Enter.
     let search_input_id = Id::unique("kestrel_quick_search_input");
-    let search_input_focused = ctx.memory(|m| m.has_focus(search_input_id));
+    let edit_id_slot = search_input_id.with("edit_focus_id");
+    let focused_target_id = ctx
+        .data(|d| d.get_temp::<Id>(edit_id_slot))
+        .unwrap_or(search_input_id);
+    let search_input_focused = ctx.memory(|m| m.has_focus(focused_target_id));
     let mut execute_selected = false;
     if !entries.is_empty() && search_input_focused {
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
@@ -140,26 +144,28 @@ pub fn render_quick_search_modal(
     let selected_fill = ThemeTokens::surface_selected(dark_mode);
     let modal_width = (ctx.content_rect().width() - 32.0).clamp(260.0, 560.0);
     let mut clicked_entry: Option<QuickSearchEntry> = None;
+    let mut dialog_open = state.quick_search.open;
 
-    let modal_resp = Modal::new(Id::unique("kestrel_quick_search_modal")).show(ctx, |ui| {
-        ui.set_width(modal_width);
-
-        // Search input row with non-interactive Lucide magnifier icon (never a dead Tab stop).
-        ui.horizontal(|ui| {
-            show_icon(ui, Icon::Search, 16.0, tokens.text_muted);
-            let edit = ui.add(
-                TextEdit::singleline(&mut state.quick_search.query)
-                    .id(search_input_id)
-                    .frame(Frame::NONE)
-                    .desired_width(f32::INFINITY)
-                    .hint_text("Search conversations or run a quick action…"),
-            );
-            edit.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Quick search query"));
+    let dialog_resp = Dialog::new("kestrel_quick_search_modal")
+        .width(modal_width)
+        .centered()
+        .close_button(false)
+        .overlay_closable(true)
+        .entrance(DialogEntrance::None)
+        .show(ctx, &mut dialog_open, |ui| {
+            let input_resp = Input::search(&mut state.quick_search.query)
+                .id(search_input_id)
+                .width(ui.available_width())
+                .placeholder("Search conversations or run a quick action…")
+                .accessibility_label("Quick search query")
+                .clear_on_escape(false)
+                .show(ui);
+            ctx.data_mut(|d| d.insert_temp(edit_id_slot, input_resp.response.id));
             if state.quick_search.focus_input_requested {
-                edit.request_focus();
+                Input::focus(ctx, search_input_id);
                 state.quick_search.focus_input_requested = false;
             }
-            if edit.changed() {
+            if input_resp.response.changed() {
                 state.quick_search.selected_index = 0;
                 if state.quick_search.query.trim().is_empty() {
                     let mut cmds = Vec::new();
@@ -173,95 +179,96 @@ pub fn render_quick_search_modal(
                     ctx.request_repaint_after(Duration::from_millis(SEARCH_DEBOUNCE_MS));
                 }
             }
-        });
 
-        ui.add_space(6.0);
-        ui.separator();
-        ui.add_space(6.0);
+            ui.add_space(8.0);
 
-        let max_list_h = (ctx.content_rect().height() * 0.55).clamp(120.0, 340.0);
-        ScrollArea::vertical()
-            .id_salt("kestrel_quick_search_results")
-            .max_height(max_list_h)
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                if state.quick_search.loading && state.quick_search.hits.is_empty() {
-                    ui.label(
-                        RichText::new("Searching conversations…")
-                            .small()
-                            .color(tokens.text_muted),
-                    );
-                    ui.add_space(4.0);
-                }
+            let max_list_h = (ctx.content_rect().height() * 0.55).clamp(120.0, 340.0);
+            ScrollArea::vertical()
+                .id_salt("kestrel_quick_search_results")
+                .max_height(max_list_h)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    if state.quick_search.loading && state.quick_search.hits.is_empty() {
+                        ui.label(
+                            RichText::new("Searching conversations…")
+                                .small()
+                                .color(tokens.text_muted),
+                        );
+                        ui.add_space(4.0);
+                    }
 
-                if entries.is_empty() {
-                    ui.label(
-                        RichText::new("No matching conversations or actions.")
-                            .color(tokens.text_secondary),
-                    );
-                    return;
-                }
+                    if entries.is_empty() {
+                        ui.add(
+                            Empty::new()
+                                .icon(Icon::Search.image(tokens.text_muted, 18.0))
+                                .title("No results")
+                                .description("No matching conversations or actions.")
+                                .min_height(110.0),
+                        );
+                        return;
+                    }
 
-                let mut shown_conv_header = false;
-                let mut shown_action_header = false;
+                    let mut shown_conv_header = false;
+                    let mut shown_action_header = false;
 
-                for (idx, entry) in entries.iter().enumerate() {
-                    match entry {
-                        QuickSearchEntry::Action { .. } if !shown_action_header => {
-                            shown_action_header = true;
-                            ui.label(
-                                RichText::new("Quick Actions")
-                                    .small()
-                                    .color(tokens.text_muted),
-                            );
-                            ui.add_space(4.0);
-                        }
-                        QuickSearchEntry::Conversation { .. } if !shown_conv_header => {
-                            shown_conv_header = true;
-                            if shown_action_header {
-                                ui.add_space(8.0);
+                    for (idx, entry) in entries.iter().enumerate() {
+                        match entry {
+                            QuickSearchEntry::Action { .. } if !shown_action_header => {
+                                shown_action_header = true;
+                                ui.label(
+                                    RichText::new("Quick Actions")
+                                        .small()
+                                        .color(tokens.text_muted),
+                                );
+                                ui.add_space(4.0);
                             }
-                            let section = if state.quick_search.query.trim().is_empty() {
-                                "Recent Chats"
-                            } else {
-                                "Matching Chats (FTS5)"
-                            };
-                            ui.label(RichText::new(section).small().color(tokens.text_muted));
-                            ui.add_space(4.0);
+                            QuickSearchEntry::Conversation { .. } if !shown_conv_header => {
+                                shown_conv_header = true;
+                                if shown_action_header {
+                                    ui.add_space(8.0);
+                                }
+                                let section = if state.quick_search.query.trim().is_empty() {
+                                    "Recent Chats"
+                                } else {
+                                    "Matching Chats (FTS5)"
+                                };
+                                ui.label(RichText::new(section).small().color(tokens.text_muted));
+                                ui.add_space(4.0);
+                            }
+                            _ => {}
                         }
-                        _ => {}
-                    }
 
-                    let is_selected = idx == state.quick_search.selected_index;
-                    if render_search_row(ui, entry, is_selected, selected_fill, tokens) {
-                        clicked_entry = Some(entry.clone());
+                        let is_selected = idx == state.quick_search.selected_index;
+                        if render_search_row(ui, entry, is_selected, selected_fill, tokens) {
+                            clicked_entry = Some(entry.clone());
+                        }
+                        ui.add_space(2.0);
                     }
-                    ui.add_space(2.0);
-                }
-            });
+                });
 
-        ui.add_space(6.0);
-        ui.separator();
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.add(Kbd::new("↑↓").outline());
-            ui.label(RichText::new("Navigate").small().color(tokens.text_muted));
-            ui.add(Kbd::new("Enter").outline());
-            ui.label(RichText::new("Open").small().color(tokens.text_muted));
-            ui.add(Kbd::new("Esc").outline());
-            ui.label(RichText::new("Close").small().color(tokens.text_muted));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let close_btn = ui.add(FfButton::ghost("Close").small());
-                close_btn
-                    .widget_info(|| WidgetInfo::labeled(Role::Button, true, "Close quick search"));
-                if close_btn.clicked() {
-                    state.close_quick_search();
-                }
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.add(Kbd::new("↑↓").outline());
+                ui.label(RichText::new("Navigate").small().color(tokens.text_muted));
+                ui.add(Kbd::new("Enter").outline());
+                ui.label(RichText::new("Open").small().color(tokens.text_muted));
+                ui.add(Kbd::new("Esc").outline());
+                ui.label(RichText::new("Close").small().color(tokens.text_muted));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let close_btn = ui.add(FfButton::ghost("Close").small());
+                    close_btn.widget_info(|| {
+                        WidgetInfo::labeled(Role::Button, true, "Close quick search")
+                    });
+                    if close_btn.clicked() {
+                        state.close_quick_search();
+                    }
+                });
             });
         });
-    });
 
-    if modal_resp.should_close() {
+    if dialog_resp.closed || !dialog_open {
         state.close_quick_search();
         return;
     }

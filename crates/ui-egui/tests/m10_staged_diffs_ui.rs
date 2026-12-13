@@ -239,14 +239,26 @@ fn m10_ui_staged_diff_review_modal_exposes_accesskit_actions_and_zero_idle_repai
             .any(|label| label == "Select file README.md")
     );
     assert!(
-        modal_labels
-            .iter()
-            .any(|label| label == "+pub fn add(a: i32, b: i32) -> i32 { a + b }")
+        modal_labels.iter().any(|label| label == "Unified")
+            && modal_labels.iter().any(|label| label == "Side by side"),
+        "expected Unified / Side by side diff mode tabs: {modal_labels:?}"
+    );
+    let math_painted: Vec<&str> = out_modal
+        .shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) => Some(text.galley.job.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        math_painted.contains(&"pub fn add(a: i32, b: i32) -> i32 { a + b }")
+            && math_painted.contains(&"+"),
+        "expected fastframe-ui-diff added line and '+' marker for src/math.rs: {math_painted:?}"
     );
     assert!(
-        !modal_labels
-            .iter()
-            .any(|label| label == "+# New project notes")
+        !math_painted.contains(&"# New project notes"),
+        "unselected README diff must not be rendered alongside src/math.rs"
     );
     assert!(
         !ctx.has_requested_repaint(),
@@ -302,10 +314,10 @@ fn m10_ui_staged_diff_review_modal_exposes_accesskit_actions_and_zero_idle_repai
         })
         .collect();
     assert!(
-        painted_text.contains(&"+# New project notes"),
-        "selected README diff was not rendered: {painted_text:?}"
+        painted_text.contains(&"# New project notes") && painted_text.contains(&"+"),
+        "selected README diff was not rendered via fastframe-ui-diff: {painted_text:?}"
     );
-    assert!(!painted_text.contains(&"+pub fn add(a: i32, b: i32) -> i32 { a + b }"));
+    assert!(!painted_text.contains(&"pub fn add(a: i32, b: i32) -> i32 { a + b }"));
 
     // 3. Pure state helpers emit ApplyStagedEdit / RejectStagedEdit commands without I/O.
     let mut cmds = Vec::new();

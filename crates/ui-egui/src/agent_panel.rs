@@ -1,18 +1,18 @@
 //! On-demand agent activity and read-only workspace file panel.
 
-use std::hash::{DefaultHasher, Hash, Hasher};
-
 use egui::{
     Align, Atom, Button, Color32, CornerRadius, FontFamily, FontId, Id, Layout, RichText, Role,
     ScrollArea, Stroke, Ui, WidgetInfo,
 };
-use fastframe_ui::{Breadcrumb, BreadcrumbItem, Empty, Tab, TabBar, Tag, tab_bar_styles};
+use fastframe_ui::{
+    Breadcrumb, BreadcrumbItem, Empty, ResizablePanel, ResizablePanelGroup, Tab, TabBar, Tag,
+    TextView, tab_bar_styles,
+};
 use fastframe_ui_editor::{CodeEditor, Language};
-use kestrel_core::domain::{MessageId, ProjectId};
+use kestrel_core::domain::ProjectId;
 use kestrel_core::events::{AppCommand, ToolActivityPhase};
 
 use crate::icons::{Icon, icon_atom};
-use crate::markdown::{MarkdownBlockCache, MarkdownRenderStyle};
 use crate::state::{AgentPanelTab, UiViewState};
 use crate::theme::{KestrelCodeEditorStyle, ThemeTokens};
 
@@ -22,7 +22,6 @@ pub fn render_agent_panel(
     ui: &mut Ui,
     state: &mut UiViewState,
     tokens: &ThemeTokens,
-    md_cache: &mut MarkdownBlockCache,
     on_command: &mut dyn FnMut(AppCommand),
 ) {
     let font_scale = state.settings.font_scale.clamp(0.85, 1.60);
@@ -80,7 +79,7 @@ pub fn render_agent_panel(
         match state.agent_panel_tab {
             AgentPanelTab::Activity => render_activity(ui, state, tokens),
             AgentPanelTab::Files => {
-                render_files(ui, state, tokens, md_cache, on_command);
+                render_files(ui, state, tokens, on_command);
             }
         }
     });
@@ -151,7 +150,6 @@ fn render_files(
     ui: &mut Ui,
     state: &mut UiViewState,
     tokens: &ThemeTokens,
-    md_cache: &mut MarkdownBlockCache,
     on_command: &mut dyn FnMut(AppCommand),
 ) {
     let Some(project_id) = active_workspace_project(state) else {
@@ -215,13 +213,67 @@ fn render_files(
     request_directory(state, &project_id, current_path.clone(), on_command);
     let key = (project_id.clone(), current_path.clone());
     let entries = state.workspace_entries.get(&key).cloned();
+    let selected_file = state
+        .workspace_selected_file
+        .clone()
+        .filter(|(selected_project, _)| selected_project == &project_id)
+        .map(|(_, path)| path);
+
+    if let Some(path) = selected_file {
+        let avail_h = ui.available_height().max(260.0);
+        let default_list_h = (avail_h * 0.34).clamp(96.0, 220.0);
+        let max_list_h = (avail_h - 140.0).max(96.0);
+
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), avail_h),
+            Layout::top_down(Align::Min),
+            |ui| {
+                ResizablePanelGroup::vertical("kestrel_agent_files_split")
+                    .panel(
+                        ResizablePanel::new()
+                            .size(default_list_h)
+                            .size_range(80.0..=max_list_h),
+                    )
+                    .panel(ResizablePanel::new().size_range(120.0..=f32::INFINITY))
+                    .show(ui, |ui, index| {
+                        if index == 0 {
+                            render_file_entries(
+                                ui,
+                                state,
+                                tokens,
+                                &project_id,
+                                entries.as_ref(),
+                                on_command,
+                            );
+                        } else {
+                            ui.add_space(6.0);
+                            render_selected_file_preview(
+                                ui,
+                                state,
+                                tokens,
+                                &project_id,
+                                &path,
+                                on_command,
+                            );
+                        }
+                    });
+            },
+        );
+    } else {
+        render_file_entries(ui, state, tokens, &project_id, entries.as_ref(), on_command);
+    }
+}
+
+fn render_file_entries(
+    ui: &mut Ui,
+    state: &mut UiViewState,
+    tokens: &ThemeTokens,
+    project_id: &ProjectId,
+    entries: Option<&Result<Vec<String>, String>>,
+    on_command: &mut dyn FnMut(AppCommand),
+) {
     let dark_mode = ui.visuals().dark_mode;
     let selected_fill = ThemeTokens::surface_selected(dark_mode);
-    let has_selected_file = state
-        .workspace_selected_file
-        .as_ref()
-        .is_some_and(|(selected_project, _)| selected_project == &project_id);
-
     match entries {
         None => {
             ui.add_space(8.0);
@@ -243,19 +295,13 @@ fn render_files(
                     .icon(Icon::Folder.image(tokens.text_muted, 18.0))
                     .title("Empty folder")
                     .description("Files created in this folder will show up here.")
-                    .min_height(120.0),
+                    .min_height(100.0),
             );
         }
         Some(Ok(entries)) => {
-            let list_max_h = if has_selected_file {
-                (ui.available_height() * 0.34).clamp(96.0, 220.0)
-            } else {
-                ui.available_height().max(120.0)
-            };
             let row_h = (ui.text_style_height(&egui::TextStyle::Body) + 8.0).max(26.0);
             ScrollArea::vertical()
                 .id_salt("kestrel_workspace_file_list")
-                .max_height(list_max_h)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     let row_w = ui.available_width();
@@ -314,108 +360,103 @@ fn render_files(
                             if is_dir {
                                 let path = entry.trim_end_matches('/').to_owned();
                                 state.workspace_browser_path = path.clone();
-                                request_directory(state, &project_id, path, on_command);
+                                request_directory(state, project_id, path, on_command);
                             } else {
                                 state.workspace_selected_file =
                                     Some((project_id.clone(), entry.clone()));
-                                request_file(state, &project_id, entry, on_command);
+                                request_file(state, project_id, entry.clone(), on_command);
                             }
                         }
                     }
                 });
         }
     }
+}
 
-    if let Some((selected_project, path)) = state.workspace_selected_file.clone()
-        && selected_project == project_id
-    {
-        let file_name = path.rsplit('/').next().unwrap_or(&path);
-        let is_markdown = is_markdown_path(&path);
-        let mode_id = Id::unique(("kestrel_workspace_md_source", path.as_str()));
-        let mut show_source = ui.data(|d| d.get_temp::<bool>(mode_id).unwrap_or(false));
+fn render_selected_file_preview(
+    ui: &mut Ui,
+    state: &mut UiViewState,
+    tokens: &ThemeTokens,
+    project_id: &ProjectId,
+    path: &str,
+    on_command: &mut dyn FnMut(AppCommand),
+) {
+    let file_name = path.rsplit('/').next().unwrap_or(path);
+    let is_markdown = is_markdown_path(path);
+    let mode_id = Id::unique(("kestrel_workspace_md_source", path));
+    let mut show_source = ui.data(|d| d.get_temp::<bool>(mode_id).unwrap_or(false));
 
-        ui.add_space(6.0);
-        ui.separator();
-        ui.add_space(6.0);
-
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(file_name).strong().color(tokens.text_primary));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                ui.add(
-                    Tag::custom(
-                        "Read only",
-                        tokens.bg_elevated,
-                        tokens.text_secondary,
-                        tokens.border_subtle,
-                    )
-                    .small(),
-                );
-                if let Some(Ok(content)) = state
-                    .workspace_file_previews
-                    .get(&(project_id.clone(), path.clone()))
-                {
-                    let copy_btn = ui.add(
-                        fastframe_ui::Button::ghost("Copy")
-                            .xsmall()
-                            .accessibility_label(format!("Copy {file_name}")),
-                    );
-                    if copy_btn.clicked() {
-                        ui.ctx().copy_text(content.clone());
-                    }
-                }
-                if is_markdown {
-                    let toggle_label = if show_source { "Preview" } else { "Source" };
-                    let toggle_btn = ui.add(
-                        fastframe_ui::Button::ghost(toggle_label)
-                            .xsmall()
-                            .accessibility_label(format!("Switch {file_name} to {toggle_label}")),
-                    );
-                    if toggle_btn.clicked() {
-                        show_source = !show_source;
-                        ui.data_mut(|d| d.insert_temp(mode_id, show_source));
-                    }
-                }
-            });
-        });
-
-        ui.add_space(6.0);
-
-        let file_key = (project_id.clone(), path.clone());
-        match state.workspace_file_previews.get(&file_key).cloned() {
-            None => {
-                request_file(state, &project_id, path, on_command);
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(
-                        RichText::new("Loading preview…")
-                            .small()
-                            .color(tokens.text_secondary),
-                    );
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(file_name).strong().color(tokens.text_primary));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.add(
+                Tag::custom(
+                    "Read only",
+                    tokens.bg_elevated,
+                    tokens.text_secondary,
+                    tokens.border_subtle,
+                )
+                .small(),
+            );
+            if let Some(Ok(content)) = state
+                .workspace_file_previews
+                .get(&(project_id.clone(), path.to_owned()))
+            {
+                let copy_btn = ui.add(fastframe_ui::Button::ghost("Copy").xsmall());
+                copy_btn.widget_info(|| {
+                    WidgetInfo::labeled(Role::Button, true, format!("Copy {file_name}"))
                 });
-            }
-            Some(Err(error)) => {
-                ui.label(RichText::new(error).color(tokens.status_error));
-            }
-            Some(Ok(content)) => {
-                if content.len() >= WORKSPACE_READ_LIMIT_BYTES {
-                    ui.label(
-                        RichText::new("Preview limited to the first 256 KiB.")
-                            .small()
-                            .color(tokens.text_secondary),
-                    );
-                    ui.add_space(4.0);
+                if copy_btn.clicked() {
+                    ui.ctx().copy_text(content.clone());
                 }
-                render_file_content(
-                    ui,
-                    state,
-                    md_cache,
-                    tokens,
-                    &path,
-                    &content,
-                    is_markdown && !show_source,
-                );
             }
+            if is_markdown {
+                let toggle_label = if show_source { "Preview" } else { "Source" };
+                let toggle_btn = ui.add(fastframe_ui::Button::ghost(toggle_label).xsmall());
+                toggle_btn.widget_info(|| {
+                    WidgetInfo::labeled(
+                        Role::Button,
+                        true,
+                        format!("Switch {file_name} to {toggle_label}"),
+                    )
+                });
+                if toggle_btn.clicked() {
+                    show_source = !show_source;
+                    ui.data_mut(|d| d.insert_temp(mode_id, show_source));
+                }
+            }
+        });
+    });
+
+    ui.add_space(6.0);
+
+    let file_key = (project_id.clone(), path.to_owned());
+    match state.workspace_file_previews.get(&file_key).cloned() {
+        None => {
+            request_file(state, project_id, path.to_owned(), on_command);
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(
+                    RichText::new("Loading preview…")
+                        .small()
+                        .color(tokens.text_secondary),
+                );
+            });
+        }
+        Some(Err(error)) => {
+            ui.label(RichText::new(error).color(tokens.status_error));
+        }
+        Some(Ok(content)) => {
+            if content.len() >= WORKSPACE_READ_LIMIT_BYTES {
+                ui.label(
+                    RichText::new("Preview limited to the first 256 KiB.")
+                        .small()
+                        .color(tokens.text_secondary),
+                );
+                ui.add_space(4.0);
+            }
+            render_file_content(ui, state, path, &content, is_markdown && !show_source);
         }
     }
 }
@@ -428,8 +469,6 @@ fn is_markdown_path(path: &str) -> bool {
 fn render_file_content(
     ui: &mut Ui,
     state: &UiViewState,
-    md_cache: &mut MarkdownBlockCache,
-    tokens: &ThemeTokens,
     path: &str,
     content: &str,
     render_markdown: bool,
@@ -440,21 +479,9 @@ fn render_file_content(
             .id_salt(("kestrel_workspace_preview_md", path))
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let mut hasher = DefaultHasher::new();
-                content.hash(&mut hasher);
-                let message_id = MessageId::new(format!("workspace-preview:{path}"));
-                md_cache.render_message(
-                    ui,
-                    tokens,
-                    &message_id,
-                    hasher.finish(),
-                    content,
-                    MarkdownRenderStyle {
-                        dark_mode: ui.visuals().dark_mode,
-                        font_scale,
-                        wrap_width: (ui.available_width() - 8.0).max(140.0),
-                    },
-                );
+                TextView::markdown(content)
+                    .text_size(14.0 * font_scale)
+                    .show(ui);
             });
         return;
     }
@@ -462,7 +489,7 @@ fn render_file_content(
     let ext = path.rsplit('.').next().unwrap_or_default();
     let language = Language::from_extension(ext);
     let mut text = content.to_owned();
-    let available_h = ui.available_height().max(160.0);
+    let available_h = ui.available_height().max(120.0);
     let line_count = content.lines().count().clamp(1, 40);
     CodeEditor::new(&mut text)
         .language(language)
