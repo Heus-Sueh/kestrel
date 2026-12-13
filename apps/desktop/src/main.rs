@@ -20,9 +20,10 @@ use kestrel_core::ports::storage::{
 };
 use kestrel_core::runtime::{AppCore, CoreDependencies, SettingsService};
 use kestrel_core::skills::default_prompt_templates;
+use kestrel_core::web_tools::WebToolProvider;
 use kestrel_providers::{
     LemonadeProvider, ManagedLemonadeRuntime, ManagedRuntimeConfig, OpenAiCompatibleProvider,
-    StdioMcpClient, default_lemonade_config,
+    StdioMcpClient, default_lemonade_config, default_web_search_provider,
 };
 use kestrel_storage::{
     LocalBlobStore, LocalExportFileStore, LocalSkillStore, SqliteStore, StrictSecretStore,
@@ -303,6 +304,15 @@ async fn bootstrap(paths: &AppPaths) -> Result<BootstrapContext, BootstrapError>
         .with_blobs(Arc::new(LocalBlobStore::new(paths.blobs_dir.clone())))
         .with_file_picker(Arc::new(DesktopFilePicker::new()))
         .with_provider_factory(Arc::new(DesktopProviderFactory));
+    let deps = match default_web_search_provider() {
+        Ok(web_provider) => {
+            deps.with_native_tool_provider(Arc::new(WebToolProvider::new(Arc::new(web_provider))))
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "default web search provider unavailable; web tools disabled");
+            deps
+        }
+    };
 
     Ok(BootstrapContext {
         sqlite,

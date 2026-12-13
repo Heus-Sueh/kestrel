@@ -24,8 +24,10 @@ use kestrel_core::ports::storage::{
 use kestrel_core::runtime::{AppCore, CoreDependencies, CoreHandle};
 use kestrel_core::skills::default_prompt_templates;
 use kestrel_core::structured::{StructuredOutputSpec, execute_structured_with_repair};
+use kestrel_core::web_tools::WebToolProvider;
 use kestrel_providers::{
     LemonadeProvider, OpenAiCompatibleProvider, StdioMcpClient, default_lemonade_config,
+    default_web_search_provider,
 };
 use kestrel_storage::{
     LocalBlobStore, LocalExportFileStore, LocalSkillStore, SqliteStore, StrictSecretStore,
@@ -141,6 +143,11 @@ impl HeadlessSession {
         .with_export_files(Arc::new(LocalExportFileStore::new()))
         .with_blobs(Arc::new(LocalBlobStore::new(paths.blobs_dir.clone())))
         .with_provider_factory(Arc::new(CliProviderFactory));
+        let deps = match default_web_search_provider() {
+            Ok(web_provider) => deps
+                .with_native_tool_provider(Arc::new(WebToolProvider::new(Arc::new(web_provider)))),
+            Err(_) => deps,
+        };
 
         let notify = Arc::new(Notify::new());
         let repaint: Arc<dyn RepaintSignal> = Arc::new(NotifyRepaint(Arc::clone(&notify)));

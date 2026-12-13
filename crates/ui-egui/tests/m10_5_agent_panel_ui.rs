@@ -243,10 +243,17 @@ fn chat_header_owns_project_context_without_model_picker_or_session_tabs() {
         .join("\n");
 
     assert!(
-        painted_text.contains("Workspace Alpha"),
-        "active project should appear in the chat header: {painted_text}"
+        !painted_text.contains("Workspace Alpha"),
+        "chat header must remain uncluttered without the removable project chip: {painted_text}"
     );
     assert!(!painted_text.contains("Project:"));
+    assert!(
+        !labels
+            .iter()
+            .any(|label| label == "Remove project from this chat")
+    );
+    assert!(labels.iter().any(|label| label == "Web search"));
+    assert!(labels.iter().any(|label| label == "Plan mode"));
     assert!(!labels.iter().any(|label| label == "Model selector"));
     assert!(!labels.iter().any(|label| label.starts_with("Session tab ")));
 }
@@ -897,14 +904,20 @@ fn m10_5_sidebar_project_chat_recognizes_workspace_files_and_first_turn_binds_pr
     );
     let all_labels = labels(&out);
     assert!(
-        all_labels
+        !all_labels
             .iter()
-            .any(|l| l == "Remove project from this chat")
-            && out.shapes.iter().any(|clipped| matches!(
-                &clipped.shape,
-                egui::Shape::Text(text) if text.galley.job.text == "test"
-            )),
-        "chat header should show the conversation's project chip even when active_project_id is None: {all_labels:?}"
+            .any(|l| l == "Remove project from this chat"),
+        "chat header must not render the removable project chip: {all_labels:?}"
+    );
+    assert!(
+        all_labels.iter().any(|l| l == "Web search") && all_labels.iter().any(|l| l == "Plan mode"),
+        "composer bar must expose Web search and Plan mode toggles: {all_labels:?}"
+    );
+    assert!(
+        !all_labels
+            .iter()
+            .any(|l| l == "Plan mode: require plan approval before edits"),
+        "Agent workspace sidebar must not duplicate the old Plan mode checkbox: {all_labels:?}"
     );
     assert!(
         !out.shapes.iter().any(|clipped| matches!(

@@ -24,6 +24,7 @@ pub const MAX_WEB_FETCH_CHARS: usize = 24_000;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WebSearchBackendKind {
+    DuckDuckGo,
     Searxng,
     Tavily,
     Exa,
@@ -34,6 +35,7 @@ impl WebSearchBackendKind {
     #[must_use]
     pub fn label(&self) -> &str {
         match self {
+            Self::DuckDuckGo => "DuckDuckGo",
             Self::Searxng => "SearXNG",
             Self::Tavily => "Tavily",
             Self::Exa => "Exa",

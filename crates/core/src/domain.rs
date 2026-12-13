@@ -293,6 +293,9 @@ pub struct AppSettings {
     /// Approval preference for agent tool calls. Missing legacy settings default to asking each time.
     #[serde(default)]
     pub tool_approval_mode: ToolApprovalMode,
+    /// When `true`, exposes native `web__search` and `web__fetch_page` tools in chat turns (`M10.6c`).
+    #[serde(default)]
+    pub web_search_enabled: bool,
 }
 
 impl AppSettings {
@@ -342,6 +345,7 @@ impl Default for AppSettings {
             default_system_prompt: String::new(),
             advanced_mode: false,
             tool_approval_mode: ToolApprovalMode::AskEveryAction,
+            web_search_enabled: false,
         }
     }
 }

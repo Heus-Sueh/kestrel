@@ -1168,6 +1168,7 @@ pub struct StagedImageUi {
 pub struct ActiveConversationState {
     pub conversation: Option<ConversationRecord>,
     pub pending_assistant_id: Option<AssistantId>,
+    pub pending_plan_mode: bool,
     pub ephemeral: bool,
     pub branch_siblings: BTreeMap<MessageId, MessageBranchInfo>,
     pub attachments: BTreeMap<MessageId, Vec<ImageAttachment>>,
@@ -1204,6 +1205,7 @@ impl Default for ActiveConversationState {
         Self {
             conversation: None,
             pending_assistant_id: None,
+            pending_plan_mode: false,
             ephemeral: false,
             branch_siblings: BTreeMap::new(),
             attachments: BTreeMap::new(),
@@ -3489,6 +3491,9 @@ impl UiViewState {
         self.open_resource_previews.clear();
         self.active_preview_resource_id = None;
         self.workspace_selected_file = None;
+        if self.active_chat.pending_plan_mode {
+            commands.push(AppCommand::SetPendingPlanMode { enabled: false });
+        }
         self.active_chat = ActiveConversationState {
             system_prompt_draft: self.settings.default_system_prompt.clone(),
             focus_composer_requested: true,
@@ -3561,6 +3566,9 @@ impl UiViewState {
         } else {
             String::new()
         };
+        if self.active_chat.pending_plan_mode {
+            commands.push(AppCommand::SetPendingPlanMode { enabled: false });
+        }
         self.active_chat = ActiveConversationState {
             composer_text: preserved_draft,
             system_prompt_draft: self.settings.default_system_prompt.clone(),
@@ -4893,6 +4901,9 @@ impl UiViewState {
         self.open_resource_previews.clear();
         self.active_preview_resource_id = None;
         self.workspace_selected_file = None;
+        if self.active_chat.pending_plan_mode {
+            commands.push(AppCommand::SetPendingPlanMode { enabled: false });
+        }
         self.active_chat = ActiveConversationState {
             pending_assistant_id: Some(assistant.id.clone()),
             composer_text: preserved_draft,

@@ -521,7 +521,6 @@ fn render_active_conversation_header_contents(
                     title_lbl.widget_info(|| {
                         WidgetInfo::labeled(Role::Label, true, format!("Chat: {}", conv.title))
                     });
-                    render_active_project_chip(ui, state, tokens, on_command);
                     if let Some(plan) = state.execution_plans.get(&conv.id) {
                         let plan_badge = match plan.state {
                             kestrel_core::plan_mode::PlanLifecycleState::Review => {
@@ -587,8 +586,6 @@ fn render_active_conversation_header_contents(
                 },
             );
             persisted_conv = Some(conv);
-        } else {
-            render_active_project_chip(ui, state, tokens, on_command);
         }
 
         if state.installed_models().len() > 1 || state.settings.advanced_mode {
@@ -761,63 +758,6 @@ fn render_active_conversation_header_contents(
     if let Some((cid, title)) = deferred_delete {
         state.request_delete_conversation(cid, title);
     }
-}
-
-fn render_active_project_chip(
-    ui: &mut Ui,
-    state: &mut UiViewState,
-    tokens: &ThemeTokens,
-    on_command: &mut dyn FnMut(AppCommand),
-) {
-    let Some((project_id, project_name)) = state
-        .effective_project()
-        .map(|project| (project.id.clone(), project.name.clone()))
-    else {
-        return;
-    };
-    Frame::NONE
-        .fill(tokens.bg_input)
-        .stroke(Stroke::new(1.0, tokens.border_subtle))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::symmetric(8, 3))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                ui.add(Icon::Folder.image(tokens.text_secondary, 12.0));
-                let project = ui.label(
-                    RichText::new(&project_name)
-                        .small()
-                        .color(tokens.text_secondary),
-                );
-                project.widget_info(|| {
-                    WidgetInfo::labeled(Role::Label, true, format!("Project: {project_name}"))
-                });
-                let clear = ui
-                    .add(Button::new(icon_atom(Icon::Close, 10.0, tokens.text_muted)).frame(false))
-                    .on_hover_text("Remove project from this chat");
-                clear.widget_info(|| {
-                    WidgetInfo::labeled(Role::Button, true, "Remove project from this chat")
-                });
-                if clear.clicked() {
-                    let mut commands = Vec::new();
-                    if let Some(conv) = state.active_chat.conversation.as_ref()
-                        && !state.active_chat.ephemeral
-                        && conv.project_id.as_ref() == Some(&project_id)
-                    {
-                        commands.push(AppCommand::AssignConversationProject {
-                            conversation_id: conv.id.clone(),
-                            project_id: None,
-                        });
-                    }
-                    if state.active_project_id.as_ref() == Some(&project_id) {
-                        state.select_project(None, &mut commands);
-                    }
-                    for command in commands {
-                        on_command(command);
-                    }
-                }
-            });
-        });
 }
 
 fn render_params_drawer(
@@ -2486,6 +2426,135 @@ fn render_floating_composer(
                 });
             }
 
+            // Native Web Search toggle pill (gates web__search & web__fetch_page tools).
+            let web_enabled = state.settings.web_search_enabled;
+            let active_tint = Color32::from_rgba_unmultiplied(
+                tokens.accent_primary.r(),
+                tokens.accent_primary.g(),
+                tokens.accent_primary.b(),
+                32,
+            );
+            let active_border = Color32::from_rgba_unmultiplied(
+                tokens.accent_primary.r(),
+                tokens.accent_primary.g(),
+                tokens.accent_primary.b(),
+                128,
+            );
+            let web_fg = if web_enabled {
+                tokens.accent_primary
+            } else {
+                tokens.text_secondary
+            };
+            let web_btn = ui
+                .add(
+                    Button::new((
+                        icon_atom(Icon::Globe, 14.0, web_fg),
+                        RichText::new("Search").small().color(web_fg),
+                    ))
+                    .fill(if web_enabled {
+                        active_tint
+                    } else {
+                        Color32::TRANSPARENT
+                    })
+                    .stroke(if web_enabled {
+                        Stroke::new(1.0, active_border)
+                    } else {
+                        Stroke::NONE
+                    })
+                    .corner_radius(CornerRadius::same(14))
+                    .min_size(Vec2::new(0.0, 28.0)),
+                )
+                .on_hover_text(if web_enabled {
+                    "Web search enabled — model can search the web and fetch pages"
+                } else {
+                    "Search the web — enable internet search tools for chat"
+                });
+            if web_btn.has_focus() {
+                ui.painter().rect_stroke(
+                    web_btn.rect,
+                    CornerRadius::same(14),
+                    Stroke::new(2.0, tokens.focus_ring),
+                    egui::StrokeKind::Outside,
+                );
+            }
+            web_btn.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, web_enabled, "Web search"));
+            if web_btn.clicked() {
+                state.settings.web_search_enabled = !web_enabled;
+                on_command(AppCommand::UpdateSettings(state.settings.clone()));
+            }
+
+            // Plan Mode toggle pill (moved from Agent workspace sidebar into the composer bar).
+            let persisted_cid = state
+                .active_chat
+                .conversation
+                .as_ref()
+                .filter(|_| !state.active_chat.ephemeral)
+                .map(|c| c.id.clone());
+            let can_plan = !state.active_chat.ephemeral;
+            let plan_enabled = if persisted_cid.is_some() {
+                state.active_goal_contract().is_some_and(|g| g.plan_mode)
+            } else {
+                state.active_chat.pending_plan_mode
+            };
+            let plan_fg = if !can_plan {
+                tokens.text_muted
+            } else if plan_enabled {
+                tokens.accent_primary
+            } else {
+                tokens.text_secondary
+            };
+            let plan_btn = ui
+                .add_enabled(
+                    can_plan,
+                    Button::new((
+                        icon_atom(Icon::Lightbulb, 14.0, plan_fg),
+                        RichText::new("Plan").small().color(plan_fg),
+                    ))
+                    .fill(if plan_enabled && can_plan {
+                        active_tint
+                    } else {
+                        Color32::TRANSPARENT
+                    })
+                    .stroke(if plan_enabled && can_plan {
+                        Stroke::new(1.0, active_border)
+                    } else {
+                        Stroke::NONE
+                    })
+                    .corner_radius(CornerRadius::same(14))
+                    .min_size(Vec2::new(0.0, 28.0)),
+                )
+                .on_hover_text(if plan_enabled {
+                    "Plan mode enabled — agent proposes a plan for approval before edits"
+                } else {
+                    "Plan mode — require plan approval before edits"
+                })
+                .on_disabled_hover_text("Plan mode is unavailable in Temporary Chat");
+            if plan_btn.has_focus() {
+                ui.painter().rect_stroke(
+                    plan_btn.rect,
+                    CornerRadius::same(14),
+                    Stroke::new(2.0, tokens.focus_ring),
+                    egui::StrokeKind::Outside,
+                );
+            }
+            plan_btn.widget_info(|| {
+                WidgetInfo::selected(Role::CheckBox, can_plan, plan_enabled, "Plan mode")
+            });
+            if plan_btn.clicked() {
+                let next_enabled = !plan_enabled;
+                if let Some(cid) = persisted_cid {
+                    on_command(AppCommand::SetGoalPlanMode {
+                        conversation_id: cid,
+                        enabled: next_enabled,
+                    });
+                } else {
+                    state.active_chat.pending_plan_mode = next_enabled;
+                    on_command(AppCommand::SetPendingPlanMode {
+                        enabled: next_enabled,
+                    });
+                }
+            }
+
             if state.settings.advanced_mode && !state.skills.is_empty() {
                 let enabled_skills: Vec<String> = state
                     .skills
@@ -2844,7 +2913,6 @@ fn render_empty_chat_view(
                             on_command,
                         );
                     }
-                    render_active_project_chip(ui, state, tokens, on_command);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         render_agent_panel_toggle(ui, state, tokens);
                         if state.active_chat.ephemeral {

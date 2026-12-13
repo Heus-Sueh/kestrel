@@ -162,6 +162,22 @@ impl WebSearchProvider for HttpWebSearchProvider {
             let limit = max_results.min(self.config.max_results.max(1)).clamp(1, 20);
 
             let response = match &self.config.backend {
+                WebSearchBackendKind::DuckDuckGo => {
+                    let mut parsed = Url::parse(&self.config.endpoint_url).map_err(|err| {
+                        ProviderError::InvalidEndpoint {
+                            endpoint: self.config.endpoint_url.clone(),
+                            reason: err.to_string(),
+                        }
+                    })?;
+                    parsed.query_pairs_mut().append_pair("q", trimmed);
+                    let url = parsed.to_string();
+                    let req = self
+                        .client
+                        .get(&url)
+                        .header(ACCEPT, HeaderValue::from_static("text/html"));
+                    self.send_cancellable(req, &self.config.endpoint_url, &cancel)
+                        .await?
+                }
                 WebSearchBackendKind::Searxng => {
                     let base = self.config.endpoint_url.trim_end_matches('/');
                     let base_url = if base.ends_with("/search") {
@@ -255,6 +271,10 @@ impl WebSearchProvider for HttpWebSearchProvider {
                     message: format!("failed to read web search response body: {err}"),
                 })?,
             };
+            if matches!(self.config.backend, WebSearchBackendKind::DuckDuckGo) {
+                let html = String::from_utf8_lossy(&body_bytes);
+                return Ok(parse_duckduckgo_html_hits(&html, limit));
+            }
             let parsed: Value = serde_json::from_slice(&body_bytes).map_err(|err| {
                 ProviderError::ProtocolError {
                     status: None,
@@ -418,4 +438,163 @@ fn is_text_like_content_type(content_type: &str) -> bool {
         || lower == "application/xml"
         || lower.ends_with("+json")
         || lower.ends_with("+xml")
+}
+
+/// Builds a default [`HttpWebSearchProvider`] from environment overrides (`KESTREL_SEARXNG_URL`,
+/// `TAVILY_API_KEY`, `EXA_API_KEY`) or falls back to zero-configuration HTTPS DuckDuckGo search.
+pub fn default_web_search_provider() -> Result<HttpWebSearchProvider, ProviderError> {
+    if let Ok(url) = std::env::var("KESTREL_SEARXNG_URL")
+        && !url.trim().is_empty()
+    {
+        let trimmed = url.trim().to_owned();
+        let is_local = Url::parse(&trimmed)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+            .is_some_and(|h| h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "[::1]");
+        return HttpWebSearchProvider::new(
+            WebSearchConfig {
+                backend: WebSearchBackendKind::Searxng,
+                endpoint_url: trimmed,
+                api_key_ref: None,
+                allow_insecure_http: is_local,
+                max_results: 6,
+                timeout_secs: 15,
+            },
+            None,
+        );
+    }
+    if let Ok(key) = std::env::var("TAVILY_API_KEY")
+        && !key.trim().is_empty()
+    {
+        return HttpWebSearchProvider::new(
+            WebSearchConfig {
+                backend: WebSearchBackendKind::Tavily,
+                endpoint_url: "https://api.tavily.com/search".to_owned(),
+                api_key_ref: None,
+                allow_insecure_http: false,
+                max_results: 6,
+                timeout_secs: 15,
+            },
+            Some(key.trim().to_owned()),
+        );
+    }
+    if let Ok(key) = std::env::var("EXA_API_KEY")
+        && !key.trim().is_empty()
+    {
+        return HttpWebSearchProvider::new(
+            WebSearchConfig {
+                backend: WebSearchBackendKind::Exa,
+                endpoint_url: "https://api.exa.ai/search".to_owned(),
+                api_key_ref: None,
+                allow_insecure_http: false,
+                max_results: 6,
+                timeout_secs: 15,
+            },
+            Some(key.trim().to_owned()),
+        );
+    }
+    HttpWebSearchProvider::new(
+        WebSearchConfig {
+            backend: WebSearchBackendKind::DuckDuckGo,
+            endpoint_url: "https://html.duckduckgo.com/html/".to_owned(),
+            api_key_ref: None,
+            allow_insecure_http: false,
+            max_results: 6,
+            timeout_secs: 15,
+        },
+        None,
+    )
+}
+
+fn parse_duckduckgo_html_hits(html: &str, limit: usize) -> Vec<WebSearchHit> {
+    let mut hits = Vec::new();
+    let mut cursor = 0usize;
+    let marker = "class=\"result__a\"";
+    while hits.len() < limit {
+        let Some(pos) = html[cursor..].find(marker) else {
+            break;
+        };
+        let marker_abs = cursor + pos;
+        let tag_start = html[..marker_abs].rfind('<').unwrap_or(marker_abs);
+        let Some(tag_end_rel) = html[marker_abs..].find('>') else {
+            break;
+        };
+        let open_tag = &html[tag_start..marker_abs + tag_end_rel + 1];
+        let content_start = marker_abs + tag_end_rel + 1;
+        let Some(close_rel) = html[content_start..].find("</a>") else {
+            break;
+        };
+        let raw_title = &html[content_start..content_start + close_rel];
+        cursor = content_start + close_rel + 4;
+
+        let Some(raw_href) = extract_html_attr(open_tag, "href") else {
+            continue;
+        };
+        let resolved_url = resolve_duckduckgo_href(&raw_href);
+        if resolved_url.is_empty() {
+            continue;
+        }
+        let (_, title, _) = extract_readable_text_from_html(raw_title, 200);
+
+        // Look ahead within the next 1200 bytes (aligned to a UTF-8 boundary) for `result__snippet`.
+        let lookahead_end = html.floor_char_boundary(cursor.saturating_add(1200).min(html.len()));
+        let window = &html[cursor..lookahead_end];
+        let snippet = if let Some(snip_idx) = window.find("result__snippet") {
+            if let Some(gt) = window[snip_idx..].find('>') {
+                let s_start = snip_idx + gt + 1;
+                let s_end = window[s_start..]
+                    .find("</a>")
+                    .or_else(|| window[s_start..].find("</div>"))
+                    .unwrap_or(window.len() - s_start);
+                let (_, clean_snip, _) =
+                    extract_readable_text_from_html(&window[s_start..s_start + s_end], 600);
+                clean_snip
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+
+        hits.push(WebSearchHit {
+            title: if title.is_empty() {
+                resolved_url.clone()
+            } else {
+                title
+            },
+            url: resolved_url,
+            snippet,
+            published_at: None,
+        });
+    }
+    hits
+}
+
+fn extract_html_attr(tag: &str, attr_name: &str) -> Option<String> {
+    let pat = format!("{attr_name}=\"");
+    let start = tag.find(&pat)? + pat.len();
+    let end = tag[start..].find('"')? + start;
+    Some(tag[start..end].replace("&amp;", "&"))
+}
+
+fn resolve_duckduckgo_href(href: &str) -> String {
+    let trimmed = href.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return trimmed.to_owned();
+    }
+    let normalized = if trimmed.starts_with("//") {
+        format!("https:{trimmed}")
+    } else if trimmed.starts_with('/') {
+        format!("https://duckduckgo.com{trimmed}")
+    } else {
+        return String::new();
+    };
+    if let Ok(parsed) = Url::parse(&normalized) {
+        for (k, v) in parsed.query_pairs() {
+            if k == "uddg" && (v.starts_with("https://") || v.starts_with("http://")) {
+                return v.into_owned();
+            }
+        }
+    }
+    normalized
 }

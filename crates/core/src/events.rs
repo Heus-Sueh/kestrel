@@ -413,6 +413,8 @@ pub enum AppCommand {
         conversation_id: ConversationId,
         enabled: bool,
     },
+    /// Sets whether the next newly created conversation should start with Plan Mode enabled.
+    SetPendingPlanMode { enabled: bool },
     /// Proposes a structured Plan Mode execution plan awaiting user approval (`M10.6a`).
     ProposeGoalPlan {
         conversation_id: ConversationId,

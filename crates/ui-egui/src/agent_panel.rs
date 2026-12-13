@@ -105,31 +105,8 @@ fn render_activity(
 
     if let Some(ref cid) = conversation_id {
         let active_goal = state.active_goal_contract();
-        let plan_mode_enabled = active_goal.is_some_and(|g| g.plan_mode);
-
-        // Compact Plan Mode toggle & Goal Contract card (never clutters main chat).
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            let mut checked = plan_mode_enabled;
-            let toggle = ui.checkbox(&mut checked, "Plan mode");
-            toggle.widget_info(|| {
-                WidgetInfo::selected(
-                    Role::CheckBox,
-                    true,
-                    plan_mode_enabled,
-                    "Plan mode: require plan approval before edits",
-                )
-            });
-            if toggle.changed() {
-                on_command(AppCommand::SetGoalPlanMode {
-                    conversation_id: cid.clone(),
-                    enabled: checked,
-                });
-            }
-        });
 
         if let Some(goal) = active_goal {
-            ui.add_space(6.0);
             let goal_inner_w = (ui.available_width() - 24.0).max(160.0);
             Frame::NONE
                 .fill(tokens.bg_sidebar)

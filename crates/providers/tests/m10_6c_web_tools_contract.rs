@@ -126,9 +126,39 @@ async fn searxng_tavily_and_exa_search_backends_normalize_hits() {
         Some("exa-test-key".into()),
     )
     .unwrap();
-    let e_hits = exa.search("rust 2024", 2, cancel).await.unwrap();
+    let e_hits = exa.search("rust 2024", 2, cancel.clone()).await.unwrap();
     assert_eq!(e_hits.len(), 1);
     assert_eq!(e_hits[0].snippet, "Rust 2024 edition highlights");
+
+    // 4. Zero-config DuckDuckGo HTML fallback parsing
+    Mock::given(method("GET"))
+        .and(path("/ddg"))
+        .and(query_param("q", "kestrel rust"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            r#"<html><body>
+              <div class="result">
+                <a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fwww.rust-lang.org%2F">Rust Programming Language</a>
+                <a class="result__snippet">A language empowering everyone to build reliable and efficient software.</a>
+              </div>
+            </body></html>"#,
+            "text/html; charset=utf-8",
+        ))
+        .mount(&server)
+        .await;
+
+    let ddg = HttpWebSearchProvider::new(
+        mock_config(
+            WebSearchBackendKind::DuckDuckGo,
+            format!("{}/ddg", server.uri()),
+        ),
+        None,
+    )
+    .unwrap();
+    let ddg_hits = ddg.search("kestrel rust", 3, cancel).await.unwrap();
+    assert_eq!(ddg_hits.len(), 1);
+    assert_eq!(ddg_hits[0].title, "Rust Programming Language");
+    assert_eq!(ddg_hits[0].url, "https://www.rust-lang.org/");
+    assert!(ddg_hits[0].snippet.contains("reliable and efficient"));
 }
 
 #[tokio::test]

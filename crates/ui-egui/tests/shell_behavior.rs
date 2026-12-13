@@ -704,7 +704,7 @@ fn fastframe_foundation_installs_inter_weights_jetbrains_mono_and_all_svg_icons(
     use fastframe_icons::IconSet;
     use kestrel_ui::icons::{Icon, icon_atom, show_icon};
 
-    assert_eq!(Icon::all().len(), 33, "expected 33 semantic icons");
+    assert_eq!(Icon::all().len(), 35, "expected 35 semantic icons");
     for &icon in Icon::all() {
         assert!(
             icon.uri().starts_with("bytes://kestrel-icon-") && icon.uri().ends_with(".svg"),

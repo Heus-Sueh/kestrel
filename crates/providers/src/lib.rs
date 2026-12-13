@@ -22,4 +22,4 @@ pub use runtime_manager::{
 };
 pub use security::{ValidatedEndpoint, ensure_credential_transport_safe, validate_endpoint};
 pub use sse::parse_openai_sse_stream;
-pub use web::HttpWebSearchProvider;
+pub use web::{HttpWebSearchProvider, default_web_search_provider};

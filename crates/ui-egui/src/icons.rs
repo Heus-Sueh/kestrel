@@ -45,6 +45,8 @@ fastframe_icons::icons! {
         Image => "image",
         Paperclip => "paperclip",
         FileText => "file-text",
+        Globe => "globe",
+        Lightbulb => "lightbulb",
     }
 }
 
