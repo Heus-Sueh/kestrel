@@ -415,3 +415,122 @@ fn m10_5_general_settings_expose_safe_read_approval_mode() {
             if settings.tool_approval_mode == ToolApprovalMode::AskEveryAction
     )));
 }
+
+#[test]
+fn m10_5_agent_panel_does_not_clip_and_renders_code_editor_with_zero_idle_repaints() {
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let mut state = UiViewState::default();
+    let project_id = ProjectId::new("code-workspace");
+    state.projects.push(ProjectRecord {
+        id: project_id.clone(),
+        name: "test".into(),
+        goal: String::new(),
+        instructions: String::new(),
+        root_dir: Some("/tmp/test-project".into()),
+        default_provider_id: None,
+        default_model_id: None,
+        archived: false,
+        created_at: 1,
+        updated_at: 1,
+    });
+    state.active_project_id = Some(project_id.clone());
+    state.agent_panel_open = true;
+    state.agent_panel_tab = kestrel_ui::state::AgentPanelTab::Files;
+    state.apply_control_event(ControlEvent::WorkspaceEntriesLoaded {
+        project_id: project_id.clone(),
+        relative_path: ".".into(),
+        entries: Ok(vec!["db_manager.py".into(), "test.md".into()]),
+    });
+    state.workspace_selected_file = Some((project_id.clone(), "db_manager.py".into()));
+    state.apply_control_event(ControlEvent::WorkspaceFileLoaded {
+        project_id: project_id.clone(),
+        relative_path: "db_manager.py".into(),
+        content: Ok("def connect(path: str) -> str:\n    return path\n".into()),
+    });
+
+    let info = UiLaunchInfo {
+        data_dir: PathBuf::from("/tmp/kestrel-agent-panel-ui-test"),
+        config_path: PathBuf::from("/tmp/kestrel-agent-panel-ui-test/settings.toml"),
+        measure_startup_origin: None,
+        measure_frames: false,
+        lemonade_binary_detected: false,
+        on_open_folder: Box::new(|_| Ok(())),
+    };
+    let mut cache = MarkdownBlockCache::new();
+    let mut ime = false;
+    let viewport = Vec2::new(1280.0, 800.0);
+
+    let mut out = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime, viewport);
+    for _ in 0..4 {
+        out = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime, viewport);
+    }
+
+    // Collect every text shape (recursively) along with its painted clip_rect.
+    fn collect_text_bounds(
+        clip_rect: Rect,
+        shape: &egui::Shape,
+        out: &mut Vec<(String, Rect, Rect)>,
+    ) {
+        match shape {
+            egui::Shape::Text(text) => {
+                let rect = Rect::from_min_size(text.pos, text.galley.size());
+                out.push((text.galley.job.text.clone(), rect, clip_rect));
+            }
+            egui::Shape::Vec(inner) => {
+                for s in inner {
+                    collect_text_bounds(clip_rect, s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut text_bounds = Vec::new();
+    for clipped in &out.shapes {
+        collect_text_bounds(clipped.clip_rect, &clipped.shape, &mut text_bounds);
+    }
+
+    // Heading "Agent workspace" must start cleanly inside its clip rect (not clipped on the left!).
+    let (_, heading_rect, heading_clip) = text_bounds
+        .iter()
+        .find(|(text, _, _)| text == "Agent workspace")
+        .expect("Agent workspace heading is painted");
+    assert!(
+        heading_rect.left() >= heading_clip.left() + 8.0,
+        "Agent workspace heading clipped on left: rect={heading_rect:?}, clip={heading_clip:?}"
+    );
+
+    // "Read only" tag must stay strictly inside the viewport right edge (not clipped as "Read o").
+    let (_, readonly_rect, readonly_clip) = text_bounds
+        .iter()
+        .find(|(text, _, _)| text == "Read only")
+        .expect("Read only tag is painted");
+    assert!(
+        readonly_rect.right() <= viewport.x && readonly_rect.right() <= readonly_clip.right() + 1.0,
+        "Read only tag clipped on right: rect={readonly_rect:?}, clip={readonly_clip:?}"
+    );
+
+    // File code content is rendered via CodeEditor (with line numbers and source text).
+    assert!(
+        text_bounds
+            .iter()
+            .any(|(text, _, _)| text.contains("def connect")),
+        "Python preview should render source code inside CodeEditor"
+    );
+
+    // Button copy stays clean ("Agent", not awkward "Agent panel open").
+    assert!(
+        !text_bounds
+            .iter()
+            .any(|(text, _, _)| text == "Agent panel open"),
+        "Header toggle should not show awkward 'Agent panel open' copy"
+    );
+
+    // Settled CodeEditor + Agent Panel must emit zero idle repaints.
+    assert!(
+        !ctx.has_requested_repaint(),
+        "Settled Agent Panel with CodeEditor requested repaint: {:?}",
+        ctx.repaint_causes()
+    );
+}

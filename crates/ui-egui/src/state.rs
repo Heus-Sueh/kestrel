@@ -631,20 +631,25 @@ impl ProviderUiState {
             ProviderKind::OpenAiCompatible => self.config.display_name.as_str(),
         };
         if self.probing {
-            return format!("{name}: Probing…");
+            return format!("{name} connecting…");
         }
         match &self.health {
             ProviderHealthState::NotProbed => format!("{name}: Not probed"),
             ProviderHealthState::Connected(_) => {
-                format!("{name}: Connected ({} loaded)", self.loaded_count())
+                let loaded = self.loaded_count();
+                if loaded == 0 {
+                    format!("{name} ready")
+                } else {
+                    format!("{name} ({loaded} loaded)")
+                }
             }
             ProviderHealthState::Error {
                 unreachable_hint, ..
             } => {
                 if unreachable_hint.is_some() {
-                    format!("{name}: Offline")
+                    format!("{name} offline")
                 } else {
-                    format!("{name}: Error")
+                    format!("{name} error")
                 }
             }
         }

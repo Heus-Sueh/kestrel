@@ -371,12 +371,14 @@ fn render_centered_column(
         .min(available_w);
     let side_pad = ((available_w - col_w) * 0.5).max(0.0);
 
+    let prev_spacing_x = ui.spacing().item_spacing.x;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         if side_pad > 0.0 {
             ui.add_space(side_pad);
         }
         ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.x = prev_spacing_x;
             ui.set_width(col_w);
             add_contents(ui);
         });
@@ -418,29 +420,25 @@ fn render_expand_sidebar_button(
 }
 
 fn render_agent_panel_toggle(ui: &mut Ui, state: &mut UiViewState) {
-    let label = if state.agent_panel_open {
-        "Agent panel open"
+    let tooltip = if state.agent_panel_open {
+        "Hide agent activity and workspace files"
     } else {
-        "Agent"
+        "Show agent activity and workspace files"
+    };
+    let access_label = if state.agent_panel_open {
+        "Close agent actions and files"
+    } else {
+        "Open agent actions and files"
     };
     let response = ui
         .add(
-            fastframe_ui::Button::new(label)
+            fastframe_ui::Button::new("Agent")
                 .small()
-                .tooltip("Open agent actions and files"),
+                .selected(state.agent_panel_open)
+                .tooltip(tooltip),
         )
-        .on_hover_text("Show agent activity and project files");
-    response.widget_info(|| {
-        WidgetInfo::labeled(
-            Role::Button,
-            true,
-            if state.agent_panel_open {
-                "Close agent actions and files"
-            } else {
-                "Open agent actions and files"
-            },
-        )
-    });
+        .on_hover_text(tooltip);
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, access_label));
     if response.clicked() {
         state.agent_panel_open = !state.agent_panel_open;
         if state.agent_panel_open && state.agent_panel_tab == AgentPanelTab::Files {
@@ -1156,6 +1154,7 @@ fn render_message_stream(
                     .show(ui, |ui| {
                         // Subtle role/model header
                         ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
                             let role_text = match role {
                                 MessageRole::Assistant => match model_label {
                                     Some(ref m) => format!("Assistant · {m}"),
@@ -1172,14 +1171,24 @@ fn render_message_stream(
                                     .color(tokens.text_secondary),
                             );
                             if status == MessageStatus::Streaming {
-                                ui.label(
-                                    RichText::new("Streaming…")
-                                        .small()
-                                        .color(tokens.status_warn),
+                                ui.add(
+                                    fastframe_ui::Tag::custom(
+                                        "Streaming…",
+                                        tokens.bg_elevated,
+                                        tokens.status_warn,
+                                        tokens.border_subtle,
+                                    )
+                                    .small(),
                                 );
                             } else if status == MessageStatus::Stopped {
-                                ui.label(
-                                    RichText::new("Stopped").small().color(tokens.status_warn),
+                                ui.add(
+                                    fastframe_ui::Tag::custom(
+                                        "Stopped",
+                                        tokens.bg_elevated,
+                                        tokens.status_warn,
+                                        tokens.border_subtle,
+                                    )
+                                    .small(),
                                 );
                             }
                         });

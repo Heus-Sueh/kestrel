@@ -1,38 +1,24 @@
-//! Incremental block-cached Markdown parser and pure-Rust `syntect` code highlighter.
+//! Incremental block-cached Markdown parser with `fastframe-ui-editor` read-only code display.
 //!
 //! Enforces ADR-0004: historical messages reuse cached top-level blocks and `LayoutJob`s across
 //! frames with zero re-parsing, while actively streaming messages freeze completed top-level
 //! blocks and re-parse only the mutable trailing block on incoming deltas.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, CornerRadius, FontFamily, FontId, Frame, Margin, Stroke, Ui};
 use fastframe_emoji::{Piece, pieces};
 use fastframe_fonts::Weight;
+use fastframe_ui_editor::{CodeEditor, Language};
 use kestrel_core::domain::MessageId;
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
-use syntect::easy::HighlightLines;
-use syntect::highlighting::{FontStyle, ThemeSet};
-use syntect::parsing::SyntaxSet;
-use syntect::util::LinesWithEndings;
 
-use crate::theme::ThemeTokens;
+use crate::theme::{KestrelCodeEditorStyle, ThemeTokens};
 use crate::virtual_list::VirtualMessageListCache;
 
 const WRAP_WIDTH_BUCKET_PX: f32 = 24.0;
-
-static SYNTECT_ASSETS: OnceLock<(SyntaxSet, ThemeSet)> = OnceLock::new();
-
-fn syntect_assets() -> &'static (SyntaxSet, ThemeSet) {
-    SYNTECT_ASSETS.get_or_init(|| {
-        (
-            SyntaxSet::load_defaults_newlines(),
-            ThemeSet::load_defaults(),
-        )
-    })
-}
 
 /// Visual layout parameters that govern cached Markdown `LayoutJob` validity.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -103,7 +89,6 @@ enum CachedBlock {
     CodeBlock {
         language: String,
         code: String,
-        job: Arc<LayoutJob>,
     },
     BlockQuote(Vec<CachedBlock>),
     List {
@@ -163,24 +148,26 @@ impl MarkdownBlockCache {
         );
 
         let mut response = MarkdownRenderResponse::default();
-        if let Some(entry) = self.entries.get(message_id) {
+        if let Some(entry) = self.entries.get_mut(message_id) {
             let mut code_idx = 0usize;
-            for block in &entry.frozen_blocks {
+            for block in &mut entry.frozen_blocks {
                 render_block(
                     ui,
                     tokens,
                     message_id,
                     block,
+                    style.font_scale,
                     &mut code_idx,
                     &mut response.copied_code,
                 );
             }
-            for block in &entry.trailing_blocks {
+            for block in &mut entry.trailing_blocks {
                 render_block(
                     ui,
                     tokens,
                     message_id,
                     block,
+                    style.font_scale,
                     &mut code_idx,
                     &mut response.copied_code,
                 );
@@ -689,14 +676,10 @@ fn parse_markdown_blocks(
                             code.pop();
                         }
                     }
-                    let job = Arc::new(highlight_code_job(&language, &code, tokens, style));
-                    containers.last_mut().expect("root container").push_block(
-                        CachedBlock::CodeBlock {
-                            language,
-                            code,
-                            job,
-                        },
-                    );
+                    containers
+                        .last_mut()
+                        .expect("root container")
+                        .push_block(CachedBlock::CodeBlock { language, code });
                 }
             }
             Event::Start(Tag::BlockQuote(_)) => {
@@ -879,15 +862,10 @@ fn parse_markdown_blocks(
                 code.pop();
             }
         }
-        let job = Arc::new(highlight_code_job(&language, &code, tokens, style));
         containers
             .last_mut()
             .expect("root container")
-            .push_block(CachedBlock::CodeBlock {
-                language,
-                code,
-                job,
-            });
+            .push_block(CachedBlock::CodeBlock { language, code });
     } else if let Some(job) = active_job.take()
         && !job.is_empty()
     {
@@ -947,97 +925,12 @@ fn heading_level_num(level: HeadingLevel) -> u8 {
     }
 }
 
-fn highlight_code_job(
-    language: &str,
-    code: &str,
-    tokens: &ThemeTokens,
-    style: MarkdownRenderStyle,
-) -> LayoutJob {
-    let mut job = LayoutJob::default();
-    job.wrap.max_width = f32::INFINITY;
-    let font_id = FontId::new(14.0 * style.font_scale, FontFamily::Monospace);
-
-    if code.is_empty() {
-        return job;
-    }
-
-    let (syntax_set, theme_set) = syntect_assets();
-    let syntax = if language.is_empty() {
-        None
-    } else {
-        syntax_set
-            .find_syntax_by_token(language)
-            .or_else(|| syntax_set.find_syntax_by_name(language))
-    };
-
-    let theme_name = if style.dark_mode {
-        "base16-ocean.dark"
-    } else {
-        "InspiredGitHub"
-    };
-    let theme = theme_set
-        .themes
-        .get(theme_name)
-        .or_else(|| theme_set.themes.values().next());
-
-    if let (Some(syntax), Some(theme)) = (syntax, theme) {
-        let mut highlighter = HighlightLines::new(syntax, theme);
-        for line in LinesWithEndings::from(code) {
-            match highlighter.highlight_line(line, syntax_set) {
-                Ok(ranges) => {
-                    for (syn_style, segment) in ranges {
-                        let fg = Color32::from_rgb(
-                            syn_style.foreground.r,
-                            syn_style.foreground.g,
-                            syn_style.foreground.b,
-                        );
-                        let fmt = TextFormat {
-                            font_id: font_id.clone(),
-                            color: fg,
-                            italics: syn_style.font_style.contains(FontStyle::ITALIC),
-                            underline: if syn_style.font_style.contains(FontStyle::UNDERLINE) {
-                                Stroke::new(1.0, fg)
-                            } else {
-                                Stroke::NONE
-                            },
-                            ..Default::default()
-                        };
-                        job.append(segment, 0.0, fmt);
-                    }
-                }
-                Err(_) => {
-                    job.append(
-                        line,
-                        0.0,
-                        TextFormat {
-                            font_id: font_id.clone(),
-                            color: tokens.text_primary,
-                            ..Default::default()
-                        },
-                    );
-                }
-            }
-        }
-    } else {
-        job.append(
-            code,
-            0.0,
-            TextFormat {
-                font_id,
-                color: tokens.text_primary,
-                ..Default::default()
-            },
-        );
-    }
-
-    job
-}
-
 fn render_block(
     ui: &mut Ui,
     tokens: &ThemeTokens,
     message_id: &MessageId,
-    block: &CachedBlock,
+    block: &mut CachedBlock,
+    font_scale: f32,
     code_idx: &mut usize,
     copied_code: &mut Option<String>,
 ) {
@@ -1052,11 +945,7 @@ fn render_block(
             ui.add(egui::Label::new(Arc::clone(job)).selectable(true));
             ui.add_space(6.0);
         }
-        CachedBlock::CodeBlock {
-            language,
-            code,
-            job,
-        } => {
+        CachedBlock::CodeBlock { language, code } => {
             let idx = *code_idx;
             *code_idx += 1;
             let lang_label = if language.is_empty() {
@@ -1064,61 +953,52 @@ fn render_block(
             } else {
                 language.as_str()
             };
+            let editor_lang = Language::from_extension(language);
+            let scale = font_scale.clamp(0.85, 1.60);
+            let line_count = code.lines().count().max(1);
+            let visible_rows = line_count.clamp(1, 24);
+            let line_h = 19.0 * scale;
+            let max_h = (visible_rows as f32 * line_h + 16.0).clamp(44.0, 440.0);
 
-            Frame::new()
-                .fill(tokens.bg_sidebar)
-                .stroke(Stroke::new(1.0, tokens.border_subtle))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(Margin::symmetric(12, 10))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(lang_label)
-                                .monospace()
-                                .small()
-                                .color(tokens.text_secondary),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let btn = ui.add(
-                                egui::Button::new(
-                                    egui::RichText::new("Copy")
-                                        .small()
-                                        .color(tokens.text_secondary),
-                                )
-                                .frame(false),
-                            );
-                            if btn.has_focus() {
-                                ui.painter().rect_stroke(
-                                    btn.rect,
-                                    CornerRadius::same(4),
-                                    Stroke::new(2.0, tokens.focus_ring),
-                                    egui::StrokeKind::Outside,
-                                );
-                            }
-                            let access_label = format!(
-                                "Copy {lang_label} code block {idx} in message {message_id}"
-                            );
-                            btn.widget_info(|| {
-                                egui::WidgetInfo::labeled(
-                                    egui::Role::Button,
-                                    ui.is_enabled(),
-                                    access_label.clone(),
-                                )
-                            });
-                            if btn.clicked() {
-                                ui.ctx().copy_text(code.clone());
-                                *copied_code = Some(code.clone());
-                            }
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(lang_label)
+                            .monospace()
+                            .small()
+                            .color(tokens.text_secondary),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let access_label =
+                            format!("Copy {lang_label} code block {idx} in message {message_id}");
+                        let btn = ui.add(fastframe_ui::Button::ghost("Copy").xsmall());
+                        btn.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::Role::Button,
+                                ui.is_enabled(),
+                                access_label.clone(),
+                            )
                         });
+                        if btn.clicked() {
+                            ui.ctx().copy_text(code.clone());
+                            *copied_code = Some(code.clone());
+                        }
                     });
-                    ui.separator();
-                    egui::ScrollArea::horizontal()
-                        .id_salt(("code_block", message_id.as_str(), idx))
-                        .show(ui, |ui| {
-                            ui.add(egui::Label::new(Arc::clone(job)).selectable(true));
-                        });
                 });
-            ui.add_space(6.0);
+                CodeEditor::new(code)
+                    .language(editor_lang)
+                    .style(&KestrelCodeEditorStyle)
+                    .readonly(true)
+                    .line_numbers(true)
+                    .find(true)
+                    .rows(visible_rows)
+                    .max_height(max_h)
+                    .font(FontId::new(13.5 * scale, FontFamily::Monospace))
+                    .id_salt(("code_block_editor", message_id.as_str(), idx))
+                    .show(ui);
+            });
+            ui.add_space(8.0);
         }
         CachedBlock::BlockQuote(blocks) => {
             Frame::new()
@@ -1133,7 +1013,15 @@ fn render_block(
                 })
                 .show(ui, |ui| {
                     for inner in blocks {
-                        render_block(ui, tokens, message_id, inner, code_idx, copied_code);
+                        render_block(
+                            ui,
+                            tokens,
+                            message_id,
+                            inner,
+                            font_scale,
+                            code_idx,
+                            copied_code,
+                        );
                     }
                 });
             ui.add_space(6.0);
@@ -1142,17 +1030,26 @@ fn render_block(
             ordered_start,
             items,
         } => {
-            for (i, item_blocks) in items.iter().enumerate() {
+            for (i, item_blocks) in items.iter_mut().enumerate() {
                 let marker = match ordered_start {
                     Some(start) => format!("{}.", start.saturating_add(i as u64)),
                     None => "•".to_owned(),
                 };
                 ui.horizontal_top(|ui| {
-                    ui.add_space(8.0);
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.add_space(6.0);
                     ui.label(egui::RichText::new(marker).color(tokens.text_secondary));
                     ui.vertical(|ui| {
                         for inner in item_blocks {
-                            render_block(ui, tokens, message_id, inner, code_idx, copied_code);
+                            render_block(
+                                ui,
+                                tokens,
+                                message_id,
+                                inner,
+                                font_scale,
+                                code_idx,
+                                copied_code,
+                            );
                         }
                     });
                 });

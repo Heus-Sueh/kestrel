@@ -12,7 +12,7 @@ use crate::icons::{Icon, icon_atom};
 use crate::state::{ActiveView, ProviderHealthState, ProviderUiState, UiViewState};
 use crate::theme::ThemeTokens;
 
-const SIDEBAR_WIDTH: f32 = 248.0;
+const SIDEBAR_WIDTH: f32 = 264.0;
 
 #[cfg(target_os = "macos")]
 const MOD_LABEL: &str = "Cmd";
@@ -545,6 +545,11 @@ fn render_sidebar_contents(
         None => (tokens.text_muted, "Lemonade: Not probed".to_owned()),
     };
     let remote_count = state.remote_enabled_provider_count();
+    let footer_hover_text = if remote_count > 0 {
+        format!("{footer_status_text} (+{remote_count} remote) — open Providers")
+    } else {
+        format!("{footer_status_text} — open Providers")
+    };
     if remote_count > 0 {
         footer_status_text.push_str(&format!(" · +{remote_count} remote"));
     }
@@ -598,7 +603,7 @@ fn render_sidebar_contents(
                 .corner_radius(CornerRadius::same(8))
                 .truncate(),
             )
-            .on_hover_text("Open Providers");
+            .on_hover_text(footer_hover_text.as_str());
         if footer_btn.has_focus() {
             draw_focus_ring(ui, footer_btn.rect, 10, tokens);
         }
@@ -682,6 +687,7 @@ fn render_nav_item(
             .stroke(Stroke::NONE)
             .corner_radius(CornerRadius::same(8))
             .gap(8.0)
+            .truncate()
             .shortcut_text(RichText::new(sc).small().color(tokens.text_muted))
     } else {
         Button::new((icon_atom(icon, icon_size, fg), text, Atom::grow()))
@@ -689,6 +695,7 @@ fn render_nav_item(
             .stroke(Stroke::NONE)
             .corner_radius(CornerRadius::same(8))
             .gap(8.0)
+            .truncate()
     };
 
     let mut resp = ui.add_sized([ui.available_width(), height], btn);

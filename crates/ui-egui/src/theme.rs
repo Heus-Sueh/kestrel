@@ -265,8 +265,8 @@ pub fn light_visuals() -> Visuals {
     ThemeTokens::light().visuals(false)
 }
 
-/// Builds a [`fastframe_ui::Theme`] matching Kestrel's WCAG AA Cool Slate & Cyan-Teal
-/// Light and Dark palettes so all `fastframe-ui` components match Kestrel's design system.
+/// Builds a [`fastframe_ui::Theme`] matching Kestrel's WCAG AA Obsidian Dark & Warm Neutral
+/// Light palettes so all `fastframe-ui` and `fastframe-ui-editor` components match Kestrel's design system.
 #[must_use]
 pub fn kestrel_fastframe_theme() -> FastframeTheme {
     let dark_tokens = ThemeTokens::dark();
@@ -337,6 +337,39 @@ pub fn kestrel_fastframe_look(scale: f32) -> Look {
             shape.type_scale = TypeScale::for_base_size(BASE_BODY_FONT_SIZE * clamped);
         })
         .egui_visuals(false)
+}
+
+/// Kestrel's themed [`fastframe_ui_editor::CodeEditorStyle`]: recessed code surface,
+/// subtle line-number gutter, hairline borders, and theme-matched syntax colours.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct KestrelCodeEditorStyle;
+
+impl fastframe_ui_editor::CodeEditorStyle for KestrelCodeEditorStyle {
+    fn token_color(
+        &self,
+        theme: &fastframe_ui::Tokens,
+        kind: fastframe_ui_editor::TokenKind,
+    ) -> Color32 {
+        fastframe_ui_editor::code_editor_styles::Themed.token_color(theme, kind)
+    }
+
+    fn colors(&self, theme: &fastframe_ui::Tokens) -> fastframe_ui_editor::EditorColors {
+        let tokens = if theme.dark {
+            ThemeTokens::dark()
+        } else {
+            ThemeTokens::light()
+        };
+        fastframe_ui_editor::EditorColors {
+            background: tokens.bg_sidebar,
+            border: tokens.border_subtle,
+            focused_border: tokens.border_focus,
+            gutter: tokens.bg_input,
+            line_number: tokens.text_muted,
+            current_line_number: tokens.text_primary,
+            current_line: ThemeTokens::surface_selected(theme.dark).gamma_multiply(0.55),
+            ..fastframe_ui_editor::EditorColors::from_theme(theme)
+        }
+    }
 }
 
 /// Clamps a user-configured font scale to the supported UI bounds (`0.85..=1.60`).

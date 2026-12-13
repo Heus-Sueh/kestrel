@@ -1343,3 +1343,73 @@ fn escape_closes_inline_rename_and_params_drawer_before_cancelling_stream() {
         [AppCommand::CancelGeneration { conversation_id }] if conversation_id.as_str() == "c-esc"
     ));
 }
+
+#[test]
+fn assistant_stopped_badge_keeps_horizontal_spacing_from_model_header() {
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let info = launch_info();
+    let mut cache = MarkdownBlockCache::new();
+    let mut ime = false;
+    let mut state = UiViewState::default();
+    let conv = sample_conversation("c-stopped", "Gemma-4-E4B-it-GGUF");
+    let mut assistant = make_msg(
+        "a1",
+        "c-stopped",
+        None,
+        MessageRole::Assistant,
+        "Partial answer before stop.",
+        None,
+        MessageStatus::Stopped,
+    );
+    assistant.model_id = Some(ModelId::new("Gemma-4-E4B-it-GGUF"));
+    state.apply_control_event(ControlEvent::ConversationLoaded {
+        conversation: conv,
+        messages: vec![assistant],
+    });
+
+    let (out, _) = run_frame(
+        &ctx,
+        &mut state,
+        &info,
+        &mut cache,
+        &mut ime,
+        Vec2::new(1100.0, 720.0),
+        Vec::new(),
+    );
+
+    fn collect_text(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+        match shape {
+            egui::Shape::Text(text) => {
+                out.push((
+                    text.galley.job.text.clone(),
+                    Rect::from_min_size(text.pos, text.galley.size()),
+                ));
+            }
+            egui::Shape::Vec(inner) => {
+                for s in inner {
+                    collect_text(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut texts = Vec::new();
+    for clipped in &out.shapes {
+        collect_text(&clipped.shape, &mut texts);
+    }
+
+    let (_, header_rect) = texts
+        .iter()
+        .find(|(text, _)| text == "Assistant · Gemma-4-E4B-it-GGUF")
+        .expect("assistant model header is painted");
+    let (_, stopped_rect) = texts
+        .iter()
+        .find(|(text, _)| text == "Stopped")
+        .expect("Stopped tag is painted");
+    assert!(
+        stopped_rect.left() - header_rect.right() >= 6.0,
+        "Stopped badge collided with assistant header: header={header_rect:?}, stopped={stopped_rect:?}"
+    );
+}

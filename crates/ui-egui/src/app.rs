@@ -704,13 +704,13 @@ fn render_central_workspace(
             if state.agent_panel_open && ui.available_width() >= 860.0 {
                 Panel::right("kestrel_agent_workspace_panel")
                     .resizable(true)
-                    .default_size(380.0)
-                    .min_size(290.0)
-                    .max_size(560.0)
+                    .default_size(400.0)
+                    .min_size(300.0)
+                    .max_size(620.0)
                     .frame(
                         Frame::NONE
-                            .fill(tokens.bg_canvas)
-                            .inner_margin(Margin::same(14)),
+                            .fill(tokens.bg_sidebar)
+                            .inner_margin(Margin::symmetric(14, 12)),
                     )
                     .show(ui, |ui| {
                         render_agent_panel(ui, state, tokens, md_cache, on_command);
@@ -718,7 +718,9 @@ fn render_central_workspace(
             } else if state.agent_panel_open {
                 let response = egui::Modal::new(Id::unique("kestrel_agent_workspace_compact"))
                     .show(ui.ctx(), |ui| {
-                        ui.set_min_width((ui.available_width() - 28.0).clamp(280.0, 560.0));
+                        ui.set_max_width(
+                            (ui.ctx().content_rect().width() - 48.0).clamp(280.0, 560.0),
+                        );
                         render_agent_panel(ui, state, tokens, md_cache, on_command);
                     });
                 if response.should_close() {
@@ -2271,11 +2273,14 @@ fn render_staged_diff_detail(
                         .strong()
                         .color(tokens.text_primary),
                 );
-                ui.label(
-                    RichText::new(edit.status.as_str())
-                        .small()
-                        .strong()
-                        .color(staged_edit_status_color(edit, tokens)),
+                ui.add(
+                    fastframe_ui::Tag::custom(
+                        edit.status.as_str(),
+                        tokens.bg_sidebar,
+                        staged_edit_status_color(edit, tokens),
+                        tokens.border_subtle,
+                    )
+                    .small(),
                 );
                 if matches!(
                     edit.status,

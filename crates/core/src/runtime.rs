@@ -7976,7 +7976,7 @@ async fn handle_read_workspace_file_cmd(
     .and_then(|text| {
         let prefix = format!("File: {relative_path}\n");
         text.strip_prefix(&prefix)
-            .map(str::to_owned)
+            .map(strip_workspace_line_numbers)
             .ok_or_else(|| "Workspace file preview returned an unexpected response.".to_owned())
     });
     emit_ignoring_closed(
@@ -7988,6 +7988,28 @@ async fn handle_read_workspace_file_cmd(
         },
     )
     .await;
+}
+
+/// Strips sequential 1-based `"N: "` line prefixes emitted by `coding::read_file` so
+/// human-facing previews (Markdown rendering and `CodeEditor` gutter numbering) receive raw text.
+fn strip_workspace_line_numbers(body: &str) -> String {
+    if body.is_empty() {
+        return String::new();
+    }
+    let lines: Vec<&str> = body.lines().collect();
+    let mut stripped = Vec::with_capacity(lines.len());
+    for (idx, line) in lines.iter().enumerate() {
+        let num = idx + 1;
+        let prefix = format!("{num}: ");
+        if let Some(rest) = line.strip_prefix(&prefix) {
+            stripped.push(rest);
+        } else if *line == format!("{num}:") {
+            stripped.push("");
+        } else {
+            return body.to_owned();
+        }
+    }
+    stripped.join("\n")
 }
 
 fn tool_activity_summary(tool_name: &str, arguments: &serde_json::Value) -> String {
@@ -8955,5 +8977,22 @@ mod tests {
             })
             .is_none()
         );
+    }
+
+    #[test]
+    fn strip_workspace_line_numbers_removes_sequential_prefixes_and_preserves_raw_text() {
+        assert_eq!(
+            strip_workspace_line_numbers("1: # Title\n2: \n3: Body line"),
+            "# Title\n\nBody line"
+        );
+        assert_eq!(
+            strip_workspace_line_numbers("1: fn main() {}\n2:"),
+            "fn main() {}\n"
+        );
+        assert_eq!(
+            strip_workspace_line_numbers("# Raw markdown\n\nParagraph"),
+            "# Raw markdown\n\nParagraph"
+        );
+        assert_eq!(strip_workspace_line_numbers(""), "");
     }
 }

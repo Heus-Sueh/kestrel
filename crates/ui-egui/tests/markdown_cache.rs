@@ -395,3 +395,76 @@ fn markdown_uses_inter_weights_and_gives_inline_emoji_full_room() {
         "Markdown heading should contain 📄 glyph"
     );
 }
+
+#[test]
+fn ordered_lists_keep_marker_gap_and_code_editor_settles_with_zero_idle_repaints() {
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let mut cache = MarkdownBlockCache::new();
+    let tokens = ThemeTokens::dark();
+    let msg_id = MessageId::new("msg-list-and-code");
+    let style = MarkdownRenderStyle {
+        dark_mode: true,
+        font_scale: 1.0,
+        wrap_width: 640.0,
+    };
+    let source = "1. Implementar `gui.py`\n2. Conectar ao gerenciador\n\n```rust\nfn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n```\n";
+
+    let mut last_out = None;
+    for _ in 0..4 {
+        let (out, _) = run_markdown_frame(&ctx, &mut cache, &tokens, &msg_id, 1, source, style);
+        last_out = Some(out);
+    }
+    let output = last_out.expect("at least one frame");
+
+    fn collect_text(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+        match shape {
+            egui::Shape::Text(text) => {
+                out.push((
+                    text.galley.job.text.clone(),
+                    Rect::from_min_size(text.pos, text.galley.size()),
+                ));
+            }
+            egui::Shape::Vec(inner) => {
+                for s in inner {
+                    collect_text(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut texts = Vec::new();
+    for clipped in &output.shapes {
+        collect_text(&clipped.shape, &mut texts);
+    }
+
+    // Verify ordered-list marker "1." has clear horizontal breathing room before "Implementar".
+    let (_, marker_rect) = texts
+        .iter()
+        .find(|(text, _)| text == "1.")
+        .expect("ordered list marker '1.' is painted");
+    let (_, item_rect) = texts
+        .iter()
+        .find(|(text, _)| text.contains("Implementar"))
+        .expect("ordered list item 'Implementar' is painted");
+    assert!(
+        item_rect.left() - marker_rect.right() >= 4.0,
+        "ordered list marker glued to item text: marker={marker_rect:?}, item={item_rect:?}"
+    );
+
+    // Verify fenced code block renders through CodeEditor with code text & line numbers.
+    assert!(
+        texts.iter().any(|(text, _)| text.contains("fn add")),
+        "code block content should be painted inside CodeEditor"
+    );
+    assert!(
+        texts.iter().any(|(text, _)| text == "1"),
+        "CodeEditor gutter should paint line number 1"
+    );
+    assert!(
+        !ctx.has_requested_repaint(),
+        "settled Markdown with CodeEditor requested idle repaint: {:?}",
+        ctx.repaint_causes()
+    );
+}

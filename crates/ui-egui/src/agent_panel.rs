@@ -2,14 +2,19 @@
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-use egui::{Align, Button, Layout, RichText, Role, ScrollArea, Ui, WidgetInfo};
+use egui::{
+    Align, Atom, Button, Color32, CornerRadius, FontFamily, FontId, Id, Layout, RichText, Role,
+    ScrollArea, Stroke, Ui, WidgetInfo,
+};
+use fastframe_ui::{Breadcrumb, BreadcrumbItem, Empty, Tab, TabBar, Tag, tab_bar_styles};
+use fastframe_ui_editor::{CodeEditor, Language};
 use kestrel_core::domain::{MessageId, ProjectId};
 use kestrel_core::events::{AppCommand, ToolActivityPhase};
 
 use crate::icons::{Icon, icon_atom};
 use crate::markdown::{MarkdownBlockCache, MarkdownRenderStyle};
 use crate::state::{AgentPanelTab, UiViewState};
-use crate::theme::ThemeTokens;
+use crate::theme::{KestrelCodeEditorStyle, ThemeTokens};
 
 const WORKSPACE_READ_LIMIT_BYTES: usize = 256 * 1024;
 
@@ -20,41 +25,57 @@ pub fn render_agent_panel(
     md_cache: &mut MarkdownBlockCache,
     on_command: &mut dyn FnMut(AppCommand),
 ) {
-    ui.set_min_width(280.0);
-    ui.set_max_width(560.0);
+    let font_scale = state.settings.font_scale.clamp(0.85, 1.60);
+    let panel_width = ui.available_width().max(180.0);
+
     ui.vertical(|ui| {
+        ui.set_width(panel_width);
+
         ui.horizontal(|ui| {
-            ui.heading(RichText::new("Agent workspace").color(tokens.text_primary));
+            ui.label(
+                RichText::new("Agent workspace")
+                    .font(fastframe_fonts::Weight::SemiBold.font_id(16.0 * font_scale))
+                    .color(tokens.text_primary),
+            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let close = ui
                     .add(
-                        Button::new(icon_atom(Icon::Close, 14.0, tokens.text_secondary))
-                            .frame(false),
+                        fastframe_ui::Button::icon_only(
+                            Icon::Close.image(tokens.text_secondary, 14.0),
+                        )
+                        .small()
+                        .accessibility_label("Close agent actions and files")
+                        .tooltip("Close agent workspace"),
                     )
                     .on_hover_text("Close agent workspace");
-                close.widget_info(|| {
-                    WidgetInfo::labeled(Role::Button, true, "Close agent actions and files")
-                });
                 if close.clicked() {
                     state.agent_panel_open = false;
                 }
             });
         });
 
-        ui.horizontal(|ui| {
-            let activity =
-                ui.selectable_label(state.agent_panel_tab == AgentPanelTab::Activity, "Activity");
-            activity.widget_info(|| WidgetInfo::labeled(Role::Tab, true, "Agent activity"));
-            if activity.clicked() {
-                state.agent_panel_tab = AgentPanelTab::Activity;
-            }
-            let files = ui.selectable_label(state.agent_panel_tab == AgentPanelTab::Files, "Files");
-            files.widget_info(|| WidgetInfo::labeled(Role::Tab, true, "Project files"));
-            if files.clicked() {
-                state.agent_panel_tab = AgentPanelTab::Files;
-            }
-        });
-        ui.separator();
+        ui.add_space(8.0);
+
+        let mut selected_tab = match state.agent_panel_tab {
+            AgentPanelTab::Activity => 0usize,
+            AgentPanelTab::Files => 1usize,
+        };
+        let tab_resp = TabBar::new("kestrel_agent_panel_tabs", &mut selected_tab)
+            .style(&tab_bar_styles::Segmented)
+            .small()
+            .fill()
+            .tab(Tab::new("Activity"))
+            .tab(Tab::new("Files"))
+            .show(ui);
+        if tab_resp.changed {
+            state.agent_panel_tab = if selected_tab == 0 {
+                AgentPanelTab::Activity
+            } else {
+                AgentPanelTab::Files
+            };
+        }
+
+        ui.add_space(10.0);
 
         match state.agent_panel_tab {
             AgentPanelTab::Activity => render_activity(ui, state, tokens),
@@ -79,10 +100,12 @@ fn render_activity(ui: &mut Ui, state: &UiViewState, tokens: &ThemeTokens) {
         .collect();
 
     if activity.is_empty() {
-        ui.add_space(12.0);
-        ui.label(
-            RichText::new("Agent actions will appear here as the conversation works.")
-                .color(tokens.text_secondary),
+        ui.add(
+            Empty::new()
+                .icon(Icon::FileText.image(tokens.text_muted, 20.0))
+                .title("No agent activity yet")
+                .description("Agent actions will appear here as the conversation works.")
+                .min_height(180.0),
         );
         return;
     }
@@ -92,24 +115,25 @@ fn render_activity(ui: &mut Ui, state: &UiViewState, tokens: &ThemeTokens) {
         .auto_shrink([false, false])
         .show(ui, |ui| {
             for item in activity {
-                ui.horizontal(|ui| {
-                    let (status, color) = match item.phase {
-                        ToolActivityPhase::Requested => ("Queued", tokens.text_secondary),
-                        ToolActivityPhase::AwaitingApproval => {
-                            ("Needs approval", tokens.status_warn)
-                        }
-                        ToolActivityPhase::Running => ("Working", tokens.accent_primary),
-                        ToolActivityPhase::Completed => ("Done", tokens.status_ok),
-                        ToolActivityPhase::Denied => ("Denied", tokens.text_muted),
-                        ToolActivityPhase::Failed => ("Failed", tokens.status_error),
-                    };
-                    ui.label(RichText::new("•").color(color));
+                let (status, color) = match item.phase {
+                    ToolActivityPhase::Requested => ("Queued", tokens.text_secondary),
+                    ToolActivityPhase::AwaitingApproval => ("Needs approval", tokens.status_warn),
+                    ToolActivityPhase::Running => ("Working", tokens.accent_primary),
+                    ToolActivityPhase::Completed => ("Done", tokens.status_ok),
+                    ToolActivityPhase::Denied => ("Denied", tokens.text_muted),
+                    ToolActivityPhase::Failed => ("Failed", tokens.status_error),
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     ui.label(RichText::new(&item.action_summary).color(tokens.text_primary));
-                    ui.add_space(6.0);
-                    ui.label(RichText::new(status).small().color(color));
+                    ui.add(
+                        Tag::custom(status, tokens.bg_elevated, color, tokens.border_subtle)
+                            .small(),
+                    );
                 });
-                ui.add_space(5.0);
+                ui.add_space(6.0);
                 ui.separator();
+                ui.add_space(4.0);
             }
         });
 }
@@ -131,10 +155,12 @@ fn render_files(
     on_command: &mut dyn FnMut(AppCommand),
 ) {
     let Some(project_id) = active_workspace_project(state) else {
-        ui.add_space(12.0);
-        ui.label(
-            RichText::new("Choose a project with a working folder to browse files.")
-                .color(tokens.text_secondary),
+        ui.add(
+            Empty::new()
+                .icon(Icon::Folder.image(tokens.text_muted, 20.0))
+                .title("No project selected")
+                .description("Choose a project with a working folder to browse files.")
+                .min_height(180.0),
         );
         return;
     };
@@ -144,67 +170,135 @@ fn render_files(
         .find(|project| project.id == project_id)
         .cloned();
     if project.as_ref().and_then(|p| p.root_dir.as_ref()).is_none() {
-        ui.add_space(12.0);
-        ui.label(
-            RichText::new("This project has no working folder yet.").color(tokens.text_secondary),
+        ui.add(
+            Empty::new()
+                .icon(Icon::Folder.image(tokens.text_muted, 20.0))
+                .title("No working folder")
+                .description("This project has no working folder yet.")
+                .min_height(180.0),
         );
         return;
     }
 
+    let root_label = project
+        .as_ref()
+        .map_or_else(|| "Workspace".to_owned(), |p| p.name.clone());
     let current_path = state.workspace_browser_path.clone();
-    ui.horizontal(|ui| {
-        if current_path != "." {
-            let parent = workspace_parent(&current_path);
-            let back = ui.add(Button::new("←").frame(false));
-            back.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Go to parent folder"));
-            if back.clicked() {
-                state.workspace_browser_path = parent.clone();
-                request_directory(state, &project_id, parent, on_command);
-            }
-        }
-        ui.label(
-            RichText::new(&current_path)
-                .monospace()
-                .small()
-                .color(tokens.text_secondary),
-        );
-    });
+    let segments: Vec<&str> = if current_path == "." {
+        Vec::new()
+    } else {
+        current_path
+            .split('/')
+            .filter(|part| !part.is_empty() && *part != ".")
+            .collect()
+    };
+
+    let mut trail = Breadcrumb::new()
+        .id_salt("kestrel_workspace_breadcrumb")
+        .item(BreadcrumbItem::new(root_label).clickable(!segments.is_empty()));
+    for (idx, seg) in segments.iter().enumerate() {
+        trail = trail.item(BreadcrumbItem::new(*seg).clickable(idx + 1 < segments.len()));
+    }
+    let trail_resp = trail.show(ui);
+    if let Some(level) = trail_resp.clicked {
+        let target = if level == 0 {
+            ".".to_owned()
+        } else {
+            segments[..level].join("/")
+        };
+        state.workspace_browser_path = target.clone();
+        request_directory(state, &project_id, target, on_command);
+    }
+
+    ui.add_space(6.0);
 
     request_directory(state, &project_id, current_path.clone(), on_command);
     let key = (project_id.clone(), current_path.clone());
     let entries = state.workspace_entries.get(&key).cloned();
+    let dark_mode = ui.visuals().dark_mode;
+    let selected_fill = ThemeTokens::surface_selected(dark_mode);
+    let has_selected_file = state
+        .workspace_selected_file
+        .as_ref()
+        .is_some_and(|(selected_project, _)| selected_project == &project_id);
+
     match entries {
         None => {
             ui.add_space(8.0);
-            ui.spinner();
-            ui.label(
-                RichText::new("Loading folder…")
-                    .small()
-                    .color(tokens.text_secondary),
-            );
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(
+                    RichText::new("Loading folder…")
+                        .small()
+                        .color(tokens.text_secondary),
+                );
+            });
         }
         Some(Err(error)) => {
             ui.label(RichText::new(error).color(tokens.status_error));
         }
+        Some(Ok(entries)) if entries.is_empty() => {
+            ui.add(
+                Empty::new()
+                    .icon(Icon::Folder.image(tokens.text_muted, 18.0))
+                    .title("Empty folder")
+                    .description("Files created in this folder will show up here.")
+                    .min_height(120.0),
+            );
+        }
         Some(Ok(entries)) => {
+            let list_max_h = if has_selected_file {
+                (ui.available_height() * 0.34).clamp(96.0, 220.0)
+            } else {
+                ui.available_height().max(120.0)
+            };
+            let row_h = (ui.text_style_height(&egui::TextStyle::Body) + 8.0).max(26.0);
             ScrollArea::vertical()
                 .id_salt("kestrel_workspace_file_list")
-                .max_height((ui.available_height() * 0.38).max(100.0))
+                .max_height(list_max_h)
+                .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    let row_w = ui.available_width();
                     for entry in entries {
                         let is_dir = entry.ends_with('/');
                         let label = entry
                             .rsplit('/')
                             .find(|component| !component.is_empty())
                             .unwrap_or(entry.as_str());
-                        let name = if is_dir {
-                            format!("▸ {label}")
-                        } else {
-                            label.to_owned()
-                        };
                         let selected = state.workspace_selected_file.as_ref()
                             == Some(&(project_id.clone(), entry.clone()));
-                        let row = ui.selectable_label(selected, name);
+                        let icon = if is_dir { Icon::Folder } else { Icon::FileText };
+                        let icon_color = if selected {
+                            tokens.text_primary
+                        } else if is_dir {
+                            tokens.accent_primary
+                        } else {
+                            tokens.text_muted
+                        };
+                        let text = if selected {
+                            RichText::new(label).strong().color(tokens.text_primary)
+                        } else {
+                            RichText::new(label).color(tokens.text_secondary)
+                        };
+                        let row = ui
+                            .add_sized(
+                                [row_w, row_h],
+                                Button::new((
+                                    icon_atom(icon, 14.0, icon_color),
+                                    text,
+                                    Atom::grow(),
+                                ))
+                                .fill(if selected {
+                                    selected_fill
+                                } else {
+                                    Color32::TRANSPARENT
+                                })
+                                .stroke(Stroke::NONE)
+                                .corner_radius(CornerRadius::same(7))
+                                .gap(8.0)
+                                .truncate(),
+                            )
+                            .on_hover_text(label);
                         row.widget_info(|| {
                             WidgetInfo::labeled(
                                 Role::Button,
@@ -235,38 +329,100 @@ fn render_files(
     if let Some((selected_project, path)) = state.workspace_selected_file.clone()
         && selected_project == project_id
     {
+        let file_name = path.rsplit('/').next().unwrap_or(&path);
+        let is_markdown = is_markdown_path(&path);
+        let mode_id = Id::unique(("kestrel_workspace_md_source", path.as_str()));
+        let mut show_source = ui.data(|d| d.get_temp::<bool>(mode_id).unwrap_or(false));
+
+        ui.add_space(6.0);
         ui.separator();
+        ui.add_space(6.0);
+
         ui.horizontal(|ui| {
-            ui.label(RichText::new(path.rsplit('/').next().unwrap_or(&path)).strong());
+            ui.label(RichText::new(file_name).strong().color(tokens.text_primary));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new("Read only").small().color(tokens.text_muted));
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.add(
+                    Tag::custom(
+                        "Read only",
+                        tokens.bg_elevated,
+                        tokens.text_secondary,
+                        tokens.border_subtle,
+                    )
+                    .small(),
+                );
+                if let Some(Ok(content)) = state
+                    .workspace_file_previews
+                    .get(&(project_id.clone(), path.clone()))
+                {
+                    let copy_btn = ui.add(
+                        fastframe_ui::Button::ghost("Copy")
+                            .xsmall()
+                            .accessibility_label(format!("Copy {file_name}")),
+                    );
+                    if copy_btn.clicked() {
+                        ui.ctx().copy_text(content.clone());
+                    }
+                }
+                if is_markdown {
+                    let toggle_label = if show_source { "Preview" } else { "Source" };
+                    let toggle_btn = ui.add(
+                        fastframe_ui::Button::ghost(toggle_label)
+                            .xsmall()
+                            .accessibility_label(format!("Switch {file_name} to {toggle_label}")),
+                    );
+                    if toggle_btn.clicked() {
+                        show_source = !show_source;
+                        ui.data_mut(|d| d.insert_temp(mode_id, show_source));
+                    }
+                }
             });
         });
+
+        ui.add_space(6.0);
+
         let file_key = (project_id.clone(), path.clone());
-        match state.workspace_file_previews.get(&file_key) {
+        match state.workspace_file_previews.get(&file_key).cloned() {
             None => {
                 request_file(state, &project_id, path, on_command);
-                ui.spinner();
-                ui.label(
-                    RichText::new("Loading preview…")
-                        .small()
-                        .color(tokens.text_secondary),
-                );
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        RichText::new("Loading preview…")
+                            .small()
+                            .color(tokens.text_secondary),
+                    );
+                });
             }
             Some(Err(error)) => {
                 ui.label(RichText::new(error).color(tokens.status_error));
             }
-            Some(Ok(content)) if content.len() >= WORKSPACE_READ_LIMIT_BYTES => {
-                ui.label(
-                    RichText::new("Preview limited to the first 256 KiB.")
-                        .small()
-                        .color(tokens.text_secondary),
+            Some(Ok(content)) => {
+                if content.len() >= WORKSPACE_READ_LIMIT_BYTES {
+                    ui.label(
+                        RichText::new("Preview limited to the first 256 KiB.")
+                            .small()
+                            .color(tokens.text_secondary),
+                    );
+                    ui.add_space(4.0);
+                }
+                render_file_content(
+                    ui,
+                    state,
+                    md_cache,
+                    tokens,
+                    &path,
+                    &content,
+                    is_markdown && !show_source,
                 );
-                render_file_content(ui, state, md_cache, tokens, &path, content);
             }
-            Some(Ok(content)) => render_file_content(ui, state, md_cache, tokens, &path, content),
         }
     }
+}
+
+fn is_markdown_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".md") || lower.ends_with(".markdown")
 }
 
 fn render_file_content(
@@ -276,13 +432,14 @@ fn render_file_content(
     tokens: &ThemeTokens,
     path: &str,
     content: &str,
+    render_markdown: bool,
 ) {
-    let is_markdown = path.ends_with(".md") || path.ends_with(".markdown");
-    ScrollArea::both()
-        .id_salt(("kestrel_workspace_preview", path))
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            if is_markdown {
+    let font_scale = state.settings.font_scale.clamp(0.85, 1.60);
+    if render_markdown {
+        ScrollArea::vertical()
+            .id_salt(("kestrel_workspace_preview_md", path))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
                 let mut hasher = DefaultHasher::new();
                 content.hash(&mut hasher);
                 let message_id = MessageId::new(format!("workspace-preview:{path}"));
@@ -294,27 +451,30 @@ fn render_file_content(
                     content,
                     MarkdownRenderStyle {
                         dark_mode: ui.visuals().dark_mode,
-                        font_scale: state.settings.font_scale,
-                        wrap_width: (ui.available_width() - 18.0).max(140.0),
+                        font_scale,
+                        wrap_width: (ui.available_width() - 8.0).max(140.0),
                     },
                 );
-            } else {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(content)
-                            .monospace()
-                            .color(tokens.text_primary),
-                    )
-                    .selectable(true)
-                    .wrap_mode(egui::TextWrapMode::Extend),
-                );
-            }
-        });
-}
+            });
+        return;
+    }
 
-fn workspace_parent(path: &str) -> String {
-    path.rsplit_once('/')
-        .map_or_else(|| ".".to_owned(), |(parent, _)| parent.to_owned())
+    let ext = path.rsplit('.').next().unwrap_or_default();
+    let language = Language::from_extension(ext);
+    let mut text = content.to_owned();
+    let available_h = ui.available_height().max(160.0);
+    let line_count = content.lines().count().clamp(1, 40);
+    CodeEditor::new(&mut text)
+        .language(language)
+        .style(&KestrelCodeEditorStyle)
+        .readonly(true)
+        .line_numbers(true)
+        .find(true)
+        .rows(line_count)
+        .max_height(available_h)
+        .font(FontId::new(13.0 * font_scale, FontFamily::Monospace))
+        .id_salt(("kestrel_workspace_preview_code", path))
+        .show(ui);
 }
 
 fn request_directory(
