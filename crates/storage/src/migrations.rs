@@ -6,7 +6,7 @@ use kestrel_core::error::StorageError;
 use rusqlite::Connection;
 
 /// Current SQLite schema version supported by this build.
-pub const CURRENT_DB_SCHEMA_VERSION: u32 = 6;
+pub const CURRENT_DB_SCHEMA_VERSION: u32 = 7;
 
 const MIGRATION_V1_SQL: &str = r#"
 CREATE TABLE providers (
@@ -240,6 +240,67 @@ CREATE INDEX IF NOT EXISTS idx_agent_activity_task
     ON agent_activity_events(task_id, sequence ASC);
 "#;
 
+const MIGRATION_V7_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS resources (
+    id TEXT PRIMARY KEY,
+    project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+    session_id TEXT REFERENCES conversations(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    rel_path TEXT,
+    storage_key TEXT,
+    mime_type TEXT,
+    size_bytes INTEGER,
+    resource_type TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    lifecycle TEXT NOT NULL,
+    staged_edit_id TEXT,
+    task_id TEXT,
+    version INTEGER NOT NULL DEFAULT 1,
+    resource_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_resources_session
+    ON resources(session_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_resources_project
+    ON resources(project_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS message_resources (
+    message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    resource_id TEXT NOT NULL REFERENCES resources(id) ON DELETE CASCADE,
+    presentation TEXT NOT NULL,
+    block_index INTEGER NOT NULL,
+    PRIMARY KEY(message_id, resource_id, block_index)
+);
+CREATE INDEX IF NOT EXISTS idx_message_resources_resource
+    ON message_resources(resource_id);
+
+CREATE TABLE IF NOT EXISTS execution_plans (
+    id TEXT PRIMARY KEY,
+    project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+    session_id TEXT REFERENCES conversations(id) ON DELETE CASCADE,
+    goal_contract_id TEXT,
+    revision INTEGER NOT NULL,
+    approved_revision INTEGER,
+    state TEXT NOT NULL,
+    plan_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_execution_plans_session
+    ON execution_plans(session_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS plan_revisions (
+    plan_id TEXT NOT NULL REFERENCES execution_plans(id) ON DELETE CASCADE,
+    revision INTEGER NOT NULL,
+    summary TEXT NOT NULL,
+    material_change INTEGER NOT NULL DEFAULT 0,
+    snapshot_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY(plan_id, revision)
+);
+"#;
+
 pub(crate) fn map_db_err(err: rusqlite::Error) -> StorageError {
     StorageError::Database(err.to_string())
 }
@@ -378,6 +439,15 @@ fn run_migrations(conn: &mut Connection) -> Result<(), StorageError> {
         .map_err(map_db_err)?;
     }
 
+    if current_version < 7 {
+        tx.execute_batch(MIGRATION_V7_SQL).map_err(map_db_err)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (7, ?1)",
+            [applied_at],
+        )
+        .map_err(map_db_err)?;
+    }
+
     tx.commit().map_err(map_db_err)?;
     Ok(())
 }
@@ -479,6 +549,33 @@ fn recover_orphaned_streams(conn: &mut Connection) -> Result<(), StorageError> {
                     cancel_payload,
                 ],
             );
+        }
+    }
+
+    // Recover orphaned in-progress execution plans on startup so interrupted plans are never
+    // presented as actively running and must pass safe checkpoint recovery before resuming.
+    let orphaned_plans: Vec<(String, String)> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT id, plan_json FROM execution_plans WHERE state IN ('planning', 'executing')",
+            )
+            .map_err(map_db_err)?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(map_db_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(map_db_err)?
+    };
+    for (plan_id, raw_json) in orphaned_plans {
+        if let Ok(mut plan) =
+            serde_json::from_str::<kestrel_core::plan_mode::ExecutionPlan>(&raw_json)
+        {
+            kestrel_core::plan_mode::PlanManager::mark_recovered_interrupted(&mut plan);
+            if let Ok(updated_json) = serde_json::to_string(&plan) {
+                let _ = tx.execute(
+                    "UPDATE execution_plans SET state = 'interrupted', plan_json = ?1, updated_at = ?2 WHERE id = ?3",
+                    rusqlite::params![updated_json, plan.updated_at, plan_id],
+                );
+            }
         }
     }
     tx.commit().map_err(map_db_err)?;

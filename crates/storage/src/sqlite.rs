@@ -21,12 +21,14 @@ use kestrel_core::domain::{
 };
 use kestrel_core::error::StorageError;
 use kestrel_core::goal_integrity::{GoalContract, GoalContractId};
+use kestrel_core::plan_mode::{ExecutionPlan, PlanId};
 use kestrel_core::ports::BoxFuture;
 use kestrel_core::ports::storage::{
     AgentEventRepository, AssistantRepository, BackgroundJobRepository, ConversationRepository,
-    GoalContractRepository, McpServerRepository, ModelSettingsRepository, ProjectRepository,
-    ProviderRepository, SkillAndTemplateRepository,
+    GoalContractRepository, McpServerRepository, ModelSettingsRepository, PlanRepository,
+    ProjectRepository, ProviderRepository, ResourceRepository, SkillAndTemplateRepository,
 };
+use kestrel_core::resources::{FilePresentation, MessageResourceLink, Resource, ResourceId};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
@@ -251,6 +253,46 @@ enum DbRequest {
         session_id: ConversationId,
         max_events: usize,
         reply: oneshot::Sender<Result<usize, StorageError>>,
+    },
+    UpsertResource {
+        resource: Resource,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    GetResource {
+        resource_id: ResourceId,
+        reply: oneshot::Sender<Result<Option<Resource>, StorageError>>,
+    },
+    ListSessionResources {
+        session_id: ConversationId,
+        reply: oneshot::Sender<Result<Vec<Resource>, StorageError>>,
+    },
+    ListProjectResources {
+        project_id: ProjectId,
+        reply: oneshot::Sender<Result<Vec<Resource>, StorageError>>,
+    },
+    LinkMessageResources {
+        links: Vec<MessageResourceLink>,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    ListMessageResources {
+        message_id: MessageId,
+        reply: oneshot::Sender<Result<Vec<MessageResourceLink>, StorageError>>,
+    },
+    UpsertPlan {
+        plan: ExecutionPlan,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    GetPlan {
+        plan_id: PlanId,
+        reply: oneshot::Sender<Result<Option<ExecutionPlan>, StorageError>>,
+    },
+    GetActivePlanForSession {
+        session_id: ConversationId,
+        reply: oneshot::Sender<Result<Option<ExecutionPlan>, StorageError>>,
+    },
+    ListPlanRevisions {
+        plan_id: PlanId,
+        reply: oneshot::Sender<Result<Vec<ExecutionPlan>, StorageError>>,
     },
     ListProviders {
         reply: oneshot::Sender<Result<Vec<ProviderConfig>, StorageError>>,
@@ -1025,6 +1067,111 @@ impl AgentEventRepository for SqliteStore {
     }
 }
 
+impl ResourceRepository for SqliteStore {
+    fn upsert_resource(&self, resource: Resource) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async move {
+            self.call(|reply| DbRequest::UpsertResource { resource, reply })
+                .await
+        })
+    }
+
+    fn get_resource<'a>(
+        &'a self,
+        resource_id: &'a ResourceId,
+    ) -> BoxFuture<'a, Result<Option<Resource>, StorageError>> {
+        let resource_id = resource_id.clone();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::GetResource { resource_id, reply })
+                .await
+        })
+    }
+
+    fn list_session_resources<'a>(
+        &'a self,
+        session_id: &'a ConversationId,
+    ) -> BoxFuture<'a, Result<Vec<Resource>, StorageError>> {
+        let session_id = session_id.clone();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::ListSessionResources { session_id, reply })
+                .await
+        })
+    }
+
+    fn list_project_resources<'a>(
+        &'a self,
+        project_id: &'a ProjectId,
+    ) -> BoxFuture<'a, Result<Vec<Resource>, StorageError>> {
+        let project_id = project_id.clone();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::ListProjectResources { project_id, reply })
+                .await
+        })
+    }
+
+    fn link_message_resources(
+        &self,
+        links: Vec<MessageResourceLink>,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async move {
+            self.call(|reply| DbRequest::LinkMessageResources { links, reply })
+                .await
+        })
+    }
+
+    fn list_message_resources<'a>(
+        &'a self,
+        message_id: &'a MessageId,
+    ) -> BoxFuture<'a, Result<Vec<MessageResourceLink>, StorageError>> {
+        let message_id = message_id.clone();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::ListMessageResources { message_id, reply })
+                .await
+        })
+    }
+}
+
+impl PlanRepository for SqliteStore {
+    fn upsert_plan(&self, plan: ExecutionPlan) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async move {
+            self.call(|reply| DbRequest::UpsertPlan { plan, reply })
+                .await
+        })
+    }
+
+    fn get_plan<'a>(
+        &'a self,
+        plan_id: &'a PlanId,
+    ) -> BoxFuture<'a, Result<Option<ExecutionPlan>, StorageError>> {
+        let plan_id = plan_id.clone();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::GetPlan { plan_id, reply })
+                .await
+        })
+    }
+
+    fn get_active_plan_for_session<'a>(
+        &'a self,
+        session_id: &'a ConversationId,
+    ) -> BoxFuture<'a, Result<Option<ExecutionPlan>, StorageError>> {
+        let session_id = session_id.clone();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::GetActivePlanForSession { session_id, reply })
+                .await
+        })
+    }
+
+    fn list_plan_revisions<'a>(
+        &'a self,
+        plan_id: &'a PlanId,
+    ) -> BoxFuture<'a, Result<Vec<ExecutionPlan>, StorageError>> {
+        let plan_id = plan_id.clone();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::ListPlanRevisions { plan_id, reply })
+                .await
+        })
+    }
+}
+
 impl ProviderRepository for SqliteStore {
     fn list_providers(&self) -> BoxFuture<'_, Result<Vec<ProviderConfig>, StorageError>> {
         Box::pin(async move { self.call(|reply| DbRequest::ListProviders { reply }).await })
@@ -1386,6 +1533,36 @@ fn worker_main(
                     &session_id,
                     max_events,
                 ));
+            }
+            DbRequest::UpsertResource { resource, reply } => {
+                let _ = reply.send(handle_upsert_resource(&conn, resource));
+            }
+            DbRequest::GetResource { resource_id, reply } => {
+                let _ = reply.send(handle_get_resource(&conn, &resource_id));
+            }
+            DbRequest::ListSessionResources { session_id, reply } => {
+                let _ = reply.send(handle_list_session_resources(&conn, &session_id));
+            }
+            DbRequest::ListProjectResources { project_id, reply } => {
+                let _ = reply.send(handle_list_project_resources(&conn, &project_id));
+            }
+            DbRequest::LinkMessageResources { links, reply } => {
+                let _ = reply.send(handle_link_message_resources(&mut conn, links));
+            }
+            DbRequest::ListMessageResources { message_id, reply } => {
+                let _ = reply.send(handle_list_message_resources(&conn, &message_id));
+            }
+            DbRequest::UpsertPlan { plan, reply } => {
+                let _ = reply.send(handle_upsert_plan(&mut conn, plan));
+            }
+            DbRequest::GetPlan { plan_id, reply } => {
+                let _ = reply.send(handle_get_plan(&conn, &plan_id));
+            }
+            DbRequest::GetActivePlanForSession { session_id, reply } => {
+                let _ = reply.send(handle_get_active_plan_for_session(&conn, &session_id));
+            }
+            DbRequest::ListPlanRevisions { plan_id, reply } => {
+                let _ = reply.send(handle_list_plan_revisions(&conn, &plan_id));
             }
             DbRequest::ListProviders { reply } => {
                 let _ = reply.send(handle_list_providers(&conn));
@@ -3849,4 +4026,301 @@ fn handle_prune_session_agent_events(
         )
         .map_err(map_db_err)?;
     Ok(deleted)
+}
+
+fn handle_upsert_resource(conn: &Connection, resource: Resource) -> Result<(), StorageError> {
+    let resource_json = serialize_json(&resource)?;
+    let size_i64 = resource.size_bytes.and_then(|s| i64::try_from(s).ok());
+    conn.execute(
+        "INSERT INTO resources (
+            id, project_id, session_id, name, rel_path, storage_key, mime_type, size_bytes,
+            resource_type, origin, lifecycle, staged_edit_id, task_id, version,
+            resource_json, created_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+         ON CONFLICT(id) DO UPDATE SET
+            project_id = excluded.project_id,
+            session_id = excluded.session_id,
+            name = excluded.name,
+            rel_path = excluded.rel_path,
+            storage_key = excluded.storage_key,
+            mime_type = excluded.mime_type,
+            size_bytes = excluded.size_bytes,
+            resource_type = excluded.resource_type,
+            origin = excluded.origin,
+            lifecycle = excluded.lifecycle,
+            staged_edit_id = excluded.staged_edit_id,
+            task_id = excluded.task_id,
+            version = excluded.version,
+            resource_json = excluded.resource_json,
+            updated_at = excluded.updated_at",
+        params![
+            resource.id.as_str(),
+            resource.project_id.as_ref().map(ProjectId::as_str),
+            resource.session_id.as_ref().map(ConversationId::as_str),
+            resource.name,
+            resource.rel_path.as_deref(),
+            resource.storage_key.as_deref(),
+            resource.mime_type.as_deref(),
+            size_i64,
+            resource.resource_type.label(),
+            resource.origin.label(),
+            resource.lifecycle.label(),
+            resource.staged_edit_id.as_ref().map(|id| id.as_str()),
+            resource
+                .task_id
+                .as_ref()
+                .map(kestrel_core::activity::AgentTaskId::as_str),
+            i64::from(resource.version),
+            resource_json,
+            resource.created_at,
+            resource.updated_at,
+        ],
+    )
+    .map_err(map_db_err)?;
+    Ok(())
+}
+
+fn handle_get_resource(
+    conn: &Connection,
+    resource_id: &ResourceId,
+) -> Result<Option<Resource>, StorageError> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT resource_json FROM resources WHERE id = ?1",
+            [resource_id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(map_db_err)?;
+    match raw {
+        Some(json) => deserialize_json(&json).map(Some),
+        None => Ok(None),
+    }
+}
+
+fn handle_list_session_resources(
+    conn: &Connection,
+    session_id: &ConversationId,
+) -> Result<Vec<Resource>, StorageError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT resource_json FROM resources
+             WHERE session_id = ?1
+             ORDER BY updated_at DESC, created_at DESC",
+        )
+        .map_err(map_db_err)?;
+    let rows = stmt
+        .query_map([session_id.as_str()], |row| row.get::<_, String>(0))
+        .map_err(map_db_err)?;
+    let mut out = Vec::new();
+    for row in rows {
+        let raw = row.map_err(map_db_err)?;
+        out.push(deserialize_json(&raw)?);
+    }
+    Ok(out)
+}
+
+fn handle_list_project_resources(
+    conn: &Connection,
+    project_id: &ProjectId,
+) -> Result<Vec<Resource>, StorageError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT resource_json FROM resources
+             WHERE project_id = ?1
+             ORDER BY updated_at DESC, created_at DESC",
+        )
+        .map_err(map_db_err)?;
+    let rows = stmt
+        .query_map([project_id.as_str()], |row| row.get::<_, String>(0))
+        .map_err(map_db_err)?;
+    let mut out = Vec::new();
+    for row in rows {
+        let raw = row.map_err(map_db_err)?;
+        out.push(deserialize_json(&raw)?);
+    }
+    Ok(out)
+}
+
+fn handle_link_message_resources(
+    conn: &mut Connection,
+    links: Vec<MessageResourceLink>,
+) -> Result<(), StorageError> {
+    if links.is_empty() {
+        return Ok(());
+    }
+    let tx = conn.transaction().map_err(map_db_err)?;
+    for link in links {
+        let pres = serialize_json(&link.presentation)?;
+        let idx_i64 = i64::try_from(link.block_index).unwrap_or(0);
+        tx.execute(
+            "INSERT OR REPLACE INTO message_resources (
+                message_id, resource_id, presentation, block_index
+             ) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                link.message_id.as_str(),
+                link.resource_id.as_str(),
+                pres,
+                idx_i64,
+            ],
+        )
+        .map_err(map_db_err)?;
+    }
+    tx.commit().map_err(map_db_err)?;
+    Ok(())
+}
+
+fn handle_list_message_resources(
+    conn: &Connection,
+    message_id: &MessageId,
+) -> Result<Vec<MessageResourceLink>, StorageError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT message_id, resource_id, presentation, block_index
+             FROM message_resources
+             WHERE message_id = ?1
+             ORDER BY block_index ASC",
+        )
+        .map_err(map_db_err)?;
+    let rows = stmt
+        .query_map([message_id.as_str()], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })
+        .map_err(map_db_err)?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (mid, rid, pres_raw, idx_i64) = row.map_err(map_db_err)?;
+        let presentation: FilePresentation =
+            serde_json::from_str(&pres_raw).unwrap_or(FilePresentation::InlineChip);
+        out.push(MessageResourceLink {
+            message_id: MessageId::new(mid),
+            resource_id: ResourceId::new(rid),
+            presentation,
+            block_index: usize::try_from(idx_i64).unwrap_or(0),
+        });
+    }
+    Ok(out)
+}
+
+fn handle_upsert_plan(conn: &mut Connection, plan: ExecutionPlan) -> Result<(), StorageError> {
+    let plan_json = serialize_json(&plan)?;
+    let latest_rev_entry = plan.revisions.last();
+    let rev_summary = latest_rev_entry
+        .map(|r| r.summary.as_str())
+        .unwrap_or("Updated plan");
+    let material_change = latest_rev_entry.is_some_and(|r| r.material_change);
+
+    let tx = conn.transaction().map_err(map_db_err)?;
+    tx.execute(
+        "INSERT INTO execution_plans (
+            id, project_id, session_id, goal_contract_id, revision, approved_revision,
+            state, plan_json, created_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+         ON CONFLICT(id) DO UPDATE SET
+            project_id = excluded.project_id,
+            session_id = excluded.session_id,
+            goal_contract_id = excluded.goal_contract_id,
+            revision = excluded.revision,
+            approved_revision = excluded.approved_revision,
+            state = excluded.state,
+            plan_json = excluded.plan_json,
+            updated_at = excluded.updated_at",
+        params![
+            plan.id.as_str(),
+            plan.project_id.as_ref().map(ProjectId::as_str),
+            plan.session_id.as_ref().map(ConversationId::as_str),
+            plan.goal_contract_id.as_ref().map(GoalContractId::as_str),
+            i64::from(plan.revision),
+            plan.approved_revision.map(i64::from),
+            plan.state.as_db_str(),
+            plan_json,
+            plan.created_at,
+            plan.updated_at,
+        ],
+    )
+    .map_err(map_db_err)?;
+
+    tx.execute(
+        "INSERT OR REPLACE INTO plan_revisions (
+            plan_id, revision, summary, material_change, snapshot_json, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            plan.id.as_str(),
+            i64::from(plan.revision),
+            rev_summary,
+            i64::from(material_change),
+            plan_json,
+            plan.updated_at,
+        ],
+    )
+    .map_err(map_db_err)?;
+
+    tx.commit().map_err(map_db_err)?;
+    Ok(())
+}
+
+fn handle_get_plan(
+    conn: &Connection,
+    plan_id: &PlanId,
+) -> Result<Option<ExecutionPlan>, StorageError> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT plan_json FROM execution_plans WHERE id = ?1",
+            [plan_id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(map_db_err)?;
+    match raw {
+        Some(json) => deserialize_json(&json).map(Some),
+        None => Ok(None),
+    }
+}
+
+fn handle_get_active_plan_for_session(
+    conn: &Connection,
+    session_id: &ConversationId,
+) -> Result<Option<ExecutionPlan>, StorageError> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT plan_json FROM execution_plans
+             WHERE session_id = ?1
+             ORDER BY updated_at DESC, created_at DESC
+             LIMIT 1",
+            [session_id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(map_db_err)?;
+    match raw {
+        Some(json) => deserialize_json(&json).map(Some),
+        None => Ok(None),
+    }
+}
+
+fn handle_list_plan_revisions(
+    conn: &Connection,
+    plan_id: &PlanId,
+) -> Result<Vec<ExecutionPlan>, StorageError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT snapshot_json FROM plan_revisions
+             WHERE plan_id = ?1
+             ORDER BY revision ASC",
+        )
+        .map_err(map_db_err)?;
+    let rows = stmt
+        .query_map([plan_id.as_str()], |row| row.get::<_, String>(0))
+        .map_err(map_db_err)?;
+    let mut out = Vec::new();
+    for row in rows {
+        let raw = row.map_err(map_db_err)?;
+        out.push(deserialize_json(&raw)?);
+    }
+    Ok(out)
 }

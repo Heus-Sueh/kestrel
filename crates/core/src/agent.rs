@@ -1347,9 +1347,15 @@ async fn resume_agent_run_internal(
                     let tokens = estimate_tokens(&native_res.result.content);
                     checkpoint.usage.estimated_tokens += tokens;
                     let mut created_artifact_path: Option<String> = None;
+                    let mut created_artifact_summary: Option<String> = None;
                     let mut created_is_new = false;
                     if let Some(edit) = native_res.staged_edit {
                         created_artifact_path = Some(edit.rel_path.clone());
+                        created_artifact_summary = Some(if edit.description.trim().is_empty() {
+                            "Staged for review".to_owned()
+                        } else {
+                            edit.description.clone()
+                        });
                         created_is_new = edit.original_content.is_empty();
                         if let Some(dispatcher) = activity {
                             dispatcher
@@ -1406,8 +1412,17 @@ async fn resume_agent_run_internal(
                             first_failure = Some((idx, native_res.result.content));
                         }
                     } else {
-                        let summary_text: String =
-                            native_res.result.content.chars().take(240).collect();
+                        let summary_text: String = created_artifact_summary.unwrap_or_else(|| {
+                            native_res
+                                .result
+                                .content
+                                .lines()
+                                .next()
+                                .unwrap_or_default()
+                                .chars()
+                                .take(140)
+                                .collect()
+                        });
                         checkpoint.plan.steps[idx].status = PlanStepStatus::Completed;
                         checkpoint.plan.steps[idx].output_summary =
                             Some(native_res.result.content.chars().take(500).collect());

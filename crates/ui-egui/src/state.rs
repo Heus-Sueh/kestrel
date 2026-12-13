@@ -27,6 +27,8 @@ use kestrel_core::events::{
 };
 use kestrel_core::goal_integrity::{DriftReport, GoalContract, OmissionReport};
 use kestrel_core::onboarding::{friendly_runtime_error, recommend_starter_models};
+use kestrel_core::plan_mode::{ExecutionPlan, PlanId};
+use kestrel_core::resources::{Resource, ResourceId, ResourcePreviewPayload};
 use kestrel_core::skills::{
     extract_template_variables, normalize_skill_slug, render_prompt_template,
 };
@@ -1344,6 +1346,14 @@ pub struct UiViewState {
     pub agent_tasks: BTreeMap<AgentTaskId, AgentTaskProjection>,
     pub agent_task_order: Vec<AgentTaskId>,
     pub expanded_activity_tasks: HashSet<AgentTaskId>,
+    pub session_resources: BTreeMap<ResourceId, Resource>,
+    pub open_resource_previews: Vec<ResourcePreviewPayload>,
+    pub active_preview_resource_id: Option<ResourceId>,
+    pub execution_plans: BTreeMap<ConversationId, ExecutionPlan>,
+    pub expanded_plan_steps: HashSet<String>,
+    pub editing_plan_step: Option<(PlanId, String, String, String)>,
+    pub plan_requirement_draft: String,
+    pub plan_clarification_drafts: HashMap<String, String>,
     pub managed_runtime: Option<ManagedRuntimeStatus>,
     pub host_hardware: HostHardwareProfile,
     pub mcp_servers: Vec<McpServerConfig>,
@@ -1453,6 +1463,14 @@ impl Default for UiViewState {
             agent_tasks: BTreeMap::new(),
             agent_task_order: Vec::new(),
             expanded_activity_tasks: HashSet::new(),
+            session_resources: BTreeMap::new(),
+            open_resource_previews: Vec::new(),
+            active_preview_resource_id: None,
+            execution_plans: BTreeMap::new(),
+            expanded_plan_steps: HashSet::new(),
+            editing_plan_step: None,
+            plan_requirement_draft: String::new(),
+            plan_clarification_drafts: HashMap::new(),
             managed_runtime: None,
             host_hardware: HostHardwareProfile::default(),
             mcp_servers: Vec::new(),
@@ -2699,6 +2717,46 @@ impl UiViewState {
                     }
                 }
             }
+            ControlEvent::SessionResourcesLoaded { resources, .. } => {
+                for res in resources {
+                    self.session_resources.insert(res.id.clone(), res);
+                }
+            }
+            ControlEvent::ResourceUpdated(res) => {
+                self.session_resources.insert(res.id.clone(), res);
+            }
+            ControlEvent::ResourcePreviewLoaded(payload) => {
+                let res_id = payload.resource.id.clone();
+                self.session_resources
+                    .insert(res_id.clone(), payload.resource.clone());
+                if let Some(slot) = self
+                    .open_resource_previews
+                    .iter_mut()
+                    .find(|p| p.resource.id == res_id)
+                {
+                    *slot = payload;
+                } else {
+                    self.open_resource_previews.push(payload);
+                    const MAX_OPEN_RESOURCE_PREVIEWS: usize = 12;
+                    if self.open_resource_previews.len() > MAX_OPEN_RESOURCE_PREVIEWS {
+                        self.open_resource_previews.remove(0);
+                    }
+                }
+                self.active_preview_resource_id = Some(res_id);
+                self.agent_panel_open = true;
+                self.agent_panel_tab = AgentPanelTab::Files;
+            }
+            ControlEvent::ExecutionPlanUpdated {
+                conversation_id,
+                plan,
+            } => match plan {
+                Some(p) => {
+                    self.execution_plans.insert(conversation_id, p);
+                }
+                None => {
+                    self.execution_plans.remove(&conversation_id);
+                }
+            },
             ControlEvent::ErrorBanner(message) => {
                 if let Some(provider) = self.active_provider_mut() {
                     provider.probing = false;

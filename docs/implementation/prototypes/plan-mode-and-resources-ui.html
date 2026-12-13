@@ -1,0 +1,1696 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Kestrel — Plan Mode &amp; Message Resource References Prototype (Design Review)</title>
+  <style>
+    :root,
+    [data-theme="dark"] {
+      --bg-canvas: #121212;
+      --bg-sidebar: #171717;
+      --bg-elevated: #1c1c1c;
+      --bg-surface-hover: #242424;
+      --bg-surface-selected: #2a2a2a;
+      --bg-user-bubble: #262626;
+      --bg-code: #161616;
+      --bg-callout: #231d1b;
+      --border-subtle: #2c2c2c;
+      --border-control: #4a4a4a;
+      --text-primary: #f0f0f0;
+      --text-secondary: #b4b4b4;
+      --text-muted: #8e8e8e;
+      --accent: #b84e34;
+      --accent-hover: #ca593d;
+      --accent-soft: rgba(184, 78, 52, 0.16);
+      --ok: #4ade80;
+      --ok-soft: rgba(74, 222, 128, 0.12);
+      --warn: #f5b95e;
+      --warn-soft: rgba(245, 185, 94, 0.13);
+      --error: #f07878;
+      --error-soft: rgba(240, 120, 120, 0.13);
+      --info: #7dd3fc;
+      --info-soft: rgba(125, 211, 252, 0.12);
+      --purple: #c4b5fd;
+      --purple-soft: rgba(196, 181, 253, 0.12);
+      --radius-card: 12px;
+      --radius-inner: 8px;
+      --radius-chip: 6px;
+      --radius-pill: 999px;
+      --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+
+    [data-theme="light"] {
+      --bg-canvas: #ffffff;
+      --bg-sidebar: #f6f6f4;
+      --bg-elevated: #fafafa;
+      --bg-surface-hover: #efefec;
+      --bg-surface-selected: #e8e8e4;
+      --bg-user-bubble: #f2f2ef;
+      --bg-code: #f5f5f3;
+      --bg-callout: #faf3f0;
+      --border-subtle: #e2e2de;
+      --border-control: #9b9b96;
+      --text-primary: #171717;
+      --text-secondary: #4e4e4e;
+      --text-muted: #6b6b6b;
+      --accent: #b0442a;
+      --accent-hover: #9a3921;
+      --accent-soft: rgba(176, 68, 42, 0.11);
+      --ok: #137344;
+      --ok-soft: rgba(19, 115, 68, 0.10);
+      --warn: #964a0c;
+      --warn-soft: rgba(150, 74, 12, 0.11);
+      --error: #ba282e;
+      --error-soft: rgba(186, 40, 46, 0.10);
+      --info: #0369a1;
+      --info-soft: rgba(3, 105, 161, 0.10);
+      --purple: #6d28d9;
+      --purple-soft: rgba(109, 40, 217, 0.10);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      background: var(--bg-canvas);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 14.5px;
+      line-height: 1.55;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    /* ── Prototype Review Toolbar (design review only; not Kestrel app chrome) ── */
+    .review-bar {
+      background: var(--bg-sidebar);
+      border-bottom: 1px solid var(--border-subtle);
+      padding: 8px 16px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-shrink: 0;
+    }
+    .review-brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12.5px;
+      font-weight: 600;
+    }
+    .review-pill {
+      font-size: 11px;
+      font-weight: 500;
+      padding: 2px 8px;
+      border-radius: var(--radius-pill);
+      background: var(--accent-soft);
+      color: var(--accent);
+      border: 1px solid var(--border-subtle);
+    }
+    .review-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+    .ctrl-btn {
+      font-family: var(--font-sans);
+      font-size: 12px;
+      font-weight: 500;
+      padding: 5px 10px;
+      border-radius: 7px;
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-elevated);
+      color: var(--text-secondary);
+      cursor: pointer;
+      transition: background 120ms, color 120ms, border-color 120ms;
+    }
+    .ctrl-btn:hover { background: var(--bg-surface-hover); color: var(--text-primary); }
+    .ctrl-btn.active {
+      background: var(--accent-soft);
+      color: var(--accent);
+      border-color: var(--accent);
+    }
+
+    /* ── Kestrel App Shell ── */
+    .app-shell {
+      flex: 1;
+      display: flex;
+      min-height: 0;
+    }
+
+    .sidebar {
+      width: 215px;
+      background: var(--bg-sidebar);
+      border-right: 1px solid var(--border-subtle);
+      padding: 14px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .sidebar-brand { font-size: 16px; font-weight: 700; padding: 2px 8px 10px; }
+    .nav-item {
+      padding: 7px 10px;
+      border-radius: 8px;
+      font-size: 13.5px;
+      color: var(--text-secondary);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .nav-item.active { background: var(--bg-surface-selected); color: var(--text-primary); font-weight: 500; }
+    .sidebar-section {
+      margin-top: 12px;
+      padding: 0 8px;
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--text-muted);
+    }
+    .sidebar-footer {
+      margin-top: auto;
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border-subtle);
+      font-size: 12px;
+      color: var(--text-secondary);
+      display: flex;
+      align-items: center;
+      gap: 7px;
+    }
+    .dot-ok { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); display: inline-block; }
+
+    /* ── Main Split: Chat Column + Workspace Panel ── */
+    .main-area {
+      flex: 1;
+      display: flex;
+      min-width: 0;
+      min-height: 0;
+    }
+
+    .chat-pane {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      min-height: 0;
+    }
+
+    .chat-header {
+      height: 50px;
+      padding: 0 18px;
+      border-bottom: 1px solid var(--border-subtle);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-shrink: 0;
+    }
+    .chat-header-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+    .chat-title {
+      font-size: 14.5px;
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .project-pill {
+      font-size: 12px;
+      color: var(--text-secondary);
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-pill);
+      padding: 2px 10px;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+    .header-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .icon-btn {
+      width: 32px;
+      height: 32px;
+      border-radius: 8px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-secondary);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 14px;
+    }
+    .icon-btn:hover { background: var(--bg-surface-hover); color: var(--text-primary); }
+    .icon-btn.active { background: var(--bg-surface-selected); color: var(--text-primary); border-color: var(--border-subtle); }
+
+    .chat-scroll {
+      flex: 1;
+      overflow-y: auto;
+      padding: 22px 24px 28px;
+    }
+    .chat-column {
+      max-width: 760px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+
+    /* ── Messages ── */
+    .msg-user-wrap { display: flex; flex-direction: column; align-items: flex-end; gap: 8px; }
+    .msg-user {
+      background: var(--bg-user-bubble);
+      border-radius: 16px;
+      padding: 12px 16px;
+      max-width: 85%;
+      color: var(--text-primary);
+    }
+    .msg-assistant {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      border-radius: 10px;
+      transition: background 240ms;
+    }
+    .msg-assistant.flash-highlight {
+      background: var(--accent-soft);
+      padding: 10px;
+      margin: -10px;
+    }
+    .msg-meta {
+      font-size: 12px;
+      color: var(--text-muted);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    /* ── Inline Resource Reference Chips ── */
+    .inline-ref {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 1px 7px 2px;
+      margin: 0 2px;
+      border-radius: var(--radius-chip);
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      line-height: 1.4;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-subtle);
+      color: var(--text-primary);
+      cursor: pointer;
+      vertical-align: baseline;
+      transition: border-color 120ms, background 120ms, color 120ms;
+      text-decoration: none;
+    }
+    .inline-ref:hover, .inline-ref:focus-visible {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+      outline: none;
+    }
+    .inline-ref.modified { border-color: rgba(245, 185, 94, 0.45); }
+    .inline-ref.created { border-color: rgba(74, 222, 128, 0.45); }
+    .inline-ref.planned {
+      border-style: dashed;
+      color: var(--text-secondary);
+      cursor: default;
+    }
+    .inline-ref.planned:hover { background: var(--bg-elevated); border-color: var(--border-subtle); }
+    .inline-ref.unavailable {
+      border-color: rgba(240, 120, 120, 0.45);
+      color: var(--error);
+    }
+    .ref-dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; }
+    .ref-dot.existing { background: var(--info); }
+    .ref-dot.created { background: var(--ok); }
+    .ref-dot.modified { background: var(--warn); }
+    .ref-dot.planned { background: var(--text-muted); }
+    .ref-dot.unavailable { background: var(--error); }
+
+    /* ── Resource Cards (Attachments, Generated Artifacts, Modified Files) ── */
+    .resource-card-row {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+      gap: 10px;
+      margin-top: 2px;
+    }
+    .res-card {
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-card);
+      padding: 11px 13px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      transition: border-color 120ms, background 120ms;
+    }
+    .res-card:hover { border-color: var(--border-control); }
+    .res-card-top {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .res-card-name {
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--text-primary);
+      word-break: break-word;
+    }
+    .res-card-sub {
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+    .res-card-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    /* ── Badges & Buttons ── */
+    .badge {
+      font-size: 11px;
+      font-weight: 500;
+      padding: 2px 8px;
+      border-radius: var(--radius-pill);
+      white-space: nowrap;
+      border: 1px solid transparent;
+    }
+    .badge-info { background: var(--info-soft); color: var(--info); border-color: rgba(125,211,252,0.22); }
+    .badge-ok { background: var(--ok-soft); color: var(--ok); border-color: rgba(74,222,128,0.22); }
+    .badge-warn { background: var(--warn-soft); color: var(--warn); border-color: rgba(245,185,94,0.25); }
+    .badge-error { background: var(--error-soft); color: var(--error); border-color: rgba(240,120,120,0.25); }
+    .badge-accent { background: var(--accent-soft); color: var(--accent); border-color: rgba(184,78,52,0.3); }
+    .badge-purple { background: var(--purple-soft); color: var(--purple); border-color: rgba(196,181,253,0.25); }
+    .badge-muted { background: var(--bg-surface-hover); color: var(--text-secondary); border-color: var(--border-subtle); }
+
+    .btn {
+      font-family: var(--font-sans);
+      font-size: 12.5px;
+      font-weight: 500;
+      padding: 6px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-elevated);
+      color: var(--text-primary);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: background 120ms, border-color 120ms, opacity 120ms;
+    }
+    .btn:hover:not(:disabled) { background: var(--bg-surface-hover); border-color: var(--border-control); }
+    .btn:disabled { opacity: 0.42; cursor: not-allowed; }
+    .btn-primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+    .btn-primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
+    .btn-danger { color: var(--error); border-color: rgba(240,120,120,0.35); }
+    .btn-danger:hover:not(:disabled) { background: var(--error-soft); }
+    .btn-sm { font-size: 11.5px; padding: 4px 9px; border-radius: 6px; }
+
+    /* ── Plan Mode Card ── */
+    .plan-card {
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-subtle);
+      border-radius: 14px;
+      overflow: hidden;
+    }
+    .plan-header {
+      padding: 15px 18px;
+      border-bottom: 1px solid var(--border-subtle);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .plan-header-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .plan-title-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .plan-title { font-size: 15.5px; font-weight: 650; }
+    .plan-objective { font-size: 13.5px; color: var(--text-secondary); }
+    .plan-meta-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .plan-body {
+      padding: 15px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .section-label {
+      font-size: 11.5px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--text-muted);
+      margin-bottom: 6px;
+    }
+
+    .constraint-list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .constraint-chip {
+      font-size: 12px;
+      color: var(--text-secondary);
+      background: var(--bg-canvas);
+      border: 1px solid var(--border-subtle);
+      border-radius: 7px;
+      padding: 4px 9px;
+    }
+
+    /* ── Plan Steps ── */
+    .step-list { display: flex; flex-direction: column; gap: 8px; }
+    .step-card {
+      background: var(--bg-canvas);
+      border: 1px solid var(--border-subtle);
+      border-radius: 10px;
+      padding: 11px 13px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .step-card.running { border-color: var(--accent); background: var(--bg-callout); }
+    .step-card.completed { border-color: rgba(74, 222, 128, 0.35); }
+    .step-top {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .step-left { display: flex; align-items: flex-start; gap: 10px; min-width: 0; flex: 1; }
+    .step-num {
+      width: 24px;
+      height: 24px;
+      border-radius: 50%;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-subtle);
+      font-size: 12px;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      margin-top: 1px;
+    }
+    .step-num.completed { background: var(--ok-soft); color: var(--ok); border-color: rgba(74,222,128,0.4); }
+    .step-num.running { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
+    .step-title { font-size: 13.5px; font-weight: 600; color: var(--text-primary); }
+    .step-desc { font-size: 12.8px; color: var(--text-secondary); margin-top: 2px; }
+    .step-pills { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; }
+    .step-details {
+      border-top: 1px solid var(--border-subtle);
+      padding-top: 9px;
+      margin-top: 2px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      font-size: 12.5px;
+      color: var(--text-secondary);
+    }
+    .step-details ul { padding-left: 18px; display: flex; flex-direction: column; gap: 3px; }
+    .step-edit-box {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      padding: 10px;
+      background: var(--bg-elevated);
+      border-radius: 8px;
+      border: 1px solid var(--border-control);
+    }
+    .input {
+      width: 100%;
+      font-family: var(--font-sans);
+      font-size: 13px;
+      padding: 7px 10px;
+      border-radius: 7px;
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-canvas);
+      color: var(--text-primary);
+    }
+    .input:focus { outline: none; border-color: var(--accent); }
+
+    /* ── Clarification Panel ── */
+    .clarification-box {
+      background: var(--bg-callout);
+      border: 1px solid rgba(184, 78, 52, 0.35);
+      border-radius: 10px;
+      padding: 13px 15px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .choice-row { display: flex; flex-wrap: wrap; gap: 6px; }
+    .choice-btn {
+      font-size: 12.5px;
+      padding: 6px 11px;
+      border-radius: 8px;
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-elevated);
+      color: var(--text-primary);
+      cursor: pointer;
+    }
+    .choice-btn.selected {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: var(--accent);
+      font-weight: 600;
+    }
+
+    /* ── File Impact Preview ── */
+    .impact-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+      gap: 8px;
+    }
+    .impact-col {
+      background: var(--bg-canvas);
+      border: 1px solid var(--border-subtle);
+      border-radius: 9px;
+      padding: 9px 11px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .impact-col-title { font-size: 11.5px; font-weight: 600; color: var(--text-muted); }
+
+    .plan-footer {
+      padding: 12px 18px;
+      border-top: 1px solid var(--border-subtle);
+      background: var(--bg-sidebar);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .plan-footer-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+
+    /* ── Compact Agent Activity Strip ── */
+    .activity-card {
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-subtle);
+      border-radius: 12px;
+      padding: 12px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .activity-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .spinner {
+      width: 14px;
+      height: 14px;
+      border: 2px solid var(--border-subtle);
+      border-top-color: var(--accent);
+      border-radius: 50%;
+      animation: spin 0.9s linear infinite;
+      flex-shrink: 0;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    .progress-track {
+      height: 4px;
+      background: var(--bg-surface-hover);
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .progress-fill {
+      height: 100%;
+      background: var(--accent);
+      border-radius: 999px;
+      transition: width 260ms ease;
+    }
+
+    /* ── Composer ── */
+    .composer-wrap {
+      padding: 12px 24px 16px;
+      flex-shrink: 0;
+    }
+    .composer {
+      max-width: 760px;
+      margin: 0 auto;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-subtle);
+      border-radius: 14px;
+      padding: 10px 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      color: var(--text-muted);
+      font-size: 13.5px;
+    }
+
+    /* ── Integrated Workspace Preview Panel (Right Pane) ── */
+    .workspace-pane {
+      width: 460px;
+      max-width: 48%;
+      border-left: 1px solid var(--border-subtle);
+      background: var(--bg-sidebar);
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      flex-shrink: 0;
+    }
+    .workspace-pane.hidden { display: none; }
+    .ws-header {
+      height: 50px;
+      padding: 0 14px;
+      border-bottom: 1px solid var(--border-subtle);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-shrink: 0;
+    }
+    .ws-title { font-size: 14px; font-weight: 600; }
+    .ws-tabs {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      padding: 8px 12px 0;
+      border-bottom: 1px solid var(--border-subtle);
+      overflow-x: auto;
+      flex-shrink: 0;
+    }
+    .ws-tab {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      padding: 6px 10px;
+      border-radius: 8px 8px 0 0;
+      border: 1px solid transparent;
+      border-bottom: none;
+      background: transparent;
+      color: var(--text-secondary);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      white-space: nowrap;
+    }
+    .ws-tab.active {
+      background: var(--bg-canvas);
+      color: var(--text-primary);
+      border-color: var(--border-subtle);
+    }
+    .ws-tab-close {
+      font-size: 12px;
+      color: var(--text-muted);
+      padding: 0 2px;
+      border-radius: 4px;
+    }
+    .ws-tab-close:hover { background: var(--bg-surface-hover); color: var(--text-primary); }
+
+    .ws-preview-meta {
+      padding: 10px 14px;
+      background: var(--bg-canvas);
+      border-bottom: 1px solid var(--border-subtle);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      flex-shrink: 0;
+    }
+    .ws-path {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--text-secondary);
+    }
+    .ws-preview-body {
+      flex: 1;
+      overflow-y: auto;
+      background: var(--bg-canvas);
+      padding: 14px;
+    }
+
+    /* Code preview */
+    .code-view {
+      font-family: var(--font-mono);
+      font-size: 12.2px;
+      line-height: 1.6;
+      background: var(--bg-code);
+      border: 1px solid var(--border-subtle);
+      border-radius: 10px;
+      overflow-x: auto;
+      padding: 10px 0;
+    }
+    .code-line {
+      display: flex;
+      padding: 0 12px;
+      white-space: pre;
+    }
+    .code-ln {
+      width: 34px;
+      text-align: right;
+      padding-right: 12px;
+      color: var(--text-muted);
+      user-select: none;
+      flex-shrink: 0;
+    }
+    .diff-add { background: rgba(74, 222, 128, 0.12); color: var(--ok); }
+    .diff-del { background: rgba(240, 120, 120, 0.12); color: var(--error); }
+
+    /* CSV table preview */
+    .csv-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12.5px;
+      border: 1px solid var(--border-subtle);
+      border-radius: 8px;
+      overflow: hidden;
+    }
+    .csv-table th, .csv-table td {
+      padding: 7px 10px;
+      border-bottom: 1px solid var(--border-subtle);
+      text-align: left;
+    }
+    .csv-table th {
+      background: var(--bg-elevated);
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    /* Markdown preview */
+    .md-view h2 { font-size: 16px; margin-bottom: 8px; }
+    .md-view h3 { font-size: 14px; margin: 12px 0 6px; }
+    .md-view p { color: var(--text-secondary); margin-bottom: 8px; font-size: 13.5px; }
+    .md-view ul { padding-left: 18px; color: var(--text-secondary); font-size: 13.5px; }
+
+    /* Unavailable preview */
+    .unavailable-box {
+      border: 1px dashed rgba(240, 120, 120, 0.45);
+      background: var(--error-soft);
+      border-radius: 10px;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    @media (max-width: 980px) {
+      .sidebar { display: none; }
+      .workspace-pane { width: 380px; }
+    }
+  </style>
+</head>
+<body>
+  <!-- Prototype Review Controls (Design Review Only) -->
+  <div class="review-bar">
+    <div class="review-brand">
+      <span>Kestrel Design Prototype</span>
+      <span class="review-pill">HTML/CSS Design Review · Not Runtime</span>
+    </div>
+    <div class="review-controls">
+      <button class="ctrl-btn" data-mode="planning" onclick="setMode('planning')">1. Planning &amp; Clarification</button>
+      <button class="ctrl-btn active" data-mode="review" onclick="setMode('review')">2. Plan Review</button>
+      <button class="ctrl-btn" data-mode="execution" onclick="setMode('execution')">3. Execution</button>
+      <button class="ctrl-btn" data-mode="completion" onclick="setMode('completion')">4. Completion</button>
+      <button class="ctrl-btn" onclick="toggleWorkspace()">Toggle Workspace Panel</button>
+      <button class="ctrl-btn" onclick="toggleTheme()">Theme: <span id="theme-label">Dark</span></button>
+    </div>
+  </div>
+
+  <!-- Kestrel Native Desktop Shell Preview -->
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="sidebar-brand">Kestrel</div>
+      <div class="nav-item active"><span>Chats</span><span>Ctrl+N</span></div>
+      <div class="nav-item"><span>Projects</span></div>
+      <div class="nav-item"><span>Models</span></div>
+      <div class="nav-item"><span>Settings</span><span>Ctrl+,</span></div>
+      <div class="sidebar-section">Project Sessions</div>
+      <div class="nav-item active" style="font-size:12.5px">Auth token validation fix</div>
+      <div class="nav-item" style="font-size:12.5px">Release telemetry audit</div>
+      <div class="sidebar-footer">
+        <span class="dot-ok"></span>
+        <span>Lemonade (1 loaded)</span>
+      </div>
+    </aside>
+
+    <div class="main-area">
+      <!-- Chat Column -->
+      <section class="chat-pane">
+        <header class="chat-header">
+          <div class="chat-header-left">
+            <span class="chat-title">Fix JWT expiry &amp; clock-skew validation</span>
+            <span class="project-pill">kestrel-auth</span>
+            <span class="badge badge-accent" id="header-mode-badge">Plan Mode · Review</span>
+          </div>
+          <div class="header-actions">
+            <button class="icon-btn active" title="Toggle Agent Workspace" onclick="toggleWorkspace()">&#9776;</button>
+          </div>
+        </header>
+
+        <div class="chat-scroll" id="chat-scroll">
+          <div class="chat-column">
+            <!-- User message with File Attachment Cards -->
+            <div class="msg-user-wrap">
+              <div class="msg-user">
+                Corrija a validação de expiração do JWT no serviço de autenticação, mantenha compatibilidade com a API pública e adicione testes de regressão usando os dados anexados.
+              </div>
+              <div class="resource-card-row" style="width: 85%;">
+                <div class="res-card">
+                  <div class="res-card-top">
+                    <div>
+                      <div class="res-card-name">requirements_q4.pdf</div>
+                      <div class="res-card-sub">PDF Document · 142 KB · Extracted</div>
+                    </div>
+                    <span class="badge badge-info">Attachment</span>
+                  </div>
+                  <div class="res-card-actions">
+                    <button class="btn btn-sm" onclick="openResource('res-pdf', 'msg-intro')">Preview</button>
+                  </div>
+                </div>
+                <div class="res-card">
+                  <div class="res-card-top">
+                    <div>
+                      <div class="res-card-name">token_cases.csv</div>
+                      <div class="res-card-sub">CSV Table · 4.2 KB · Ready</div>
+                    </div>
+                    <span class="badge badge-info">Attachment</span>
+                  </div>
+                  <div class="res-card-actions">
+                    <button class="btn btn-sm" onclick="openResource('res-csv', 'msg-intro')">Preview table</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Assistant Message with Inline File Reference Chips -->
+            <article class="msg-assistant" id="msg-intro">
+              <div class="msg-meta">Assistant · Gemma-4-E4B-it-GGUF · 54.8 tok/s</div>
+              <p>
+                Analisei o problema em
+                <button class="inline-ref modified" title="src/auth/auth_service.rs · Existing file (click to preview)" onclick="openResource('res-auth', 'msg-intro')">
+                  <span class="ref-dot existing"></span>auth_service.rs
+                </button>
+                e encontrei que a verificação de <code>exp</code> ignora a tolerância de clock-skew definida em
+                <button class="inline-ref" title="src/auth/jwt_validator.rs · Existing file (click to preview)" onclick="openResource('res-jwt', 'msg-intro')">
+                  <span class="ref-dot existing"></span>jwt_validator.rs
+                </button>.
+                Também notei uma referência antiga para
+                <button class="inline-ref unavailable" title="legacy/old_token_policy.toml · Unavailable resource" onclick="openResource('res-missing', 'msg-intro')">
+                  <span class="ref-dot unavailable"></span>old_token_policy.toml
+                </button>
+                que não existe mais neste workspace.
+              </p>
+
+              <!-- Dynamic Plan Mode Container -->
+              <div id="plan-mode-root"></div>
+            </article>
+
+            <!-- Assistant Result Cards (shown in Execution / Completion) -->
+            <article class="msg-assistant" id="msg-artifacts" style="display:none;">
+              <div class="msg-meta">Assistant · Artifacts &amp; Modified Files</div>
+              <p>
+                Alterações preparadas em
+                <button class="inline-ref modified" onclick="openResource('res-auth-diff', 'msg-artifacts')">
+                  <span class="ref-dot modified"></span>auth_service.rs
+                </button>
+                e resumo técnico salvo em
+                <button class="inline-ref created" onclick="openResource('res-notes', 'msg-artifacts')">
+                  <span class="ref-dot created"></span>auth_refactor_notes.md
+                </button>.
+              </p>
+              <div class="resource-card-row">
+                <div class="res-card">
+                  <div class="res-card-top">
+                    <div>
+                      <div class="res-card-name">auth_service.rs</div>
+                      <div class="res-card-sub">src/auth/auth_service.rs · Modified · Staged diff</div>
+                    </div>
+                    <span class="badge badge-warn">Modified</span>
+                  </div>
+                  <div class="res-card-actions">
+                    <button class="btn btn-sm" onclick="openResource('res-auth', 'msg-artifacts')">Preview</button>
+                    <button class="btn btn-sm btn-primary" onclick="openResource('res-auth-diff', 'msg-artifacts')">View diff</button>
+                  </div>
+                </div>
+                <div class="res-card">
+                  <div class="res-card-top">
+                    <div>
+                      <div class="res-card-name">auth_refactor_notes.md</div>
+                      <div class="res-card-sub">docs/auth_refactor_notes.md · Created · v1</div>
+                    </div>
+                    <span class="badge badge-ok">Generated</span>
+                  </div>
+                  <div class="res-card-actions">
+                    <button class="btn btn-sm" onclick="openResource('res-notes', 'msg-artifacts')">Preview Markdown</button>
+                  </div>
+                </div>
+              </div>
+            </article>
+          </div>
+        </div>
+
+        <div class="composer-wrap">
+          <div class="composer">
+            <span>Ask Kestrel or request a plan revision (e.g., "Skip DB migration", "Add integration tests")…</span>
+            <span class="badge badge-muted">Plan Mode ON</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Integrated Read-Only Resource Preview Panel -->
+      <aside class="workspace-pane" id="workspace-pane">
+        <div class="ws-header">
+          <span class="ws-title">Agent Workspace · Resource Preview</span>
+          <button class="icon-btn" title="Close Workspace Panel" onclick="toggleWorkspace(false)">&times;</button>
+        </div>
+        <div class="ws-tabs" id="ws-tabs"></div>
+        <div class="ws-preview-meta" id="ws-preview-meta"></div>
+        <div class="ws-preview-body" id="ws-preview-body"></div>
+      </aside>
+    </div>
+  </div>
+
+  <script>
+    const state = {
+      mode: "review",
+      theme: "dark",
+      workspaceOpen: true,
+      revision: 1,
+      approvedRevision: null,
+      paused: false,
+      clarificationAnswer: "",
+      clarificationCustom: "",
+      expandedSteps: new Set(["s2"]),
+      editingStepId: null,
+      constraints: [
+        "Preserve public verify_token() signature",
+        "No database schema changes",
+        "Read-only until user approves plan"
+      ],
+      steps: [
+        {
+          id: "s1",
+          title: "Inspect JWT validation & test fixtures",
+          short: "Verify existing token expiry checks and clock-skew constants.",
+          detail: "Read src/auth/auth_service.rs and src/auth/jwt_validator.rs without modifying files.",
+          opClass: "Read-only",
+          opTone: "badge-info",
+          dependsOn: [],
+          status: "completed",
+          files: [
+            { path: "src/auth/auth_service.rs", action: "Inspect", resId: "res-auth", lifecycle: "existing" },
+            { path: "src/auth/jwt_validator.rs", action: "Inspect", resId: "res-jwt", lifecycle: "existing" }
+          ],
+          risks: ["None (strictly read-only inspection)"],
+          criteria: ["Exact expiry validation branch identified"]
+        },
+        {
+          id: "s2",
+          title: "Enforce configurable clock-skew in auth_service.rs",
+          short: "Apply bounded ±30s leeway when validating JWT exp and nbf claims.",
+          detail: "Stage unified diff in src/auth/auth_service.rs while preserving all existing error variants and public signatures.",
+          opClass: "File modification",
+          opTone: "badge-warn",
+          dependsOn: ["s1"],
+          status: "running",
+          files: [
+            { path: "src/auth/auth_service.rs", action: "Modify", resId: "res-auth-diff", lifecycle: "existing" }
+          ],
+          risks: ["Overly wide leeway could accept expired tokens; cap strictly at 30s."],
+          criteria: ["Public API unchanged", "Staged diff passes clippy & review"]
+        },
+        {
+          id: "s3",
+          title: "Create regression test & summary notes",
+          short: "Add unit tests from token_cases.csv and write docs/auth_refactor_notes.md.",
+          detail: "Generate deterministic test cases covering expired, near-boundary, and future nbf tokens.",
+          opClass: "File creation",
+          opTone: "badge-ok",
+          dependsOn: ["s2"],
+          status: "pending",
+          files: [
+            { path: "tests/jwt_clock_skew.rs", action: "Create", resId: null, lifecycle: "planned" },
+            { path: "docs/auth_refactor_notes.md", action: "Create", resId: "res-notes", lifecycle: "planned" }
+          ],
+          risks: ["Avoid wall-clock flakiness by injecting deterministic timestamps."],
+          criteria: ["All boundary cases from token_cases.csv covered"]
+        },
+        {
+          id: "s4",
+          title: "Run cargo test for auth crate",
+          short: "Execute targeted verification suite to confirm zero regressions.",
+          detail: "Run cargo test -p kestrel-auth --offline and capture pass/fail evidence before completion.",
+          opClass: "Command execution",
+          opTone: "badge-purple",
+          dependsOn: ["s3"],
+          status: "pending",
+          files: [],
+          risks: ["Non-idempotent command: recovery will not blindly re-run if interrupted."],
+          criteria: ["100% unit and regression tests pass"]
+        }
+      ],
+      openTabs: ["res-auth", "res-csv"],
+      activeTab: "res-auth",
+      tabSourceMsg: { "res-auth": "msg-intro", "res-csv": "msg-intro" }
+    };
+
+    const RESOURCES = {
+      "res-auth": {
+        id: "res-auth",
+        name: "auth_service.rs",
+        path: "src/auth/auth_service.rs",
+        kind: "code",
+        badge: "Existing · Rust",
+        badgeClass: "badge-info",
+        lines: [
+          "use crate::jwt_validator::{ClockSkewPolicy, TokenClaims};",
+          "",
+          "pub fn verify_token(claims: &TokenClaims, now_secs: i64) -> Result<(), AuthError> {",
+          "    // BUG: ignores configured clock skew leeway (30s)",
+          "    if claims.exp < now_secs {",
+          "        return Err(AuthError::TokenExpired);",
+          "    }",
+          "    if claims.nbf > now_secs {",
+          "        return Err(AuthError::TokenNotYetValid);",
+          "    }",
+          "    Ok(())",
+          "}"
+        ]
+      },
+      "res-jwt": {
+        id: "res-jwt",
+        name: "jwt_validator.rs",
+        path: "src/auth/jwt_validator.rs",
+        kind: "code",
+        badge: "Existing · Rust",
+        badgeClass: "badge-info",
+        lines: [
+          "pub const MAX_CLOCK_SKEW_SECS: i64 = 30;",
+          "",
+          "#[derive(Debug, Clone, Copy)]",
+          "pub struct ClockSkewPolicy {",
+          "    pub leeway_secs: i64,",
+          "}",
+          "",
+          "impl Default for ClockSkewPolicy {",
+          "    fn default() -> Self {",
+          "        Self { leeway_secs: MAX_CLOCK_SKEW_SECS }",
+          "    }",
+          "}"
+        ]
+      },
+      "res-auth-diff": {
+        id: "res-auth-diff",
+        name: "auth_service.rs (Diff)",
+        path: "src/auth/auth_service.rs · Staged Edit",
+        kind: "diff",
+        badge: "Modified · Pending Review",
+        badgeClass: "badge-warn",
+        diffLines: [
+          { t: "ctx", txt: " pub fn verify_token(claims: &TokenClaims, now_secs: i64) -> Result<(), AuthError> {" },
+          { t: "del", txt: "-    // BUG: ignores configured clock skew leeway (30s)" },
+          { t: "del", txt: "-    if claims.exp < now_secs {" },
+          { t: "add", txt: "+    let leeway = ClockSkewPolicy::default().leeway_secs.clamp(0, 30);" },
+          { t: "add", txt: "+    if claims.exp.saturating_add(leeway) < now_secs {" },
+          { t: "ctx", txt: "         return Err(AuthError::TokenExpired);" },
+          { t: "ctx", txt: "     }" },
+          { t: "del", txt: "-    if claims.nbf > now_secs {" },
+          { t: "add", txt: "+    if claims.nbf.saturating_sub(leeway) > now_secs {" },
+          { t: "ctx", txt: "         return Err(AuthError::TokenNotYetValid);" },
+          { t: "ctx", txt: "     }" },
+          { t: "ctx", txt: "     Ok(())" },
+          { t: "ctx", txt: " }" }
+        ]
+      },
+      "res-notes": {
+        id: "res-notes",
+        name: "auth_refactor_notes.md",
+        path: "docs/auth_refactor_notes.md",
+        kind: "markdown",
+        badge: "Generated · Markdown",
+        badgeClass: "badge-ok",
+        html: `
+          <h2>JWT Clock-Skew Validation Summary</h2>
+          <p>Updated <code>verify_token</code> to respect <code>ClockSkewPolicy::default()</code> capped at 30 seconds while preserving every public signature and error variant.</p>
+          <h3>Verification Results</h3>
+          <ul>
+            <li>Boundary expiry (+29s): accepted within leeway</li>
+            <li>Expired (+31s): rejected with <code>AuthError::TokenExpired</code></li>
+            <li>Future <code>nbf</code> (+45s): rejected with <code>AuthError::TokenNotYetValid</code></li>
+          </ul>
+        `
+      },
+      "res-csv": {
+        id: "res-csv",
+        name: "token_cases.csv",
+        path: "Attachment · token_cases.csv",
+        kind: "csv",
+        badge: "Attachment · CSV",
+        badgeClass: "badge-info",
+        rows: [
+          ["case_id", "exp_offset_s", "nbf_offset_s", "expected"],
+          ["valid_standard", "+300", "-60", "Ok"],
+          ["within_leeway", "-25", "-60", "Ok"],
+          ["expired_hard", "-35", "-120", "TokenExpired"],
+          ["future_nbf_hard", "+300", "+45", "TokenNotYetValid"]
+        ]
+      },
+      "res-pdf": {
+        id: "res-pdf",
+        name: "requirements_q4.pdf",
+        path: "Attachment · requirements_q4.pdf (Read-only extract)",
+        kind: "pdf",
+        badge: "Attachment · PDF",
+        badgeClass: "badge-info",
+        summary: "Extracted 3 sections (142 KB): Security Policy §4.2 mandates maximum ±30s JWT clock-skew tolerance, zero breaking changes to verify_token(), and deterministic regression test coverage."
+      },
+      "res-missing": {
+        id: "res-missing",
+        name: "old_token_policy.toml",
+        path: "legacy/old_token_policy.toml",
+        kind: "unavailable",
+        badge: "Unavailable",
+        badgeClass: "badge-error",
+        reason: "Resource 'old_token_policy.toml' was removed or is outside the authorized project workspace. Kestrel preserves the reference safely without exposing host paths."
+      }
+    };
+
+    function setMode(mode) {
+      state.mode = mode;
+      document.querySelectorAll('.review-controls [data-mode]').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.mode === mode);
+      });
+      const labels = {
+        planning: "Plan Mode · Planning",
+        review: `Plan Mode · Review (Rev ${state.revision})`,
+        execution: state.paused ? "Plan Mode · Paused" : "Plan Mode · Executing",
+        completion: "Plan Mode · Completed"
+      };
+      document.getElementById('header-mode-badge').textContent = labels[mode];
+      document.getElementById('msg-artifacts').style.display =
+        (mode === "execution" || mode === "completion") ? "flex" : "none";
+      renderPlan();
+    }
+
+    function toggleTheme() {
+      state.theme = state.theme === "dark" ? "light" : "dark";
+      document.documentElement.setAttribute("data-theme", state.theme);
+      document.getElementById("theme-label").textContent =
+        state.theme === "dark" ? "Dark" : "Light";
+    }
+
+    function toggleWorkspace(force) {
+      state.workspaceOpen = typeof force === "boolean" ? force : !state.workspaceOpen;
+      document.getElementById("workspace-pane").classList.toggle("hidden", !state.workspaceOpen);
+    }
+
+    function openResource(resId, sourceMsgId) {
+      if (!RESOURCES[resId]) return;
+      if (!state.openTabs.includes(resId)) {
+        state.openTabs.push(resId);
+      }
+      state.activeTab = resId;
+      if (sourceMsgId) state.tabSourceMsg[resId] = sourceMsgId;
+      toggleWorkspace(true);
+      renderWorkspace();
+    }
+
+    function closeTab(resId, ev) {
+      ev.stopPropagation();
+      state.openTabs = state.openTabs.filter(id => id !== resId);
+      if (state.activeTab === resId) {
+        state.activeTab = state.openTabs[state.openTabs.length - 1] || null;
+      }
+      if (!state.activeTab) toggleWorkspace(false);
+      renderWorkspace();
+    }
+
+    function jumpBackToMessage(resId) {
+      const msgId = state.tabSourceMsg[resId] || "msg-intro";
+      const el = document.getElementById(msgId);
+      if (!el) return;
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+      el.classList.add("flash-highlight");
+      setTimeout(() => el.classList.remove("flash-highlight"), 900);
+    }
+
+    function toggleStepExpand(stepId) {
+      if (state.expandedSteps.has(stepId)) state.expandedSteps.delete(stepId);
+      else state.expandedSteps.add(stepId);
+      renderPlan();
+    }
+
+    function canMoveStep(index, delta) {
+      const target = index + delta;
+      if (target < 0 || target >= state.steps.length) return false;
+      const copy = [...state.steps];
+      const [moved] = copy.splice(index, 1);
+      copy.splice(target, 0, moved);
+      const pos = Object.fromEntries(copy.map((s, i) => [s.id, i]));
+      return copy.every((s, i) => s.dependsOn.every(dep => pos[dep] < i));
+    }
+
+    function moveStep(index, delta) {
+      if (!canMoveStep(index, delta)) return;
+      const [moved] = state.steps.splice(index, 1);
+      state.steps.splice(index + delta, 0, moved);
+      renderPlan();
+    }
+
+    function hasDependents(stepId) {
+      return state.steps.some(s => s.dependsOn.includes(stepId));
+    }
+
+    function removeStep(stepId) {
+      if (hasDependents(stepId)) return;
+      state.steps = state.steps.filter(s => s.id !== stepId);
+      state.revision += 1;
+      state.approvedRevision = null;
+      renderPlan();
+    }
+
+    function startEditStep(stepId) {
+      state.editingStepId = stepId;
+      state.expandedSteps.add(stepId);
+      renderPlan();
+    }
+
+    function saveEditStep(stepId) {
+      const title = document.getElementById(`edit-title-${stepId}`).value.trim();
+      const desc = document.getElementById(`edit-desc-${stepId}`).value.trim();
+      if (!title) return;
+      const step = state.steps.find(s => s.id === stepId);
+      if (step) {
+        step.title = title;
+        step.short = desc;
+        state.revision += 1;
+        state.approvedRevision = null;
+      }
+      state.editingStepId = null;
+      setMode("review");
+    }
+
+    function addRequirement() {
+      const input = document.getElementById("req-input");
+      const val = input ? input.value.trim() : "";
+      if (!val) return;
+      state.constraints.push(val);
+      state.revision += 1;
+      state.approvedRevision = null;
+      input.value = "";
+      setMode("review");
+    }
+
+    function chooseClarification(choice) {
+      state.clarificationAnswer = choice;
+      renderPlan();
+    }
+
+    function approvePlan() {
+      state.approvedRevision = state.revision;
+      state.paused = false;
+      setMode("execution");
+    }
+
+    function renderPlan() {
+      const root = document.getElementById("plan-mode-root");
+      if (state.mode === "planning") {
+        root.innerHTML = `
+          <div class="plan-card">
+            <div class="plan-header">
+              <div class="plan-header-top">
+                <div class="plan-title-row">
+                  <div class="spinner"></div>
+                  <span class="plan-title">Preparing execution plan…</span>
+                </div>
+                <span class="badge badge-info">Planning · Read-only</span>
+              </div>
+              <div class="plan-objective">Protected file mutations and commands are locked until you review and approve the plan.</div>
+            </div>
+            <div class="plan-body">
+              <div class="activity-card">
+                <div class="activity-top">
+                  <strong>Inspecting project files &amp; dependencies</strong>
+                  <span class="badge badge-muted">3 read-only checks</span>
+                </div>
+                <div class="progress-track"><div class="progress-fill" style="width: 66%;"></div></div>
+                <div style="font-size:12.5px; color:var(--text-secondary); display:flex; flex-direction:column; gap:4px;">
+                  <div>&#10003; Discovered workspace structure — Completed</div>
+                  <div>&#10003; Inspected <button class="inline-ref" onclick="openResource('res-auth', 'msg-intro')"><span class="ref-dot existing"></span>auth_service.rs</button> — Completed</div>
+                  <div>&#9679; Checking downstream callers of <code>verify_token()</code> — Running</div>
+                </div>
+              </div>
+
+              <div class="clarification-box">
+                <div style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
+                  <strong>Clarification needed before approval</strong>
+                  <span class="badge badge-warn">1 required question</span>
+                </div>
+                <div style="font-size:13px; color:var(--text-secondary);">
+                  Should clock-skew tolerance default to a fixed 30s constant or be configurable via <code>AppSettings</code>?
+                </div>
+                <div class="choice-row">
+                  <button class="choice-btn ${state.clarificationAnswer === 'Fixed 30s constant (Recommended)' ? 'selected' : ''}" onclick="chooseClarification('Fixed 30s constant (Recommended)')">Fixed 30s constant (Recommended)</button>
+                  <button class="choice-btn ${state.clarificationAnswer === 'Configurable in settings' ? 'selected' : ''}" onclick="chooseClarification('Configurable in settings')">Configurable in settings</button>
+                </div>
+                <input class="input" placeholder="Or type a custom answer…" value="${state.clarificationCustom}" oninput="state.clarificationCustom = this.value" />
+                <div style="display:flex; gap:8px; justify-content:flex-end;">
+                  <button class="btn btn-primary btn-sm" onclick="setMode('review')">Apply answer &amp; open Plan Review</button>
+                </div>
+              </div>
+            </div>
+            <div class="plan-footer">
+              <span style="font-size:12px; color:var(--text-muted);">Read-only tools permitted · Mutations blocked</span>
+              <button class="btn btn-danger btn-sm" onclick="setMode('review')">Cancel planning</button>
+            </div>
+          </div>
+        `;
+        return;
+      }
+
+      if (state.mode === "completion") {
+        root.innerHTML = `
+          <div class="plan-card">
+            <div class="plan-header">
+              <div class="plan-header-top">
+                <div class="plan-title-row">
+                  <span class="plan-title">Execution Summary · Fix JWT Clock-Skew</span>
+                </div>
+                <span class="badge badge-ok">Completed · Verified</span>
+              </div>
+              <div class="plan-objective">All 4 planned steps completed and verified against acceptance criteria.</div>
+            </div>
+            <div class="plan-body">
+              <div class="impact-grid">
+                <div class="impact-col">
+                  <div class="impact-col-title">Steps (4 / 4)</div>
+                  <div style="font-size:12.5px; color:var(--ok);">&#10003; 4 completed · 0 incomplete</div>
+                </div>
+                <div class="impact-col">
+                  <div class="impact-col-title">Actual File Changes</div>
+                  <div style="display:flex; flex-wrap:wrap; gap:5px;">
+                    <button class="inline-ref modified" onclick="openResource('res-auth-diff', 'msg-intro')"><span class="ref-dot modified"></span>auth_service.rs</button>
+                    <button class="inline-ref created" onclick="openResource('res-notes', 'msg-intro')"><span class="ref-dot created"></span>auth_refactor_notes.md</button>
+                  </div>
+                </div>
+                <div class="impact-col">
+                  <div class="impact-col-title">Verification</div>
+                  <div style="font-size:12.5px; color:var(--ok);"><code>cargo test -p kestrel-auth</code> · 18 passed</div>
+                </div>
+              </div>
+              <div style="font-size:12.5px; color:var(--text-secondary);">
+                <strong>Deviations from original plan:</strong> None.<br/>
+                <strong>Suggested next actions:</strong> Review and click <em>Accept &amp; Apply</em> on the staged diff for <code>auth_service.rs</code>.
+              </div>
+            </div>
+          </div>
+        `;
+        return;
+      }
+
+      const isExec = state.mode === "execution";
+      const approvedLabel = state.approvedRevision === state.revision
+        ? `<span class="badge badge-ok">Approved · Rev ${state.revision}</span>`
+        : `<span class="badge badge-warn">Unapproved · Rev ${state.revision}</span>`;
+
+      const stepsHtml = state.steps.map((step, idx) => {
+        const expanded = state.expandedSteps.has(step.id);
+        const editing = state.editingStepId === step.id;
+        const statusBadge = isExec
+          ? (step.status === "completed" ? `<span class="badge badge-ok">Completed</span>`
+            : step.status === "running" ? `<span class="badge badge-accent">${state.paused ? 'Paused' : 'Running'}</span>`
+            : `<span class="badge badge-muted">Pending</span>`)
+          : `<span class="badge ${step.opTone}">${step.opClass}</span>`;
+        const depLabel = step.dependsOn.length
+          ? `<span class="badge badge-muted">Depends on ${step.dependsOn.map(d => '#' + (state.steps.findIndex(x => x.id === d) + 1)).join(', ')}</span>`
+          : `<span class="badge badge-muted">Independent</span>`;
+
+        const fileChips = step.files.map(f => {
+          const isPlannedNew = f.lifecycle === "planned" && !isExec;
+          if (isPlannedNew || !f.resId) {
+            return `<span class="inline-ref planned" title="Predicted new file (not yet created)"><span class="ref-dot planned"></span>${f.action}: ${f.path} (Planned)</span>`;
+          }
+          return `<button class="inline-ref ${f.action === 'Modify' ? 'modified' : ''}" onclick="openResource('${f.resId}', 'msg-intro')"><span class="ref-dot ${f.action === 'Modify' ? 'modified' : 'existing'}"></span>${f.action}: ${f.path}</button>`;
+        }).join(" ");
+
+        return `
+          <div class="step-card ${isExec ? step.status : ''}">
+            <div class="step-top">
+              <div class="step-left">
+                <span class="step-num ${isExec ? step.status : ''}">${isExec && step.status === 'completed' ? '&#10003;' : idx + 1}</span>
+                <div style="min-width:0; flex:1;">
+                  <div class="step-title">${step.title}</div>
+                  <div class="step-desc">${step.short}</div>
+                  <div class="step-pills">
+                    ${statusBadge}
+                    ${depLabel}
+                    ${fileChips}
+                  </div>
+                </div>
+              </div>
+              <div style="display:flex; gap:4px; flex-shrink:0;">
+                ${!isExec ? `
+                  <button class="btn btn-sm" title="Move up" ${!canMoveStep(idx, -1) ? 'disabled' : ''} onclick="moveStep(${idx}, -1)">&uarr;</button>
+                  <button class="btn btn-sm" title="Move down" ${!canMoveStep(idx, 1) ? 'disabled' : ''} onclick="moveStep(${idx}, 1)">&darr;</button>
+                  <button class="btn btn-sm" onclick="startEditStep('${step.id}')">Edit</button>
+                  <button class="btn btn-sm btn-danger" title="${hasDependents(step.id) ? 'Another step depends on this step' : 'Remove step'}" ${hasDependents(step.id) ? 'disabled' : ''} onclick="removeStep('${step.id}')">&times;</button>
+                ` : ''}
+                <button class="btn btn-sm" onclick="toggleStepExpand('${step.id}')">${expanded ? 'Hide' : 'Details'}</button>
+              </div>
+            </div>
+            ${expanded ? `
+              <div class="step-details">
+                ${editing ? `
+                  <div class="step-edit-box">
+                    <div class="section-label">Edit Step (bumps revision &amp; requires re-approval)</div>
+                    <input class="input" id="edit-title-${step.id}" value="${step.title}" />
+                    <input class="input" id="edit-desc-${step.id}" value="${step.short}" />
+                    <div style="display:flex; gap:6px; justify-content:flex-end;">
+                      <button class="btn btn-sm" onclick="state.editingStepId=null; renderPlan()">Cancel</button>
+                      <button class="btn btn-primary btn-sm" onclick="saveEditStep('${step.id}')">Save &amp; Validate</button>
+                    </div>
+                  </div>
+                ` : `
+                  <div><strong>Details:</strong> ${step.detail}</div>
+                  <div><strong>Risks &amp; assumptions:</strong><ul>${step.risks.map(r => `<li>${r}</li>`).join('')}</ul></div>
+                  <div><strong>Completion criteria:</strong><ul>${step.criteria.map(c => `<li>${c}</li>`).join('')}</ul></div>
+                `}
+              </div>
+            ` : ''}
+          </div>
+        `;
+      }).join("");
+
+      root.innerHTML = `
+        <div class="plan-card">
+          <div class="plan-header">
+            <div class="plan-header-top">
+              <div class="plan-title-row">
+                <span class="plan-title">Fix JWT Expiry &amp; Clock-Skew Validation</span>
+                ${approvedLabel}
+              </div>
+              <span class="badge ${isExec ? 'badge-accent' : 'badge-info'}">${isExec ? (state.paused ? 'Paused' : 'Executing · Step 2 / 4') : `${state.steps.length} steps`}</span>
+            </div>
+            <div class="plan-objective">Apply bounded ±30s JWT clock-skew validation, add deterministic regression tests, and preserve public API compatibility.</div>
+            <div class="plan-meta-strip">
+              <span>Goal Contract: Anchored</span>
+              <span>&middot;</span>
+              <span>Estimated impact: 1 modified, 2 created, 1 test run</span>
+            </div>
+          </div>
+
+          <div class="plan-body">
+            ${isExec ? `
+              <div class="activity-card">
+                <div class="activity-top">
+                  <div style="display:flex; align-items:center; gap:8px;">
+                    ${state.paused ? '<span class="badge badge-warn">Paused</span>' : '<div class="spinner"></div>'}
+                    <strong>${state.paused ? 'Execution paused at checkpoint after Step 1' : 'Preparing staged diff for auth_service.rs…'}</strong>
+                  </div>
+                  <span style="font-size:12px; color:var(--text-muted);">Step 2 of ${state.steps.length}</span>
+                </div>
+                <div class="progress-track"><div class="progress-fill" style="width: ${state.paused ? '35%' : '55%'};"></div></div>
+              </div>
+            ` : ''}
+
+            <div>
+              <div class="section-label">Scope &amp; Constraints</div>
+              <div class="constraint-list">
+                ${state.constraints.map(c => `<span class="constraint-chip">${c}</span>`).join('')}
+              </div>
+            </div>
+
+            <div>
+              <div class="section-label">Execution Steps (Order &amp; Dependencies)</div>
+              <div class="step-list">${stepsHtml}</div>
+            </div>
+
+            <div>
+              <div class="section-label">Expected File Impact <span style="font-weight:400; text-transform:none;">(predictions until executed)</span></div>
+              <div class="impact-grid">
+                <div class="impact-col">
+                  <div class="impact-col-title">Inspect (Existing)</div>
+                  <button class="inline-ref" onclick="openResource('res-jwt', 'msg-intro')"><span class="ref-dot existing"></span>jwt_validator.rs</button>
+                </div>
+                <div class="impact-col">
+                  <div class="impact-col-title">Modify (Existing)</div>
+                  <button class="inline-ref modified" onclick="openResource('res-auth', 'msg-intro')"><span class="ref-dot modified"></span>auth_service.rs</button>
+                </div>
+                <div class="impact-col">
+                  <div class="impact-col-title">Create (Planned)</div>
+                  <span class="inline-ref planned"><span class="ref-dot planned"></span>tests/jwt_clock_skew.rs</span>
+                  <span class="inline-ref planned"><span class="ref-dot planned"></span>auth_refactor_notes.md</span>
+                </div>
+              </div>
+            </div>
+
+            ${!isExec ? `
+              <div style="display:flex; gap:8px;">
+                <input class="input" id="req-input" placeholder="Add a requirement without losing steps (e.g., 'Add property-based tests')…" />
+                <button class="btn" onclick="addRequirement()">Add requirement</button>
+              </div>
+            ` : ''}
+          </div>
+
+          <div class="plan-footer">
+            ${isExec ? `
+              <span style="font-size:12px; color:var(--text-muted);">Approved revision Rev ${state.revision} · PolicyGate active</span>
+              <div class="plan-footer-actions">
+                <button class="btn" onclick="state.paused = !state.paused; setMode('execution')">${state.paused ? 'Resume from checkpoint' : 'Pause'}</button>
+                <button class="btn btn-primary" onclick="setMode('completion')">Simulate Completion</button>
+                <button class="btn btn-danger" onclick="setMode('review')">Cancel</button>
+              </div>
+            ` : `
+              <span style="font-size:12px; color:var(--text-muted);">Approval locks Rev ${state.revision}; material edits require re-approval.</span>
+              <div class="plan-footer-actions">
+                <button class="btn btn-danger" onclick="setMode('planning')">Reject</button>
+                <button class="btn" onclick="setMode('planning')">Regenerate</button>
+                <button class="btn btn-primary" onclick="approvePlan()">Approve &amp; Execute</button>
+              </div>
+            `}
+          </div>
+        </div>
+      `;
+    }
+
+    function renderWorkspace() {
+      const tabsEl = document.getElementById("ws-tabs");
+      const metaEl = document.getElementById("ws-preview-meta");
+      const bodyEl = document.getElementById("ws-preview-body");
+
+      tabsEl.innerHTML = state.openTabs.map(id => {
+        const res = RESOURCES[id];
+        return `
+          <button class="ws-tab ${state.activeTab === id ? 'active' : ''}" onclick="openResource('${id}')">
+            <span>${res.name}</span>
+            <span class="ws-tab-close" onclick="closeTab('${id}', event)">&times;</span>
+          </button>
+        `;
+      }).join("");
+
+      const res = RESOURCES[state.activeTab];
+      if (!res) {
+        metaEl.innerHTML = `<span class="ws-path">No resource open</span>`;
+        bodyEl.innerHTML = `<div style="color:var(--text-muted); font-size:13px;">Click any file chip or artifact card in Chat to open a read-only preview here.</div>`;
+        return;
+      }
+
+      metaEl.innerHTML = `
+        <div style="display:flex; flex-direction:column; gap:3px;">
+          <span class="ws-path">${res.path}</span>
+          <div style="display:flex; gap:6px; align-items:center;">
+            <span class="badge ${res.badgeClass}">${res.badge}</span>
+            <span class="badge badge-muted">Read-only preview</span>
+          </div>
+        </div>
+        <button class="btn btn-sm" onclick="jumpBackToMessage('${res.id}')">Back to message</button>
+      `;
+
+      if (res.kind === "code") {
+        bodyEl.innerHTML = `<div class="code-view">${res.lines.map((l, i) =>
+          `<div class="code-line"><span class="code-ln">${i + 1}</span><span>${escapeHtml(l)}</span></div>`
+        ).join("")}</div>`;
+      } else if (res.kind === "diff") {
+        bodyEl.innerHTML = `
+          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+            <span style="font-size:12.5px; color:var(--text-secondary);">Staged Coding Agent diff (not yet written to disk)</span>
+            <div style="display:flex; gap:6px;">
+              <button class="btn btn-sm btn-danger">Reject</button>
+              <button class="btn btn-sm btn-primary">Accept &amp; Apply</button>
+            </div>
+          </div>
+          <div class="code-view">${res.diffLines.map((l, i) =>
+            `<div class="code-line ${l.t === 'add' ? 'diff-add' : l.t === 'del' ? 'diff-del' : ''}"><span class="code-ln">${i + 1}</span><span>${escapeHtml(l.txt)}</span></div>`
+          ).join("")}</div>
+        `;
+      } else if (res.kind === "markdown") {
+        bodyEl.innerHTML = `<div class="md-view">${res.html}</div>`;
+      } else if (res.kind === "csv") {
+        const [head, ...rows] = res.rows;
+        bodyEl.innerHTML = `
+          <table class="csv-table">
+            <thead><tr>${head.map(c => `<th>${escapeHtml(c)}</th>`).join("")}</tr></thead>
+            <tbody>${rows.map(r => `<tr>${r.map(c => `<td>${escapeHtml(c)}</td>`).join("")}</tr>`).join("")}</tbody>
+          </table>
+        `;
+      } else if (res.kind === "pdf") {
+        bodyEl.innerHTML = `
+          <div class="res-card">
+            <div class="res-card-name">${res.name}</div>
+            <p style="font-size:13px; color:var(--text-secondary);">${escapeHtml(res.summary)}</p>
+            <div class="res-card-sub">Untrusted document text is rendered strictly read-only.</div>
+          </div>
+        `;
+      } else {
+        bodyEl.innerHTML = `
+          <div class="unavailable-box">
+            <strong style="color:var(--error);">Resource unavailable</strong>
+            <p style="font-size:13px; color:var(--text-secondary);">${escapeHtml(res.reason)}</p>
+          </div>
+        `;
+      }
+    }
+
+    function escapeHtml(str) {
+      return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    }
+
+    renderPlan();
+    renderWorkspace();
+  </script>
+</body>
+</html>

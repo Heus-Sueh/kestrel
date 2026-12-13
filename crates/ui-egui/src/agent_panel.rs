@@ -16,6 +16,7 @@ use kestrel_core::goal_integrity::GoalState;
 
 use crate::activity_view::{ActivityCardActions, render_activity_card};
 use crate::icons::Icon;
+use crate::resource_view::render_resource_preview_pane;
 use crate::state::{AgentPanelTab, UiViewState};
 use crate::theme::{KestrelCodeEditorStyle, ThemeTokens};
 
@@ -377,7 +378,14 @@ fn render_files(
     tokens: &ThemeTokens,
     on_command: &mut dyn FnMut(AppCommand),
 ) {
+    let has_resource_preview =
+        !state.open_resource_previews.is_empty() && state.active_preview_resource_id.is_some();
+
     let Some(project_id) = active_workspace_project(state) else {
+        if has_resource_preview {
+            render_resource_preview_pane(ui, state, tokens, on_command);
+            return;
+        }
         let folder_projects: Vec<(ProjectId, String)> = state
             .projects
             .iter()
@@ -447,6 +455,10 @@ fn render_files(
         .find(|project| project.id == project_id)
         .cloned();
     if project.as_ref().and_then(|p| p.root_dir.as_ref()).is_none() {
+        if has_resource_preview {
+            render_resource_preview_pane(ui, state, tokens, on_command);
+            return;
+        }
         ui.add(
             Empty::new()
                 .icon(Icon::Folder.image(tokens.text_muted, 20.0))
@@ -496,7 +508,7 @@ fn render_files(
         .filter(|(selected_project, _)| selected_project == &project_id)
         .map(|(_, path)| path);
 
-    if let Some(path) = selected_file {
+    if selected_file.is_some() || has_resource_preview {
         let avail_w = ui.available_width().max(260.0);
         let avail_h = ui.available_height().max(220.0);
 
@@ -538,14 +550,20 @@ fn render_files(
                                         ..egui::Margin::ZERO
                                     })
                                     .show(ui, |ui| {
-                                        render_selected_file_preview(
-                                            ui,
-                                            state,
-                                            tokens,
-                                            &project_id,
-                                            &path,
-                                            on_command,
-                                        );
+                                        if has_resource_preview {
+                                            render_resource_preview_pane(
+                                                ui, state, tokens, on_command,
+                                            );
+                                        } else if let Some(ref path) = selected_file {
+                                            render_selected_file_preview(
+                                                ui,
+                                                state,
+                                                tokens,
+                                                &project_id,
+                                                path,
+                                                on_command,
+                                            );
+                                        }
                                     });
                             }
                         });
@@ -571,14 +589,18 @@ fn render_files(
                                 );
                             } else {
                                 ui.add_space(6.0);
-                                render_selected_file_preview(
-                                    ui,
-                                    state,
-                                    tokens,
-                                    &project_id,
-                                    &path,
-                                    on_command,
-                                );
+                                if has_resource_preview {
+                                    render_resource_preview_pane(ui, state, tokens, on_command);
+                                } else if let Some(ref path) = selected_file {
+                                    render_selected_file_preview(
+                                        ui,
+                                        state,
+                                        tokens,
+                                        &project_id,
+                                        path,
+                                        on_command,
+                                    );
+                                }
                             }
                         });
                 }
@@ -709,6 +731,7 @@ fn render_file_tree(
     if let Some(chosen_id) = resp.activated.or(resp.clicked)
         && !chosen_id.ends_with('/')
     {
+        state.active_preview_resource_id = None;
         state.workspace_selected_file = Some((project_id.clone(), chosen_id.clone()));
         request_file(state, project_id, chosen_id, on_command);
     }

@@ -27,6 +27,8 @@ use kestrel_core::export::suggested_export_filename;
 use crate::activity_view::{ActivityCardActions, render_activity_card};
 use crate::icons::{Icon, icon_atom};
 use crate::markdown::{MarkdownBlockCache, MarkdownRenderStyle};
+use crate::plan_view::render_execution_plan_card;
+use crate::resource_view::render_message_resource_blocks;
 use crate::state::{AgentPanelTab, QuickStreamStatus, UiViewState};
 use crate::theme::{KestrelCodeEditorStyle, ThemeTokens};
 use crate::virtual_list::VirtualLayoutKey;
@@ -276,13 +278,14 @@ fn render_active_chat_layout(
         return;
     }
 
-    // Calm ChatGPT-style borderless chat header with conversation title and icon-only actions.
+    // Prototype-aligned 50px chat header with subtle 1px bottom border, title, project pill,
+    // Plan Mode status badge, and right-aligned icon-only ghost controls.
     let header_frame = Frame::NONE
         .fill(tokens.bg_canvas)
-        .inner_margin(Margin::symmetric(20, 10));
+        .inner_margin(Margin::symmetric(20, 11));
     Panel::top("kestrel_chat_header")
         .frame(header_frame)
-        .show_separator_line(false)
+        .show_separator_line(true)
         .show(ui, |ui| {
             render_active_conversation_header_contents(ui, state, exports_dir, tokens, on_command);
         });
@@ -501,16 +504,16 @@ fn render_active_conversation_header_contents(
                 }
             }
         } else if let Some(conv) = state.active_chat.conversation.clone() {
-            let max_title_w = (ui.available_width() - 220.0).clamp(100.0, 480.0);
+            let max_title_w = (ui.available_width() - 220.0).clamp(140.0, 560.0);
             ui.allocate_ui_with_layout(
-                Vec2::new(max_title_w, 24.0),
+                Vec2::new(max_title_w, 26.0),
                 Layout::left_to_right(Align::Center),
                 |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     let title_lbl = ui.add(
                         Label::new(
                             RichText::new(&conv.title)
-                                .font(fastframe_fonts::Weight::Medium.font_id(14.5 * font_scale))
+                                .font(fastframe_fonts::Weight::SemiBold.font_id(14.5 * font_scale))
                                 .color(tokens.text_primary),
                         )
                         .truncate(),
@@ -519,6 +522,51 @@ fn render_active_conversation_header_contents(
                         WidgetInfo::labeled(Role::Label, true, format!("Chat: {}", conv.title))
                     });
                     render_active_project_chip(ui, state, tokens, on_command);
+                    if let Some(plan) = state.execution_plans.get(&conv.id) {
+                        let plan_badge = match plan.state {
+                            kestrel_core::plan_mode::PlanLifecycleState::Review => {
+                                format!("Plan Mode · Review (Rev {})", plan.revision)
+                            }
+                            other => format!("Plan Mode · {}", other.label()),
+                        };
+                        let accent_bg = Color32::from_rgba_unmultiplied(
+                            tokens.accent_primary.r(),
+                            tokens.accent_primary.g(),
+                            tokens.accent_primary.b(),
+                            36,
+                        );
+                        ui.add(
+                            fastframe_ui::Tag::custom(
+                                plan_badge,
+                                accent_bg,
+                                tokens.accent_primary,
+                                tokens.border_subtle,
+                            )
+                            .small()
+                            .rounded_full(),
+                        );
+                    } else if state
+                        .goal_contracts
+                        .get(&conv.id)
+                        .is_some_and(|g| g.plan_mode)
+                    {
+                        let accent_bg = Color32::from_rgba_unmultiplied(
+                            tokens.accent_primary.r(),
+                            tokens.accent_primary.g(),
+                            tokens.accent_primary.b(),
+                            36,
+                        );
+                        ui.add(
+                            fastframe_ui::Tag::custom(
+                                "Plan Mode · Active",
+                                accent_bg,
+                                tokens.accent_primary,
+                                tokens.border_subtle,
+                            )
+                            .small()
+                            .rounded_full(),
+                        );
+                    }
                     if let Some(assistant_name) = conv
                         .assistant_id
                         .as_deref()
@@ -895,6 +943,7 @@ fn render_message_stream(
     let mut request_regen: Option<MessageId> = None;
     let mut request_continue: Option<MessageId> = None;
     let mut request_branch_switch: Option<MessageId> = None;
+    let mut open_diff_edit_id: Option<kestrel_core::domain::StagedEditId> = None;
     let mut activity_actions = ActivityCardActions::default();
     let is_ephemeral = state.active_chat.ephemeral;
 
@@ -1059,16 +1108,35 @@ fn render_message_stream(
                                 ui.with_layout(Layout::top_down(Align::Min), |ui| {
                                     ui.set_max_width((max_user_w - 32.0).max(140.0));
                                     if !msg_attachments.is_empty() {
+                                        let raw_atts = state
+                                            .active_chat
+                                            .attachments
+                                            .get(&msg_id)
+                                            .cloned()
+                                            .unwrap_or_default();
                                         ui.horizontal_wrapped(|ui| {
                                             ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
                                             for (att_idx, (filename, _mime, size_bytes)) in
                                                 msg_attachments.iter().enumerate()
                                             {
-                                                Attachment::new(filename)
+                                                let att_resp = Attachment::new(filename)
                                                     .bytes(*size_bytes)
                                                     .size(Size::Small)
                                                     .id_salt(("msg_att", msg_id.as_str(), att_idx))
                                                     .show(ui);
+                                                if att_resp.response.clicked()
+                                                    && let Some(att) = raw_atts.get(att_idx)
+                                                {
+                                                    pending_cmds.push(
+                                                        AppCommand::OpenResourcePreview {
+                                                            resource_id:
+                                                                kestrel_core::resources::ResourceId::new(
+                                                                    att.id.as_str(),
+                                                                ),
+                                                            source_message_id: Some(msg_id.clone()),
+                                                        },
+                                                    );
+                                                }
                                             }
                                         });
                                         if !content.is_empty() || is_editing_this {
@@ -1087,6 +1155,20 @@ fn render_message_stream(
                                     } else if !content.is_empty() {
                                         let _ = md_cache.render_message(
                                             ui, tokens, &msg_id, rev, &content, md_style,
+                                        );
+                                    }
+                                    if !is_editing_this {
+                                        let msg_snapshot =
+                                            state.active_chat.messages[idx].message.clone();
+                                        render_message_resource_blocks(
+                                            ui,
+                                            &msg_snapshot,
+                                            &state.session_resources,
+                                            &state.staged_edits,
+                                            tokens,
+                                            font_scale,
+                                            &mut |cmd| pending_cmds.push(cmd),
+                                            &mut |edit_id| open_diff_edit_id = Some(edit_id),
                                         );
                                     }
                                 });
@@ -1547,6 +1629,21 @@ fn render_message_stream(
                             }
                         }
 
+                        // Structured MessageBlock resource references & cards (inline chips, artifacts, modified files).
+                        if !is_editing_this {
+                            let msg_snapshot = state.active_chat.messages[idx].message.clone();
+                            render_message_resource_blocks(
+                                ui,
+                                &msg_snapshot,
+                                &state.session_resources,
+                                &state.staged_edits,
+                                tokens,
+                                font_scale,
+                                &mut |cmd| pending_cmds.push(cmd),
+                                &mut |edit_id| open_diff_edit_id = Some(edit_id),
+                            );
+                        }
+
                         // Inline error card
                         if status == MessageStatus::Error {
                             ui.add_space(8.0);
@@ -1729,6 +1826,20 @@ fn render_message_stream(
             if bottom_spacer > 0.0 {
                 ui.add_space(bottom_spacer);
             }
+            if let Some(ref cid) = conv_id
+                && let Some(active_plan) = state.execution_plans.get(cid).cloned()
+            {
+                ui.add_space(4.0);
+                render_execution_plan_card(
+                    ui,
+                    &active_plan,
+                    state,
+                    tokens,
+                    font_scale,
+                    &mut |cmd| pending_cmds.push(cmd),
+                );
+                ui.add_space(12.0);
+            }
             md_cache
                 .virtual_list
                 .record_frame_counts(rendered_count, msg_count);
@@ -1822,6 +1933,10 @@ fn render_message_stream(
         }
     }
     if activity_actions.open_staged_diffs {
+        state.staged_diffs_modal_open = true;
+    }
+    if let Some(edit_id) = open_diff_edit_id {
+        state.staged_diff_selected_edit = Some(edit_id);
         state.staged_diffs_modal_open = true;
     }
     for cmd in pending_cmds {
@@ -2177,7 +2292,7 @@ fn render_floating_composer(
                         }
                         && skill.slug.starts_with(&mention.query)
                 })
-                .take(6)
+                .take(50)
                 .cloned()
                 .collect()
         } else {
@@ -2194,35 +2309,90 @@ fn render_floating_composer(
                 .fill(tokens.bg_elevated)
                 .stroke(Stroke::new(1.0, tokens.border_subtle))
                 .corner_radius(CornerRadius::same(10))
-                .inner_margin(Margin::same(6))
+                .inner_margin(Margin::symmetric(8, 8))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.label(
-                        RichText::new("Add a skill")
-                            .small()
-                            .color(tokens.text_muted),
-                    );
-                    for skill in &suggestions {
-                        let suggestion = ui.add(
-                            Button::new(
-                                RichText::new(format!("@{}  ·  {}", skill.slug, skill.description))
-                                    .small()
-                                    .color(tokens.text_primary),
-                            )
-                            .frame(false)
-                            .min_size(Vec2::new(ui.available_width(), 28.0)),
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Add a skill")
+                                .small()
+                                .strong()
+                                .color(tokens.text_secondary),
                         );
-                        suggestion.widget_info(|| {
-                            WidgetInfo::labeled(
-                                Role::Button,
-                                true,
-                                format!("Use skill @{}", skill.slug),
-                            )
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} available · Tab to insert",
+                                    suggestions.len()
+                                ))
+                                .small()
+                                .color(tokens.text_muted),
+                            );
                         });
-                        if suggestion.clicked() {
-                            picked_skill = Some(skill.slug.clone());
-                        }
-                    }
+                    });
+                    ui.add_space(6.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("kestrel_skill_picker_scroll")
+                        .max_height(240.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            let total = suggestions.len();
+                            for (skill_idx, skill) in suggestions.iter().enumerate() {
+                                let short_desc = truncate_skill_desc(&skill.description, 128);
+                                let row_resp = Frame::NONE
+                                    .fill(tokens.bg_canvas)
+                                    .stroke(Stroke::new(1.0, tokens.border_subtle))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(Margin::symmetric(10, 7))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.label(
+                                            RichText::new(format!("@{}", skill.slug))
+                                                .font(egui::FontId::new(
+                                                    12.8 * state.settings.font_scale.clamp(0.85, 1.60),
+                                                    egui::FontFamily::Monospace,
+                                                ))
+                                                .strong()
+                                                .color(tokens.text_primary),
+                                        );
+                                        if !short_desc.is_empty() {
+                                            ui.add_space(2.0);
+                                            ui.add(
+                                                Label::new(
+                                                    RichText::new(&short_desc)
+                                                        .small()
+                                                        .color(tokens.text_secondary),
+                                                )
+                                                .wrap(),
+                                            );
+                                        }
+                                    })
+                                    .response
+                                    .interact(egui::Sense::click());
+                                if row_resp.hovered() {
+                                    ui.painter().rect_stroke(
+                                        row_resp.rect,
+                                        CornerRadius::same(8),
+                                        Stroke::new(1.0, tokens.accent_primary),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                }
+                                row_resp.widget_info(|| {
+                                    WidgetInfo::labeled(
+                                        Role::Button,
+                                        true,
+                                        format!("Use skill @{}", skill.slug),
+                                    )
+                                });
+                                if row_resp.clicked() {
+                                    picked_skill = Some(skill.slug.clone());
+                                }
+                                if skill_idx + 1 < total {
+                                    ui.add_space(6.0);
+                                }
+                            }
+                        });
                 });
         }
         if let (Some(mention), Some(slug)) = (completion, picked_skill) {
@@ -3435,5 +3605,20 @@ fn render_session_tabs_contents(
     }
     for cmd in cmds {
         on_command(cmd);
+    }
+}
+
+fn truncate_skill_desc(raw: &str, max_chars: usize) -> String {
+    let single_line: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let count = single_line.chars().count();
+    if count <= max_chars {
+        single_line
+    } else {
+        let mut clipped: String = single_line
+            .chars()
+            .take(max_chars.saturating_sub(1))
+            .collect();
+        clipped.push('…');
+        clipped
     }
 }

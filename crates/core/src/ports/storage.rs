@@ -16,7 +16,9 @@ use crate::domain::{
 };
 use crate::error::StorageError;
 use crate::goal_integrity::{GoalContract, GoalContractId};
+use crate::plan_mode::{ExecutionPlan, PlanId};
 use crate::ports::BoxFuture;
+use crate::resources::{MessageResourceLink, Resource, ResourceId};
 
 /// Repository port for conversations, branched message trees, and FTS5 search.
 pub trait ConversationRepository: Send + Sync {
@@ -441,6 +443,57 @@ pub trait AgentEventRepository: Send + Sync {
         session_id: &'a ConversationId,
         max_events: usize,
     ) -> BoxFuture<'a, Result<usize, StorageError>>;
+}
+
+/// Repository port for the unified Resource Registry (`resources` & `message_resources` in SQLite v7).
+pub trait ResourceRepository: Send + Sync {
+    fn upsert_resource(&self, resource: Resource) -> BoxFuture<'_, Result<(), StorageError>>;
+
+    fn get_resource<'a>(
+        &'a self,
+        resource_id: &'a ResourceId,
+    ) -> BoxFuture<'a, Result<Option<Resource>, StorageError>>;
+
+    fn list_session_resources<'a>(
+        &'a self,
+        session_id: &'a ConversationId,
+    ) -> BoxFuture<'a, Result<Vec<Resource>, StorageError>>;
+
+    fn list_project_resources<'a>(
+        &'a self,
+        project_id: &'a ProjectId,
+    ) -> BoxFuture<'a, Result<Vec<Resource>, StorageError>>;
+
+    fn link_message_resources(
+        &self,
+        links: Vec<MessageResourceLink>,
+    ) -> BoxFuture<'_, Result<(), StorageError>>;
+
+    fn list_message_resources<'a>(
+        &'a self,
+        message_id: &'a MessageId,
+    ) -> BoxFuture<'a, Result<Vec<MessageResourceLink>, StorageError>>;
+}
+
+/// Repository port for persistent Plan Mode records and revision history (`execution_plans` &
+/// `plan_revisions` in SQLite v7).
+pub trait PlanRepository: Send + Sync {
+    fn upsert_plan(&self, plan: ExecutionPlan) -> BoxFuture<'_, Result<(), StorageError>>;
+
+    fn get_plan<'a>(
+        &'a self,
+        plan_id: &'a PlanId,
+    ) -> BoxFuture<'a, Result<Option<ExecutionPlan>, StorageError>>;
+
+    fn get_active_plan_for_session<'a>(
+        &'a self,
+        session_id: &'a ConversationId,
+    ) -> BoxFuture<'a, Result<Option<ExecutionPlan>, StorageError>>;
+
+    fn list_plan_revisions<'a>(
+        &'a self,
+        plan_id: &'a PlanId,
+    ) -> BoxFuture<'a, Result<Vec<ExecutionPlan>, StorageError>>;
 }
 
 /// Port for atomic UTF-8 export writes and size-bounded import reads outside `kestrel-core`.

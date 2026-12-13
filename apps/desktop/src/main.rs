@@ -284,6 +284,8 @@ async fn bootstrap(paths: &AppPaths) -> Result<BootstrapContext, BootstrapError>
         .with_projects(sqlite.clone())
         .with_goal_contracts(sqlite.clone())
         .with_agent_events(sqlite.clone())
+        .with_resources(sqlite.clone())
+        .with_plans(sqlite.clone())
         .with_jobs(sqlite.clone())
         .with_skill_store(Arc::new(LocalSkillStore::for_user(
             paths.skills_dir.clone(),
@@ -1003,8 +1005,8 @@ mod tests {
 
             // Stalled Core task must have been aborted (dropping its CoreDependencies Arc clones)
             // and SqliteStore must already be shut down and WAL-checkpointed without manual cleanup.
-            // Remaining 11 refs: ctx.sqlite + ctx.deps.{conversations, providers, model_settings, assistants, projects, goal_contracts, agent_events, jobs, skills_repo, mcp_servers}.
-            assert_eq!(Arc::strong_count(&ctx.sqlite), 11);
+            // Remaining 13 refs: ctx.sqlite + ctx.deps.{conversations, providers, model_settings, assistants, projects, goal_contracts, agent_events, resources, plans, jobs, skills_repo, mcp_servers}.
+            assert_eq!(Arc::strong_count(&ctx.sqlite), 13);
             assert!(matches!(
                 ctx.sqlite.list_conversations().await,
                 Err(StorageError::WorkerUnavailable)

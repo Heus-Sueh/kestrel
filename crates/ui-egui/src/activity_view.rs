@@ -17,7 +17,7 @@ use kestrel_core::activity::{
 };
 
 use crate::icons::{Icon, icon_atom};
-use crate::theme::{FONT_KEY_JETBRAINS_MONO, ThemeTokens};
+use crate::theme::ThemeTokens;
 
 /// Deferred user actions collected while rendering one or more [`AgentTaskProjection`] cards.
 #[derive(Debug, Default)]
@@ -46,13 +46,15 @@ pub fn render_activity_card(
         _ => tokens.border_subtle,
     };
 
+    let card_width = ui.available_width().max(180.0);
     Frame::NONE
         .fill(tokens.bg_elevated)
         .stroke(Stroke::new(1.0, border_color))
         .corner_radius(CornerRadius::same(12))
         .inner_margin(Margin::same(0))
         .show(ui, |ui| {
-            ui.set_width(ui.available_width());
+            ui.set_max_width(card_width);
+            ui.set_width(card_width);
 
             // 1. Header row (status + state pill + subtitle + duration + Stop + expand toggle)
             Frame::NONE
@@ -576,8 +578,10 @@ fn render_partial_results_strip(
     font_scale: f32,
     actions: &mut ActivityCardActions,
 ) {
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+    let max_w = ui.available_width().max(140.0);
+    ui.vertical(|ui| {
+        ui.set_max_width(max_w);
+        ui.spacing_mut().item_spacing.y = 6.0;
         for pr in &task.partial_results {
             Frame::NONE
                 .fill(tokens.bg_elevated)
@@ -585,7 +589,8 @@ fn render_partial_results_strip(
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::symmetric(8, 5))
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
+                    ui.set_max_width((max_w - 16.0).max(120.0));
+                    ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         ui.add(
                             Tag::custom(
@@ -602,10 +607,14 @@ fn render_partial_results_strip(
                                 .color(tokens.text_primary),
                         );
                         if !pr.summary.is_empty() {
-                            ui.label(
-                                RichText::new(&pr.summary)
-                                    .size(12.0 * font_scale)
-                                    .color(tokens.text_muted),
+                            let brief = compact_preview_summary(&pr.summary, 84);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(brief)
+                                        .size(12.0 * font_scale)
+                                        .color(tokens.text_muted),
+                                )
+                                .wrap(),
                             );
                         }
                         if matches!(
@@ -756,6 +765,17 @@ fn format_duration_ms(ms: u64) -> String {
     }
 }
 
+fn compact_preview_summary(text: &str, max_chars: usize) -> String {
+    let cleaned = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.chars().count() <= max_chars {
+        cleaned
+    } else {
+        let mut out: String = cleaned.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
 fn mono_font(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name(FONT_KEY_JETBRAINS_MONO.into()))
+    FontId::new(size, FontFamily::Monospace)
 }

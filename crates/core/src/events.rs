@@ -24,6 +24,8 @@ use crate::domain::{
 };
 use crate::error::CoreError;
 use crate::goal_integrity::{DriftReport, ExecutionPlanProposal, GoalContract, OmissionReport};
+use crate::plan_mode::{ExecutionPlan, PlanId, PlanOperationClass, PlanStepItem};
+use crate::resources::{Resource, ResourceId, ResourcePreviewPayload};
 
 /// Bounded capacity for UI-to-core [`AppCommand`] messages.
 pub const COMMAND_CHANNEL_CAPACITY: usize = 64;
@@ -438,6 +440,56 @@ pub enum AppCommand {
     CompleteGoalContract { conversation_id: ConversationId },
     /// Removes the anchored Goal Contract from a conversation (`M10.6a`).
     ClearGoalContract { conversation_id: ConversationId },
+    /// Resolves and opens a registered [`Resource`] in the integrated read-only Workspace Panel preview.
+    OpenResourcePreview {
+        resource_id: ResourceId,
+        source_message_id: Option<MessageId>,
+    },
+    /// Creates or persists a structured Plan Mode [`ExecutionPlan`].
+    UpsertExecutionPlan { plan: ExecutionPlan },
+    /// Edits one step of an [`ExecutionPlan`] (automatically invalidating approval if material).
+    EditPlanStep {
+        plan_id: PlanId,
+        step_id: String,
+        title: String,
+        short_description: String,
+        operation_class: Option<PlanOperationClass>,
+    },
+    /// Appends a new step to an [`ExecutionPlan`].
+    AddPlanStep { plan_id: PlanId, step: PlanStepItem },
+    /// Removes a step from an [`ExecutionPlan`] when no other step depends on it.
+    RemovePlanStep { plan_id: PlanId, step_id: String },
+    /// Reorders an independent step inside an [`ExecutionPlan`] while preserving dependencies.
+    ReorderPlanStep {
+        plan_id: PlanId,
+        step_id: String,
+        new_index: usize,
+    },
+    /// Submits a user answer for a Plan Mode clarification question.
+    AnswerPlanClarification {
+        plan_id: PlanId,
+        question_id: String,
+        answer: String,
+    },
+    /// Adds a new requirement/constraint to an existing [`ExecutionPlan`] without losing steps.
+    AddPlanRequirement {
+        plan_id: PlanId,
+        requirement: String,
+    },
+    /// Approves a specific validated revision of an [`ExecutionPlan`] and enables execution.
+    ApproveExecutionPlan {
+        plan_id: PlanId,
+        expected_revision: u32,
+    },
+    /// Rejects or cancels an [`ExecutionPlan`].
+    RejectExecutionPlan {
+        plan_id: PlanId,
+        reason: Option<String>,
+    },
+    /// Pauses an actively executing [`ExecutionPlan`].
+    PauseExecutionPlan { plan_id: PlanId },
+    /// Safely resumes a paused or recovered [`ExecutionPlan`] from its last valid checkpoint.
+    ResumeExecutionPlan { plan_id: PlanId },
     /// Cancels active background work and cleanly shuts down the core runtime.
     Shutdown,
 }
@@ -705,6 +757,20 @@ pub enum ControlEvent {
     AgentActivityLoaded {
         conversation_id: ConversationId,
         events: Vec<AgentEvent>,
+    },
+    /// Persisted resource registry records hydrated for a loaded conversation.
+    SessionResourcesLoaded {
+        conversation_id: ConversationId,
+        resources: Vec<Resource>,
+    },
+    /// One resource metadata record was created or updated in the Resource Registry.
+    ResourceUpdated(Resource),
+    /// Resolved read-only resource preview ready for display in the Workspace Panel.
+    ResourcePreviewLoaded(ResourcePreviewPayload),
+    /// Active Plan Mode [`ExecutionPlan`] updated or loaded for a conversation.
+    ExecutionPlanUpdated {
+        conversation_id: ConversationId,
+        plan: Option<ExecutionPlan>,
     },
     /// Non-fatal operational or validation error banner surfaced to the UI.
     ErrorBanner(String),

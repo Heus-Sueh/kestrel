@@ -54,10 +54,15 @@ use crate::export::{
 };
 use crate::goal_integrity::{
     ExecutedActionRecord, ExecutionPlanProposal, GoalContract, GoalContractId, GoalScope,
-    InstructionAuthority, PolicyDecision, PolicyGate, ToolGateRequest, TrustSource,
-    detect_goal_drift, detect_omissions, extract_argument_paths, wrap_untrusted_content,
+    InstructionAuthority, PolicyDecision, PolicyGate, ProposedPlanStep, ToolGateRequest,
+    TrustSource, detect_goal_drift, detect_omissions, extract_argument_paths,
+    wrap_untrusted_content,
 };
 use crate::model_service::{ModelEnsureOutcome, ModelService, ModelSwitchError};
+use crate::plan_mode::{
+    ExecutionPlan, PlanId, PlanLifecycleState, PlanManager, PlanOperationClass, PlanStepItem,
+    PlanValidator,
+};
 use crate::ports::BoxFuture;
 use crate::ports::provider::{
     AiProvider, ManagedRuntimeController, McpClient, ProviderFactory, ProviderRegistry,
@@ -66,8 +71,14 @@ use crate::ports::provider::{
 use crate::ports::storage::{
     AgentEventRepository, AssistantRepository, BackgroundJobRepository, BlobStore,
     ConversationRepository, ExportFileStore, FilePicker, GoalContractRepository,
-    McpServerRepository, ModelSettingsRepository, ProjectRepository, ProviderRepository,
-    SecretStore, SettingsStore, SkillAndTemplateRepository, SkillStore,
+    McpServerRepository, ModelSettingsRepository, PlanRepository, ProjectRepository,
+    ProviderRepository, ResourceRepository, SecretStore, SettingsStore, SkillAndTemplateRepository,
+    SkillStore,
+};
+use crate::resources::{
+    FilePresentation, MAX_RESOURCE_PREVIEW_BYTES, MessageResourceLink, PreviewKind, Resource,
+    ResourceId, ResourceLifecycleState, ResourceOrigin, ResourcePreviewPayload, ResourceType,
+    parse_tabular_preview, select_preview_kind, validate_resource_access,
 };
 use crate::skills::{
     extract_template_variables, render_skills_system_block, select_skills_for_turn,
@@ -506,6 +517,78 @@ impl AgentEventRepository for NoopAgentEventRepository {
     }
 }
 
+struct NoopResourceRepository;
+
+impl ResourceRepository for NoopResourceRepository {
+    fn upsert_resource(&self, _resource: Resource) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn get_resource<'a>(
+        &'a self,
+        _resource_id: &'a ResourceId,
+    ) -> BoxFuture<'a, Result<Option<Resource>, StorageError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn list_session_resources<'a>(
+        &'a self,
+        _session_id: &'a ConversationId,
+    ) -> BoxFuture<'a, Result<Vec<Resource>, StorageError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn list_project_resources<'a>(
+        &'a self,
+        _project_id: &'a ProjectId,
+    ) -> BoxFuture<'a, Result<Vec<Resource>, StorageError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn link_message_resources(
+        &self,
+        _links: Vec<MessageResourceLink>,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn list_message_resources<'a>(
+        &'a self,
+        _message_id: &'a MessageId,
+    ) -> BoxFuture<'a, Result<Vec<MessageResourceLink>, StorageError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
+struct NoopPlanRepository;
+
+impl PlanRepository for NoopPlanRepository {
+    fn upsert_plan(&self, _plan: ExecutionPlan) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn get_plan<'a>(
+        &'a self,
+        _plan_id: &'a PlanId,
+    ) -> BoxFuture<'a, Result<Option<ExecutionPlan>, StorageError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn get_active_plan_for_session<'a>(
+        &'a self,
+        _session_id: &'a ConversationId,
+    ) -> BoxFuture<'a, Result<Option<ExecutionPlan>, StorageError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn list_plan_revisions<'a>(
+        &'a self,
+        _plan_id: &'a PlanId,
+    ) -> BoxFuture<'a, Result<Vec<ExecutionPlan>, StorageError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
 /// Port dependencies injected into [`AppCore::spawn`] by the composition root.
 #[derive(Clone)]
 pub struct CoreDependencies {
@@ -517,6 +600,8 @@ pub struct CoreDependencies {
     pub projects: Arc<dyn ProjectRepository>,
     pub goal_contracts: Arc<dyn GoalContractRepository>,
     pub agent_events: Arc<dyn AgentEventRepository>,
+    pub resources: Arc<dyn ResourceRepository>,
+    pub plans: Arc<dyn PlanRepository>,
     pub jobs: Arc<dyn BackgroundJobRepository>,
     pub skill_store: Arc<dyn SkillStore>,
     pub skills_repo: Arc<dyn SkillAndTemplateRepository>,
@@ -552,6 +637,8 @@ impl CoreDependencies {
             projects: Arc::new(NoopProjectRepository),
             goal_contracts: Arc::new(NoopGoalContractRepository),
             agent_events: Arc::new(NoopAgentEventRepository),
+            resources: Arc::new(NoopResourceRepository),
+            plans: Arc::new(NoopPlanRepository),
             jobs: Arc::new(NoopBackgroundJobRepository),
             skill_store: Arc::new(NoopSkillStore),
             skills_repo: Arc::new(NoopSkillAndTemplateRepository),
@@ -627,6 +714,20 @@ impl CoreDependencies {
     #[must_use]
     pub fn with_agent_events(mut self, agent_events: Arc<dyn AgentEventRepository>) -> Self {
         self.agent_events = agent_events;
+        self
+    }
+
+    /// Replaces the [`ResourceRepository`] used for the unified Message Resource Registry.
+    #[must_use]
+    pub fn with_resources(mut self, resources: Arc<dyn ResourceRepository>) -> Self {
+        self.resources = resources;
+        self
+    }
+
+    /// Replaces the [`PlanRepository`] used for persistent Plan Mode records and revisions.
+    #[must_use]
+    pub fn with_plans(mut self, plans: Arc<dyn PlanRepository>) -> Self {
+        self.plans = plans;
         self
     }
 
@@ -1825,6 +1926,73 @@ async fn dispatch_command(
         AppCommand::ClearGoalContract { conversation_id } => {
             handle_clear_goal_contract_cmd(ctx, conversation_id).await;
         }
+        AppCommand::OpenResourcePreview {
+            resource_id,
+            source_message_id,
+        } => {
+            handle_open_resource_preview_cmd(ctx, resource_id, source_message_id).await;
+        }
+        AppCommand::UpsertExecutionPlan { plan } => {
+            handle_upsert_execution_plan_cmd(ctx, plan).await;
+        }
+        AppCommand::EditPlanStep {
+            plan_id,
+            step_id,
+            title,
+            short_description,
+            operation_class,
+        } => {
+            handle_edit_plan_step_cmd(
+                ctx,
+                plan_id,
+                step_id,
+                title,
+                short_description,
+                operation_class,
+            )
+            .await;
+        }
+        AppCommand::AddPlanStep { plan_id, step } => {
+            handle_add_plan_step_cmd(ctx, plan_id, step).await;
+        }
+        AppCommand::RemovePlanStep { plan_id, step_id } => {
+            handle_remove_plan_step_cmd(ctx, plan_id, step_id).await;
+        }
+        AppCommand::ReorderPlanStep {
+            plan_id,
+            step_id,
+            new_index,
+        } => {
+            handle_reorder_plan_step_cmd(ctx, plan_id, step_id, new_index).await;
+        }
+        AppCommand::AnswerPlanClarification {
+            plan_id,
+            question_id,
+            answer,
+        } => {
+            handle_answer_plan_clarification_cmd(ctx, plan_id, question_id, answer).await;
+        }
+        AppCommand::AddPlanRequirement {
+            plan_id,
+            requirement,
+        } => {
+            handle_add_plan_requirement_cmd(ctx, plan_id, requirement).await;
+        }
+        AppCommand::ApproveExecutionPlan {
+            plan_id,
+            expected_revision,
+        } => {
+            handle_approve_execution_plan_cmd(ctx, plan_id, expected_revision).await;
+        }
+        AppCommand::RejectExecutionPlan { plan_id, reason } => {
+            handle_reject_execution_plan_cmd(ctx, plan_id, reason).await;
+        }
+        AppCommand::PauseExecutionPlan { plan_id } => {
+            handle_pause_execution_plan_cmd(ctx, plan_id).await;
+        }
+        AppCommand::ResumeExecutionPlan { plan_id } => {
+            handle_resume_execution_plan_cmd(ctx, plan_id).await;
+        }
         AppCommand::Shutdown => {}
     }
 }
@@ -3005,6 +3173,37 @@ async fn handle_load_conversation_cmd(ctx: &RuntimeCtx, conversation_id: Convers
                 )
                 .await;
             }
+            if let Ok(resources) = ctx
+                .deps
+                .resources
+                .list_session_resources(&conversation_id)
+                .await
+                && !resources.is_empty()
+            {
+                emit_ignoring_closed(
+                    ctx,
+                    ControlEvent::SessionResourcesLoaded {
+                        conversation_id: conversation_id.clone(),
+                        resources,
+                    },
+                )
+                .await;
+            }
+            if let Ok(plan) = ctx
+                .deps
+                .plans
+                .get_active_plan_for_session(&conversation_id)
+                .await
+            {
+                emit_ignoring_closed(
+                    ctx,
+                    ControlEvent::ExecutionPlanUpdated {
+                        conversation_id: conversation_id.clone(),
+                        plan,
+                    },
+                )
+                .await;
+            }
         }
         Err(err) => {
             emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
@@ -3573,13 +3772,66 @@ async fn handle_send_message_with_images_cmd(
                 created_at: now,
             })
             .collect();
-        if let Err(err) = ctx.deps.conversations.attach_images(attachment_rows).await {
+        if let Err(err) = ctx
+            .deps
+            .conversations
+            .attach_images(attachment_rows.clone())
+            .await
+        {
             ctx.active_streams
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .remove(&conv.id);
             emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
             return;
+        }
+        let mut resource_links = Vec::with_capacity(attachment_rows.len());
+        for (idx, att) in attachment_rows.iter().enumerate() {
+            let res_type = if is_image_mime(&att.mime_type) {
+                ResourceType::Image
+            } else {
+                ResourceType::Attachment
+            };
+            let res = Resource {
+                id: ResourceId::new(att.id.as_str()),
+                project_id: conv.project_id.clone(),
+                session_id: Some(conv.id.clone()),
+                name: att.filename.clone(),
+                rel_path: None,
+                storage_key: Some(att.rel_path.clone()),
+                mime_type: Some(att.mime_type.clone()),
+                size_bytes: Some(att.size_bytes),
+                resource_type: res_type,
+                origin: ResourceOrigin::UserProvided,
+                lifecycle: ResourceLifecycleState::Existing,
+                staged_edit_id: None,
+                task_id: None,
+                version: 1,
+                created_at: att.created_at,
+                updated_at: att.created_at,
+            };
+            if ctx
+                .deps
+                .resources
+                .upsert_resource(res.clone())
+                .await
+                .is_ok()
+            {
+                resource_links.push(MessageResourceLink {
+                    message_id: user_msg.id.clone(),
+                    resource_id: res.id.clone(),
+                    presentation: FilePresentation::AttachmentCard,
+                    block_index: idx,
+                });
+                emit_ignoring_closed(ctx, ControlEvent::ResourceUpdated(res)).await;
+            }
+        }
+        if !resource_links.is_empty() {
+            let _ = ctx
+                .deps
+                .resources
+                .link_message_resources(resource_links)
+                .await;
         }
     }
 
@@ -5502,6 +5754,7 @@ async fn run_persisted_chat_turn(
 
                     let tool_started = Instant::now();
                     let mut created_artifact_path: Option<String> = None;
+                    let mut created_artifact_summary: Option<String> = None;
                     let mut created_artifact_is_new = false;
                     let exec_res = match decision {
                         ToolApprovalDecision::Deny { reason } => ToolExecutionResult {
@@ -5527,6 +5780,12 @@ async fn run_persisted_chat_turn(
                                     Ok(native_res) => {
                                         if let Some(edit) = native_res.staged_edit {
                                             created_artifact_path = Some(edit.rel_path.clone());
+                                            created_artifact_summary =
+                                                Some(if edit.description.trim().is_empty() {
+                                                    "Staged for review".to_owned()
+                                                } else {
+                                                    edit.description.clone()
+                                                });
                                             created_artifact_is_new =
                                                 edit.original_content.is_empty();
                                             ctx.activity
@@ -5543,6 +5802,35 @@ async fn run_persisted_chat_turn(
                                                     },
                                                 )
                                                 .await;
+                                            if let Ok(mut res) = Resource::new_workspace_file(
+                                                edit.project_id.clone(),
+                                                Some(conversation_id.clone()),
+                                                &edit.rel_path,
+                                                ResourceOrigin::AgentGenerated,
+                                                if edit.original_content.is_empty() {
+                                                    ResourceLifecycleState::Created
+                                                } else {
+                                                    ResourceLifecycleState::Modified
+                                                },
+                                            ) {
+                                                res.size_bytes =
+                                                    Some(edit.proposed_content.len() as u64);
+                                                res.staged_edit_id = Some(edit.id.clone());
+                                                res.task_id = Some(task_id.clone());
+                                                if ctx
+                                                    .deps
+                                                    .resources
+                                                    .upsert_resource(res.clone())
+                                                    .await
+                                                    .is_ok()
+                                                {
+                                                    emit_ignoring_closed(
+                                                        &ctx,
+                                                        ControlEvent::ResourceUpdated(res),
+                                                    )
+                                                    .await;
+                                                }
+                                            }
                                             let snapshot = {
                                                 let mut edits = ctx
                                                     .staged_edits
@@ -5625,7 +5913,17 @@ async fn run_persisted_chat_turn(
                             )
                             .await;
                     } else {
-                        let result_summary: String = exec_res.content.chars().take(200).collect();
+                        let result_summary: String =
+                            created_artifact_summary.unwrap_or_else(|| {
+                                exec_res
+                                    .content
+                                    .lines()
+                                    .next()
+                                    .unwrap_or_default()
+                                    .chars()
+                                    .take(140)
+                                    .collect()
+                            });
                         let partial_result = partial_result_for_tool(
                             &tool_def.name,
                             &result_summary,
@@ -9715,6 +10013,519 @@ async fn handle_clear_goal_contract_cmd(ctx: &RuntimeCtx, conversation_id: Conve
         .unwrap_or_else(PoisonError::into_inner)
         .remove(&conversation_id);
     emit_goal_contract_snapshot(ctx, &conversation_id, None).await;
+}
+
+async fn handle_open_resource_preview_cmd(
+    ctx: &RuntimeCtx,
+    resource_id: ResourceId,
+    source_message_id: Option<MessageId>,
+) {
+    let resource = match ctx.deps.resources.get_resource(&resource_id).await {
+        Ok(Some(res)) => res,
+        Ok(None) => {
+            let placeholder = Resource {
+                id: resource_id.clone(),
+                project_id: None,
+                session_id: None,
+                name: format!("Resource {resource_id}"),
+                rel_path: None,
+                storage_key: None,
+                mime_type: None,
+                size_bytes: None,
+                resource_type: ResourceType::Other,
+                origin: ResourceOrigin::ProjectExisting,
+                lifecycle: ResourceLifecycleState::Unavailable,
+                staged_edit_id: None,
+                task_id: None,
+                version: 1,
+                created_at: unix_timestamp_secs(),
+                updated_at: unix_timestamp_secs(),
+            };
+            let reason = format!(
+                "Resource '{resource_id}' could not be found in the registry. It may have been removed or belongs to another workspace."
+            );
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::ResourcePreviewLoaded(ResourcePreviewPayload {
+                    resource: placeholder,
+                    preview_kind: PreviewKind::Unavailable {
+                        reason: reason.clone(),
+                    },
+                    text_content: None,
+                    tabular_rows: None,
+                    staged_diff: None,
+                    source_message_id,
+                    truncated: false,
+                    error: Some(reason),
+                }),
+            )
+            .await;
+            return;
+        }
+        Err(err) => {
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+            return;
+        }
+    };
+
+    if let Err(reason) = validate_resource_access(
+        &resource,
+        resource.project_id.as_ref(),
+        resource.session_id.as_ref(),
+    ) {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ResourcePreviewLoaded(ResourcePreviewPayload {
+                resource,
+                preview_kind: PreviewKind::Unavailable {
+                    reason: reason.clone(),
+                },
+                text_content: None,
+                tabular_rows: None,
+                staged_diff: None,
+                source_message_id,
+                truncated: false,
+                error: Some(reason),
+            }),
+        )
+        .await;
+        return;
+    }
+
+    let preview_kind = select_preview_kind(&resource);
+    if matches!(preview_kind, PreviewKind::Unavailable { .. }) {
+        let reason = match &preview_kind {
+            PreviewKind::Unavailable { reason } => reason.clone(),
+            _ => "Resource is unavailable".to_owned(),
+        };
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ResourcePreviewLoaded(ResourcePreviewPayload {
+                resource,
+                preview_kind,
+                text_content: None,
+                tabular_rows: None,
+                staged_diff: None,
+                source_message_id,
+                truncated: false,
+                error: Some(reason),
+            }),
+        )
+        .await;
+        return;
+    }
+
+    let linked_staged_edit = resource.staged_edit_id.as_ref().and_then(|eid| {
+        ctx.staged_edits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(|e| e.id == *eid)
+            .cloned()
+    });
+
+    let staged_diff = linked_staged_edit.as_ref().map(|e| e.unified_diff.clone());
+
+    let raw_text_result: Result<Option<String>, String> = if let Some(ref edit) = linked_staged_edit
+    {
+        Ok(Some(edit.proposed_content.clone()))
+    } else if let Some(ref storage_key) = resource.storage_key {
+        match ctx.deps.blobs.read_blob(storage_key).await {
+            Ok(bytes) => {
+                if matches!(preview_kind, PreviewKind::Image) {
+                    Ok(None)
+                } else {
+                    let mime = resource
+                        .mime_type
+                        .clone()
+                        .unwrap_or_else(|| "text/plain".to_owned());
+                    ctx.deps
+                        .blobs
+                        .extract_document_text(mime, bytes)
+                        .await
+                        .map(Some)
+                        .map_err(|e| e.to_string())
+                }
+            }
+            Err(err) => Err(format!("Unable to read stored attachment: {err}")),
+        }
+    } else if let Some(ref rel_path) = resource.rel_path {
+        let root_dir = if let Some(ref pid) = resource.project_id {
+            resolve_project_root_dir(ctx, pid).await
+        } else {
+            None
+        }
+        .or_else(|| resolve_conversation_workspace_dir(ctx, resource.session_id.as_ref()));
+
+        if let Some(root) = root_dir {
+            let tool_ctx = ToolExecutionContext {
+                project_id: resource.project_id.clone(),
+                project_root: Some(root),
+                conversation_id: resource.session_id.clone(),
+            };
+            match ctx
+                .deps
+                .tool_registry
+                .call_native(
+                    &tool_ctx,
+                    new_ulid(),
+                    "coding__read_file",
+                    serde_json::json!({ "path": rel_path }),
+                    CancellationToken::new(),
+                )
+                .await
+            {
+                Some(Ok(out)) if !out.result.is_error => {
+                    let prefix = format!("File: {rel_path}\n");
+                    let body = out
+                        .result
+                        .content
+                        .strip_prefix(&prefix)
+                        .map(strip_workspace_line_numbers)
+                        .unwrap_or(out.result.content);
+                    Ok(Some(body))
+                }
+                Some(Ok(out)) => Err(out.result.content),
+                Some(Err(err)) => Err(err.to_string()),
+                None => Err("Workspace file reader is unavailable.".to_owned()),
+            }
+        } else {
+            Err("No authorized workspace folder is attached to this resource.".to_owned())
+        }
+    } else {
+        Err("Resource has no readable backing file or attachment blob.".to_owned())
+    };
+
+    let payload = match raw_text_result {
+        Ok(Some(mut text)) => {
+            let mut truncated = false;
+            if text.len() > MAX_RESOURCE_PREVIEW_BYTES {
+                let mut end = MAX_RESOURCE_PREVIEW_BYTES;
+                while end > 0 && !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                text.truncate(end);
+                truncated = true;
+            }
+            let tabular_rows = if matches!(preview_kind, PreviewKind::Tabular) {
+                let delim = if resource.name.to_ascii_lowercase().ends_with(".tsv") {
+                    '\t'
+                } else {
+                    ','
+                };
+                Some(parse_tabular_preview(&text, delim))
+            } else {
+                None
+            };
+            ResourcePreviewPayload {
+                resource,
+                preview_kind,
+                text_content: Some(text),
+                tabular_rows,
+                staged_diff,
+                source_message_id,
+                truncated,
+                error: None,
+            }
+        }
+        Ok(None) => ResourcePreviewPayload {
+            resource,
+            preview_kind,
+            text_content: None,
+            tabular_rows: None,
+            staged_diff,
+            source_message_id,
+            truncated: false,
+            error: None,
+        },
+        Err(reason) => ResourcePreviewPayload {
+            resource,
+            preview_kind: PreviewKind::Unavailable {
+                reason: reason.clone(),
+            },
+            text_content: None,
+            tabular_rows: None,
+            staged_diff,
+            source_message_id,
+            truncated: false,
+            error: Some(reason),
+        },
+    };
+
+    emit_ignoring_closed(ctx, ControlEvent::ResourcePreviewLoaded(payload)).await;
+}
+
+async fn persist_and_emit_plan(ctx: &RuntimeCtx, plan: ExecutionPlan) {
+    if let Err(err) = ctx.deps.plans.upsert_plan(plan.clone()).await {
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        return;
+    }
+    if let Some(session_id) = plan.session_id.clone() {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ExecutionPlanUpdated {
+                conversation_id: session_id,
+                plan: Some(plan),
+            },
+        )
+        .await;
+    }
+}
+
+async fn handle_upsert_execution_plan_cmd(ctx: &RuntimeCtx, plan: ExecutionPlan) {
+    let issues = PlanValidator::validate(&plan);
+    if !issues.is_empty()
+        && matches!(
+            plan.state,
+            PlanLifecycleState::Approved | PlanLifecycleState::Executing
+        )
+    {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner(format!(
+                "Execution plan failed validation: {}",
+                issues[0].message
+            )),
+        )
+        .await;
+        return;
+    }
+    persist_and_emit_plan(ctx, plan).await;
+}
+
+async fn handle_edit_plan_step_cmd(
+    ctx: &RuntimeCtx,
+    plan_id: PlanId,
+    step_id: String,
+    title: String,
+    short_description: String,
+    operation_class: Option<PlanOperationClass>,
+) {
+    let Ok(Some(mut plan)) = ctx.deps.plans.get_plan(&plan_id).await else {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner(format!("Execution plan '{plan_id}' not found.")),
+        )
+        .await;
+        return;
+    };
+    if let Err(err) = PlanManager::edit_step(
+        &mut plan,
+        &step_id,
+        title,
+        short_description,
+        operation_class,
+    ) {
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err)).await;
+        return;
+    }
+    persist_and_emit_plan(ctx, plan).await;
+}
+
+async fn handle_add_plan_step_cmd(ctx: &RuntimeCtx, plan_id: PlanId, step: PlanStepItem) {
+    let Ok(Some(mut plan)) = ctx.deps.plans.get_plan(&plan_id).await else {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner(format!("Execution plan '{plan_id}' not found.")),
+        )
+        .await;
+        return;
+    };
+    if let Err(err) = PlanManager::add_step(&mut plan, step) {
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err)).await;
+        return;
+    }
+    persist_and_emit_plan(ctx, plan).await;
+}
+
+async fn handle_remove_plan_step_cmd(ctx: &RuntimeCtx, plan_id: PlanId, step_id: String) {
+    let Ok(Some(mut plan)) = ctx.deps.plans.get_plan(&plan_id).await else {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner(format!("Execution plan '{plan_id}' not found.")),
+        )
+        .await;
+        return;
+    };
+    if let Err(err) = PlanManager::remove_step(&mut plan, &step_id) {
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err)).await;
+        return;
+    }
+    persist_and_emit_plan(ctx, plan).await;
+}
+
+async fn handle_reorder_plan_step_cmd(
+    ctx: &RuntimeCtx,
+    plan_id: PlanId,
+    step_id: String,
+    new_index: usize,
+) {
+    let Ok(Some(mut plan)) = ctx.deps.plans.get_plan(&plan_id).await else {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner(format!("Execution plan '{plan_id}' not found.")),
+        )
+        .await;
+        return;
+    };
+    if let Err(err) = PlanManager::reorder_step(&mut plan, &step_id, new_index) {
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err)).await;
+        return;
+    }
+    persist_and_emit_plan(ctx, plan).await;
+}
+
+async fn handle_answer_plan_clarification_cmd(
+    ctx: &RuntimeCtx,
+    plan_id: PlanId,
+    question_id: String,
+    answer: String,
+) {
+    let Ok(Some(mut plan)) = ctx.deps.plans.get_plan(&plan_id).await else {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner(format!("Execution plan '{plan_id}' not found.")),
+        )
+        .await;
+        return;
+    };
+    if let Err(err) = PlanManager::answer_clarification(&mut plan, &question_id, answer) {
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err)).await;
+        return;
+    }
+    persist_and_emit_plan(ctx, plan).await;
+}
+
+async fn handle_add_plan_requirement_cmd(ctx: &RuntimeCtx, plan_id: PlanId, requirement: String) {
+    let Ok(Some(mut plan)) = ctx.deps.plans.get_plan(&plan_id).await else {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner(format!("Execution plan '{plan_id}' not found.")),
+        )
+        .await;
+        return;
+    };
+    if let Err(err) = PlanManager::add_requirement(&mut plan, requirement) {
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err)).await;
+        return;
+    }
+    persist_and_emit_plan(ctx, plan).await;
+}
+
+async fn handle_approve_execution_plan_cmd(
+    ctx: &RuntimeCtx,
+    plan_id: PlanId,
+    expected_revision: u32,
+) {
+    let Ok(Some(mut plan)) = ctx.deps.plans.get_plan(&plan_id).await else {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner(format!("Execution plan '{plan_id}' not found.")),
+        )
+        .await;
+        return;
+    };
+    if let Err(errors) = PlanManager::approve_revision(&mut plan, expected_revision) {
+        let msg = errors
+            .iter()
+            .map(|e| e.message.as_str())
+            .collect::<Vec<_>>()
+            .join("; ");
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner(format!("Cannot approve plan: {msg}")),
+        )
+        .await;
+        return;
+    }
+    if let Err(err) = PlanManager::begin_execution(&mut plan) {
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err)).await;
+        return;
+    }
+    // Synchronize approval with the session's anchored GoalContract when present.
+    if let Some(ref cid) = plan.session_id
+        && let Ok(Some(mut contract)) = ctx.deps.goal_contracts.get_goal_for_conversation(cid).await
+        && contract.plan_mode
+    {
+        let _ = contract.propose_plan(ExecutionPlanProposal {
+            plan_id: plan.id.as_str().to_owned(),
+            summary: plan.summary.clone(),
+            steps: plan
+                .steps
+                .iter()
+                .map(|s| ProposedPlanStep {
+                    id: s.id.clone(),
+                    title: s.title.clone(),
+                    tool_hint: None,
+                    target_paths: s.expected_files.iter().map(|f| f.path.clone()).collect(),
+                    mutating: s.operation_class.is_protected_mutation(),
+                    completed: false,
+                })
+                .collect(),
+            approved: false,
+            approved_at: None,
+        });
+        let _ = contract.approve_plan();
+        if ctx
+            .deps
+            .goal_contracts
+            .upsert_goal_contract(contract.clone())
+            .await
+            .is_ok()
+        {
+            emit_goal_contract_snapshot(ctx, cid, Some(contract)).await;
+        }
+    }
+    persist_and_emit_plan(ctx, plan).await;
+}
+
+async fn handle_reject_execution_plan_cmd(
+    ctx: &RuntimeCtx,
+    plan_id: PlanId,
+    reason: Option<String>,
+) {
+    let Ok(Some(mut plan)) = ctx.deps.plans.get_plan(&plan_id).await else {
+        return;
+    };
+    PlanManager::reject_or_cancel(&mut plan, reason.as_deref().unwrap_or("Rejected by user"));
+    if let Some(ref cid) = plan.session_id
+        && let Ok(Some(mut contract)) = ctx.deps.goal_contracts.get_goal_for_conversation(cid).await
+        && contract.plan_mode
+    {
+        let _ = contract.reject_plan(reason.as_deref().unwrap_or("Rejected by user"));
+        if ctx
+            .deps
+            .goal_contracts
+            .upsert_goal_contract(contract.clone())
+            .await
+            .is_ok()
+        {
+            emit_goal_contract_snapshot(ctx, cid, Some(contract)).await;
+        }
+    }
+    persist_and_emit_plan(ctx, plan).await;
+}
+
+async fn handle_pause_execution_plan_cmd(ctx: &RuntimeCtx, plan_id: PlanId) {
+    let Ok(Some(mut plan)) = ctx.deps.plans.get_plan(&plan_id).await else {
+        return;
+    };
+    if let Err(err) = PlanManager::pause(&mut plan) {
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err)).await;
+        return;
+    }
+    persist_and_emit_plan(ctx, plan).await;
+}
+
+async fn handle_resume_execution_plan_cmd(ctx: &RuntimeCtx, plan_id: PlanId) {
+    let Ok(Some(mut plan)) = ctx.deps.plans.get_plan(&plan_id).await else {
+        return;
+    };
+    if let Err(err) = PlanManager::resume_from_checkpoint(&mut plan) {
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err)).await;
+        return;
+    }
+    persist_and_emit_plan(ctx, plan).await;
 }
 
 async fn handle_apply_staged_edit_cmd(ctx: &RuntimeCtx, edit_id: StagedEditId) {
