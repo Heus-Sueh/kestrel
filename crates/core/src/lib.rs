@@ -4,6 +4,7 @@ pub mod activity;
 pub mod agent;
 pub mod chat_service;
 pub mod context;
+pub mod decision;
 pub mod domain;
 pub mod error;
 pub mod events;

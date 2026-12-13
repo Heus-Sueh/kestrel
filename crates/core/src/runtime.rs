@@ -28,6 +28,7 @@ use crate::context::{
     evaluate_context_quality, ingest_document_adaptively, is_context_overflow_error,
     sort_tools_deterministically,
 };
+use crate::decision::{DecisionContextBuilder, HybridDecisionCoordinator};
 use crate::domain::{
     AppSettings, AssistantId, AssistantProfile, AttachmentId, AttachmentKind, BackgroundJobId,
     BackgroundJobRecord, BackgroundJobStatus, CapabilitySupport, ChatMessage, ChatRequest,
@@ -5312,6 +5313,7 @@ async fn run_persisted_chat_turn(
     let mut prior_tool_names: Vec<String> = Vec::new();
     let mut pending_tool_choice: Option<ToolChoiceMode> = None;
     let mut turn_reliability_traces: Vec<ContextTraceEntry> = Vec::new();
+    let mut decision_coordinator = HybridDecisionCoordinator::deterministic_only();
     let agent_kind = if plan.conversation.project_id.is_some() {
         AgentKind::Coding
     } else {
@@ -5753,6 +5755,67 @@ async fn run_persisted_chat_turn(
         } else {
             None
         };
+
+        // Hybrid Decision Layer: evaluate structured execution state on agentic/tool turns
+        // (zero overhead on plain conversational turns without tools, goals, or active plans).
+        if stream_completed
+            && (!round_available_tools.is_empty()
+                || active_goal_post.is_some()
+                || active_plan_post.is_some())
+        {
+            let decision_phase = if active_goal_post.as_ref().is_some_and(|g| g.plan_mode) {
+                ExecutionPhase::Plan
+            } else if !accumulated_tool_calls.is_empty() {
+                ExecutionPhase::Execute
+            } else {
+                ExecutionPhase::Verify
+            };
+            let decision_ctx = DecisionContextBuilder::new(
+                if plan.conversation.project_id.is_some() {
+                    crate::small_model::TaskType::Coding
+                } else {
+                    crate::small_model::TaskType::Chat
+                },
+                decision_phase,
+            )
+            .with_goal_contract(active_goal_post.as_ref(), false)
+            .with_execution_plan(active_plan_post.as_ref())
+            .with_available_tools(&round_available_tools)
+            .with_model_response(
+                &validation_report,
+                detected_intent.as_ref(),
+                !accumulated_content.trim().is_empty(),
+            )
+            .with_recovery_state(
+                recovery_controller.attempts_used(),
+                model_reliability_profile.max_recovery_attempts_per_step,
+                0,
+            )
+            .with_flags(
+                false,
+                false,
+                plan.cancel.is_cancelled(),
+                false,
+                plan.conversation.project_id.is_some(),
+                current_branch.len() > 8,
+            )
+            .build();
+            let safety_fn = |tool: &ToolDefinition| {
+                ctx.deps
+                    .tool_registry
+                    .safety_class(&tool_ctx_post, &tool.qualified_name)
+            };
+            let decision_outcome = decision_coordinator
+                .decide(
+                    &decision_ctx,
+                    &round_available_tools,
+                    active_goal_post.as_ref(),
+                    &safety_fn,
+                    plan.cancel.clone(),
+                )
+                .await;
+            turn_reliability_traces.push(decision_outcome.to_context_trace_entry());
+        }
 
         let mismatch_record = if stream_completed && round + 1 < MAX_TOOL_ROUNDS {
             ToolIntentMismatchDetector::detect(
@@ -6536,6 +6599,10 @@ async fn run_persisted_chat_turn(
                             )
                             .await;
                             if !was_denied {
+                                decision_coordinator.adaptive.record_tool_outcome(
+                                    &tool_def.qualified_name,
+                                    !exec_res.is_error,
+                                );
                                 accepted_tool_tracker.record_accepted_execution(
                                     &call.id,
                                     &tool_def.qualified_name,
