@@ -663,6 +663,7 @@ async fn lemonade_load_unload_system_info_stats_and_chat_stream_contracts() {
         },
         assistant_prefill: None,
         tools: Vec::new(),
+        tool_choice: None,
         response_format: None,
     };
     let mut stream = provider
@@ -845,6 +846,7 @@ async fn lemonade_supports_custom_api_prefix_headers_and_live_lemond_system_info
                 params: SamplingParams::default(),
                 assistant_prefill: None,
                 tools: Vec::new(),
+                tool_choice: None,
                 response_format: None,
             },
             CancellationToken::new(),
@@ -1042,6 +1044,7 @@ async fn lemonade_chat_stream_forwards_all_sampling_params_prefill_and_timeout()
                 },
                 assistant_prefill: Some("Sure, here is".to_owned()),
                 tools: Vec::new(),
+                tool_choice: None,
                 response_format: None,
             },
             CancellationToken::new(),
@@ -1079,6 +1082,7 @@ async fn lemonade_chat_stream_forwards_all_sampling_params_prefill_and_timeout()
                 params: SamplingParams::default(),
                 assistant_prefill: None,
                 tools: Vec::new(),
+                tool_choice: None,
                 response_format: None,
             },
             CancellationToken::new(),

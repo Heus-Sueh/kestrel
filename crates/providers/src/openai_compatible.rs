@@ -19,9 +19,10 @@ use tokio_util::sync::CancellationToken;
 use crate::http::{HttpTimeouts, ProviderHttpClient};
 use crate::openai_chat::{
     EmbeddingsRequestDto, EmbeddingsResponseDto, OpenAiModelsListDto, RerankRequestDto,
-    RerankResponseDto, build_chat_request_dto,
+    RerankResponseDto, build_chat_request_dto_with_caps,
 };
 use crate::security::validate_endpoint;
+use crate::tool_capabilities::resolve_openai_compatible_tool_capabilities;
 
 const DEFAULT_LOOPBACK_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_REMOTE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -251,6 +252,13 @@ impl AiProvider for OpenAiCompatibleProvider {
         })
     }
 
+    fn tool_calling_capabilities(
+        &self,
+        model_id: &ModelId,
+    ) -> kestrel_core::tool_reliability::BackendToolCapabilities {
+        resolve_openai_compatible_tool_capabilities(&self.config, model_id)
+    }
+
     fn chat_stream(
         &self,
         request: ChatRequest,
@@ -258,7 +266,8 @@ impl AiProvider for OpenAiCompatibleProvider {
     ) -> BoxFuture<'_, Result<ChatEventStream, ProviderError>> {
         Box::pin(async move {
             let url = self.http.build_url("chat/completions");
-            let body = build_chat_request_dto(&request);
+            let caps = self.tool_calling_capabilities(&request.model);
+            let body = build_chat_request_dto_with_caps(&request, caps);
             self.http
                 .post_sse_stream(url, &body, self.stream_idle_timeout(), cancel)
                 .await

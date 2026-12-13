@@ -181,6 +181,7 @@ async fn m7c_openai_and_lemonade_serialize_tools_and_parse_streaming_tool_calls(
         params: SamplingParams::default(),
         assistant_prefill: None,
         tools: vec![tool],
+        tool_choice: None,
         response_format: None,
     };
 

@@ -20,6 +20,9 @@ use crate::small_model::prompt_and_memory::PromptConciseness;
 use crate::small_model::skill_registry::{SkillLoadingStrategy, TaskType};
 use crate::small_model::tools_workflow_recovery::FailureCategory;
 use crate::subagents::HardwareConcurrencyPolicy;
+use crate::tool_reliability::{
+    ToolCallingReliabilityProfile, ToolDescriptionVerbosity, ToolFirstPromptStrategy,
+};
 
 // ============================================================================
 // Part K — Model-Aware Skill & Execution Profiles
@@ -63,6 +66,9 @@ pub struct ModelExecutionProfile {
     pub structured_output_preferred: bool,
     pub max_recovery_retries: u32,
     pub provenance: String,
+    /// Model-identity & revision-aware tool calling reliability profile (Section 9).
+    #[serde(default)]
+    pub tool_reliability: ToolCallingReliabilityProfile,
 }
 
 impl Default for ModelExecutionProfile {
@@ -90,6 +96,7 @@ impl ModelExecutionProfile {
             structured_output_preferred: true,
             max_recovery_retries: 2,
             provenance: "builtin:fallback".into(),
+            tool_reliability: ToolCallingReliabilityProfile::conservative_small_model(),
         }
     }
 
@@ -98,12 +105,16 @@ impl ModelExecutionProfile {
     pub fn adapted_for_capabilities(mut self, caps: &ModelCapabilities) -> Self {
         if caps.supports_structured_output == CapabilitySupport::Unsupported {
             self.structured_output_preferred = false;
+            self.tool_reliability.use_grammar_constraints_when_supported = false;
         }
         if let Some(ctx_len) = caps.context_length {
             if ctx_len <= 8_192 {
                 self.max_active_skills = self.max_active_skills.min(1);
                 self.skill_context_share_pct = self.skill_context_share_pct.min(12);
                 self.instruction_style = PromptConciseness::Concise;
+                self.tool_reliability.max_active_tools =
+                    self.tool_reliability.max_active_tools.min(6);
+                self.tool_reliability.description_verbosity = ToolDescriptionVerbosity::Minimal;
             } else if ctx_len >= 65_536 {
                 self.max_active_skills = self.max_active_skills.max(3);
             }
@@ -145,6 +156,14 @@ impl ModelProfileRegistry {
                 structured_output_preferred: true,
                 max_recovery_retries: 2,
                 provenance: "builtin:family-default".into(),
+                tool_reliability: ToolCallingReliabilityProfile {
+                    model_identity: "gemma-4".into(),
+                    tool_first_strategy: ToolFirstPromptStrategy::Strict,
+                    max_active_tools: 10,
+                    intent_detection_threshold: 0.55,
+                    max_recovery_attempts_per_step: 2,
+                    ..ToolCallingReliabilityProfile::conservative_small_model()
+                },
             },
             ModelExecutionProfile {
                 profile_id: "family:qwen".into(),
@@ -161,6 +180,14 @@ impl ModelProfileRegistry {
                 structured_output_preferred: true,
                 max_recovery_retries: 2,
                 provenance: "builtin:family-default".into(),
+                tool_reliability: ToolCallingReliabilityProfile {
+                    model_identity: "qwen".into(),
+                    tool_first_strategy: ToolFirstPromptStrategy::Standard,
+                    max_active_tools: 12,
+                    intent_detection_threshold: 0.60,
+                    max_recovery_attempts_per_step: 2,
+                    ..ToolCallingReliabilityProfile::conservative_small_model()
+                },
             },
             ModelExecutionProfile {
                 profile_id: "family:llama".into(),
@@ -177,6 +204,14 @@ impl ModelProfileRegistry {
                 structured_output_preferred: true,
                 max_recovery_retries: 2,
                 provenance: "builtin:family-default".into(),
+                tool_reliability: ToolCallingReliabilityProfile {
+                    model_identity: "llama".into(),
+                    tool_first_strategy: ToolFirstPromptStrategy::Strict,
+                    max_active_tools: 8,
+                    intent_detection_threshold: 0.54,
+                    max_recovery_attempts_per_step: 2,
+                    ..ToolCallingReliabilityProfile::conservative_small_model()
+                },
             },
         ];
         Self {
@@ -192,6 +227,24 @@ impl ModelProfileRegistry {
             .insert(model_id.trim().to_ascii_lowercase(), profile);
     }
 
+    /// Registers an override scoped to a specific `(model_id, revision)` identity.
+    pub fn set_revision_override(
+        &mut self,
+        model_id: &str,
+        revision: &str,
+        mut profile: ModelExecutionProfile,
+    ) {
+        let rev = revision.trim();
+        profile.tool_reliability.model_identity = model_id.trim().to_owned();
+        profile.tool_reliability.model_revision = (!rev.is_empty()).then(|| rev.to_owned());
+        let key = format!(
+            "{}@{}",
+            model_id.trim().to_ascii_lowercase(),
+            rev.to_ascii_lowercase()
+        );
+        self.exact_overrides.insert(key, profile);
+    }
+
     /// Resolves the best profile for `model_id` and adapts it to `caps`.
     #[must_use]
     pub fn resolve(
@@ -199,18 +252,45 @@ impl ModelProfileRegistry {
         model_id: &str,
         caps: Option<&ModelCapabilities>,
     ) -> ModelExecutionProfile {
+        self.resolve_with_revision(model_id, None, caps)
+    }
+
+    /// Resolves the best profile by `model_id@revision` -> exact `model_id` -> family -> fallback.
+    #[must_use]
+    pub fn resolve_with_revision(
+        &self,
+        model_id: &str,
+        revision: Option<&str>,
+        caps: Option<&ModelCapabilities>,
+    ) -> ModelExecutionProfile {
         let lower = model_id.trim().to_ascii_lowercase();
-        let base = if let Some(exact) = self.exact_overrides.get(&lower) {
-            exact.clone()
-        } else if let Some(fam) = self
-            .family_defaults
-            .iter()
-            .find(|p| lower.contains(&p.model_pattern.to_ascii_lowercase()))
-        {
-            fam.clone()
-        } else {
-            self.fallback.clone()
-        };
+        let rev_key = revision
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .map(|r| format!("{lower}@{}", r.to_ascii_lowercase()));
+        let mut base =
+            if let Some(exact_rev) = rev_key.as_deref().and_then(|k| self.exact_overrides.get(k)) {
+                exact_rev.clone()
+            } else if let Some(exact) = self.exact_overrides.get(&lower) {
+                exact.clone()
+            } else if let Some(fam) = self
+                .family_defaults
+                .iter()
+                .find(|p| lower.contains(&p.model_pattern.to_ascii_lowercase()))
+            {
+                fam.clone()
+            } else {
+                self.fallback.clone()
+            };
+        if base.tool_reliability.model_identity == "*" {
+            base.tool_reliability.model_identity = model_id.trim().to_owned();
+        }
+        if base.tool_reliability.model_revision.is_none() {
+            base.tool_reliability.model_revision = revision
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+                .map(ToOwned::to_owned);
+        }
         match caps {
             Some(c) => base.adapted_for_capabilities(c),
             None => base,

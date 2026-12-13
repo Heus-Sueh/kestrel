@@ -498,6 +498,7 @@ async fn plan_task_structured_with_activity(
         params: SamplingParams::default(),
         assistant_prefill: None,
         tools: Vec::new(),
+        tool_choice: None,
         response_format: None,
     };
 
@@ -601,6 +602,7 @@ async fn replan_downstream_steps_with_activity(
         params: SamplingParams::default(),
         assistant_prefill: None,
         tools: Vec::new(),
+        tool_choice: None,
         response_format: None,
     };
 

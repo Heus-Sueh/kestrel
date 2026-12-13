@@ -247,6 +247,7 @@ async fn openai_compatible_chat_stream_forwards_headers_filters_samplers_and_han
         },
         assistant_prefill: None,
         tools: Vec::new(),
+        tool_choice: None,
         response_format: None,
     };
 
@@ -294,6 +295,7 @@ async fn openai_compatible_chat_stream_forwards_headers_filters_samplers_and_han
         },
         assistant_prefill: None,
         tools: Vec::new(),
+        tool_choice: None,
         response_format: None,
     };
     let cancel = CancellationToken::new();
@@ -364,6 +366,7 @@ async fn openai_compatible_maps_auth_rate_limit_context_limit_and_timeout_errors
         params: SamplingParams::default(),
         assistant_prefill: None,
         tools: Vec::new(),
+        tool_choice: None,
         response_format: None,
     };
     assert!(matches!(

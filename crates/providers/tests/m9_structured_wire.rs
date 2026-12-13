@@ -92,6 +92,7 @@ async fn lemonade_serializes_json_schema_response_format_and_infers_structured_c
         params: SamplingParams::default(),
         assistant_prefill: None,
         tools: Vec::new(),
+        tool_choice: None,
         response_format: Some(ResponseFormat::JsonSchema {
             name: "ping_result".into(),
             description: Some("Ping status payload".into()),
@@ -162,6 +163,7 @@ async fn openai_compatible_serializes_json_object_and_gbnf_grammar_wire_formats(
         params: SamplingParams::default(),
         assistant_prefill: None,
         tools: Vec::new(),
+        tool_choice: None,
         response_format: Some(ResponseFormat::JsonObject),
     };
     let mut s1 = provider
@@ -178,6 +180,7 @@ async fn openai_compatible_serializes_json_object_and_gbnf_grammar_wire_formats(
         params: SamplingParams::default(),
         assistant_prefill: None,
         tools: Vec::new(),
+        tool_choice: None,
         response_format: Some(ResponseFormat::Grammar {
             gbnf: gbnf.to_owned(),
         }),

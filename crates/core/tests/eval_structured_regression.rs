@@ -189,6 +189,7 @@ async fn eval_ab_structured_validation_and_repair_dramatically_beats_unvalidated
             params: SamplingParams::default(),
             assistant_prefill: None,
             tools: Vec::new(),
+            tool_choice: None,
             response_format: None,
         };
         let caps = ModelCapabilities {

@@ -56,6 +56,15 @@ pub trait AiProvider: Send + Sync {
     fn display_name(&self) -> &str;
     fn provider_capabilities(&self) -> ProviderCapabilities;
 
+    /// Declares backend-specific tool-choice and constrained-decoding capabilities for `model_id`.
+    /// Defaults conservatively so unknown OpenAI-compatible endpoints never receive unsupported flags.
+    fn tool_calling_capabilities(
+        &self,
+        _model_id: &ModelId,
+    ) -> crate::tool_reliability::BackendToolCapabilities {
+        crate::tool_reliability::BackendToolCapabilities::conservative_default()
+    }
+
     fn health_check(
         &self,
         cancel: CancellationToken,

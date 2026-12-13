@@ -13,6 +13,7 @@ use crate::goal_integrity::GoalContract;
 use crate::small_model::skill_registry::{
     SkillCompositionReport, TaskClassification, TaskComplexity, TaskType,
 };
+use crate::tool_reliability::ToolFirstPromptStrategy;
 
 /// Operational execution phase governing adaptive prompt composition & working memory slicing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -215,6 +216,35 @@ pub struct AdaptivePromptInput<'a> {
     pub tokenizer: TokenizerProfile,
 }
 
+/// Returns a compact, KV-cache-stable Tool-First instruction block tailored to the model's
+/// reliability strategy and execution phase (Section 4).
+#[must_use]
+pub const fn tool_first_prompt_instructions(
+    strategy: ToolFirstPromptStrategy,
+    phase: ExecutionPhase,
+) -> &'static str {
+    match (strategy, phase) {
+        (ToolFirstPromptStrategy::Light, ExecutionPhase::Plan) => {
+            "Tool Rules: Use read-only structural tool calls to inspect before proposing a plan; never fabricate tool results."
+        }
+        (ToolFirstPromptStrategy::Light, _) => {
+            "Tool Rules: Emit structural tool calls directly using the registered schema when an action is needed; return plain text when no tool is required."
+        }
+        (ToolFirstPromptStrategy::Standard, ExecutionPhase::Plan) => {
+            "Tool Rules: Represent inspection actions as structural tool calls using registered schemas. Natural-language promises do not execute tools. Do not claim a tool ran before receiving its result."
+        }
+        (ToolFirstPromptStrategy::Standard, _) => {
+            "Tool Rules: Actions must be emitted as structural tool calls matching the registered schema. Natural-language promises do not execute tools. Never claim a tool ran before receiving its result. Return plain text when no tool is needed."
+        }
+        (ToolFirstPromptStrategy::Strict, ExecutionPhase::Plan) => {
+            "Tool Rules: Every inspection action must be emitted as a structural tool call using the registered schema in the same turn. Writing 'I will inspect/search' does NOT run a tool. Never fabricate results; return plain text only when presenting the plan or asking a question."
+        }
+        (ToolFirstPromptStrategy::Strict, _) => {
+            "Tool Rules: Every action must be emitted as a structural tool call matching the registered schema in the same turn. Natural-language announcements ('I will check/search/run') do NOT execute tools. Never claim a tool ran before receiving its result. Return plain text only when no tool is required."
+        }
+    }
+}
+
 /// Builds a compact, deterministic, prefix-stable prompt tailored to task type, phase,
 /// model conciseness, Goal Contract, and token budget (Part E1).
 #[must_use]
@@ -298,6 +328,25 @@ pub fn compose_adaptive_prompt(input: &AdaptivePromptInput<'_>) -> AdaptivePromp
         provenance.push(PromptSectionProvenance {
             id: "web_tools_hint".into(),
             label: "Web search tools".into(),
+            persistent_prefix: true,
+            mandatory: false,
+            estimated_tokens: tokens,
+        });
+        persistent_parts.push(block);
+    }
+    if input.has_coding_tools || input.has_web_tools {
+        // Stable Tool-First instruction block in persistent prefix (M10.6b KV-cache friendly).
+        // Omitted on ordinary non-tool chat turns to avoid token bloat.
+        let strategy = match input.conciseness {
+            PromptConciseness::Concise => ToolFirstPromptStrategy::Standard,
+            PromptConciseness::Explicit => ToolFirstPromptStrategy::Strict,
+        };
+        let block = tool_first_prompt_instructions(strategy, input.phase).to_owned();
+        let tokens = estimate_tokens_for_model(&block, input.tokenizer);
+        used_tokens = used_tokens.saturating_add(tokens);
+        provenance.push(PromptSectionProvenance {
+            id: "tool_first_rules".into(),
+            label: "Tool-first protocol".into(),
             persistent_prefix: true,
             mandatory: false,
             estimated_tokens: tokens,

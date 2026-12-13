@@ -3,6 +3,7 @@
 
 use base64::Engine as _;
 use kestrel_core::domain::{ChatRequest, MessageRole, ResponseFormat};
+use kestrel_core::tool_reliability::{BackendToolCapabilities, ToolChoiceMode};
 use serde::{Deserialize, Deserializer, Serialize};
 
 #[derive(Debug, Serialize)]
@@ -32,11 +33,27 @@ pub(crate) struct ChatCompletionRequestDto<'a> {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) tools: Vec<OpenAiToolDto<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) tool_choice: Option<&'static str>,
+    pub(crate) tool_choice: Option<ToolChoiceDto<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) response_format: Option<ResponseFormatDto<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) grammar: Option<&'a str>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub(crate) enum ToolChoiceDto<'a> {
+    Mode(&'static str),
+    Named {
+        #[serde(rename = "type")]
+        kind: &'static str,
+        function: NamedToolChoiceFunctionDto<'a>,
+    },
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct NamedToolChoiceFunctionDto<'a> {
+    pub(crate) name: &'a str,
 }
 
 #[derive(Debug, Serialize)]
@@ -151,7 +168,10 @@ impl OpenAiModelEntryDto {
     }
 }
 
-pub(crate) fn build_chat_request_dto(request: &ChatRequest) -> ChatCompletionRequestDto<'_> {
+pub(crate) fn build_chat_request_dto_with_caps<'a>(
+    request: &'a ChatRequest,
+    backend_caps: BackendToolCapabilities,
+) -> ChatCompletionRequestDto<'a> {
     let mut messages: Vec<ChatMessageDto<'_>> = request
         .messages
         .iter()
@@ -228,7 +248,39 @@ pub(crate) fn build_chat_request_dto(request: &ChatRequest) -> ChatCompletionReq
             },
         })
         .collect();
-    let tool_choice = (!tools.is_empty()).then_some("auto");
+    let tool_choice = if tools.is_empty() {
+        None
+    } else {
+        match request.tool_choice.as_ref() {
+            None | Some(ToolChoiceMode::Auto) => Some(ToolChoiceDto::Mode("auto")),
+            Some(ToolChoiceMode::None) => Some(ToolChoiceDto::Mode("none")),
+            Some(ToolChoiceMode::Required) => {
+                if backend_caps.tool_choice.supports(&ToolChoiceMode::Required) {
+                    Some(ToolChoiceDto::Mode("required"))
+                } else {
+                    Some(ToolChoiceDto::Mode("auto"))
+                }
+            }
+            Some(mode @ ToolChoiceMode::Named { tool_name }) => {
+                let is_registered = request
+                    .tools
+                    .iter()
+                    .any(|t| t.qualified_name == *tool_name || t.name == *tool_name);
+                if is_registered && backend_caps.tool_choice.supports(mode) {
+                    Some(ToolChoiceDto::Named {
+                        kind: "function",
+                        function: NamedToolChoiceFunctionDto {
+                            name: tool_name.as_str(),
+                        },
+                    })
+                } else if backend_caps.tool_choice.supports(&ToolChoiceMode::Required) {
+                    Some(ToolChoiceDto::Mode("required"))
+                } else {
+                    Some(ToolChoiceDto::Mode("auto"))
+                }
+            }
+        }
+    };
     let (response_format, grammar) = match request.response_format.as_ref() {
         None | Some(ResponseFormat::Text) => (None, None),
         Some(ResponseFormat::JsonObject) => (Some(ResponseFormatDto::JsonObject), None),

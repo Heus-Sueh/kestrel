@@ -21,5 +21,6 @@ pub mod skills;
 pub mod small_model;
 pub mod structured;
 pub mod subagents;
+pub mod tool_reliability;
 pub mod tools;
 pub mod web_tools;

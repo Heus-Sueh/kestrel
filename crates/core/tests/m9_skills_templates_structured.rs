@@ -321,6 +321,7 @@ async fn structured_output_rejects_invalid_and_repairs_to_valid_schema_compliant
         params: SamplingParams::default(),
         assistant_prefill: None,
         tools: Vec::new(),
+        tool_choice: None,
         response_format: None,
     };
     let caps = ModelCapabilities {
@@ -390,6 +391,7 @@ async fn structured_output_falls_back_when_grammar_unsupported_and_exhausts_boun
         params: SamplingParams::default(),
         assistant_prefill: None,
         tools: Vec::new(),
+        tool_choice: None,
         response_format: None,
     };
     let caps = ModelCapabilities {

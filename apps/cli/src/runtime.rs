@@ -1391,6 +1391,7 @@ async fn cmd_chat_structured(
         params: SamplingParams::default(),
         assistant_prefill: None,
         tools: Vec::new(),
+        tool_choice: None,
         response_format: None,
     };
     let schema_name = schema_path

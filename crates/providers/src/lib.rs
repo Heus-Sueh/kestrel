@@ -9,6 +9,7 @@ pub mod openai_compatible;
 pub mod runtime_manager;
 pub mod security;
 pub mod sse;
+pub mod tool_capabilities;
 pub mod web;
 
 pub use defaults::default_lemonade_config;
