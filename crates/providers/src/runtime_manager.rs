@@ -20,6 +20,9 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
 const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_millis(1200);
+const UNLOAD_REQUEST_TIMEOUT: Duration = Duration::from_millis(1200);
+const GRACEFUL_TERM_TIMEOUT: Duration = Duration::from_millis(1500);
+const DROP_TERM_TIMEOUT: Duration = Duration::from_millis(1000);
 const READINESS_POLL_INTERVAL: Duration = Duration::from_millis(150);
 
 /// Configuration governing how [`ManagedLemonadeRuntime`] discovers and supervises the local engine.
@@ -53,6 +56,12 @@ impl ManagedRuntimeConfig {
         format!("{base}{prefix}/health")
     }
 
+    fn unload_url(&self) -> String {
+        let base = self.endpoint_url.trim_end_matches('/');
+        let prefix = self.api_prefix.trim_end_matches('/');
+        format!("{base}{prefix}/unload")
+    }
+
     fn port(&self) -> u16 {
         url::Url::parse(&self.endpoint_url)
             .ok()
@@ -69,8 +78,7 @@ struct ManagedChildGuard {
 impl Drop for ManagedChildGuard {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_process_tree_sync(&mut child, DROP_TERM_TIMEOUT);
         }
     }
 }
@@ -127,6 +135,54 @@ impl ManagedLemonadeRuntime {
         }
     }
 
+    async fn stop_child_gracefully(&self, child: &mut Child) {
+        let pid = child.id();
+        let mut descendants = collect_descendant_pids(pid);
+
+        // 1. Best-effort HTTP /unload so Lemonade cleanly shuts down child llama-server
+        //    processes and releases GPU VRAM before exiting.
+        let _ = self
+            .http
+            .post(self.config.unload_url())
+            .json(&serde_json::json!({}))
+            .timeout(UNLOAD_REQUEST_TIMEOUT)
+            .send()
+            .await;
+
+        for dpid in collect_descendant_pids(pid) {
+            if !descendants.contains(&dpid) {
+                descendants.push(dpid);
+            }
+        }
+
+        // 2. Ask the managed server to exit gracefully via SIGTERM (instead of immediate SIGKILL,
+        //    which prevents lemond from reaping its child llama-server processes).
+        send_signal_unix(pid, "-TERM");
+        let deadline = Instant::now() + GRACEFUL_TERM_TIMEOUT;
+        let mut exited = false;
+        while Instant::now() < deadline {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                exited = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+
+        if !exited {
+            for dpid in collect_descendant_pids(pid) {
+                if !descendants.contains(&dpid) {
+                    descendants.push(dpid);
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+
+        // 3. Reap any surviving descendant processes spawned by our managed server (e.g. a busy
+        //    llama-server that outlived lemond) so GPU VRAM is never leaked across restarts.
+        reap_surviving_descendants_async(&descendants).await;
+    }
+
     async fn start_locked(
         &self,
         guard: &mut ManagedChildGuard,
@@ -147,10 +203,10 @@ impl ManagedLemonadeRuntime {
                     can_restart: true,
                 });
             }
-            // Reap dead or unhealthy child before restarting.
-            let _ = child.kill();
-            let _ = child.wait();
-            guard.child = None;
+            // Gracefully reap dead or unhealthy child and any descendants before restarting.
+            if let Some(mut stale) = guard.child.take() {
+                self.stop_child_gracefully(&mut stale).await;
+            }
         }
 
         // 2. If an external healthy server is already listening on our endpoint, adopt it cleanly
@@ -226,8 +282,7 @@ impl ManagedLemonadeRuntime {
         let deadline = Instant::now() + self.config.readiness_timeout;
         loop {
             if cancel.is_cancelled() {
-                let _ = child.kill();
-                let _ = child.wait();
+                self.stop_child_gracefully(&mut child).await;
                 return self.set_status(ManagedRuntimeStatus {
                     state: RuntimeLifecycleState::Error,
                     endpoint_url: self.config.endpoint_url.clone(),
@@ -266,8 +321,7 @@ impl ManagedLemonadeRuntime {
             }
 
             if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
+                self.stop_child_gracefully(&mut child).await;
                 return self.set_status(ManagedRuntimeStatus {
                     state: RuntimeLifecycleState::Error,
                     endpoint_url: self.config.endpoint_url.clone(),
@@ -311,8 +365,7 @@ impl ManagedRuntimeController for ManagedLemonadeRuntime {
         Box::pin(async move {
             let mut guard = self.lifecycle_lock.lock().await;
             if let Some(mut child) = guard.child.take() {
-                let _ = child.kill();
-                let _ = child.wait();
+                self.stop_child_gracefully(&mut child).await;
             }
             self.set_status(ManagedRuntimeStatus {
                 state: RuntimeLifecycleState::Restarting,
@@ -330,11 +383,155 @@ impl ManagedRuntimeController for ManagedLemonadeRuntime {
         Box::pin(async move {
             let mut guard = self.lifecycle_lock.lock().await;
             if let Some(mut child) = guard.child.take() {
-                let _ = child.kill();
-                let _ = child.wait();
+                self.stop_child_gracefully(&mut child).await;
             }
         })
     }
+}
+
+fn terminate_process_tree_sync(child: &mut Child, grace: Duration) {
+    let pid = child.id();
+    let mut descendants = collect_descendant_pids(pid);
+    send_signal_unix(pid, "-TERM");
+
+    let deadline = Instant::now() + grace;
+    let mut exited = false;
+    while Instant::now() < deadline {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            exited = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    if !exited {
+        for dpid in collect_descendant_pids(pid) {
+            if !descendants.contains(&dpid) {
+                descendants.push(dpid);
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    let alive: Vec<u32> = descendants
+        .into_iter()
+        .filter(|&dpid| is_pid_alive(dpid))
+        .collect();
+    if alive.is_empty() {
+        return;
+    }
+    for &dpid in &alive {
+        send_signal_unix(dpid, "-TERM");
+    }
+    let desc_deadline = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < desc_deadline {
+        if alive.iter().all(|&dpid| !is_pid_alive(dpid)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    for &dpid in &alive {
+        if is_pid_alive(dpid) {
+            send_signal_unix(dpid, "-KILL");
+        }
+    }
+}
+
+async fn reap_surviving_descendants_async(descendants: &[u32]) {
+    if descendants.is_empty() {
+        return;
+    }
+    // Brief grace in case lemond already signalled its children during exit.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let alive: Vec<u32> = descendants
+        .iter()
+        .copied()
+        .filter(|&dpid| is_pid_alive(dpid))
+        .collect();
+    if alive.is_empty() {
+        return;
+    }
+    for &dpid in &alive {
+        send_signal_unix(dpid, "-TERM");
+    }
+    let deadline = Instant::now() + Duration::from_millis(400);
+    while Instant::now() < deadline {
+        if alive.iter().all(|&dpid| !is_pid_alive(dpid)) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    for &dpid in &alive {
+        if is_pid_alive(dpid) {
+            send_signal_unix(dpid, "-KILL");
+        }
+    }
+}
+
+#[cfg(unix)]
+fn send_signal_unix(pid: u32, signal_flag: &str) {
+    let _ = Command::new("kill")
+        .args([signal_flag, &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[cfg(not(unix))]
+fn send_signal_unix(_pid: u32, _signal_flag: &str) {}
+
+#[cfg(target_os = "linux")]
+fn collect_descendant_pids(root_pid: u32) -> Vec<u32> {
+    let mut visited = Vec::new();
+    let mut stack = vec![root_pid];
+    while let Some(pid) = stack.pop() {
+        let task_dir = format!("/proc/{pid}/task");
+        let Ok(entries) = std::fs::read_dir(&task_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let children_path = entry.path().join("children");
+            let Ok(raw) = std::fs::read_to_string(children_path) else {
+                continue;
+            };
+            for tok in raw.split_whitespace() {
+                if let Ok(child_pid) = tok.parse::<u32>()
+                    && child_pid != root_pid
+                    && !visited.contains(&child_pid)
+                {
+                    visited.push(child_pid);
+                    stack.push(child_pid);
+                }
+            }
+        }
+    }
+    visited
+}
+
+#[cfg(not(target_os = "linux"))]
+fn collect_descendant_pids(_root_pid: u32) -> Vec<u32> {
+    Vec::new()
+}
+
+#[cfg(target_os = "linux")]
+fn is_pid_alive(pid: u32) -> bool {
+    let stat_path = format!("/proc/{pid}/stat");
+    let Ok(raw) = std::fs::read_to_string(stat_path) else {
+        return false;
+    };
+    // Exclude zombie ('Z') processes waiting only for parent reap.
+    if let Some(after_comm) = raw.rsplit_once(')') {
+        let state = after_comm.1.split_whitespace().next().unwrap_or("");
+        return state != "Z";
+    }
+    true
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_pid_alive(_pid: u32) -> bool {
+    false
 }
 
 /// Discovers a local runtime binary in priority order:

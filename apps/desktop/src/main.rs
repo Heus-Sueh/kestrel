@@ -37,7 +37,7 @@ use tokio::task::JoinHandle;
 use tracing::level_filters::LevelFilter;
 use tracing_subscriber::EnvFilter;
 
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const SQLITE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const KEYRING_SERVICE_NAME: &str = "kestrel";
 
