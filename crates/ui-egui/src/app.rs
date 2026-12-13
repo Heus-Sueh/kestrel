@@ -12,8 +12,9 @@ use egui::{
     Modifiers, Panel, Popup, RichText, Role, ScrollArea, Stroke, TextEdit, Ui, WidgetInfo,
 };
 use fastframe_ui::{
-    Alert, Button as FfButton, ButtonRole, Dialog, DialogEntrance, Kbd, Slider as FfSlider, Tab,
-    TabBar, alert_styles, tab_bar_styles,
+    Alert, Button as FfButton, ButtonRole, Column, ColumnSort, Dialog, DialogEntrance, Kbd,
+    Notification, NotificationId, NotificationPlacement, Notifications, Size, Slider as FfSlider,
+    Tab, TabBar, Table, TableState, alert_styles, tab_bar_styles,
 };
 use fastframe_ui_diff::{Diff, DiffDocument, DiffLayout};
 use kestrel_core::domain::{
@@ -429,9 +430,6 @@ pub fn render_shell_with_cache(
     if state.error_banner.is_some() {
         render_error_banner(ui, state, &tokens);
     }
-    if state.export_status_notice.is_some() {
-        render_export_notice_banner(ui, state, &tokens);
-    }
 
     if !state.settings.sidebar_collapsed {
         render_sidebar(ui, state, &tokens, on_command);
@@ -485,6 +483,7 @@ pub fn render_shell_with_cache(
             state.jobs_drawer_open = false;
             state.cancel_project_draft();
         }
+        sync_and_render_notifications(&ctx, state);
         return;
     }
 
@@ -517,6 +516,8 @@ pub fn render_shell_with_cache(
     } else if ctx.data(|d| d.get_temp::<bool>(tool_focus_key).unwrap_or(false)) {
         ctx.data_mut(|d| d.remove::<bool>(tool_focus_key));
     }
+
+    sync_and_render_notifications(&ctx, state);
 }
 
 fn handle_global_shortcuts(
@@ -665,30 +666,39 @@ fn render_error_banner(ui: &mut Ui, state: &mut UiViewState, tokens: &ThemeToken
         });
 }
 
-fn render_export_notice_banner(ui: &mut Ui, state: &mut UiViewState, tokens: &ThemeTokens) {
-    let Some(message) = state.export_status_notice.clone() else {
-        return;
-    };
+fn sync_and_render_notifications(ctx: &egui::Context, state: &mut UiViewState) {
+    let export_toast_id = NotificationId::new("kestrel_export_notice");
+    let last_msg_key = Id::unique("kestrel_export_toast_last_message");
+    let last_msg = ctx.data(|d| d.get_temp::<Option<String>>(last_msg_key).flatten());
 
-    let frame = Frame::NONE
-        .fill(tokens.bg_canvas)
-        .inner_margin(Margin::symmetric(12, 6));
+    match &state.export_status_notice {
+        Some(message) => {
+            if last_msg.as_deref() != Some(message.as_str()) {
+                Notifications::push(
+                    ctx,
+                    Notification::success(message.clone())
+                        .title("Export")
+                        .placement(NotificationPlacement::BottomRight)
+                        .autohide(false)
+                        .clickable(true)
+                        .id(export_toast_id),
+                );
+                ctx.data_mut(|d| d.insert_temp(last_msg_key, Some(message.clone())));
+            }
+        }
+        None => {
+            if last_msg.is_some() {
+                Notifications::dismiss(ctx, export_toast_id);
+                ctx.data_mut(|d| d.insert_temp::<Option<String>>(last_msg_key, None));
+            }
+        }
+    }
 
-    Panel::top("kestrel_export_notice_banner")
-        .frame(frame)
-        .show(ui, |ui| {
-            Alert::success(message)
-                .style(&alert_styles::Banner)
-                .show_with_actions(ui, |ui| {
-                    let dismiss = ui.add(FfButton::new("Dismiss").small());
-                    dismiss.widget_info(|| {
-                        WidgetInfo::labeled(Role::Button, true, "Dismiss export notice")
-                    });
-                    if dismiss.clicked() {
-                        state.dismiss_export_notice();
-                    }
-                });
-        });
+    let response = Notifications::show(ctx);
+    if response.closed(export_toast_id) || response.clicked(export_toast_id) {
+        state.dismiss_export_notice();
+        ctx.data_mut(|d| d.insert_temp::<Option<String>>(last_msg_key, None));
+    }
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -1916,57 +1926,133 @@ fn render_context_inspector_modal(
             );
             ui.add_space(4.0);
 
-            ScrollArea::vertical()
-                .id_salt("kestrel_context_inspector_trace_scroll")
+            let table_state_id = Id::unique("kestrel_context_inspector_table_state");
+            let mut table_state = ui
+                .data(|d| d.get_temp::<TableState>(table_state_id))
+                .unwrap_or_default();
+
+            let mut row_order: Vec<usize> = (0..report.trace.len()).collect();
+            if let Some(sort) = &table_state.sort
+                && sort.sort != ColumnSort::None
+            {
+                let asc = sort.sort == ColumnSort::Ascending;
+                row_order.sort_by(|&a, &b| {
+                    let ea = &report.trace[a];
+                    let eb = &report.trace[b];
+                    let ord = match sort.column.as_str() {
+                        "status" => ea.disposition.label().cmp(eb.disposition.label()),
+                        "category" => ea.category.cmp(&eb.category),
+                        "item" => ea.label.cmp(&eb.label),
+                        "tokens" => ea.tokens.cmp(&eb.tokens),
+                        _ => a.cmp(&b),
+                    };
+                    if asc { ord } else { ord.reverse() }
+                });
+            }
+
+            let columns = [
+                Column::new("status", "Status")
+                    .width(96.0)
+                    .min_width(80.0)
+                    .sortable(),
+                Column::new("category", "Category")
+                    .width(116.0)
+                    .min_width(84.0)
+                    .sortable(),
+                Column::new("item", "Item")
+                    .width(150.0)
+                    .min_width(96.0)
+                    .sortable(),
+                Column::new("tokens", "Tokens")
+                    .width(74.0)
+                    .min_width(60.0)
+                    .text_right()
+                    .sortable(),
+                Column::new("reason", "Reason")
+                    .width(200.0)
+                    .min_width(110.0)
+                    .fill(),
+            ];
+
+            Table::new(&mut table_state, &columns)
+                .id_salt(("kestrel_context_inspector_table", selected_idx))
+                .size(Size::Small)
+                .stripe(true)
+                .row_selectable(false)
                 .max_height(260.0)
-                .show(ui, |ui| {
-                    for entry in &report.trace {
-                        let badge_color = match entry.disposition {
-                            kestrel_core::context::ContextItemDisposition::Included => {
-                                tokens.status_ok
-                            }
-                            kestrel_core::context::ContextItemDisposition::Pruned => {
-                                tokens.status_warn
-                            }
-                            kestrel_core::context::ContextItemDisposition::Compressed => {
-                                tokens.accent_primary
-                            }
-                            kestrel_core::context::ContextItemDisposition::Deduplicated => {
-                                tokens.text_muted
-                            }
-                        };
-                        Frame::NONE
-                            .fill(tokens.bg_sidebar)
-                            .stroke(Stroke::new(1.0, tokens.border_subtle))
-                            .corner_radius(CornerRadius::same(6))
-                            .inner_margin(Margin::symmetric(8, 6))
-                            .show(ui, |ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(
-                                        RichText::new(format!("[{}]", entry.disposition.label()))
-                                            .small()
-                                            .strong()
-                                            .color(badge_color),
-                                    );
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{} · {} ({} tok)",
-                                            entry.category, entry.label, entry.tokens
-                                        ))
+                .accessibility_label("Context decisions")
+                .show_cells(ui, row_order.len(), |ui, cell| {
+                    let entry = &report.trace[row_order[cell.row]];
+                    match cell.key {
+                        "status" => {
+                            let badge_color = match entry.disposition {
+                                kestrel_core::context::ContextItemDisposition::Included => {
+                                    tokens.status_ok
+                                }
+                                kestrel_core::context::ContextItemDisposition::Pruned => {
+                                    tokens.status_warn
+                                }
+                                kestrel_core::context::ContextItemDisposition::Compressed => {
+                                    tokens.accent_primary
+                                }
+                                kestrel_core::context::ContextItemDisposition::Deduplicated => {
+                                    tokens.text_muted
+                                }
+                            };
+                            ui.add(
+                                fastframe_ui::Tag::custom(
+                                    entry.disposition.label(),
+                                    tokens.bg_sidebar,
+                                    badge_color,
+                                    tokens.border_subtle,
+                                )
+                                .small(),
+                            );
+                        }
+                        "category" => {
+                            ui.add(
+                                Label::new(
+                                    RichText::new(&entry.category)
+                                        .small()
+                                        .color(tokens.text_secondary),
+                                )
+                                .truncate(),
+                            );
+                        }
+                        "item" => {
+                            ui.add(
+                                Label::new(
+                                    RichText::new(&entry.label)
                                         .small()
                                         .strong()
                                         .color(tokens.text_primary),
-                                    );
-                                });
-                                ui.label(
+                                )
+                                .truncate(),
+                            );
+                        }
+                        "tokens" => {
+                            ui.label(
+                                RichText::new(entry.tokens.to_string())
+                                    .monospace()
+                                    .small()
+                                    .color(tokens.text_primary),
+                            );
+                        }
+                        _ => {
+                            ui.add(
+                                Label::new(
                                     RichText::new(&entry.reason)
                                         .small()
                                         .color(tokens.text_secondary),
-                                );
-                            });
-                        ui.add_space(4.0);
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&entry.reason);
+                        }
                     }
                 });
+
+            ui.data_mut(|d| d.insert_temp(table_state_id, table_state));
         });
 
     state.context_inspector_turn_index = Some(selected_idx);

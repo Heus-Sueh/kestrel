@@ -201,6 +201,60 @@ impl Calculator {
         stage_file_edit(&policy, &ctx, "lib.rs", proposed.clone(), "Return 2".into()).unwrap();
     apply_staged_edit_to_disk(&policy, &fresh).unwrap();
     assert_eq!(fs::read_to_string(&file).unwrap(), proposed);
+
+    // Guardrail rejects unified diff patches and read_file line-numbered slices pasted as content.
+    let corrupted_diff = "---\n+++\n@@ -11,3 +11,7 @@\n12: ## Seção 2\n13: Texto\n+\n+### Testes\n";
+    assert!(matches!(
+        stage_file_edit(
+            &policy,
+            &ctx,
+            "test.md",
+            corrupted_diff.into(),
+            "Bad diff paste".into(),
+        ),
+        Err(CodingToolError::InvalidArgument {
+            field: "proposed_content",
+            ..
+        })
+    ));
+
+    let numbered_paste = "1: # Title\n2: \n3: Body line\n4: End\n";
+    assert!(matches!(
+        stage_file_edit(
+            &policy,
+            &ctx,
+            "notes.md",
+            numbered_paste.into(),
+            "Bad numbered paste".into(),
+        ),
+        Err(CodingToolError::InvalidArgument {
+            field: "proposed_content",
+            ..
+        })
+    ));
+
+    // Genuine .patch files, YAML frontmatter, and Markdown with fenced diff examples stay allowed.
+    assert!(
+        stage_file_edit(
+            &policy,
+            &ctx,
+            "fix.patch",
+            corrupted_diff.into(),
+            "Real patch file".into(),
+        )
+        .is_ok()
+    );
+    let valid_md = "---\ntitle: Guide\n---\n\n# Guide\n\n```diff\n--- a/x\n+++ b/x\n@@ -1,1 +1,1 @@\n-old\n+new\n```\n";
+    assert!(
+        stage_file_edit(
+            &policy,
+            &ctx,
+            "guide.md",
+            valid_md.into(),
+            "Valid markdown with frontmatter and diff fence".into(),
+        )
+        .is_ok()
+    );
 }
 
 #[test]

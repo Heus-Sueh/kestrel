@@ -643,3 +643,86 @@ fn m10_5_agent_panel_renders_markdown_via_text_view_with_resizable_split_and_sou
         "Source mode should expose Preview toggle"
     );
 }
+
+#[test]
+fn m10_5_agent_panel_file_tree_lazy_expands_subdirectories_without_idle_repaints() {
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let mut state = UiViewState::default();
+    let project_id = ProjectId::new("tree-workspace");
+    state.projects.push(ProjectRecord {
+        id: project_id.clone(),
+        name: "repo".into(),
+        goal: String::new(),
+        instructions: String::new(),
+        root_dir: Some("/tmp/repo-project".into()),
+        default_provider_id: None,
+        default_model_id: None,
+        archived: false,
+        created_at: 1,
+        updated_at: 1,
+    });
+    state.active_project_id = Some(project_id.clone());
+    state.agent_panel_open = true;
+    state.agent_panel_tab = kestrel_ui::state::AgentPanelTab::Files;
+    state.apply_control_event(ControlEvent::WorkspaceEntriesLoaded {
+        project_id: project_id.clone(),
+        relative_path: ".".into(),
+        entries: Ok(vec!["src/".into(), "README.md".into()]),
+    });
+
+    let info = UiLaunchInfo {
+        data_dir: PathBuf::from("/tmp/kestrel-agent-panel-ui-test"),
+        config_path: PathBuf::from("/tmp/kestrel-agent-panel-ui-test/settings.toml"),
+        measure_startup_origin: None,
+        measure_frames: false,
+        lemonade_binary_detected: false,
+        on_open_folder: Box::new(|_| Ok(())),
+    };
+    let mut cache = MarkdownBlockCache::new();
+    let mut ime = false;
+    let viewport = Vec2::new(1280.0, 800.0);
+
+    let root_out = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime, viewport);
+    let (_, expand_cmds) = run_frame_with_events(
+        &ctx,
+        &mut state,
+        &info,
+        &mut cache,
+        &mut ime,
+        viewport,
+        click_text(&ctx, &root_out, "src"),
+    );
+    assert!(
+        expand_cmds.iter().any(|cmd| matches!(
+            cmd,
+            AppCommand::BrowseWorkspace { project_id: pid, relative_path }
+                if pid == &project_id && relative_path == "src"
+        )),
+        "expanding folder in Tree should lazily request BrowseWorkspace for 'src': {expand_cmds:?}"
+    );
+
+    state.apply_control_event(ControlEvent::WorkspaceEntriesLoaded {
+        project_id: project_id.clone(),
+        relative_path: "src".into(),
+        entries: Ok(vec!["src/lib.rs".into()]),
+    });
+
+    let mut settled = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime, viewport);
+    for _ in 0..3 {
+        settled = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime, viewport);
+    }
+
+    assert!(
+        settled.shapes.iter().any(|clipped| matches!(
+            &clipped.shape,
+            egui::Shape::Text(text) if text.galley.job.text == "lib.rs"
+        )),
+        "expanded Tree folder should render child file 'lib.rs'"
+    );
+    assert!(
+        !ctx.has_requested_repaint(),
+        "settled Tree requested idle repaint: {:?}",
+        ctx.repaint_causes()
+    );
+}

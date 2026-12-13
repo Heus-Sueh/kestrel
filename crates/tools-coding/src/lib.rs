@@ -119,13 +119,16 @@ impl NativeToolProvider for CodingToolProvider {
             ),
             (
                 "propose_edit",
-                "Create a new file or edit an existing file inside the active workspace as a reviewable unified diff (stages safely until the user accepts and applies it to disk).",
+                "Create a new file or replace an existing file inside the active workspace as a reviewable staged edit (never touches disk until approved). Always pass the complete raw file content in proposed_content — never pass a unified diff or line-numbered read_file output.",
                 json!({
                     "type": "object",
                     "required": ["path", "proposed_content"],
                     "properties": {
                         "path": { "type": "string" },
-                        "proposed_content": { "type": "string" },
+                        "proposed_content": {
+                            "type": "string",
+                            "description": "Complete raw UTF-8 file content to write. Never include unified diff headers (---/+++/@@) or line-number prefixes (1: ...) from read_file."
+                        },
                         "description": { "type": "string" }
                     }
                 }),

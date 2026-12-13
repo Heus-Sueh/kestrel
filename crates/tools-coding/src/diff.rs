@@ -114,6 +114,124 @@ pub fn compute_unified_diff(
     out
 }
 
+/// Validates that `proposed_content` is actual file content rather than a unified diff patch or
+/// line-numbered `read_file` output accidentally pasted by a small model.
+pub fn validate_proposed_file_content(
+    rel_path: &str,
+    proposed_content: &str,
+) -> Result<(), CodingToolError> {
+    let lower_path = rel_path.to_ascii_lowercase();
+    if lower_path.ends_with(".diff") || lower_path.ends_with(".patch") {
+        return Ok(());
+    }
+
+    let mut in_fence = false;
+    let mut has_hunk_header = false;
+    let mut has_diff_file_header = false;
+    let mut has_diff_body_line = false;
+
+    let mut non_empty_outside_fence = 0usize;
+    let mut seq_run_len = 0usize;
+    let mut seq_run_start = 0usize;
+    let mut prev_line_num: Option<usize> = None;
+    let mut best_run_len = 0usize;
+    let mut best_run_start = 0usize;
+
+    for line in proposed_content.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            prev_line_num = None;
+            seq_run_len = 0;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if !line.trim().is_empty() {
+            non_empty_outside_fence += 1;
+        }
+
+        if is_unified_diff_hunk_header(line) {
+            has_hunk_header = true;
+        } else if line == "---"
+            || line == "+++"
+            || line.starts_with("--- ")
+            || line.starts_with("+++ ")
+        {
+            has_diff_file_header = true;
+        } else if line == "+"
+            || (line.starts_with('+') && !line.starts_with("++"))
+            || (line.starts_with('-') && !line.starts_with("--") && !line.starts_with("- "))
+        {
+            has_diff_body_line = true;
+        }
+
+        if let Some(num) = parse_read_file_line_prefix(line) {
+            if prev_line_num == Some(num.saturating_sub(1)) && num > 0 {
+                seq_run_len += 1;
+            } else {
+                seq_run_len = 1;
+                seq_run_start = num;
+            }
+            prev_line_num = Some(num);
+            if seq_run_len > best_run_len {
+                best_run_len = seq_run_len;
+                best_run_start = seq_run_start;
+            }
+        } else {
+            prev_line_num = None;
+            seq_run_len = 0;
+        }
+    }
+
+    if has_hunk_header && (has_diff_file_header || has_diff_body_line) {
+        return Err(CodingToolError::InvalidArgument {
+            field: "proposed_content",
+            message: "proposed_content looks like a unified diff patch ('@@ ... @@' / '---' / '+++'). Pass the complete raw file content instead of a diff.".to_owned(),
+        });
+    }
+
+    let numbered_slice_paste = best_run_len >= 3
+        && (best_run_start >= 2
+            || best_run_len >= 5
+            || best_run_len * 5 >= non_empty_outside_fence.max(1) * 3);
+    if numbered_slice_paste {
+        return Err(CodingToolError::InvalidArgument {
+            field: "proposed_content",
+            message: "proposed_content contains sequential line-number prefixes (e.g. '1: ...', '12: ...') copied from read_file output. Strip all line numbers and pass only the complete raw file content.".to_owned(),
+        });
+    }
+
+    Ok(())
+}
+
+fn is_unified_diff_hunk_header(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("@@ -") else {
+        return false;
+    };
+    let Some(first_char) = rest.chars().next() else {
+        return false;
+    };
+    first_char.is_ascii_digit() && rest.contains(" +") && rest.contains(" @@")
+}
+
+fn parse_read_file_line_prefix(line: &str) -> Option<usize> {
+    let colon = line.find(':')?;
+    if colon == 0 || colon > 7 {
+        return None;
+    }
+    let digits = &line[..colon];
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let after = &line[colon + 1..];
+    if !after.is_empty() && !after.starts_with(' ') {
+        return None;
+    }
+    digits.parse::<usize>().ok().filter(|&n| n >= 1)
+}
+
 /// Stages a proposed edit in memory (validating `WorkspacePolicy` and generating a unified diff)
 /// WITHOUT mutating the file on disk.
 pub fn stage_file_edit(
@@ -124,6 +242,7 @@ pub fn stage_file_edit(
     description: String,
 ) -> Result<StagedEdit, CodingToolError> {
     let (target_abs, clean_rel) = policy.resolve_write_path(rel_path)?;
+    validate_proposed_file_content(&clean_rel, &proposed_content)?;
     let (original_content, original_sha256) = if target_abs.is_file() {
         let bytes = fs::read(&target_abs)
             .map_err(|err| CodingToolError::Io(format!("read '{}': {err}", clean_rel)))?;

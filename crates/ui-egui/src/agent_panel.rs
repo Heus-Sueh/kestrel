@@ -1,22 +1,20 @@
 //! On-demand agent activity and read-only workspace file panel.
 
-use egui::{
-    Align, Atom, Button, Color32, CornerRadius, FontFamily, FontId, Id, Layout, RichText, Role,
-    ScrollArea, Stroke, Ui, WidgetInfo,
-};
+use egui::{Align, FontFamily, FontId, Id, Layout, RichText, Role, ScrollArea, Ui, WidgetInfo};
 use fastframe_ui::{
     Breadcrumb, BreadcrumbItem, Empty, ResizablePanel, ResizablePanelGroup, Tab, TabBar, Tag,
-    TextView, tab_bar_styles,
+    TextView, Tree, TreeItem, TreeState, tab_bar_styles,
 };
 use fastframe_ui_editor::{CodeEditor, Language};
 use kestrel_core::domain::ProjectId;
 use kestrel_core::events::{AppCommand, ToolActivityPhase};
 
-use crate::icons::{Icon, icon_atom};
+use crate::icons::Icon;
 use crate::state::{AgentPanelTab, UiViewState};
 use crate::theme::{KestrelCodeEditorStyle, ThemeTokens};
 
 const WORKSPACE_READ_LIMIT_BYTES: usize = 256 * 1024;
+const MAX_TREE_DEPTH: usize = 8;
 
 pub fn render_agent_panel(
     ui: &mut Ui,
@@ -211,8 +209,6 @@ fn render_files(
     ui.add_space(6.0);
 
     request_directory(state, &project_id, current_path.clone(), on_command);
-    let key = (project_id.clone(), current_path.clone());
-    let entries = state.workspace_entries.get(&key).cloned();
     let selected_file = state
         .workspace_selected_file
         .clone()
@@ -237,12 +233,12 @@ fn render_files(
                     .panel(ResizablePanel::new().size_range(120.0..=f32::INFINITY))
                     .show(ui, |ui, index| {
                         if index == 0 {
-                            render_file_entries(
+                            render_file_tree(
                                 ui,
                                 state,
                                 tokens,
                                 &project_id,
-                                entries.as_ref(),
+                                &current_path,
                                 on_command,
                             );
                         } else {
@@ -260,21 +256,67 @@ fn render_files(
             },
         );
     } else {
-        render_file_entries(ui, state, tokens, &project_id, entries.as_ref(), on_command);
+        render_file_tree(ui, state, tokens, &project_id, &current_path, on_command);
     }
 }
 
-fn render_file_entries(
+fn build_tree_items(
+    state: &UiViewState,
+    project_id: &ProjectId,
+    dir_path: &str,
+    depth: usize,
+) -> Vec<TreeItem> {
+    if depth > MAX_TREE_DEPTH {
+        return Vec::new();
+    }
+    let key = (project_id.clone(), dir_path.to_owned());
+    let Some(Ok(entries)) = state.workspace_entries.get(&key) else {
+        return Vec::new();
+    };
+    let mut items = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let is_dir = entry.ends_with('/');
+        let normalized = entry.trim_end_matches('/');
+        let full_path = if dir_path == "." || normalized.contains('/') {
+            normalized.to_owned()
+        } else {
+            format!("{dir_path}/{normalized}")
+        };
+        let label = normalized
+            .rsplit('/')
+            .find(|component| !component.is_empty())
+            .unwrap_or(normalized);
+        if is_dir {
+            let child_key = (project_id.clone(), full_path.clone());
+            let mut item = TreeItem::new(format!("{full_path}/"), label).lazy();
+            if let Some(Ok(child_entries)) = state.workspace_entries.get(&child_key) {
+                if child_entries.is_empty() {
+                    item = item.child(
+                        TreeItem::new(format!("{full_path}/__empty"), "(empty)").disabled(true),
+                    );
+                } else {
+                    item =
+                        item.children(build_tree_items(state, project_id, &full_path, depth + 1));
+                }
+            }
+            items.push(item);
+        } else {
+            items.push(TreeItem::new(full_path, label));
+        }
+    }
+    items
+}
+
+fn render_file_tree(
     ui: &mut Ui,
     state: &mut UiViewState,
     tokens: &ThemeTokens,
     project_id: &ProjectId,
-    entries: Option<&Result<Vec<String>, String>>,
+    current_path: &str,
     on_command: &mut dyn FnMut(AppCommand),
 ) {
-    let dark_mode = ui.visuals().dark_mode;
-    let selected_fill = ThemeTokens::surface_selected(dark_mode);
-    match entries {
+    let key = (project_id.clone(), current_path.to_owned());
+    match state.workspace_entries.get(&key) {
         None => {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -285,9 +327,11 @@ fn render_file_entries(
                         .color(tokens.text_secondary),
                 );
             });
+            return;
         }
         Some(Err(error)) => {
             ui.label(RichText::new(error).color(tokens.status_error));
+            return;
         }
         Some(Ok(entries)) if entries.is_empty() => {
             ui.add(
@@ -297,79 +341,47 @@ fn render_file_entries(
                     .description("Files created in this folder will show up here.")
                     .min_height(100.0),
             );
+            return;
         }
-        Some(Ok(entries)) => {
-            let row_h = (ui.text_style_height(&egui::TextStyle::Body) + 8.0).max(26.0);
-            ScrollArea::vertical()
-                .id_salt("kestrel_workspace_file_list")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    let row_w = ui.available_width();
-                    for entry in entries {
-                        let is_dir = entry.ends_with('/');
-                        let label = entry
-                            .rsplit('/')
-                            .find(|component| !component.is_empty())
-                            .unwrap_or(entry.as_str());
-                        let selected = state.workspace_selected_file.as_ref()
-                            == Some(&(project_id.clone(), entry.clone()));
-                        let icon = if is_dir { Icon::Folder } else { Icon::FileText };
-                        let icon_color = if selected {
-                            tokens.text_primary
-                        } else if is_dir {
-                            tokens.accent_primary
-                        } else {
-                            tokens.text_muted
-                        };
-                        let text = if selected {
-                            RichText::new(label).strong().color(tokens.text_primary)
-                        } else {
-                            RichText::new(label).color(tokens.text_secondary)
-                        };
-                        let row = ui
-                            .add_sized(
-                                [row_w, row_h],
-                                Button::new((
-                                    icon_atom(icon, 14.0, icon_color),
-                                    text,
-                                    Atom::grow(),
-                                ))
-                                .fill(if selected {
-                                    selected_fill
-                                } else {
-                                    Color32::TRANSPARENT
-                                })
-                                .stroke(Stroke::NONE)
-                                .corner_radius(CornerRadius::same(7))
-                                .gap(8.0)
-                                .truncate(),
-                            )
-                            .on_hover_text(label);
-                        row.widget_info(|| {
-                            WidgetInfo::labeled(
-                                Role::Button,
-                                true,
-                                if is_dir {
-                                    format!("Open folder {label}")
-                                } else {
-                                    format!("Preview file {label}")
-                                },
-                            )
-                        });
-                        if row.clicked() {
-                            if is_dir {
-                                let path = entry.trim_end_matches('/').to_owned();
-                                state.workspace_browser_path = path.clone();
-                                request_directory(state, project_id, path, on_command);
-                            } else {
-                                state.workspace_selected_file =
-                                    Some((project_id.clone(), entry.clone()));
-                                request_file(state, project_id, entry.clone(), on_command);
-                            }
-                        }
-                    }
-                });
+        Some(Ok(_)) => {}
+    }
+
+    let items = build_tree_items(state, project_id, current_path, 0);
+    let tree_mem_id = Id::unique(("kestrel_workspace_tree_state", project_id.as_str()));
+    let mut tree_state = ui
+        .data(|d| d.get_temp::<TreeState>(tree_mem_id))
+        .unwrap_or_default();
+    if let Some((selected_proj, selected_path)) = &state.workspace_selected_file
+        && selected_proj == project_id
+        && tree_state.selected.as_deref() != Some(selected_path.as_str())
+    {
+        tree_state.selected = Some(selected_path.clone());
+    }
+
+    let max_h = ui.available_height().max(80.0);
+    let resp = Tree::new(&mut tree_state, &items)
+        .id_salt(("kestrel_workspace_tree", project_id.as_str(), current_path))
+        .indent_guides(true)
+        .chevrons(true)
+        .icons(true)
+        .max_height(max_h)
+        .accessibility_label("Workspace files")
+        .show(ui);
+
+    ui.data_mut(|d| d.insert_temp(tree_mem_id, tree_state));
+
+    if let Some(folder_id) = resp.load_children.or(resp.expanded) {
+        let folder_path = folder_id.trim_end_matches('/').to_owned();
+        if !folder_path.is_empty() {
+            request_directory(state, project_id, folder_path, on_command);
         }
+    }
+
+    if let Some(chosen_id) = resp.activated.or(resp.clicked)
+        && !chosen_id.ends_with('/')
+    {
+        state.workspace_selected_file = Some((project_id.clone(), chosen_id.clone()));
+        request_file(state, project_id, chosen_id, on_command);
     }
 }
 
