@@ -14,6 +14,7 @@ use crate::domain::{
     SkillId, SkillRecord, SkillScope, SkillWriteRequest, StoredBlob, truncate_document_text,
 };
 use crate::error::StorageError;
+use crate::goal_integrity::{GoalContract, GoalContractId};
 use crate::ports::BoxFuture;
 
 /// Repository port for conversations, branched message trees, and FTS5 search.
@@ -387,6 +388,30 @@ pub trait SkillAndTemplateRepository: Send + Sync {
     fn delete_prompt_template<'a>(
         &'a self,
         template_id: &'a PromptTemplateId,
+    ) -> BoxFuture<'a, Result<(), StorageError>>;
+}
+
+/// Repository port for durable [`GoalContract`] anchors & state checkpoints (`goal_contracts`
+/// table in SQLite v5).
+pub trait GoalContractRepository: Send + Sync {
+    fn get_goal_for_conversation<'a>(
+        &'a self,
+        conversation_id: &'a ConversationId,
+    ) -> BoxFuture<'a, Result<Option<GoalContract>, StorageError>>;
+
+    fn list_goal_contracts<'a>(
+        &'a self,
+        project_id: Option<&'a ProjectId>,
+    ) -> BoxFuture<'a, Result<Vec<GoalContract>, StorageError>>;
+
+    fn upsert_goal_contract(
+        &self,
+        contract: GoalContract,
+    ) -> BoxFuture<'_, Result<(), StorageError>>;
+
+    fn delete_goal_contract<'a>(
+        &'a self,
+        goal_id: &'a GoalContractId,
     ) -> BoxFuture<'a, Result<(), StorageError>>;
 }
 

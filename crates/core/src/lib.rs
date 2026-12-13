@@ -7,6 +7,7 @@ pub mod domain;
 pub mod error;
 pub mod events;
 pub mod export;
+pub mod goal_integrity;
 pub mod model_service;
 pub mod onboarding;
 pub mod ports;

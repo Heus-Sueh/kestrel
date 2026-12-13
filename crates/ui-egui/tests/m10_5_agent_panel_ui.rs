@@ -1148,3 +1148,139 @@ fn m10_5_streaming_prose_shows_live_agent_working_feedback_and_simplified_approv
         ctx.repaint_causes()
     );
 }
+
+#[test]
+fn m10_6a_agent_panel_displays_goal_contract_plan_approval_and_settles_zero_idle_repaints() {
+    use kestrel_core::domain::{ConversationRecord, SamplingParams};
+    use kestrel_core::goal_integrity::{
+        DriftFinding, DriftKind, DriftReport, DriftSeverity, ExecutionPlanProposal, GoalContract,
+        GoalScope, OmissionReport, ProposedPlanStep,
+    };
+
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let mut state = UiViewState::default();
+    let conv_id = ConversationId::new("conv-m10-6a-ui");
+
+    state.apply_control_event(ControlEvent::InitialStateLoaded {
+        settings: AppSettings::default(),
+        conversations: Vec::new(),
+        providers: Vec::new(),
+    });
+    state.apply_control_event(ControlEvent::ConversationLoaded {
+        conversation: ConversationRecord {
+            id: conv_id.clone(),
+            title: "Plan Mode Session".into(),
+            project_id: None,
+            provider_id: None,
+            model_id: None,
+            assistant_id: None,
+            active_leaf_message_id: None,
+            system_prompt: String::new(),
+            params: SamplingParams::default(),
+            archived: false,
+            created_at: 1,
+            updated_at: 1,
+        },
+        messages: Vec::new(),
+    });
+
+    let mut contract = GoalContract::new(
+        Some(conv_id.clone()),
+        None,
+        "Ship deterministic PolicyGate",
+        GoalScope::default(),
+        Vec::new(),
+        Vec::new(),
+        true,
+    );
+    contract
+        .propose_plan(ExecutionPlanProposal {
+            plan_id: "plan-ui-1".into(),
+            summary: "Add goal_integrity.rs and wire runtime".into(),
+            steps: vec![ProposedPlanStep {
+                id: "s1".into(),
+                title: "Create PolicyGate".into(),
+                tool_hint: Some("propose_edit".into()),
+                target_paths: vec!["crates/core/src/goal_integrity.rs".into()],
+                mutating: true,
+                completed: false,
+            }],
+            approved: false,
+            approved_at: None,
+        })
+        .unwrap();
+
+    state.apply_control_event(ControlEvent::GoalContractUpdated {
+        conversation_id: conv_id.clone(),
+        contract: Some(contract),
+        drift: Some(DriftReport {
+            drift_score: 0.45,
+            findings: vec![DriftFinding {
+                severity: DriftSeverity::Violation,
+                kind: DriftKind::PathOutsideScope,
+                detail: "Touched migrations/001.sql outside scope".into(),
+            }],
+        }),
+        omissions: Some(OmissionReport {
+            complete: false,
+            missing_criteria: vec!["Run workspace tests".into()],
+            skipped_plan_steps: Vec::new(),
+            unreturned_subgoals: Vec::new(),
+        }),
+    });
+
+    state.agent_panel_open = true;
+    state.agent_panel_tab = kestrel_ui::state::AgentPanelTab::Activity;
+
+    let info = UiLaunchInfo {
+        data_dir: PathBuf::from("/tmp/kestrel-agent-panel-ui-test"),
+        config_path: PathBuf::from("/tmp/kestrel-agent-panel-ui-test/settings.toml"),
+        measure_startup_origin: None,
+        measure_frames: false,
+        lemonade_binary_detected: false,
+        on_open_folder: Box::new(|_| Ok(())),
+    };
+    let mut cache = MarkdownBlockCache::new();
+    let mut ime = false;
+    let viewport = Vec2::new(1280.0, 800.0);
+
+    let mut out = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime, viewport);
+    for _ in 0..3 {
+        out = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime, viewport);
+    }
+
+    let text: Vec<&str> = out
+        .shapes
+        .iter()
+        .filter_map(|c| match &c.shape {
+            egui::Shape::Text(t) => Some(t.galley.job.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(text.contains(&"Ship deterministic PolicyGate"));
+    assert!(text.contains(&"Awaiting plan approval"));
+    assert!(text.contains(&"Approve plan"));
+    assert!(
+        !ctx.has_requested_repaint(),
+        "Activity panel with Goal Contract must settle with zero idle repaints: {:?}",
+        ctx.repaint_causes()
+    );
+
+    let (_, approve_cmds) = run_frame_with_events(
+        &ctx,
+        &mut state,
+        &info,
+        &mut cache,
+        &mut ime,
+        viewport,
+        click_accesskit_label(&out, "Approve plan"),
+    );
+    assert!(
+        approve_cmds.iter().any(|cmd| matches!(
+            cmd,
+            AppCommand::ApproveGoalPlan { conversation_id } if conversation_id == &conv_id
+        )),
+        "clicking Approve plan should dispatch ApproveGoalPlan: {approve_cmds:?}"
+    );
+}

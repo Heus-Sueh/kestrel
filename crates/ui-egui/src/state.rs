@@ -24,6 +24,7 @@ use kestrel_core::domain::{
 use kestrel_core::events::{
     AppCommand, ControlEvent, ProviderSecretUpdate, StreamDelta, ToolActivityPhase,
 };
+use kestrel_core::goal_integrity::{DriftReport, GoalContract, OmissionReport};
 use kestrel_core::onboarding::{friendly_runtime_error, recommend_starter_models};
 use kestrel_core::skills::{
     extract_template_variables, normalize_skill_slug, render_prompt_template,
@@ -1336,6 +1337,9 @@ pub struct UiViewState {
     pub staged_edits: Vec<StagedEdit>,
     pub staged_diff_selected_edit: Option<StagedEditId>,
     pub staged_diffs_modal_open: bool,
+    pub goal_contracts: BTreeMap<ConversationId, GoalContract>,
+    pub goal_drift: BTreeMap<ConversationId, DriftReport>,
+    pub goal_omissions: BTreeMap<ConversationId, OmissionReport>,
     pub managed_runtime: Option<ManagedRuntimeStatus>,
     pub host_hardware: HostHardwareProfile,
     pub mcp_servers: Vec<McpServerConfig>,
@@ -1439,6 +1443,9 @@ impl Default for UiViewState {
             staged_edits: Vec::new(),
             staged_diff_selected_edit: None,
             staged_diffs_modal_open: false,
+            goal_contracts: BTreeMap::new(),
+            goal_drift: BTreeMap::new(),
+            goal_omissions: BTreeMap::new(),
             managed_runtime: None,
             host_hardware: HostHardwareProfile::default(),
             mcp_servers: Vec::new(),
@@ -2610,6 +2617,37 @@ impl UiViewState {
             }
             ControlEvent::HostHardwareDetected(hw) => {
                 self.host_hardware = hw;
+            }
+            ControlEvent::GoalContractUpdated {
+                conversation_id,
+                contract,
+                drift,
+                omissions,
+            } => {
+                match contract {
+                    Some(c) => {
+                        self.goal_contracts.insert(conversation_id.clone(), c);
+                    }
+                    None => {
+                        self.goal_contracts.remove(&conversation_id);
+                    }
+                }
+                match drift {
+                    Some(d) => {
+                        self.goal_drift.insert(conversation_id.clone(), d);
+                    }
+                    None => {
+                        self.goal_drift.remove(&conversation_id);
+                    }
+                }
+                match omissions {
+                    Some(o) => {
+                        self.goal_omissions.insert(conversation_id, o);
+                    }
+                    None => {
+                        self.goal_omissions.remove(&conversation_id);
+                    }
+                }
             }
             ControlEvent::ErrorBanner(message) => {
                 if let Some(provider) = self.active_provider_mut() {
@@ -4021,6 +4059,27 @@ impl UiViewState {
     pub fn effective_project(&self) -> Option<&ProjectRecord> {
         let pid = self.effective_project_id()?;
         self.projects.iter().find(|p| &p.id == pid)
+    }
+
+    /// Returns the anchored [`GoalContract`] for the active conversation, if any.
+    #[must_use]
+    pub fn active_goal_contract(&self) -> Option<&GoalContract> {
+        let cid = self.active_chat.conversation.as_ref().map(|c| &c.id)?;
+        self.goal_contracts.get(cid)
+    }
+
+    /// Returns the latest deterministic [`DriftReport`] for the active conversation, if any.
+    #[must_use]
+    pub fn active_goal_drift(&self) -> Option<&DriftReport> {
+        let cid = self.active_chat.conversation.as_ref().map(|c| &c.id)?;
+        self.goal_drift.get(cid)
+    }
+
+    /// Returns the latest deterministic [`OmissionReport`] for the active conversation, if any.
+    #[must_use]
+    pub fn active_goal_omissions(&self) -> Option<&OmissionReport> {
+        let cid = self.active_chat.conversation.as_ref().map(|c| &c.id)?;
+        self.goal_omissions.get(cid)
     }
 
     /// Switches to the Skills & Prompt Templates view and reloads skills for the active scope.

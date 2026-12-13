@@ -16,10 +16,12 @@ use kestrel_core::domain::{
     SecretRef, SkillId, TokenUsage,
 };
 use kestrel_core::error::StorageError;
+use kestrel_core::goal_integrity::{GoalContract, GoalContractId};
 use kestrel_core::ports::BoxFuture;
 use kestrel_core::ports::storage::{
-    AssistantRepository, BackgroundJobRepository, ConversationRepository, McpServerRepository,
-    ModelSettingsRepository, ProjectRepository, ProviderRepository, SkillAndTemplateRepository,
+    AssistantRepository, BackgroundJobRepository, ConversationRepository, GoalContractRepository,
+    McpServerRepository, ModelSettingsRepository, ProjectRepository, ProviderRepository,
+    SkillAndTemplateRepository,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -210,6 +212,22 @@ enum DbRequest {
     },
     DeletePromptTemplate {
         template_id: PromptTemplateId,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    GetGoalForConversation {
+        conversation_id: ConversationId,
+        reply: oneshot::Sender<Result<Option<GoalContract>, StorageError>>,
+    },
+    ListGoalContracts {
+        project_id: Option<ProjectId>,
+        reply: oneshot::Sender<Result<Vec<GoalContract>, StorageError>>,
+    },
+    UpsertGoalContract {
+        contract: GoalContract,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    DeleteGoalContract {
+        goal_id: GoalContractId,
         reply: oneshot::Sender<Result<(), StorageError>>,
     },
     ListProviders {
@@ -885,6 +903,54 @@ impl SkillAndTemplateRepository for SqliteStore {
     }
 }
 
+impl GoalContractRepository for SqliteStore {
+    fn get_goal_for_conversation<'a>(
+        &'a self,
+        conversation_id: &'a ConversationId,
+    ) -> BoxFuture<'a, Result<Option<GoalContract>, StorageError>> {
+        let conversation_id = conversation_id.clone();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::GetGoalForConversation {
+                conversation_id,
+                reply,
+            })
+            .await
+        })
+    }
+
+    fn list_goal_contracts<'a>(
+        &'a self,
+        project_id: Option<&'a ProjectId>,
+    ) -> BoxFuture<'a, Result<Vec<GoalContract>, StorageError>> {
+        let project_id = project_id.cloned();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::ListGoalContracts { project_id, reply })
+                .await
+        })
+    }
+
+    fn upsert_goal_contract(
+        &self,
+        contract: GoalContract,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async move {
+            self.call(|reply| DbRequest::UpsertGoalContract { contract, reply })
+                .await
+        })
+    }
+
+    fn delete_goal_contract<'a>(
+        &'a self,
+        goal_id: &'a GoalContractId,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        let goal_id = goal_id.clone();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::DeleteGoalContract { goal_id, reply })
+                .await
+        })
+    }
+}
+
 impl ProviderRepository for SqliteStore {
     fn list_providers(&self) -> BoxFuture<'_, Result<Vec<ProviderConfig>, StorageError>> {
         Box::pin(async move { self.call(|reply| DbRequest::ListProviders { reply }).await })
@@ -1207,6 +1273,21 @@ fn worker_main(
             }
             DbRequest::DeletePromptTemplate { template_id, reply } => {
                 let _ = reply.send(handle_delete_prompt_template(&conn, &template_id));
+            }
+            DbRequest::GetGoalForConversation {
+                conversation_id,
+                reply,
+            } => {
+                let _ = reply.send(handle_get_goal_for_conversation(&conn, &conversation_id));
+            }
+            DbRequest::ListGoalContracts { project_id, reply } => {
+                let _ = reply.send(handle_list_goal_contracts(&conn, project_id.as_ref()));
+            }
+            DbRequest::UpsertGoalContract { contract, reply } => {
+                let _ = reply.send(handle_upsert_goal_contract(&conn, contract));
+            }
+            DbRequest::DeleteGoalContract { goal_id, reply } => {
+                let _ = reply.send(handle_delete_goal_contract(&conn, &goal_id));
             }
             DbRequest::ListProviders { reply } => {
                 let _ = reply.send(handle_list_providers(&conn));
@@ -3429,6 +3510,123 @@ fn handle_delete_prompt_template(
     conn.execute(
         "DELETE FROM prompt_templates WHERE id = ?1",
         [template_id.as_str()],
+    )
+    .map_err(map_db_err)?;
+    Ok(())
+}
+
+fn handle_get_goal_for_conversation(
+    conn: &Connection,
+    conversation_id: &ConversationId,
+) -> Result<Option<GoalContract>, StorageError> {
+    let json_row: Option<String> = conn
+        .query_row(
+            "SELECT contract_json FROM goal_contracts WHERE conversation_id = ?1",
+            [conversation_id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(map_db_err)?;
+    match json_row {
+        Some(raw) => deserialize_json(&raw).map(Some),
+        None => Ok(None),
+    }
+}
+
+fn handle_list_goal_contracts(
+    conn: &Connection,
+    project_id: Option<&ProjectId>,
+) -> Result<Vec<GoalContract>, StorageError> {
+    let mut out = Vec::new();
+    match project_id {
+        Some(pid) => {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT contract_json FROM goal_contracts
+                     WHERE project_id = ?1
+                     ORDER BY updated_at DESC, created_at DESC",
+                )
+                .map_err(map_db_err)?;
+            let rows = stmt
+                .query_map([pid.as_str()], |row| row.get::<_, String>(0))
+                .map_err(map_db_err)?;
+            for row in rows {
+                let raw = row.map_err(map_db_err)?;
+                out.push(deserialize_json(&raw)?);
+            }
+        }
+        None => {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT contract_json FROM goal_contracts
+                     ORDER BY updated_at DESC, created_at DESC",
+                )
+                .map_err(map_db_err)?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(map_db_err)?;
+            for row in rows {
+                let raw = row.map_err(map_db_err)?;
+                out.push(deserialize_json(&raw)?);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn handle_upsert_goal_contract(
+    conn: &Connection,
+    contract: GoalContract,
+) -> Result<(), StorageError> {
+    let contract_json = serialize_json(&contract)?;
+    // If another contract row already exists for this conversation_id with a different id,
+    // replace it atomically so each conversation has at most one active anchored contract.
+    if let Some(ref cid) = contract.conversation_id {
+        conn.execute(
+            "DELETE FROM goal_contracts WHERE conversation_id = ?1 AND id != ?2",
+            params![cid.as_str(), contract.id.as_str()],
+        )
+        .map_err(map_db_err)?;
+    }
+    conn.execute(
+        "INSERT INTO goal_contracts (
+            id, conversation_id, project_id, objective, state_kind, plan_mode,
+            contract_json, created_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT(id) DO UPDATE SET
+            conversation_id = excluded.conversation_id,
+            project_id = excluded.project_id,
+            objective = excluded.objective,
+            state_kind = excluded.state_kind,
+            plan_mode = excluded.plan_mode,
+            contract_json = excluded.contract_json,
+            updated_at = excluded.updated_at",
+        params![
+            contract.id.as_str(),
+            contract
+                .conversation_id
+                .as_ref()
+                .map(ConversationId::as_str),
+            contract.project_id.as_ref().map(ProjectId::as_str),
+            contract.objective,
+            contract.state.label(),
+            i64::from(contract.plan_mode),
+            contract_json,
+            contract.created_at,
+            contract.updated_at,
+        ],
+    )
+    .map_err(map_db_err)?;
+    Ok(())
+}
+
+fn handle_delete_goal_contract(
+    conn: &Connection,
+    goal_id: &GoalContractId,
+) -> Result<(), StorageError> {
+    conn.execute(
+        "DELETE FROM goal_contracts WHERE id = ?1",
+        [goal_id.as_str()],
     )
     .map_err(map_db_err)?;
     Ok(())

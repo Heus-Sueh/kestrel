@@ -24,6 +24,9 @@ use crate::domain::{
     StagedEditId, ToolApprovalDecision, ToolDefinition, ToolExecutionContext, ToolSafetyClass,
     new_ulid,
 };
+use crate::goal_integrity::{
+    GoalContract, InstructionAuthority, PolicyDecision, PolicyGate, ToolGateRequest,
+};
 use crate::ports::BoxFuture;
 use crate::ports::provider::AiProvider;
 use crate::ports::storage::BackgroundJobRepository;
@@ -125,17 +128,44 @@ pub enum AgentRunStatus {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AgentStopReason {
     GoalVerified,
-    StepBudgetExceeded { max_steps: usize },
-    ModelCallBudgetExceeded { max_calls: usize },
-    ToolCallBudgetExceeded { max_calls: usize },
-    TokenBudgetExceeded { max_tokens: usize },
-    LoopDetected { signature: String, count: usize },
-    NoProgress { stagnant_steps: usize },
-    ApprovalDenied { step_id: String, tool_name: String },
-    VerificationFailed { detail: String },
-    DependencyBlocked { step_ids: Vec<String> },
+    StepBudgetExceeded {
+        max_steps: usize,
+    },
+    ModelCallBudgetExceeded {
+        max_calls: usize,
+    },
+    ToolCallBudgetExceeded {
+        max_calls: usize,
+    },
+    TokenBudgetExceeded {
+        max_tokens: usize,
+    },
+    LoopDetected {
+        signature: String,
+        count: usize,
+    },
+    NoProgress {
+        stagnant_steps: usize,
+    },
+    ApprovalDenied {
+        step_id: String,
+        tool_name: String,
+    },
+    PolicyDenied {
+        step_id: String,
+        tool_name: String,
+        reason: String,
+    },
+    VerificationFailed {
+        detail: String,
+    },
+    DependencyBlocked {
+        step_ids: Vec<String>,
+    },
     Cancelled,
-    PlanError { detail: String },
+    PlanError {
+        detail: String,
+    },
 }
 
 /// Serializable checkpoint persisted in `background_jobs.checkpoint_json` after every step
@@ -624,8 +654,18 @@ pub async fn execute_agent_run(goal: &str, inputs: AgentRunInputs<'_>) -> AgentR
 /// Resumes a previously persisted [`AgentRunCheckpoint`] from the first uncompleted step
 /// without re-running completed verified steps (Execution Recovery).
 pub async fn resume_agent_run(
+    checkpoint: AgentRunCheckpoint,
+    inputs: AgentRunInputs<'_>,
+) -> AgentRunOutput {
+    resume_agent_run_with_contract(checkpoint, inputs, None).await
+}
+
+/// Resumes an [`AgentRunCheckpoint`] under an optional anchored [`GoalContract`], validating
+/// every step against the single central [`PolicyGate`] before execution (`M10.6a`).
+pub async fn resume_agent_run_with_contract(
     mut checkpoint: AgentRunCheckpoint,
     inputs: AgentRunInputs<'_>,
+    goal_contract: Option<&GoalContract>,
 ) -> AgentRunOutput {
     let mut staged_edits: Vec<StagedEdit> = Vec::new();
     let mut loop_detector = LoopDetector::new(
@@ -804,12 +844,45 @@ pub async fn resume_agent_run(
             }
         }
 
-        // Explicit user approval check for every step in the batch whose safety class requires it.
+        // Central PolicyGate + explicit user approval check for every step in the batch.
         for &idx in &batch {
             let step = checkpoint.plan.steps[idx].clone();
             let safety = inputs
                 .registry
                 .safety_class(inputs.tool_ctx, &step.tool_name);
+            let short_name = step
+                .tool_name
+                .rsplit_once("__")
+                .map_or(step.tool_name.as_str(), |(_, n)| n);
+            match PolicyGate::evaluate(
+                goal_contract,
+                &ToolGateRequest {
+                    tool_name: short_name,
+                    qualified_name: &step.tool_name,
+                    safety_class: safety,
+                    arguments: &step.arguments,
+                    source_authority: InstructionAuthority::User,
+                },
+            ) {
+                PolicyDecision::Allow => {}
+                PolicyDecision::Deny { reason, .. }
+                | PolicyDecision::RequirePlanApproval { reason } => {
+                    checkpoint.plan.steps[idx].status = PlanStepStatus::Skipped;
+                    checkpoint.plan.steps[idx].error = Some(reason.clone());
+                    return finish_run(
+                        checkpoint,
+                        staged_edits,
+                        AgentRunStatus::Stopped,
+                        AgentStopReason::PolicyDenied {
+                            step_id: step.id,
+                            tool_name: step.tool_name,
+                            reason,
+                        },
+                        inputs.jobs,
+                    )
+                    .await;
+                }
+            }
             if safety.requires_explicit_approval() {
                 match inputs.approval_gate.request_approval(&step, safety).await {
                     ToolApprovalDecision::Approve => {}

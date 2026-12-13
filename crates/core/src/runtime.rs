@@ -47,6 +47,11 @@ use crate::export::{
     MAX_IMPORT_BYTES, exporter_for, parse_and_validate_backup, prepare_backup_for_import,
     serialize_backup,
 };
+use crate::goal_integrity::{
+    ExecutedActionRecord, ExecutionPlanProposal, GoalContract, GoalContractId, GoalScope,
+    InstructionAuthority, PolicyDecision, PolicyGate, ToolGateRequest, TrustSource,
+    detect_goal_drift, detect_omissions, extract_argument_paths, wrap_untrusted_content,
+};
 use crate::model_service::{ModelEnsureOutcome, ModelService, ModelSwitchError};
 use crate::ports::BoxFuture;
 use crate::ports::provider::{
@@ -55,8 +60,9 @@ use crate::ports::provider::{
 };
 use crate::ports::storage::{
     AssistantRepository, BackgroundJobRepository, BlobStore, ConversationRepository,
-    ExportFileStore, FilePicker, McpServerRepository, ModelSettingsRepository, ProjectRepository,
-    ProviderRepository, SecretStore, SettingsStore, SkillAndTemplateRepository, SkillStore,
+    ExportFileStore, FilePicker, GoalContractRepository, McpServerRepository,
+    ModelSettingsRepository, ProjectRepository, ProviderRepository, SecretStore, SettingsStore,
+    SkillAndTemplateRepository, SkillStore,
 };
 use crate::skills::{
     extract_template_variables, render_skills_system_block, select_skills_for_turn,
@@ -432,6 +438,38 @@ impl SkillAndTemplateRepository for NoopSkillAndTemplateRepository {
     }
 }
 
+struct NoopGoalContractRepository;
+
+impl GoalContractRepository for NoopGoalContractRepository {
+    fn get_goal_for_conversation<'a>(
+        &'a self,
+        _conversation_id: &'a ConversationId,
+    ) -> BoxFuture<'a, Result<Option<GoalContract>, StorageError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn list_goal_contracts<'a>(
+        &'a self,
+        _project_id: Option<&'a ProjectId>,
+    ) -> BoxFuture<'a, Result<Vec<GoalContract>, StorageError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn upsert_goal_contract(
+        &self,
+        _contract: GoalContract,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn delete_goal_contract<'a>(
+        &'a self,
+        _goal_id: &'a GoalContractId,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
 /// Port dependencies injected into [`AppCore::spawn`] by the composition root.
 #[derive(Clone)]
 pub struct CoreDependencies {
@@ -441,6 +479,7 @@ pub struct CoreDependencies {
     pub model_settings: Arc<dyn ModelSettingsRepository>,
     pub assistants: Arc<dyn AssistantRepository>,
     pub projects: Arc<dyn ProjectRepository>,
+    pub goal_contracts: Arc<dyn GoalContractRepository>,
     pub jobs: Arc<dyn BackgroundJobRepository>,
     pub skill_store: Arc<dyn SkillStore>,
     pub skills_repo: Arc<dyn SkillAndTemplateRepository>,
@@ -474,6 +513,7 @@ impl CoreDependencies {
             model_settings: Arc::new(NoopModelSettingsRepository),
             assistants: Arc::new(NoopAssistantRepository),
             projects: Arc::new(NoopProjectRepository),
+            goal_contracts: Arc::new(NoopGoalContractRepository),
             jobs: Arc::new(NoopBackgroundJobRepository),
             skill_store: Arc::new(NoopSkillStore),
             skills_repo: Arc::new(NoopSkillAndTemplateRepository),
@@ -535,6 +575,13 @@ impl CoreDependencies {
     #[must_use]
     pub fn with_projects(mut self, projects: Arc<dyn ProjectRepository>) -> Self {
         self.projects = projects;
+        self
+    }
+
+    /// Replaces the [`GoalContractRepository`] used for persistent Goal Contracts (`M10.6a`).
+    #[must_use]
+    pub fn with_goal_contracts(mut self, goal_contracts: Arc<dyn GoalContractRepository>) -> Self {
+        self.goal_contracts = goal_contracts;
         self
     }
 
@@ -877,6 +924,7 @@ struct RuntimeCtx {
     pending_approvals: Arc<StdMutex<HashMap<String, oneshot::Sender<ToolApprovalDecision>>>>,
     active_jobs: Arc<StdMutex<HashMap<BackgroundJobId, CancellationToken>>>,
     staged_edits: Arc<StdMutex<Vec<StagedEdit>>>,
+    executed_actions: Arc<StdMutex<HashMap<ConversationId, Vec<ExecutedActionRecord>>>>,
     skills_cache: Arc<StdMutex<Vec<SkillRecord>>>,
     last_skills_project_id: Arc<StdMutex<Option<ProjectId>>>,
     telemetry_poller: Arc<StdMutex<Option<CancellationToken>>>,
@@ -906,6 +954,7 @@ async fn run_event_loop(
         pending_approvals: Arc::new(StdMutex::new(HashMap::new())),
         active_jobs: Arc::new(StdMutex::new(HashMap::new())),
         staged_edits: Arc::new(StdMutex::new(Vec::new())),
+        executed_actions: Arc::new(StdMutex::new(HashMap::new())),
         skills_cache: Arc::new(StdMutex::new(Vec::new())),
         last_skills_project_id: Arc::new(StdMutex::new(None)),
         telemetry_poller: Arc::new(StdMutex::new(None)),
@@ -1682,6 +1731,49 @@ async fn dispatch_command(
         } => {
             ensure_registry_hydrated(ctx, registry_hydrated).await;
             handle_install_starter_model_cmd(ctx, provider_id, model_id, tasks).await;
+        }
+        AppCommand::SetGoalContract(contract) => {
+            handle_set_goal_contract_cmd(ctx, contract).await;
+        }
+        AppCommand::SetGoalPlanMode {
+            conversation_id,
+            enabled,
+        } => {
+            handle_set_goal_plan_mode_cmd(ctx, conversation_id, enabled).await;
+        }
+        AppCommand::ProposeGoalPlan {
+            conversation_id,
+            plan,
+        } => {
+            handle_propose_goal_plan_cmd(ctx, conversation_id, plan).await;
+        }
+        AppCommand::ApproveGoalPlan { conversation_id } => {
+            handle_approve_goal_plan_cmd(ctx, conversation_id).await;
+        }
+        AppCommand::RejectGoalPlan {
+            conversation_id,
+            reason,
+        } => {
+            handle_reject_goal_plan_cmd(ctx, conversation_id, reason).await;
+        }
+        AppCommand::SwitchGoalSubGoal {
+            conversation_id,
+            title,
+            return_condition,
+        } => {
+            handle_switch_goal_subgoal_cmd(ctx, conversation_id, title, return_condition).await;
+        }
+        AppCommand::ReturnGoalSubGoal {
+            conversation_id,
+            evidence,
+        } => {
+            handle_return_goal_subgoal_cmd(ctx, conversation_id, evidence).await;
+        }
+        AppCommand::CompleteGoalContract { conversation_id } => {
+            handle_complete_goal_contract_cmd(ctx, conversation_id).await;
+        }
+        AppCommand::ClearGoalContract { conversation_id } => {
+            handle_clear_goal_contract_cmd(ctx, conversation_id).await;
         }
         AppCommand::Shutdown => {}
     }
@@ -2846,6 +2938,7 @@ async fn handle_load_conversation_cmd(ctx: &RuntimeCtx, conversation_id: Convers
             .await;
             emit_branch_siblings_if_any(ctx, &conversation_id, &branch_for_siblings).await;
             emit_conversation_attachments_if_any(ctx, &conversation_id).await;
+            emit_goal_contract_if_any(ctx, &conversation_id).await;
         }
         Err(err) => {
             emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
@@ -5084,67 +5177,95 @@ async fn run_persisted_chat_turn(
                         .unwrap_or_else(|_| call.arguments_json.clone());
                     let action_summary = tool_activity_summary(&tool_def.name, &parsed_args);
 
+                    let safety_class = ctx
+                        .deps
+                        .tool_registry
+                        .safety_class(&tool_ctx, &tool_def.qualified_name);
+                    let active_goal = ctx
+                        .deps
+                        .goal_contracts
+                        .get_goal_for_conversation(&conversation_id)
+                        .await
+                        .ok()
+                        .flatten();
+                    let policy_decision = PolicyGate::evaluate(
+                        active_goal.as_ref(),
+                        &ToolGateRequest {
+                            tool_name: &tool_def.name,
+                            qualified_name: &tool_def.qualified_name,
+                            safety_class,
+                            arguments: &parsed_args,
+                            source_authority: InstructionAuthority::User,
+                        },
+                    );
                     let settings = ctx.settings_service.load().await.unwrap_or_default();
                     let auto_approved = is_auto_approved_safe_tool(
                         settings.tool_approval_mode,
                         &tool_def.server_id,
-                        ctx.deps
-                            .tool_registry
-                            .safety_class(&tool_ctx, &tool_def.qualified_name),
+                        safety_class,
                     );
-                    let decision = if auto_approved {
-                        Some(ToolApprovalDecision::Approve)
-                    } else {
-                        emit_ignoring_closed(
-                            &ctx,
-                            ControlEvent::ToolActivityUpdated {
-                                conversation_id: conversation_id.clone(),
-                                tool_call_id: call.id.clone(),
-                                server_name: tool_def.server_name.clone(),
-                                tool_name: tool_def.name.clone(),
-                                action_summary: action_summary.clone(),
-                                phase: ToolActivityPhase::AwaitingApproval,
-                            },
-                        )
-                        .await;
-                        let approval_id = new_ulid();
-                        let (tx, rx) = oneshot::channel();
-                        ctx.pending_approvals
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .insert(approval_id.clone(), tx);
+                    let decision = match policy_decision {
+                        PolicyDecision::Deny { reason, .. }
+                        | PolicyDecision::RequirePlanApproval { reason } => {
+                            Some(ToolApprovalDecision::Deny {
+                                reason: Some(reason),
+                            })
+                        }
+                        PolicyDecision::Allow if auto_approved => {
+                            Some(ToolApprovalDecision::Approve)
+                        }
+                        PolicyDecision::Allow => {
+                            emit_ignoring_closed(
+                                &ctx,
+                                ControlEvent::ToolActivityUpdated {
+                                    conversation_id: conversation_id.clone(),
+                                    tool_call_id: call.id.clone(),
+                                    server_name: tool_def.server_name.clone(),
+                                    tool_name: tool_def.name.clone(),
+                                    action_summary: action_summary.clone(),
+                                    phase: ToolActivityPhase::AwaitingApproval,
+                                },
+                            )
+                            .await;
+                            let approval_id = new_ulid();
+                            let (tx, rx) = oneshot::channel();
+                            ctx.pending_approvals
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .insert(approval_id.clone(), tx);
 
-                        emit_ignoring_closed(
-                            &ctx,
-                            ControlEvent::ToolApprovalRequested(PendingToolApproval {
-                                approval_id: approval_id.clone(),
-                                conversation_id: conversation_id.clone(),
-                                tool_call_id: call.id.clone(),
-                                server_id: tool_def.server_id.clone(),
-                                server_name: tool_def.server_name.clone(),
-                                tool_name: tool_def.name.clone(),
-                                qualified_name: tool_def.qualified_name.clone(),
-                                arguments_pretty,
-                            }),
-                        )
-                        .await;
+                            emit_ignoring_closed(
+                                &ctx,
+                                ControlEvent::ToolApprovalRequested(PendingToolApproval {
+                                    approval_id: approval_id.clone(),
+                                    conversation_id: conversation_id.clone(),
+                                    tool_call_id: call.id.clone(),
+                                    server_id: tool_def.server_id.clone(),
+                                    server_name: tool_def.server_name.clone(),
+                                    tool_name: tool_def.name.clone(),
+                                    qualified_name: tool_def.qualified_name.clone(),
+                                    arguments_pretty,
+                                }),
+                            )
+                            .await;
 
-                        let decision = tokio::select! {
-                            biased;
-                            () = plan.cancel.cancelled() => None,
-                            res = rx => res.ok(),
-                        };
+                            let decision = tokio::select! {
+                                biased;
+                                () = plan.cancel.cancelled() => None,
+                                res = rx => res.ok(),
+                            };
 
-                        ctx.pending_approvals
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .remove(&approval_id);
-                        emit_ignoring_closed(
-                            &ctx,
-                            ControlEvent::ToolApprovalResolved { approval_id },
-                        )
-                        .await;
-                        decision
+                            ctx.pending_approvals
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .remove(&approval_id);
+                            emit_ignoring_closed(
+                                &ctx,
+                                ControlEvent::ToolApprovalResolved { approval_id },
+                            )
+                            .await;
+                            decision
+                        }
                     };
 
                     let Some(decision) = decision else {
@@ -5226,7 +5347,7 @@ async fn run_persisted_chat_turn(
                                         cfg,
                                         call.id.clone(),
                                         tool_def.name.clone(),
-                                        parsed_args,
+                                        parsed_args.clone(),
                                         plan.cancel.clone(),
                                     )
                                     .await
@@ -5272,6 +5393,38 @@ async fn run_persisted_chat_turn(
                         },
                     )
                     .await;
+                    if !was_denied {
+                        let action_rec = ExecutedActionRecord {
+                            tool_name: tool_def.name.clone(),
+                            target_paths: extract_argument_paths(&parsed_args),
+                            mutating: !matches!(safety_class, ToolSafetyClass::ReadOnly),
+                            succeeded: !exec_res.is_error,
+                            plan_step_id: None,
+                        };
+                        {
+                            let mut actions_map = ctx
+                                .executed_actions
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner);
+                            let list = actions_map.entry(conversation_id.clone()).or_default();
+                            list.push(action_rec);
+                            if list.len() > 128 {
+                                let excess = list.len() - 128;
+                                list.drain(0..excess);
+                            }
+                        }
+                        if let Some(mut goal) = active_goal {
+                            if let Some(sub) = goal.subgoal_stack.last_mut() {
+                                sub.steps_taken = sub.steps_taken.saturating_add(1);
+                                let _ = ctx
+                                    .deps
+                                    .goal_contracts
+                                    .upsert_goal_contract(goal.clone())
+                                    .await;
+                            }
+                            emit_goal_contract_snapshot(&ctx, &conversation_id, Some(goal)).await;
+                        }
+                    }
                     (exec_res, tool_def.name, tool_def.server_name)
                 }
             };
@@ -5654,20 +5807,47 @@ async fn run_persisted_chat_turn_inner(
         String::new()
     };
 
-    let effective_system_final = if agent_workspace_block.is_empty() {
-        effective_system_with_skills
-    } else if effective_system_with_skills.trim().is_empty() {
-        agent_workspace_block
-    } else {
-        format!("{effective_system_with_skills}\n\n{agent_workspace_block}")
-    };
+    let active_goal = ctx
+        .deps
+        .goal_contracts
+        .get_goal_for_conversation(&conversation.id)
+        .await
+        .ok()
+        .flatten();
+    let goal_anchor_block = active_goal
+        .as_ref()
+        .map(GoalContract::render_anchor_block)
+        .unwrap_or_default();
 
-    let raw_messages = build_chat_messages_with_attachments(
+    let mut effective_parts: Vec<String> = Vec::new();
+    if !goal_anchor_block.is_empty() {
+        effective_parts.push(goal_anchor_block);
+    }
+    if !effective_system_with_skills.trim().is_empty() {
+        effective_parts.push(effective_system_with_skills);
+    }
+    if !agent_workspace_block.is_empty() {
+        effective_parts.push(agent_workspace_block);
+    }
+    let effective_system_final = effective_parts.join("\n\n");
+
+    let mut raw_messages = build_chat_messages_with_attachments(
         &effective_system_final,
         prompt_branch,
         &images_by_message,
         &docs_by_message,
     );
+    // Enforce Trust Boundaries on tool outputs before sending to the model (keeping SQLite raw).
+    // Always wrap when a Goal Contract is active or when override/injection directives appear.
+    for msg in &mut raw_messages {
+        if msg.role == MessageRole::Tool && !msg.content.trim().is_empty() {
+            let label = msg.tool_call_id.as_deref().unwrap_or("tool");
+            let isolated = wrap_untrusted_content(TrustSource::ToolOutput, label, &msg.content);
+            if active_goal.is_some() || !isolated.flagged_directives.is_empty() {
+                msg.content = isolated.wrapped_content;
+            }
+        }
+    }
 
     let rag_chunks = if let Some(ref project) = bound_project
         && !latest_user_query.trim().is_empty()
@@ -8814,6 +8994,346 @@ async fn active_unified_tools_for_turn(
     ctx.deps
         .tool_registry
         .list_unified_tools(tool_ctx, mcp_tools)
+}
+
+async fn emit_goal_contract_snapshot(
+    ctx: &RuntimeCtx,
+    conversation_id: &ConversationId,
+    contract: Option<GoalContract>,
+) {
+    let actions = ctx
+        .executed_actions
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(conversation_id)
+        .cloned()
+        .unwrap_or_default();
+    let (drift, omissions) = match contract.as_ref() {
+        Some(goal) => (
+            Some(detect_goal_drift(goal, &actions)),
+            Some(detect_omissions(goal, &actions)),
+        ),
+        None => (None, None),
+    };
+    emit_ignoring_closed(
+        ctx,
+        ControlEvent::GoalContractUpdated {
+            conversation_id: conversation_id.clone(),
+            contract,
+            drift,
+            omissions,
+        },
+    )
+    .await;
+}
+
+async fn emit_goal_contract_if_any(ctx: &RuntimeCtx, conversation_id: &ConversationId) {
+    if let Ok(Some(goal)) = ctx
+        .deps
+        .goal_contracts
+        .get_goal_for_conversation(conversation_id)
+        .await
+    {
+        emit_goal_contract_snapshot(ctx, conversation_id, Some(goal)).await;
+    }
+}
+
+async fn handle_set_goal_contract_cmd(ctx: &RuntimeCtx, contract: GoalContract) {
+    let Some(conversation_id) = contract.conversation_id.clone() else {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner(
+                "Goal contract must be bound to an active conversation.".to_owned(),
+            ),
+        )
+        .await;
+        return;
+    };
+    if let Err(err) = ctx
+        .deps
+        .goal_contracts
+        .upsert_goal_contract(contract.clone())
+        .await
+    {
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        return;
+    }
+    emit_goal_contract_snapshot(ctx, &conversation_id, Some(contract)).await;
+}
+
+async fn handle_set_goal_plan_mode_cmd(
+    ctx: &RuntimeCtx,
+    conversation_id: ConversationId,
+    enabled: bool,
+) {
+    let existing = ctx
+        .deps
+        .goal_contracts
+        .get_goal_for_conversation(&conversation_id)
+        .await
+        .ok()
+        .flatten();
+    let mut contract = match existing {
+        Some(c) => c,
+        None => {
+            let conv = ctx
+                .deps
+                .conversations
+                .get_conversation(&conversation_id)
+                .await
+                .ok()
+                .flatten();
+            let objective = conv
+                .as_ref()
+                .map(|c| c.title.clone())
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| "Active conversation goal".to_owned());
+            let project_id = conv.and_then(|c| c.project_id);
+            GoalContract::new(
+                Some(conversation_id.clone()),
+                project_id,
+                objective,
+                GoalScope::default(),
+                Vec::new(),
+                Vec::new(),
+                enabled,
+            )
+        }
+    };
+    if enabled {
+        let _ = contract.enter_planning("User enabled Plan Mode");
+    } else {
+        contract.plan_mode = false;
+        if matches!(
+            contract.state,
+            crate::goal_integrity::GoalState::Planning
+                | crate::goal_integrity::GoalState::AwaitingPlanApproval
+        ) {
+            contract.state = crate::goal_integrity::GoalState::Active;
+            contract.updated_at = unix_timestamp_secs();
+        }
+    }
+    if let Err(err) = ctx
+        .deps
+        .goal_contracts
+        .upsert_goal_contract(contract.clone())
+        .await
+    {
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        return;
+    }
+    emit_goal_contract_snapshot(ctx, &conversation_id, Some(contract)).await;
+}
+
+async fn handle_propose_goal_plan_cmd(
+    ctx: &RuntimeCtx,
+    conversation_id: ConversationId,
+    plan: ExecutionPlanProposal,
+) {
+    let existing = ctx
+        .deps
+        .goal_contracts
+        .get_goal_for_conversation(&conversation_id)
+        .await
+        .ok()
+        .flatten();
+    let mut contract = existing.unwrap_or_else(|| {
+        GoalContract::new(
+            Some(conversation_id.clone()),
+            None,
+            plan.summary.clone(),
+            GoalScope::default(),
+            Vec::new(),
+            Vec::new(),
+            true,
+        )
+    });
+    if let Err(err) = contract.propose_plan(plan) {
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        return;
+    }
+    if let Err(err) = ctx
+        .deps
+        .goal_contracts
+        .upsert_goal_contract(contract.clone())
+        .await
+    {
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        return;
+    }
+    emit_goal_contract_snapshot(ctx, &conversation_id, Some(contract)).await;
+}
+
+async fn handle_approve_goal_plan_cmd(ctx: &RuntimeCtx, conversation_id: ConversationId) {
+    let Ok(Some(mut contract)) = ctx
+        .deps
+        .goal_contracts
+        .get_goal_for_conversation(&conversation_id)
+        .await
+    else {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner("No active Goal Contract to approve.".to_owned()),
+        )
+        .await;
+        return;
+    };
+    if let Err(err) = contract.approve_plan() {
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        return;
+    }
+    if let Err(err) = ctx
+        .deps
+        .goal_contracts
+        .upsert_goal_contract(contract.clone())
+        .await
+    {
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        return;
+    }
+    emit_goal_contract_snapshot(ctx, &conversation_id, Some(contract)).await;
+}
+
+async fn handle_reject_goal_plan_cmd(
+    ctx: &RuntimeCtx,
+    conversation_id: ConversationId,
+    reason: Option<String>,
+) {
+    let Ok(Some(mut contract)) = ctx
+        .deps
+        .goal_contracts
+        .get_goal_for_conversation(&conversation_id)
+        .await
+    else {
+        return;
+    };
+    let reason = reason.unwrap_or_else(|| "User rejected proposed plan".to_owned());
+    if let Err(err) = contract.reject_plan(reason) {
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        return;
+    }
+    if let Err(err) = ctx
+        .deps
+        .goal_contracts
+        .upsert_goal_contract(contract.clone())
+        .await
+    {
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        return;
+    }
+    emit_goal_contract_snapshot(ctx, &conversation_id, Some(contract)).await;
+}
+
+async fn handle_switch_goal_subgoal_cmd(
+    ctx: &RuntimeCtx,
+    conversation_id: ConversationId,
+    title: String,
+    return_condition: String,
+) {
+    let Ok(Some(mut contract)) = ctx
+        .deps
+        .goal_contracts
+        .get_goal_for_conversation(&conversation_id)
+        .await
+    else {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner("No active Goal Contract for sub-goal switch.".to_owned()),
+        )
+        .await;
+        return;
+    };
+    if let Err(err) = contract.switch_to_subgoal(title, return_condition) {
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        return;
+    }
+    if let Err(err) = ctx
+        .deps
+        .goal_contracts
+        .upsert_goal_contract(contract.clone())
+        .await
+    {
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        return;
+    }
+    emit_goal_contract_snapshot(ctx, &conversation_id, Some(contract)).await;
+}
+
+async fn handle_return_goal_subgoal_cmd(
+    ctx: &RuntimeCtx,
+    conversation_id: ConversationId,
+    evidence: String,
+) {
+    let Ok(Some(mut contract)) = ctx
+        .deps
+        .goal_contracts
+        .get_goal_for_conversation(&conversation_id)
+        .await
+    else {
+        return;
+    };
+    if let Err(err) = contract.return_from_subgoal(evidence) {
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        return;
+    }
+    if let Err(err) = ctx
+        .deps
+        .goal_contracts
+        .upsert_goal_contract(contract.clone())
+        .await
+    {
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        return;
+    }
+    emit_goal_contract_snapshot(ctx, &conversation_id, Some(contract)).await;
+}
+
+async fn handle_complete_goal_contract_cmd(ctx: &RuntimeCtx, conversation_id: ConversationId) {
+    let Ok(Some(mut contract)) = ctx
+        .deps
+        .goal_contracts
+        .get_goal_for_conversation(&conversation_id)
+        .await
+    else {
+        return;
+    };
+    if let Err(err) = contract.complete() {
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        emit_goal_contract_snapshot(ctx, &conversation_id, Some(contract)).await;
+        return;
+    }
+    if let Err(err) = ctx
+        .deps
+        .goal_contracts
+        .upsert_goal_contract(contract.clone())
+        .await
+    {
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        return;
+    }
+    emit_goal_contract_snapshot(ctx, &conversation_id, Some(contract)).await;
+}
+
+async fn handle_clear_goal_contract_cmd(ctx: &RuntimeCtx, conversation_id: ConversationId) {
+    if let Ok(Some(contract)) = ctx
+        .deps
+        .goal_contracts
+        .get_goal_for_conversation(&conversation_id)
+        .await
+        && let Err(err) = ctx
+            .deps
+            .goal_contracts
+            .delete_goal_contract(&contract.id)
+            .await
+    {
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        return;
+    }
+    ctx.executed_actions
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&conversation_id);
+    emit_goal_contract_snapshot(ctx, &conversation_id, None).await;
 }
 
 async fn handle_apply_staged_edit_cmd(ctx: &RuntimeCtx, edit_id: StagedEditId) {

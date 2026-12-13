@@ -22,6 +22,7 @@ use crate::domain::{
     StagedImageInput, SystemInfo, SystemStats, ToolApprovalDecision,
 };
 use crate::error::CoreError;
+use crate::goal_integrity::{DriftReport, ExecutionPlanProposal, GoalContract, OmissionReport};
 
 /// Bounded capacity for UI-to-core [`AppCommand`] messages.
 pub const COMMAND_CHANNEL_CAPACITY: usize = 64;
@@ -402,6 +403,40 @@ pub enum AppCommand {
         provider_id: ProviderId,
         model_id: ModelId,
     },
+    /// Persists or updates the anchored [`GoalContract`] for a conversation (`M10.6a`).
+    SetGoalContract(GoalContract),
+    /// Toggles Plan Mode (user-gated execution before mutating actions) on a conversation (`M10.6a`).
+    SetGoalPlanMode {
+        conversation_id: ConversationId,
+        enabled: bool,
+    },
+    /// Proposes a structured Plan Mode execution plan awaiting user approval (`M10.6a`).
+    ProposeGoalPlan {
+        conversation_id: ConversationId,
+        plan: ExecutionPlanProposal,
+    },
+    /// Approves the pending Plan Mode execution plan and unlocks execution (`M10.6a`).
+    ApproveGoalPlan { conversation_id: ConversationId },
+    /// Rejects the pending Plan Mode execution plan (`M10.6a`).
+    RejectGoalPlan {
+        conversation_id: ConversationId,
+        reason: Option<String>,
+    },
+    /// Performs a controlled temporary goal switch with an explicit return condition (`M10.6a`).
+    SwitchGoalSubGoal {
+        conversation_id: ConversationId,
+        title: String,
+        return_condition: String,
+    },
+    /// Returns from the active temporary sub-goal back to the primary objective (`M10.6a`).
+    ReturnGoalSubGoal {
+        conversation_id: ConversationId,
+        evidence: String,
+    },
+    /// Runs deterministic omission verification and completes the conversation's Goal Contract (`M10.6a`).
+    CompleteGoalContract { conversation_id: ConversationId },
+    /// Removes the anchored Goal Contract from a conversation (`M10.6a`).
+    ClearGoalContract { conversation_id: ConversationId },
     /// Cancels active background work and cleanly shuts down the core runtime.
     Shutdown,
 }
@@ -656,6 +691,13 @@ pub enum ControlEvent {
     ManagedRuntimeStatusUpdated(ManagedRuntimeStatus),
     /// Host hardware specs detected automatically for starter-model sizing (`M10.5`).
     HostHardwareDetected(HostHardwareProfile),
+    /// Anchored Goal Contract, drift analysis, and omission report updated for a conversation (`M10.6a`).
+    GoalContractUpdated {
+        conversation_id: ConversationId,
+        contract: Option<GoalContract>,
+        drift: Option<DriftReport>,
+        omissions: Option<OmissionReport>,
+    },
     /// Non-fatal operational or validation error banner surfaced to the UI.
     ErrorBanner(String),
     /// Core runtime loop has cancelled child tasks and is ready to join.

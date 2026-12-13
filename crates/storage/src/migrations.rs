@@ -6,7 +6,7 @@ use kestrel_core::error::StorageError;
 use rusqlite::Connection;
 
 /// Current SQLite schema version supported by this build.
-pub const CURRENT_DB_SCHEMA_VERSION: u32 = 4;
+pub const CURRENT_DB_SCHEMA_VERSION: u32 = 5;
 
 const MIGRATION_V1_SQL: &str = r#"
 CREATE TABLE providers (
@@ -204,6 +204,25 @@ CREATE TABLE IF NOT EXISTS prompt_templates (
 CREATE INDEX IF NOT EXISTS idx_prompt_templates_updated ON prompt_templates(updated_at DESC);
 "#;
 
+const MIGRATION_V5_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS goal_contracts (
+    id TEXT PRIMARY KEY,
+    conversation_id TEXT REFERENCES conversations(id) ON DELETE CASCADE,
+    project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+    objective TEXT NOT NULL,
+    state_kind TEXT NOT NULL,
+    plan_mode INTEGER NOT NULL DEFAULT 0,
+    contract_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_goal_contracts_conversation
+    ON goal_contracts(conversation_id)
+    WHERE conversation_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_goal_contracts_project
+    ON goal_contracts(project_id, updated_at DESC);
+"#;
+
 pub(crate) fn map_db_err(err: rusqlite::Error) -> StorageError {
     StorageError::Database(err.to_string())
 }
@@ -319,6 +338,15 @@ fn run_migrations(conn: &mut Connection) -> Result<(), StorageError> {
         tx.execute_batch(MIGRATION_V4_SQL).map_err(map_db_err)?;
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (4, ?1)",
+            [applied_at],
+        )
+        .map_err(map_db_err)?;
+    }
+
+    if current_version < 5 {
+        tx.execute_batch(MIGRATION_V5_SQL).map_err(map_db_err)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (5, ?1)",
             [applied_at],
         )
         .map_err(map_db_err)?;

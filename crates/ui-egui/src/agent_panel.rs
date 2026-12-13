@@ -1,6 +1,9 @@
 //! On-demand agent activity and read-only workspace file panel.
 
-use egui::{Align, FontFamily, FontId, Id, Layout, RichText, Role, ScrollArea, Ui, WidgetInfo};
+use egui::{
+    Align, CornerRadius, FontFamily, FontId, Frame, Id, Layout, Margin, RichText, Role, ScrollArea,
+    Stroke, Ui, WidgetInfo,
+};
 use fastframe_ui::{
     Breadcrumb, BreadcrumbItem, Empty, ResizablePanel, ResizablePanelGroup, Tab, TabBar, Tag,
     TextView, Tree, TreeItem, TreeState, tab_bar_styles,
@@ -8,6 +11,7 @@ use fastframe_ui::{
 use fastframe_ui_editor::{CodeEditor, Language};
 use kestrel_core::domain::ProjectId;
 use kestrel_core::events::{AppCommand, ToolActivityPhase};
+use kestrel_core::goal_integrity::GoalState;
 
 use crate::icons::Icon;
 use crate::state::{AgentPanelTab, UiViewState};
@@ -75,7 +79,7 @@ pub fn render_agent_panel(
         ui.add_space(10.0);
 
         match state.agent_panel_tab {
-            AgentPanelTab::Activity => render_activity(ui, state, tokens),
+            AgentPanelTab::Activity => render_activity(ui, state, tokens, on_command),
             AgentPanelTab::Files => {
                 render_files(ui, state, tokens, on_command);
             }
@@ -83,12 +87,183 @@ pub fn render_agent_panel(
     });
 }
 
-fn render_activity(ui: &mut Ui, state: &UiViewState, tokens: &ThemeTokens) {
+fn render_activity(
+    ui: &mut Ui,
+    state: &UiViewState,
+    tokens: &ThemeTokens,
+    on_command: &mut dyn FnMut(AppCommand),
+) {
     let conversation_id = state
         .active_chat
         .conversation
         .as_ref()
+        .filter(|_| !state.active_chat.ephemeral)
         .map(|conversation| conversation.id.clone());
+
+    if let Some(ref cid) = conversation_id {
+        let active_goal = state.active_goal_contract();
+        let plan_mode_enabled = active_goal.is_some_and(|g| g.plan_mode);
+
+        // Compact Plan Mode toggle & Goal Contract card (never clutters main chat).
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let mut checked = plan_mode_enabled;
+            let toggle = ui.checkbox(&mut checked, "Plan mode");
+            toggle.widget_info(|| {
+                WidgetInfo::selected(
+                    Role::CheckBox,
+                    true,
+                    plan_mode_enabled,
+                    "Plan mode: require plan approval before edits",
+                )
+            });
+            if toggle.changed() {
+                on_command(AppCommand::SetGoalPlanMode {
+                    conversation_id: cid.clone(),
+                    enabled: checked,
+                });
+            }
+        });
+
+        if let Some(goal) = active_goal {
+            ui.add_space(6.0);
+            Frame::NONE
+                .fill(tokens.bg_sidebar)
+                .stroke(Stroke::new(1.0, tokens.border_subtle))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let state_color = match goal.state {
+                        GoalState::Active => tokens.accent_primary,
+                        GoalState::Planning | GoalState::AwaitingPlanApproval => tokens.status_warn,
+                        GoalState::SubGoal => tokens.text_secondary,
+                        GoalState::Completed => tokens.status_ok,
+                        GoalState::Paused => tokens.text_muted,
+                        GoalState::Blocked { .. } => tokens.status_error,
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(
+                            RichText::new("Goal")
+                                .small()
+                                .strong()
+                                .color(tokens.text_secondary),
+                        );
+                        ui.add(
+                            Tag::custom(
+                                goal.state.label(),
+                                tokens.bg_elevated,
+                                state_color,
+                                tokens.border_subtle,
+                            )
+                            .small(),
+                        );
+                    });
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(&goal.objective).color(tokens.text_primary));
+
+                    if let Some(sub) = goal.subgoal_stack.last() {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "Sub-goal: {} · Return when: {}",
+                                sub.title, sub.return_condition
+                            ))
+                            .small()
+                            .color(tokens.text_secondary),
+                        );
+                        ui.add_space(4.0);
+                        let ret_btn = ui.add(fastframe_ui::Button::new("Return to goal").small());
+                        ret_btn.widget_info(|| {
+                            WidgetInfo::labeled(Role::Button, true, "Return to primary goal")
+                        });
+                        if ret_btn.clicked() {
+                            on_command(AppCommand::ReturnGoalSubGoal {
+                                conversation_id: cid.clone(),
+                                evidence: "Returned by user".to_owned(),
+                            });
+                        }
+                    }
+
+                    if let Some(plan) = goal.pending_plan.as_ref()
+                        && !plan.approved
+                    {
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(&plan.summary)
+                                .small()
+                                .strong()
+                                .color(tokens.text_primary),
+                        );
+                        for step in &plan.steps {
+                            ui.label(
+                                RichText::new(format!("• {}", step.title))
+                                    .small()
+                                    .color(tokens.text_secondary),
+                            );
+                        }
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            let approve =
+                                ui.add(fastframe_ui::Button::primary("Approve plan").small());
+                            approve.widget_info(|| {
+                                WidgetInfo::labeled(Role::Button, true, "Approve plan")
+                            });
+                            if approve.clicked() {
+                                on_command(AppCommand::ApproveGoalPlan {
+                                    conversation_id: cid.clone(),
+                                });
+                            }
+                            let reject = ui.add(fastframe_ui::Button::new("Reject").small());
+                            reject.widget_info(|| {
+                                WidgetInfo::labeled(Role::Button, true, "Reject plan")
+                            });
+                            if reject.clicked() {
+                                on_command(AppCommand::RejectGoalPlan {
+                                    conversation_id: cid.clone(),
+                                    reason: Some("Rejected by user".to_owned()),
+                                });
+                            }
+                        });
+                    }
+
+                    if let Some(drift) = state.active_goal_drift()
+                        && !drift.findings.is_empty()
+                    {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "Drift alert ({} findings): {}",
+                                drift.findings.len(),
+                                drift.findings[0].detail
+                            ))
+                            .small()
+                            .color(tokens.status_warn),
+                        );
+                    }
+
+                    if let Some(omissions) = state.active_goal_omissions()
+                        && !omissions.complete
+                        && !omissions.missing_criteria.is_empty()
+                    {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "Remaining criteria: {}",
+                                omissions.missing_criteria.join(" · ")
+                            ))
+                            .small()
+                            .color(tokens.text_muted),
+                        );
+                    }
+                });
+        }
+        ui.add_space(8.0);
+    }
+
     let activity: Vec<_> = state
         .tool_activity_order
         .iter()
@@ -102,7 +277,7 @@ fn render_activity(ui: &mut Ui, state: &UiViewState, tokens: &ThemeTokens) {
                 .icon(Icon::FileText.image(tokens.text_muted, 20.0))
                 .title("No agent activity yet")
                 .description("Agent actions will appear here as the conversation works.")
-                .min_height(180.0),
+                .min_height(140.0),
         );
         return;
     }
