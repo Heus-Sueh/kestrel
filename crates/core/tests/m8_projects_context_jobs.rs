@@ -109,11 +109,15 @@ fn context_engine_enforces_dynamic_budget_prunes_tools_deduplicates_rag_and_retr
             .any(|m| m.content.contains("quantum_protocol_42") && m.role != MessageRole::System),
         "relevant earlier turn must be preserved"
     );
+    // M10.6b Prompt Cache-Aware Context Management keeps messages[0] immutable and places
+    // volatile per-turn RAG excerpts in a separate System message for KV-cache prefix reuse.
     assert!(
-        assembled[0]
-            .content
-            .contains("<project_context file=\"spec.md\" chunk=\"0\">"),
-        "RAG chunk must be injected into system prompt"
+        assembled.iter().any(|m| {
+            m.role == MessageRole::System
+                && m.content
+                    .contains("<project_context file=\"spec.md\" chunk=\"0\">")
+        }),
+        "RAG chunk must be injected as a system context message"
     );
 }
 
@@ -906,7 +910,11 @@ async fn m8_core_project_instructions_shared_file_job_rag_and_fork_conversation(
             sys.content
                 .contains("Always respond with structured bullet points.")
         );
-        assert!(sys.content.contains("beacon_frequency 1420MHz"));
+        // M10.6b keeps stable project instructions in messages[0] and volatile per-turn RAG
+        // in a separate System message for KV-cache prefix reuse.
+        assert!(reqs[0].messages.iter().any(|m| {
+            m.role == MessageRole::System && m.content.contains("beacon_frequency 1420MHz")
+        }));
     }
 
     // 4. Fork conversation from assistant message -> creates independent conversation with same project_id.

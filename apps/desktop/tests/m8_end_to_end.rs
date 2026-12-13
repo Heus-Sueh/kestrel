@@ -232,8 +232,25 @@ async fn m8_full_stack_e2e_project_shared_file_rag_fork_and_sqlite_v3_persistenc
     let body: Value = serde_json::from_slice(&chat_req.body).unwrap();
     let sys_prompt = body["messages"][0]["content"].as_str().unwrap_or("");
     assert!(sys_prompt.contains("Cite project files accurately."));
-    assert!(sys_prompt.contains("<project_context file=\"brief.md\" chunk=\"0\">"));
-    assert!(sys_prompt.contains("Hyperion"));
+    // M10.6b keeps stable project instructions in messages[0] and injects volatile per-turn
+    // RAG excerpts in a separate system message so KV-cache prefixes stay warm.
+    let rag_msg = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| {
+            m["role"].as_str() == Some("system")
+                && m["content"]
+                    .as_str()
+                    .is_some_and(|c| c.contains("<project_context file=\"brief.md\" chunk=\"0\">"))
+        })
+        .expect("RAG system message injected separately from stable prefix");
+    assert!(
+        rag_msg["content"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Hyperion")
+    );
 
     // 3. Fork conversation -> persisted independently in SQLite v3 with same project_id.
     handle

@@ -2018,6 +2018,24 @@ fn render_context_inspector_modal(
                         .small()
                         .color(tokens.text_secondary),
                     );
+                    ui.add_space(3.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "Tokenizer: {} · Prefix KV-cache: {} ({:016x}) · Output headroom: {} tok · Goal preserved: {}% · Overflow recoveries: {}",
+                            report.tokenizer_profile.label(),
+                            if report.quality.prefix_cache_stable {
+                                "Stable"
+                            } else {
+                                "Shifted"
+                            },
+                            report.quality.prefix_fingerprint,
+                            report.quality.output_headroom_tokens,
+                            report.quality.goal_facts_preserved_pct,
+                            report.quality.overflow_recovery_attempts,
+                        ))
+                        .small()
+                        .color(tokens.text_muted),
+                    );
                 });
 
             ui.add_space(8.0);

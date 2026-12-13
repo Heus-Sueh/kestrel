@@ -1,12 +1,125 @@
-//! Small-model-friendly Context Engine for `kestrel-core`:
-//! Dynamic & Adaptive Context Management, Context Observability, Context Pruning,
-//! Prompt Deduplication, Selective History Retrieval, Context Compression, and UTF-8 chunking.
+//! Small-model-friendly Context Engine for `kestrel-core` (`M8` + `M10.6b`):
+//! Tokenizer-Aware Token Counting, Upfront Output Token Reservation, Prompt Cache-Aware Prefix
+//! Stability, Context-Aware Tool Output Limits, Adaptive Attachment Ingestion, Context Overflow
+//! Detection & Recovery, Adaptive Context Management, Context Observability, and Quality Metrics.
 
 use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{ChatMessage, MessageRole, ProjectChunkHit, ToolDefinition};
+
+/// Model-family tokenizer profile used for accurate token accounting with conservative fallback.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenizerProfile {
+    /// Gemma / SentencePiece 256k vocab (~3.7 chars/token English, adjusted for code/CJK).
+    GemmaSentencePiece,
+    /// Llama 3 / Tiktoken 128k BPE (~3.8 chars/token English).
+    LlamaBpe,
+    /// Qwen / DeepSeek 152k BPE (~3.6 chars/token English, tighter CJK packing).
+    QwenBpe,
+    /// OpenAI cl100k / o200k BPE (~4.0 chars/token English).
+    OpenAiCl100k,
+    /// Conservative fallback (~3.5 chars/token) when model tokenizer family is unknown.
+    #[default]
+    ConservativeFallback,
+}
+
+impl TokenizerProfile {
+    /// Selects a tokenizer profile from the active model identifier, falling back conservatively.
+    #[must_use]
+    pub fn for_model_id(model_id: &str) -> Self {
+        let lower = model_id.to_ascii_lowercase();
+        if lower.contains("gemma") || lower.contains("mistral") || lower.contains("mixtral") {
+            Self::GemmaSentencePiece
+        } else if lower.contains("llama-3")
+            || lower.contains("llama3")
+            || lower.contains("llama-4")
+            || lower.contains("llama4")
+        {
+            Self::LlamaBpe
+        } else if lower.contains("qwen") || lower.contains("deepseek") {
+            Self::QwenBpe
+        } else if lower.contains("gpt-4")
+            || lower.contains("gpt-5")
+            || lower.contains("o1")
+            || lower.contains("o3")
+            || lower.contains("o4")
+        {
+            Self::OpenAiCl100k
+        } else {
+            Self::ConservativeFallback
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::GemmaSentencePiece => "Gemma / SentencePiece",
+            Self::LlamaBpe => "Llama BPE",
+            Self::QwenBpe => "Qwen / DeepSeek BPE",
+            Self::OpenAiCl100k => "OpenAI BPE",
+            Self::ConservativeFallback => "Conservative fallback",
+        }
+    }
+}
+
+/// Strategy selected automatically by [`ingest_document_adaptively`] based on attachment size
+/// and remaining context budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentIngestionStrategy {
+    /// Small attachment fits comfortably verbatim inside the prompt.
+    DirectInclusion,
+    /// Medium attachment normalized and included cleanly within budget.
+    ExtractedText,
+    /// Large attachment chunked and filtered by lexical relevance to the active query.
+    ChunkedSelectiveRetrieval,
+    /// Budget-constrained fallback retaining leading summary and size metadata.
+    SummaryOnly,
+}
+
+impl AttachmentIngestionStrategy {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::DirectInclusion => "Direct inclusion",
+            Self::ExtractedText => "Extracted text",
+            Self::ChunkedSelectiveRetrieval => "Chunked selective retrieval",
+            Self::SummaryOnly => "Summary only",
+        }
+    }
+}
+
+/// Output produced by [`ingest_document_adaptively`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdaptiveDocumentResult {
+    pub strategy: AttachmentIngestionStrategy,
+    pub content: String,
+    pub estimated_tokens: usize,
+    pub selected_chunks: usize,
+    pub total_chunks: usize,
+}
+
+/// Deterministic context quality metrics captured for observability and A/B regression evals.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextQualityMetrics {
+    /// Percentage (`0..=100`) of critical goal/constraint keywords preserved after compaction.
+    pub goal_facts_preserved_pct: u8,
+    /// Whether all pinned Goal Contract / system constraints remained intact.
+    pub pinned_constraints_preserved: bool,
+    /// Output prompt tokens as a percentage (`0..=100`) of raw pre-compaction tokens.
+    pub compression_ratio_pct: u8,
+    /// True when volatile per-turn RAG/summary blocks were kept out of the stable system prefix.
+    pub prefix_cache_stable: bool,
+    /// Stable 64-bit FNV-1a fingerprint of `(stable_system_prefix, sorted_tool_names)`.
+    pub prefix_fingerprint: u64,
+    /// Output generation headroom tokens guaranteed upfront.
+    pub output_headroom_tokens: usize,
+    /// Number of overflow-recovery compaction retries applied on this turn.
+    pub overflow_recovery_attempts: u8,
+}
 
 /// Adaptive task profile inferred from the active turn's tools, project RAG candidates,
 /// conversation length, and whether the query depends on prior history.
@@ -105,21 +218,24 @@ pub struct ContextBudgetConfig {
     pub recent_verbatim_messages: usize,
     /// Maximum fraction of available input budget allocated to injected project RAG chunks.
     pub max_rag_budget_ratio: f32,
+    /// Tokenizer family profile used for model-aware token counting.
+    pub tokenizer_profile: TokenizerProfile,
 }
 
 impl ContextBudgetConfig {
-    /// Derives a safe dynamic context budget from the resolved model context window.
+    /// Derives a safe dynamic context budget from the resolved model context window with upfront
+    /// Output Token Reservation so generation headroom is never starved.
     #[must_use]
     pub fn for_context_length(context_length: Option<u32>, max_output_tokens: Option<u32>) -> Self {
         let max_context_tokens = context_length
             .map(|c| c as usize)
             .filter(|c| *c >= 512)
             .unwrap_or(8192);
-        let default_reserve = (max_context_tokens / 4).clamp(256, 4096);
+        let default_reserve = (max_context_tokens / 4).clamp(512, 4096);
         let output_reserve_tokens = max_output_tokens
             .map(|m| (m as usize).min(max_context_tokens / 2))
             .unwrap_or(default_reserve)
-            .max(128);
+            .max(256.min(max_context_tokens / 2));
         Self {
             max_context_tokens,
             output_reserve_tokens,
@@ -127,7 +243,34 @@ impl ContextBudgetConfig {
             max_tool_output_chars_historical: 600,
             recent_verbatim_messages: 6,
             max_rag_budget_ratio: 0.25,
+            tokenizer_profile: TokenizerProfile::ConservativeFallback,
         }
+    }
+
+    /// Attaches a model-aware [`TokenizerProfile`] derived from `model_id`.
+    #[must_use]
+    pub fn with_model_id(mut self, model_id: &str) -> Self {
+        self.tokenizer_profile = TokenizerProfile::for_model_id(model_id);
+        self
+    }
+
+    /// Produces a progressively tighter budget for automatic **Context Overflow Recovery**
+    /// (`attempt = 1` or `2`), shrinking history/tool/RAG budgets while preserving the anchored
+    /// system/Goal Contract prefix and latest user request.
+    #[must_use]
+    pub fn compacted_for_recovery(&self, attempt: u8) -> Self {
+        let mut cfg = self.clone();
+        let shift = usize::from(attempt.clamp(1, 3));
+        cfg.max_context_tokens = (self.max_context_tokens * (100 - shift * 15) / 100).max(512);
+        cfg.output_reserve_tokens = self
+            .output_reserve_tokens
+            .min(cfg.max_context_tokens / 3)
+            .max(128);
+        cfg.compression_trigger_ratio = if attempt <= 1 { 0.55 } else { 0.40 };
+        cfg.recent_verbatim_messages = if attempt <= 1 { 3 } else { 2 };
+        cfg.max_tool_output_chars_historical = if attempt <= 1 { 260 } else { 140 };
+        cfg.max_rag_budget_ratio = if attempt <= 1 { 0.14 } else { 0.08 };
+        cfg
     }
 
     /// Adapts budget allocations for the detected [`ContextTaskProfile`] and query history dependence.
@@ -207,6 +350,10 @@ pub struct ContextAssemblyReport {
     pub retrieved_historical_messages: usize,
     pub injected_rag_chunks: usize,
     pub deduplicated_chunks: usize,
+    #[serde(default)]
+    pub tokenizer_profile: TokenizerProfile,
+    #[serde(default)]
+    pub quality: ContextQualityMetrics,
     pub trace: Vec<ContextTraceEntry>,
 }
 
@@ -260,36 +407,308 @@ pub fn detect_task_profile(
 /// Conservative token count estimator (~3.5 UTF-8 chars per token + per-message framing).
 #[must_use]
 pub fn estimate_tokens(text: &str) -> usize {
+    estimate_tokens_for_model(text, TokenizerProfile::ConservativeFallback)
+}
+
+/// Tokenizer-aware token estimator adjusting for model vocabulary family, code symbol density,
+/// and non-ASCII/CJK characters, with conservative fallback when the tokenizer is unknown.
+#[must_use]
+pub fn estimate_tokens_for_model(text: &str, profile: TokenizerProfile) -> usize {
     if text.is_empty() {
         return 0;
     }
-    let chars = text.chars().count();
-    chars.saturating_mul(2).div_ceil(7).max(1)
+    let mut ascii_word_chars = 0usize;
+    let mut code_punct_chars = 0usize;
+    let mut non_ascii_chars = 0usize;
+    for ch in text.chars() {
+        if !ch.is_ascii() {
+            non_ascii_chars += 1;
+        } else if ch.is_ascii_alphanumeric() || ch.is_ascii_whitespace() {
+            ascii_word_chars += 1;
+        } else {
+            code_punct_chars += 1;
+        }
+    }
+    let (num, den) = match profile {
+        TokenizerProfile::OpenAiCl100k => (10, 40), // ~4.0 chars/tok
+        TokenizerProfile::LlamaBpe => (10, 38),     // ~3.8 chars/tok
+        TokenizerProfile::GemmaSentencePiece => (10, 37), // ~3.7 chars/tok
+        TokenizerProfile::QwenBpe => (10, 36),      // ~3.6 chars/tok
+        TokenizerProfile::ConservativeFallback => (2, 7), // ~3.5 chars/tok
+    };
+    let word_tokens = ascii_word_chars.saturating_mul(num).div_ceil(den);
+    // Punctuation/JSON/code delimiters pack tighter (~2.0 chars/token).
+    let code_tokens = code_punct_chars.div_ceil(2);
+    // CJK/accented non-ASCII chars pack ~1.4 chars/token on Qwen/Gemma and ~1.1 conservatively.
+    let non_ascii_tokens = match profile {
+        TokenizerProfile::QwenBpe | TokenizerProfile::GemmaSentencePiece => {
+            non_ascii_chars.saturating_mul(7).div_ceil(10)
+        }
+        _ => non_ascii_chars.saturating_mul(9).div_ceil(10),
+    };
+    word_tokens
+        .saturating_add(code_tokens)
+        .saturating_add(non_ascii_tokens)
+        .max(1)
 }
 
-/// Conservative token estimate for a single [`ChatMessage`].
+/// Model-aware token estimate for a single [`ChatMessage`].
 #[must_use]
-pub fn estimate_message_tokens(msg: &ChatMessage) -> usize {
-    let mut tokens = 6 + estimate_tokens(&msg.content);
+pub fn estimate_message_tokens_for_model(msg: &ChatMessage, profile: TokenizerProfile) -> usize {
+    let mut tokens = 6 + estimate_tokens_for_model(&msg.content, profile);
     for tc in &msg.tool_calls {
-        tokens += 6 + estimate_tokens(&tc.name) + estimate_tokens(&tc.arguments_json);
+        tokens += 6
+            + estimate_tokens_for_model(&tc.name, profile)
+            + estimate_tokens_for_model(&tc.arguments_json, profile);
     }
     // Vision images consume roughly ~256 tokens each as a conservative heuristic.
     tokens += msg.images.len().saturating_mul(256);
     tokens
 }
 
-/// Conservative token estimate for advertised tool schemas sent alongside the prompt.
+/// Conservative token estimate for a single [`ChatMessage`].
 #[must_use]
-pub fn estimate_tools_tokens(tools: &[ToolDefinition]) -> usize {
+pub fn estimate_message_tokens(msg: &ChatMessage) -> usize {
+    estimate_message_tokens_for_model(msg, TokenizerProfile::ConservativeFallback)
+}
+
+/// Model-aware token estimate for advertised tool schemas sent alongside the prompt.
+#[must_use]
+pub fn estimate_tools_tokens_for_model(
+    tools: &[ToolDefinition],
+    profile: TokenizerProfile,
+) -> usize {
     tools
         .iter()
         .map(|t| {
-            16 + estimate_tokens(&t.qualified_name)
-                + estimate_tokens(&t.description)
-                + estimate_tokens(&t.input_schema.to_string())
+            16 + estimate_tokens_for_model(&t.qualified_name, profile)
+                + estimate_tokens_for_model(&t.description, profile)
+                + estimate_tokens_for_model(&t.input_schema.to_string(), profile)
         })
         .sum()
+}
+
+/// Conservative token estimate for advertised tool schemas sent alongside the prompt.
+#[must_use]
+pub fn estimate_tools_tokens(tools: &[ToolDefinition]) -> usize {
+    estimate_tools_tokens_for_model(tools, TokenizerProfile::ConservativeFallback)
+}
+
+/// Sorts tool definitions deterministically by `qualified_name` so the prompt KV-cache prefix
+/// remains stable across turns (`M10.6b` Prompt Cache-Aware Context Management).
+pub fn sort_tools_deterministically(tools: &mut [ToolDefinition]) {
+    tools.sort_by(|a, b| a.qualified_name.cmp(&b.qualified_name));
+}
+
+/// Detects provider/runtime context-window overflow errors (Lemonade, `llama.cpp`, OpenAI,
+/// Anthropic, vLLM) so the runtime can compact and retry automatically.
+#[must_use]
+pub fn is_context_overflow_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("context_length_exceeded")
+        || lower.contains("exceeds the available context size")
+        || lower.contains("maximum context length")
+        || lower.contains("exceeds maximum context")
+        || lower.contains("prompt is too long")
+        || lower.contains("too many tokens")
+        || lower.contains("context window")
+        || lower.contains("exceed_context_size_error")
+        || (lower.contains("n_ctx") && lower.contains("exceed"))
+}
+
+/// Dynamically bounds a single tool result according to `remaining_budget_tokens` while
+/// preserving both the head (65%) and tail (35%) along safe UTF-8 boundaries so headers and
+/// trailing error lines remain intact.
+#[must_use]
+pub fn bound_tool_output_for_budget(
+    raw: &str,
+    remaining_budget_tokens: usize,
+    profile: TokenizerProfile,
+) -> (String, bool) {
+    let max_tokens = (remaining_budget_tokens / 4).clamp(256, 3072);
+    let current_tokens = estimate_tokens_for_model(raw, profile);
+    if current_tokens <= max_tokens {
+        return (raw.to_owned(), false);
+    }
+    let max_chars = max_tokens.saturating_mul(3).max(512);
+    let chars: Vec<char> = raw.chars().collect();
+    if chars.len() <= max_chars {
+        return (raw.to_owned(), false);
+    }
+    let head_len = max_chars * 65 / 100;
+    let tail_len = max_chars.saturating_sub(head_len);
+    let head: String = chars[..head_len].iter().collect();
+    let tail: String = chars[chars.len().saturating_sub(tail_len)..]
+        .iter()
+        .collect();
+    let omitted_bytes = raw.len().saturating_sub(head.len() + tail.len());
+    (
+        format!(
+            "{head}\n\n... [truncated {omitted_bytes} bytes to stay within context budget] ...\n\n{tail}"
+        ),
+        true,
+    )
+}
+
+/// Automatically selects between direct inclusion, extracted text, chunked selective retrieval,
+/// or summary-only ingestion for an attached document based on size and remaining context budget.
+#[must_use]
+pub fn ingest_document_adaptively(
+    filename: &str,
+    raw_text: &str,
+    query: &str,
+    remaining_budget_tokens: usize,
+    profile: TokenizerProfile,
+) -> AdaptiveDocumentResult {
+    let trimmed = raw_text.trim();
+    let total_tokens = estimate_tokens_for_model(trimmed, profile);
+    let direct_cap = (remaining_budget_tokens / 5).clamp(256, 1200);
+    let extracted_cap = (remaining_budget_tokens * 2 / 5).clamp(512, 2800);
+
+    if total_tokens <= direct_cap {
+        return AdaptiveDocumentResult {
+            strategy: AttachmentIngestionStrategy::DirectInclusion,
+            content: trimmed.to_owned(),
+            estimated_tokens: total_tokens,
+            selected_chunks: 1,
+            total_chunks: 1,
+        };
+    }
+
+    if total_tokens <= extracted_cap {
+        let normalized: String = trimmed
+            .lines()
+            .map(str::trim_end)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let norm_tokens = estimate_tokens_for_model(&normalized, profile);
+        return AdaptiveDocumentResult {
+            strategy: AttachmentIngestionStrategy::ExtractedText,
+            content: normalized,
+            estimated_tokens: norm_tokens,
+            selected_chunks: 1,
+            total_chunks: 1,
+        };
+    }
+
+    let chunks = chunk_document_text(trimmed, 1200, 180);
+    let total_chunks = chunks.len().max(1);
+    let query_terms = tokenize_for_retrieval(query);
+    let chunk_budget = (remaining_budget_tokens * 3 / 10).clamp(384, 2400);
+
+    if !query_terms.is_empty() && remaining_budget_tokens >= 384 && chunks.len() > 1 {
+        let mut scored: Vec<(usize, usize)> = chunks
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (i, lexical_overlap_score(&query_terms, c)))
+            .filter(|(_, score)| *score > 0)
+            .collect();
+        scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let mut picked: Vec<usize> = Vec::new();
+        let mut used = 0usize;
+        for (idx, _) in scored {
+            let tok = estimate_tokens_for_model(&chunks[idx], profile);
+            if used + tok <= chunk_budget || picked.is_empty() {
+                picked.push(idx);
+                used += tok;
+            }
+        }
+        if !picked.is_empty() {
+            picked.sort_unstable();
+            let body = picked
+                .iter()
+                .map(|&idx| {
+                    format!(
+                        "[{filename} · excerpt {}/{}]\n{}",
+                        idx + 1,
+                        total_chunks,
+                        chunks[idx]
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            let est = estimate_tokens_for_model(&body, profile);
+            return AdaptiveDocumentResult {
+                strategy: AttachmentIngestionStrategy::ChunkedSelectiveRetrieval,
+                content: body,
+                estimated_tokens: est,
+                selected_chunks: picked.len(),
+                total_chunks,
+            };
+        }
+    }
+
+    // Tight budget or zero lexical overlap -> compact leading summary with metadata.
+    let preview_chars = (remaining_budget_tokens.min(384) * 3).max(240);
+    let preview = truncate_chars(trimmed, preview_chars);
+    let summary = format!(
+        "[Document summary for '{filename}' ({total_tokens} est. tokens, {total_chunks} chunks):]\n{preview}"
+    );
+    let est = estimate_tokens_for_model(&summary, profile);
+    AdaptiveDocumentResult {
+        strategy: AttachmentIngestionStrategy::SummaryOnly,
+        content: summary,
+        estimated_tokens: est,
+        selected_chunks: 1,
+        total_chunks,
+    }
+}
+
+/// Evaluates how much critical goal/constraint information survived context compaction.
+#[must_use]
+pub fn evaluate_context_quality(
+    assembled_messages: &[ChatMessage],
+    critical_facts: &[String],
+    raw_input_tokens: usize,
+    final_prompt_tokens: usize,
+    prefix_cache_stable: bool,
+    prefix_fingerprint: u64,
+    output_headroom_tokens: usize,
+) -> ContextQualityMetrics {
+    let combined = assembled_messages
+        .iter()
+        .map(|m| m.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+        .to_ascii_lowercase();
+
+    let (goal_facts_preserved_pct, pinned_constraints_preserved) = if critical_facts.is_empty() {
+        (100, true)
+    } else {
+        let mut preserved = 0usize;
+        for fact in critical_facts {
+            let terms = tokenize_for_retrieval(fact);
+            if terms.is_empty() {
+                preserved += 1;
+                continue;
+            }
+            let matched = terms
+                .keys()
+                .filter(|t| combined.contains(t.as_str()))
+                .count();
+            if matched * 2 >= terms.len() {
+                preserved += 1;
+            }
+        }
+        let pct = ((preserved * 100) / critical_facts.len()).min(100) as u8;
+        (pct, preserved == critical_facts.len())
+    };
+
+    let compression_ratio_pct = final_prompt_tokens
+        .saturating_mul(100)
+        .checked_div(raw_input_tokens)
+        .map_or(100, |v| v.min(100)) as u8;
+
+    ContextQualityMetrics {
+        goal_facts_preserved_pct,
+        pinned_constraints_preserved,
+        compression_ratio_pct,
+        prefix_cache_stable,
+        prefix_fingerprint,
+        output_headroom_tokens,
+        overflow_recovery_attempts: 0,
+    }
 }
 
 /// Splits UTF-8 text into overlapping chunks along safe UTF-8 char and line boundaries
@@ -384,8 +803,19 @@ pub fn assemble_context_adaptive(
     let profile = detect_task_profile(turns.len(), tools.len(), rag_chunks.len());
     let needs_history = query_depends_on_history(current_query);
     let (config, profile_reason) = base_config.adapted_for(profile, needs_history);
+    let tok_profile = config.tokenizer_profile;
 
-    let tools_schema_tokens = estimate_tools_tokens(tools);
+    let raw_input_tokens: usize = system_messages
+        .iter()
+        .chain(turns.iter())
+        .map(|m| estimate_message_tokens_for_model(m, tok_profile))
+        .sum::<usize>()
+        .saturating_add(estimate_tools_tokens_for_model(tools, tok_profile));
+
+    // Compute a deterministic KV-cache fingerprint over the immutable system prefix + sorted tool names.
+    let prefix_fingerprint = compute_prefix_fingerprint(&system_messages, tools);
+
+    let tools_schema_tokens = estimate_tools_tokens_for_model(tools, tok_profile);
     let budget = config
         .input_budget_tokens()
         .saturating_sub(tools_schema_tokens)
@@ -396,6 +826,7 @@ pub fn assemble_context_adaptive(
         profile_reason,
         max_context_tokens: config.max_context_tokens,
         budget_tokens: config.input_budget_tokens(),
+        tokenizer_profile: tok_profile,
         category_tokens: ContextCategoryTokens {
             tools_schema: tools_schema_tokens,
             output_reserve: config.output_reserve_tokens,
@@ -410,20 +841,23 @@ pub fn assemble_context_adaptive(
             label: format!("{} active tool definition(s)", tools.len()),
             tokens: tools_schema_tokens,
             disposition: ContextItemDisposition::Included,
-            reason: "Model supports tool calling; reserved schema tokens before history."
+            reason: "Model supports tool calling; reserved deterministic sorted tool schema tokens before history."
                 .to_owned(),
         });
     }
 
-    let base_system_tokens: usize = system_messages.iter().map(estimate_message_tokens).sum();
+    let base_system_tokens: usize = system_messages
+        .iter()
+        .map(|m| estimate_message_tokens_for_model(m, tok_profile))
+        .sum();
     report.category_tokens.system_and_project = base_system_tokens;
     if base_system_tokens > 0 {
         report.trace.push(ContextTraceEntry {
             category: "system".to_owned(),
-            label: "System & Project Instructions".to_owned(),
+            label: "Stable System, Goal & Project Prefix".to_owned(),
             tokens: base_system_tokens,
             disposition: ContextItemDisposition::Included,
-            reason: "Critical instructions always prioritized first.".to_owned(),
+            reason: "Pinned immutable prefix kept untouched for KV-cache prefix reuse.".to_owned(),
         });
     }
 
@@ -475,20 +909,18 @@ pub fn assemble_context_adaptive(
     }
     report.category_tokens.rag_context = rag_tokens_used;
 
-    if !rag_sections.is_empty() {
+    // Prompt Cache-Aware Context Management: keep volatile per-turn RAG excerpts in a separate
+    // trailing system message rather than mutating `system_messages[0]`, preserving the stable
+    // prefix for KV-cache hits across turns in llama.cpp / Lemonade.
+    let volatile_rag_message = if !rag_sections.is_empty() {
         let rag_block = format!(
             "Relevant excerpts from shared project files:\n\n{}",
             rag_sections.join("\n\n")
         );
-        if let Some(sys) = system_messages.first_mut() {
-            if !sys.content.is_empty() {
-                sys.content.push_str("\n\n");
-            }
-            sys.content.push_str(&rag_block);
-        } else {
-            system_messages.push(ChatMessage::text(MessageRole::System, rag_block));
-        }
-    }
+        Some(ChatMessage::text(MessageRole::System, rag_block))
+    } else {
+        None
+    };
 
     // 2. Context Pruning: trim oversized historical MessageRole::Tool outputs outside the recent tail.
     let tail_start = turns.len().saturating_sub(config.recent_verbatim_messages);
@@ -496,12 +928,12 @@ pub fn assemble_context_adaptive(
         if msg.role == MessageRole::Tool
             && msg.content.chars().count() > config.max_tool_output_chars_historical
         {
-            let before_tokens = estimate_message_tokens(msg);
+            let before_tokens = estimate_message_tokens_for_model(msg, tok_profile);
             let original_bytes = msg.content.len();
             let preview = truncate_chars(&msg.content, config.max_tool_output_chars_historical);
             msg.content =
                 format!("{preview}\n[pruned historical tool output: {original_bytes} bytes total]");
-            let after_tokens = estimate_message_tokens(msg);
+            let after_tokens = estimate_message_tokens_for_model(msg, tok_profile);
             report.pruned_tool_messages += 1;
             report.trace.push(ContextTraceEntry {
                 category: "tool_output".to_owned(),
@@ -516,8 +948,15 @@ pub fn assemble_context_adaptive(
         }
     }
 
-    let system_tokens: usize = system_messages.iter().map(estimate_message_tokens).sum();
-    let mut turns_tokens: usize = turns.iter().map(estimate_message_tokens).sum();
+    let system_tokens: usize = system_messages
+        .iter()
+        .chain(volatile_rag_message.iter())
+        .map(|m| estimate_message_tokens_for_model(m, tok_profile))
+        .sum();
+    let mut turns_tokens: usize = turns
+        .iter()
+        .map(|m| estimate_message_tokens_for_model(m, tok_profile))
+        .sum();
     while turns.len() <= config.recent_verbatim_messages
         && system_tokens
             .saturating_add(turns_tokens)
@@ -540,7 +979,10 @@ pub fn assemble_context_adaptive(
             .find(|(_, message)| message.role == MessageRole::User)
             .map_or(latest_user_idx, |(idx, _)| idx);
         let removed: Vec<_> = turns.drain(..remove_count).collect();
-        let removed_tokens: usize = removed.iter().map(estimate_message_tokens).sum();
+        let removed_tokens: usize = removed
+            .iter()
+            .map(|m| estimate_message_tokens_for_model(m, tok_profile))
+            .sum();
         turns_tokens = turns_tokens.saturating_sub(removed_tokens);
         report.trace.push(ContextTraceEntry {
             category: "history".to_owned(),
@@ -565,19 +1007,37 @@ pub fn assemble_context_adaptive(
             });
         }
         let mut out = system_messages;
+        if let Some(rag_msg) = volatile_rag_message {
+            out.push(rag_msg);
+        }
         out.extend(turns);
-        let msg_tokens: usize = out.iter().map(estimate_message_tokens).sum();
+        let msg_tokens: usize = out
+            .iter()
+            .map(|m| estimate_message_tokens_for_model(m, tok_profile))
+            .sum();
         report.estimated_prompt_tokens = msg_tokens + tools_schema_tokens;
         report.remaining_budget_tokens = report
             .budget_tokens
             .saturating_sub(report.estimated_prompt_tokens);
+        report.quality = evaluate_context_quality(
+            &out,
+            &[],
+            raw_input_tokens,
+            report.estimated_prompt_tokens,
+            true,
+            prefix_fingerprint,
+            config.output_reserve_tokens,
+        );
         return (out, report);
     }
 
     // 3. Dynamic Context Budget + Selective History Retrieval + Context Compression.
     let split_at = turns.len().saturating_sub(config.recent_verbatim_messages);
     let (older, recent) = turns.split_at(split_at);
-    let recent_tokens: usize = recent.iter().map(estimate_message_tokens).sum();
+    let recent_tokens: usize = recent
+        .iter()
+        .map(|m| estimate_message_tokens_for_model(m, tok_profile))
+        .sum();
     report.category_tokens.recent_history = recent_tokens;
     report.trace.push(ContextTraceEntry {
         category: "recent_history".to_owned(),
@@ -605,7 +1065,7 @@ pub fn assemble_context_adaptive(
     let mut selected_older: HashMap<usize, usize> = HashMap::new();
     let mut used_retrieval = 0usize;
     for (idx, score) in scored_indices {
-        let msg_tokens = estimate_message_tokens(&older[idx]);
+        let msg_tokens = estimate_message_tokens_for_model(&older[idx], tok_profile);
         if used_retrieval + msg_tokens <= retrieval_budget {
             selected_older.insert(idx, score);
             used_retrieval += msg_tokens;
@@ -626,6 +1086,9 @@ pub fn assemble_context_adaptive(
     }
 
     let mut out = system_messages;
+    if let Some(rag_msg) = volatile_rag_message {
+        out.push(rag_msg);
+    }
     if !compressed_lines.is_empty() {
         let mut summary_body = String::from(
             "[Compressed earlier conversation summary (full transcript preserved in SQLite):]\n",
@@ -640,7 +1103,7 @@ pub fn assemble_context_adaptive(
             summary_body.push('\n');
         }
         let summary_msg = ChatMessage::text(MessageRole::System, summary_body);
-        let summary_tokens = estimate_message_tokens(&summary_msg);
+        let summary_tokens = estimate_message_tokens_for_model(&summary_msg, tok_profile);
         report.category_tokens.compressed_summary = summary_tokens;
         report.trace.push(ContextTraceEntry {
             category: "summary".to_owned(),
@@ -657,7 +1120,7 @@ pub fn assemble_context_adaptive(
     report.retrieved_historical_messages = selected_sorted.len();
     for (idx, score) in selected_sorted {
         let msg = older[idx].clone();
-        let tok = estimate_message_tokens(&msg);
+        let tok = estimate_message_tokens_for_model(&msg, tok_profile);
         report.trace.push(ContextTraceEntry {
             category: "retrieved_history".to_owned(),
             label: format!("Turn #{} ({})", idx + 1, msg.role.as_str()),
@@ -669,12 +1132,45 @@ pub fn assemble_context_adaptive(
     }
     out.extend(recent.iter().cloned());
 
-    let msg_tokens: usize = out.iter().map(estimate_message_tokens).sum();
+    let msg_tokens: usize = out
+        .iter()
+        .map(|m| estimate_message_tokens_for_model(m, tok_profile))
+        .sum();
     report.estimated_prompt_tokens = msg_tokens + tools_schema_tokens;
     report.remaining_budget_tokens = report
         .budget_tokens
         .saturating_sub(report.estimated_prompt_tokens);
+    report.quality = evaluate_context_quality(
+        &out,
+        &[],
+        raw_input_tokens,
+        report.estimated_prompt_tokens,
+        true,
+        prefix_fingerprint,
+        config.output_reserve_tokens,
+    );
     (out, report)
+}
+
+fn compute_prefix_fingerprint(system_messages: &[ChatMessage], tools: &[ToolDefinition]) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0100_0000_01b3;
+    let mut hash = FNV_OFFSET;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }
+    };
+    for msg in system_messages {
+        feed(msg.content.as_bytes());
+        feed(&[0xff]);
+    }
+    for tool in tools {
+        feed(tool.qualified_name.as_bytes());
+        feed(&[0xfe]);
+    }
+    hash
 }
 
 fn normalize_dedup_key(text: &str) -> String {

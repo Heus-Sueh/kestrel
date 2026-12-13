@@ -23,7 +23,9 @@ use crate::chat_service::{
 };
 use crate::context::{
     ContextAssemblyReport, ContextBudgetConfig, ContextItemDisposition, ContextTraceEntry,
-    assemble_context_adaptive, chunk_document_text, estimate_tokens,
+    assemble_context_adaptive, bound_tool_output_for_budget, chunk_document_text, estimate_tokens,
+    evaluate_context_quality, ingest_document_adaptively, is_context_overflow_error,
+    sort_tools_deterministically,
 };
 use crate::domain::{
     AppSettings, AssistantId, AssistantProfile, AttachmentId, AttachmentKind, BackgroundJobId,
@@ -60,8 +62,8 @@ use crate::goal_integrity::{
 };
 use crate::model_service::{ModelEnsureOutcome, ModelService, ModelSwitchError};
 use crate::plan_mode::{
-    ExecutionPlan, PlanId, PlanLifecycleState, PlanManager, PlanOperationClass, PlanStepItem,
-    PlanValidator,
+    ExecutionPlan, PlanFileImpact, PlanId, PlanItemStatus, PlanLifecycleState, PlanManager,
+    PlanOperationClass, PlanStepItem, PlanValidator, PlannedFileAction,
 };
 use crate::ports::BoxFuture;
 use crate::ports::provider::{
@@ -76,9 +78,10 @@ use crate::ports::storage::{
     SkillStore,
 };
 use crate::resources::{
-    FilePresentation, MAX_RESOURCE_PREVIEW_BYTES, MessageResourceLink, PreviewKind, Resource,
-    ResourceId, ResourceLifecycleState, ResourceOrigin, ResourcePreviewPayload, ResourceType,
-    parse_tabular_preview, select_preview_kind, validate_resource_access,
+    FilePresentation, MAX_RESOURCE_PREVIEW_BYTES, MessageBlock, MessageResourceLink, PreviewKind,
+    Resource, ResourceId, ResourceLifecycleState, ResourceOrigin, ResourcePreviewPayload,
+    ResourceType, attach_message_blocks, extract_resource_links, parse_tabular_preview,
+    select_preview_kind, validate_resource_access,
 };
 use crate::skills::{
     extract_template_variables, render_skills_system_block, select_skills_for_turn,
@@ -5145,6 +5148,7 @@ async fn run_persisted_chat_turn(
         .map(|m| m.content.trim().chars().take(72).collect())
         .unwrap_or_else(|| "Working on your request".to_owned());
 
+    let mut turn_resource_refs: Vec<(ResourceId, FilePresentation)> = Vec::new();
     for round in 0..MAX_TOOL_ROUNDS {
         let now = unix_timestamp_secs();
         let (mut assistant_msg, assistant_prefill) = match pending_reopen.take() {
@@ -5276,6 +5280,7 @@ async fn run_persisted_chat_turn(
                     &model_id,
                     &current_branch,
                     assistant_prefill.clone(),
+                    0,
                     &plan.cancel,
                     live_snapshot.as_ref(),
                     &mut accumulated_content,
@@ -5286,6 +5291,89 @@ async fn run_persisted_chat_turn(
                 .await
             }
         };
+
+        // M10.6b Context Overflow Detection & Recovery: automatically compact prompt while
+        // preserving the anchored Goal Contract and retry up to 2 times when the prompt is
+        // rejected before any response tokens have been streamed.
+        if let Some(provider) = provider.as_ref()
+            && !plan.cancel.is_cancelled()
+            && accumulated_content.is_empty()
+            && accumulated_reasoning.is_empty()
+            && accumulated_tool_calls.is_empty()
+        {
+            for recovery_attempt in 1u8..=2u8 {
+                let is_overflow = matches!(
+                    &outcome,
+                    PersistedStreamOutcome::Failed { code, message }
+                        if *code == "context_limit" || is_context_overflow_error(message)
+                );
+                if !is_overflow {
+                    break;
+                }
+                tracing::warn!(
+                    conversation_id = %conversation_id,
+                    message_id = %message_id,
+                    recovery_attempt,
+                    "context overflow detected; compacting prompt with Goal Contract anchored and retrying"
+                );
+                let step_id = format!("ctx_overflow_retry_{recovery_attempt}_{message_id}");
+                ctx.activity
+                    .emit(
+                        &task_id,
+                        Some(&conversation_id),
+                        AgentEventPayload::StepFailed {
+                            step_id,
+                            title: "Context budget check".to_owned(),
+                            error: format!(
+                                "Prompt exceeded model context window; compacting (attempt {recovery_attempt}/2)"
+                            ),
+                            will_retry: true,
+                        },
+                    )
+                    .await;
+                ctx.activity
+                    .emit(
+                        &task_id,
+                        Some(&conversation_id),
+                        AgentEventPayload::StatusUpdated {
+                            status_text: "Compacting context to fit model window...".to_owned(),
+                            state: ActivityState::Running,
+                            source: StatusSource::Runtime,
+                        },
+                    )
+                    .await;
+                accumulated_content.clear();
+                accumulated_reasoning.clear();
+                accumulated_tool_calls.clear();
+                sse_usage = None;
+                if let Some(ref handle) = live_snapshot {
+                    *handle.lock().unwrap_or_else(PoisonError::into_inner) =
+                        Some(LiveStreamSnapshot {
+                            message_id: message_id.clone(),
+                            content: String::new(),
+                            reasoning: String::new(),
+                        });
+                }
+                outcome = run_persisted_chat_turn_inner(
+                    &ctx,
+                    &plan.conversation,
+                    &message_id,
+                    &provider_id,
+                    provider,
+                    &model_id,
+                    &current_branch,
+                    assistant_prefill.clone(),
+                    recovery_attempt,
+                    &plan.cancel,
+                    live_snapshot.as_ref(),
+                    &mut accumulated_content,
+                    &mut accumulated_reasoning,
+                    &mut accumulated_tool_calls,
+                    &mut sse_usage,
+                )
+                .await;
+            }
+        }
 
         // Single automatic recovery retry when llama-server / Lemonade rejects truncated or
         // malformed tool-call JSON arguments from a small model.
@@ -5381,6 +5469,7 @@ async fn run_persisted_chat_turn(
                 &model_id,
                 &retry_branch,
                 assistant_prefill,
+                0,
                 &plan.cancel,
                 live_snapshot.as_ref(),
                 &mut accumulated_content,
@@ -5455,6 +5544,23 @@ async fn run_persisted_chat_turn(
                 "tool_calls": accumulated_tool_calls,
             });
         }
+        let mut turn_links_to_persist: Vec<MessageResourceLink> = Vec::new();
+        if !wants_tool_round && !turn_resource_refs.is_empty() {
+            let mut blocks = Vec::with_capacity(turn_resource_refs.len() + 1);
+            if !accumulated_content.is_empty() {
+                blocks.push(MessageBlock::Text {
+                    content: accumulated_content.clone(),
+                });
+            }
+            for (rid, presentation) in &turn_resource_refs {
+                blocks.push(MessageBlock::FileReference {
+                    resource_id: rid.clone(),
+                    presentation: *presentation,
+                });
+            }
+            attach_message_blocks(&mut assistant_msg.metadata, &blocks);
+            turn_links_to_persist = extract_resource_links(&message_id, &blocks);
+        }
 
         let (status, error_code, error_message, terminal_event) = match outcome {
             PersistedStreamOutcome::Completed => (
@@ -5508,6 +5614,13 @@ async fn run_persisted_chat_turn(
                 "failed to finalize assistant message in SQLite"
             );
         }
+        if !turn_links_to_persist.is_empty() {
+            let _ = ctx
+                .deps
+                .resources
+                .link_message_resources(turn_links_to_persist)
+                .await;
+        }
 
         assistant_msg.content = accumulated_content;
         assistant_msg.reasoning = reasoning_opt;
@@ -5555,189 +5668,58 @@ async fn run_persisted_chat_turn(
                 .find(|t| t.qualified_name == call.name || t.name == call.name)
                 .cloned();
 
-            let (result, display_tool_name, display_server_name) = match matched {
-                None => (
-                    ToolExecutionResult {
-                        tool_call_id: call.id.clone(),
-                        content: format!(
-                            "Tool '{}' is not currently connected or available.",
-                            call.name
-                        ),
-                        is_error: true,
-                    },
-                    call.name.clone(),
-                    "unknown".to_owned(),
-                ),
-                Some(tool_def) => {
-                    let parsed_args = parse_tool_arguments_lenient(&call.arguments_json);
-                    let arguments_pretty = serde_json::to_string_pretty(&parsed_args)
-                        .unwrap_or_else(|_| call.arguments_json.clone());
-                    let action_summary = tool_activity_summary(&tool_def.name, &parsed_args);
-                    let target_path_arg = parsed_args
-                        .get("path")
-                        .and_then(|v| v.as_str())
-                        .map(ToOwned::to_owned);
-
-                    let safety_class = ctx
-                        .deps
-                        .tool_registry
-                        .safety_class(&tool_ctx, &tool_def.qualified_name);
-                    let active_goal = ctx
-                        .deps
-                        .goal_contracts
-                        .get_goal_for_conversation(&conversation_id)
-                        .await
-                        .ok()
-                        .flatten();
-                    let policy_decision = PolicyGate::evaluate(
-                        active_goal.as_ref(),
-                        &ToolGateRequest {
-                            tool_name: &tool_def.name,
-                            qualified_name: &tool_def.qualified_name,
-                            safety_class,
-                            arguments: &parsed_args,
-                            source_authority: InstructionAuthority::User,
-                        },
-                    );
-                    let settings = ctx.settings_service.load().await.unwrap_or_default();
-                    let auto_approved = is_auto_approved_safe_tool(
-                        settings.tool_approval_mode,
-                        &tool_def.server_id,
-                        safety_class,
-                    );
-                    emit_ignoring_closed(
-                        &ctx,
-                        ControlEvent::ToolActivityUpdated {
-                            conversation_id: conversation_id.clone(),
+            let (result, display_tool_name, display_server_name, display_action_summary) =
+                match matched {
+                    None => (
+                        ToolExecutionResult {
                             tool_call_id: call.id.clone(),
-                            server_name: tool_def.server_name.clone(),
-                            tool_name: tool_def.name.clone(),
-                            action_summary: action_summary.clone(),
-                            phase: ToolActivityPhase::Requested,
+                            content: format!(
+                                "Tool '{}' is not currently connected or available.",
+                                call.name
+                            ),
+                            is_error: true,
                         },
-                    )
-                    .await;
-                    ctx.activity
-                        .emit(
-                            &task_id,
-                            Some(&conversation_id),
-                            AgentEventPayload::ToolStarted {
-                                tool_call_id: call.id.clone(),
-                                step_id: None,
-                                tool_name: tool_def.name.clone(),
-                                server_name: tool_def.server_name.clone(),
-                                description: action_summary.clone(),
-                                parallel_group_id: round_parallel_group.clone(),
+                        call.name.clone(),
+                        "unknown".to_owned(),
+                        format!("Tool {}", call.name),
+                    ),
+                    Some(tool_def) => {
+                        let parsed_args = parse_tool_arguments_lenient(&call.arguments_json);
+                        let arguments_pretty = serde_json::to_string_pretty(&parsed_args)
+                            .unwrap_or_else(|_| call.arguments_json.clone());
+                        let action_summary = tool_activity_summary(&tool_def.name, &parsed_args);
+                        let target_path_arg = parsed_args
+                            .get("path")
+                            .and_then(|v| v.as_str())
+                            .map(ToOwned::to_owned);
+
+                        let safety_class = ctx
+                            .deps
+                            .tool_registry
+                            .safety_class(&tool_ctx, &tool_def.qualified_name);
+                        let active_goal = ctx
+                            .deps
+                            .goal_contracts
+                            .get_goal_for_conversation(&conversation_id)
+                            .await
+                            .ok()
+                            .flatten();
+                        let policy_decision = PolicyGate::evaluate(
+                            active_goal.as_ref(),
+                            &ToolGateRequest {
+                                tool_name: &tool_def.name,
+                                qualified_name: &tool_def.qualified_name,
+                                safety_class,
+                                arguments: &parsed_args,
+                                source_authority: InstructionAuthority::User,
                             },
-                        )
-                        .await;
-                    let decision = match policy_decision {
-                        PolicyDecision::Deny { reason, .. }
-                        | PolicyDecision::RequirePlanApproval { reason } => {
-                            Some(ToolApprovalDecision::Deny {
-                                reason: Some(reason),
-                            })
-                        }
-                        PolicyDecision::Allow if auto_approved => {
-                            Some(ToolApprovalDecision::Approve)
-                        }
-                        PolicyDecision::Allow => {
-                            emit_ignoring_closed(
-                                &ctx,
-                                ControlEvent::ToolActivityUpdated {
-                                    conversation_id: conversation_id.clone(),
-                                    tool_call_id: call.id.clone(),
-                                    server_name: tool_def.server_name.clone(),
-                                    tool_name: tool_def.name.clone(),
-                                    action_summary: action_summary.clone(),
-                                    phase: ToolActivityPhase::AwaitingApproval,
-                                },
-                            )
-                            .await;
-                            let approval_id = new_ulid();
-                            ctx.activity
-                                .emit(
-                                    &task_id,
-                                    Some(&conversation_id),
-                                    AgentEventPayload::ApprovalRequired {
-                                        approval_id: approval_id.clone(),
-                                        tool_call_id: Some(call.id.clone()),
-                                        title: action_summary.clone(),
-                                        description: format!(
-                                            "{} requested {}",
-                                            tool_def.server_name, tool_def.name
-                                        ),
-                                    },
-                                )
-                                .await;
-                            ctx.activity
-                                .emit(
-                                    &task_id,
-                                    Some(&conversation_id),
-                                    AgentEventPayload::AgentWaiting {
-                                        reason: WaitingReason::UserApproval,
-                                        message: "Waiting for approval...".to_owned(),
-                                    },
-                                )
-                                .await;
-                            let (tx, rx) = oneshot::channel();
-                            ctx.pending_approvals
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
-                                .insert(approval_id.clone(), tx);
-
-                            emit_ignoring_closed(
-                                &ctx,
-                                ControlEvent::ToolApprovalRequested(PendingToolApproval {
-                                    approval_id: approval_id.clone(),
-                                    conversation_id: conversation_id.clone(),
-                                    tool_call_id: call.id.clone(),
-                                    server_id: tool_def.server_id.clone(),
-                                    server_name: tool_def.server_name.clone(),
-                                    tool_name: tool_def.name.clone(),
-                                    qualified_name: tool_def.qualified_name.clone(),
-                                    arguments_pretty,
-                                }),
-                            )
-                            .await;
-
-                            let decision = tokio::select! {
-                                biased;
-                                () = plan.cancel.cancelled() => None,
-                                res = rx => res.ok(),
-                            };
-
-                            ctx.pending_approvals
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
-                                .remove(&approval_id);
-                            emit_ignoring_closed(
-                                &ctx,
-                                ControlEvent::ToolApprovalResolved { approval_id },
-                            )
-                            .await;
-                            if matches!(decision, Some(ToolApprovalDecision::Approve)) {
-                                ctx.activity
-                                    .emit(
-                                        &task_id,
-                                        Some(&conversation_id),
-                                        AgentEventPayload::AgentResumed {
-                                            message: deterministic_status_for_tool(&tool_def.name)
-                                                .to_owned(),
-                                        },
-                                    )
-                                    .await;
-                            }
-                            decision
-                        }
-                    };
-
-                    let Some(decision) = decision else {
-                        cancelled_during_tools = true;
-                        break;
-                    };
-                    let was_denied = matches!(&decision, ToolApprovalDecision::Deny { .. });
-                    if !was_denied {
+                        );
+                        let settings = ctx.settings_service.load().await.unwrap_or_default();
+                        let auto_approved = is_auto_approved_safe_tool(
+                            settings.tool_approval_mode,
+                            &tool_def.server_id,
+                            safety_class,
+                        );
                         emit_ignoring_closed(
                             &ctx,
                             ControlEvent::ToolActivityUpdated {
@@ -5746,257 +5728,449 @@ async fn run_persisted_chat_turn(
                                 server_name: tool_def.server_name.clone(),
                                 tool_name: tool_def.name.clone(),
                                 action_summary: action_summary.clone(),
-                                phase: ToolActivityPhase::Running,
+                                phase: ToolActivityPhase::Requested,
                             },
                         )
                         .await;
-                    }
-
-                    let tool_started = Instant::now();
-                    let mut created_artifact_path: Option<String> = None;
-                    let mut created_artifact_summary: Option<String> = None;
-                    let mut created_artifact_is_new = false;
-                    let exec_res = match decision {
-                        ToolApprovalDecision::Deny { reason } => ToolExecutionResult {
-                            tool_call_id: call.id.clone(),
-                            content: reason
-                                .unwrap_or_else(|| "Tool execution denied by user.".to_owned()),
-                            is_error: true,
-                        },
-                        ToolApprovalDecision::Approve => {
-                            if let Some(native_outcome) = ctx
-                                .deps
-                                .tool_registry
-                                .call_native(
-                                    &tool_ctx,
-                                    call.id.clone(),
-                                    &tool_def.qualified_name,
-                                    parsed_args.clone(),
-                                    plan.cancel.clone(),
-                                )
-                                .await
-                            {
-                                match native_outcome {
-                                    Ok(native_res) => {
-                                        if let Some(edit) = native_res.staged_edit {
-                                            created_artifact_path = Some(edit.rel_path.clone());
-                                            created_artifact_summary =
-                                                Some(if edit.description.trim().is_empty() {
-                                                    "Staged for review".to_owned()
-                                                } else {
-                                                    edit.description.clone()
-                                                });
-                                            created_artifact_is_new =
-                                                edit.original_content.is_empty();
-                                            ctx.activity
-                                                .emit(
-                                                    &task_id,
-                                                    Some(&conversation_id),
-                                                    AgentEventPayload::ArtifactCreated {
-                                                        artifact_id: edit.id.as_str().to_owned(),
-                                                        artifact_kind: ArtifactKind::StagedEdit,
-                                                        title: edit.rel_path.clone(),
-                                                        path: Some(edit.rel_path.clone()),
-                                                        summary: edit.description.clone(),
-                                                        is_partial: true,
-                                                    },
-                                                )
-                                                .await;
-                                            if let Ok(mut res) = Resource::new_workspace_file(
-                                                edit.project_id.clone(),
-                                                Some(conversation_id.clone()),
-                                                &edit.rel_path,
-                                                ResourceOrigin::AgentGenerated,
-                                                if edit.original_content.is_empty() {
-                                                    ResourceLifecycleState::Created
-                                                } else {
-                                                    ResourceLifecycleState::Modified
-                                                },
-                                            ) {
-                                                res.size_bytes =
-                                                    Some(edit.proposed_content.len() as u64);
-                                                res.staged_edit_id = Some(edit.id.clone());
-                                                res.task_id = Some(task_id.clone());
-                                                if ctx
-                                                    .deps
-                                                    .resources
-                                                    .upsert_resource(res.clone())
-                                                    .await
-                                                    .is_ok()
-                                                {
-                                                    emit_ignoring_closed(
-                                                        &ctx,
-                                                        ControlEvent::ResourceUpdated(res),
-                                                    )
-                                                    .await;
-                                                }
-                                            }
-                                            let snapshot = {
-                                                let mut edits = ctx
-                                                    .staged_edits
-                                                    .lock()
-                                                    .unwrap_or_else(PoisonError::into_inner);
-                                                edits.push(edit);
-                                                edits.clone()
-                                            };
-                                            emit_ignoring_closed(
-                                                &ctx,
-                                                ControlEvent::StagedEditsUpdated(snapshot),
-                                            )
-                                            .await;
-                                        }
-                                        native_res.result
-                                    }
-                                    Err(ProviderError::Cancelled) => {
-                                        cancelled_during_tools = true;
-                                        break;
-                                    }
-                                    Err(err) => ToolExecutionResult {
+                        ctx.activity
+                            .emit(
+                                &task_id,
+                                Some(&conversation_id),
+                                AgentEventPayload::ToolStarted {
+                                    tool_call_id: call.id.clone(),
+                                    step_id: None,
+                                    tool_name: tool_def.name.clone(),
+                                    server_name: tool_def.server_name.clone(),
+                                    description: action_summary.clone(),
+                                    parallel_group_id: round_parallel_group.clone(),
+                                },
+                            )
+                            .await;
+                        let decision = match policy_decision {
+                            PolicyDecision::Deny { reason, .. }
+                            | PolicyDecision::RequirePlanApproval { reason } => {
+                                Some(ToolApprovalDecision::Deny {
+                                    reason: Some(reason),
+                                })
+                            }
+                            PolicyDecision::Allow if auto_approved => {
+                                Some(ToolApprovalDecision::Approve)
+                            }
+                            PolicyDecision::Allow => {
+                                emit_ignoring_closed(
+                                    &ctx,
+                                    ControlEvent::ToolActivityUpdated {
+                                        conversation_id: conversation_id.clone(),
                                         tool_call_id: call.id.clone(),
-                                        content: format!("Native tool error: {err}"),
-                                        is_error: true,
+                                        server_name: tool_def.server_name.clone(),
+                                        tool_name: tool_def.name.clone(),
+                                        action_summary: action_summary.clone(),
+                                        phase: ToolActivityPhase::AwaitingApproval,
                                     },
+                                )
+                                .await;
+                                let approval_id = new_ulid();
+                                ctx.activity
+                                    .emit(
+                                        &task_id,
+                                        Some(&conversation_id),
+                                        AgentEventPayload::ApprovalRequired {
+                                            approval_id: approval_id.clone(),
+                                            tool_call_id: Some(call.id.clone()),
+                                            title: action_summary.clone(),
+                                            description: format!(
+                                                "{} requested {}",
+                                                tool_def.server_name, tool_def.name
+                                            ),
+                                        },
+                                    )
+                                    .await;
+                                ctx.activity
+                                    .emit(
+                                        &task_id,
+                                        Some(&conversation_id),
+                                        AgentEventPayload::AgentWaiting {
+                                            reason: WaitingReason::UserApproval,
+                                            message: "Waiting for approval...".to_owned(),
+                                        },
+                                    )
+                                    .await;
+                                let (tx, rx) = oneshot::channel();
+                                ctx.pending_approvals
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .insert(approval_id.clone(), tx);
+
+                                emit_ignoring_closed(
+                                    &ctx,
+                                    ControlEvent::ToolApprovalRequested(PendingToolApproval {
+                                        approval_id: approval_id.clone(),
+                                        conversation_id: conversation_id.clone(),
+                                        tool_call_id: call.id.clone(),
+                                        server_id: tool_def.server_id.clone(),
+                                        server_name: tool_def.server_name.clone(),
+                                        tool_name: tool_def.name.clone(),
+                                        qualified_name: tool_def.qualified_name.clone(),
+                                        arguments_pretty,
+                                    }),
+                                )
+                                .await;
+
+                                let decision = tokio::select! {
+                                    biased;
+                                    () = plan.cancel.cancelled() => None,
+                                    res = rx => res.ok(),
+                                };
+
+                                ctx.pending_approvals
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .remove(&approval_id);
+                                emit_ignoring_closed(
+                                    &ctx,
+                                    ControlEvent::ToolApprovalResolved { approval_id },
+                                )
+                                .await;
+                                if matches!(decision, Some(ToolApprovalDecision::Approve)) {
+                                    ctx.activity
+                                        .emit(
+                                            &task_id,
+                                            Some(&conversation_id),
+                                            AgentEventPayload::AgentResumed {
+                                                message: deterministic_status_for_tool(
+                                                    &tool_def.name,
+                                                )
+                                                .to_owned(),
+                                            },
+                                        )
+                                        .await;
                                 }
-                            } else if let Some(cfg) =
-                                server_configs.get(&tool_def.server_id).cloned()
-                            {
-                                match ctx
+                                decision
+                            }
+                        };
+
+                        let Some(decision) = decision else {
+                            cancelled_during_tools = true;
+                            break;
+                        };
+                        let was_denied = matches!(&decision, ToolApprovalDecision::Deny { .. });
+                        if !was_denied {
+                            emit_ignoring_closed(
+                                &ctx,
+                                ControlEvent::ToolActivityUpdated {
+                                    conversation_id: conversation_id.clone(),
+                                    tool_call_id: call.id.clone(),
+                                    server_name: tool_def.server_name.clone(),
+                                    tool_name: tool_def.name.clone(),
+                                    action_summary: action_summary.clone(),
+                                    phase: ToolActivityPhase::Running,
+                                },
+                            )
+                            .await;
+                        }
+
+                        let tool_started = Instant::now();
+                        let mut created_artifact_path: Option<String> = None;
+                        let mut created_artifact_summary: Option<String> = None;
+                        let mut created_artifact_is_new = false;
+                        let exec_res = match decision {
+                            ToolApprovalDecision::Deny { reason } => ToolExecutionResult {
+                                tool_call_id: call.id.clone(),
+                                content: reason
+                                    .unwrap_or_else(|| "Tool execution denied by user.".to_owned()),
+                                is_error: true,
+                            },
+                            ToolApprovalDecision::Approve => {
+                                if let Some(native_outcome) = ctx
                                     .deps
-                                    .mcp_client
-                                    .call_tool(
-                                        cfg,
+                                    .tool_registry
+                                    .call_native(
+                                        &tool_ctx,
                                         call.id.clone(),
-                                        tool_def.name.clone(),
+                                        &tool_def.qualified_name,
                                         parsed_args.clone(),
                                         plan.cancel.clone(),
                                     )
                                     .await
                                 {
-                                    Ok(res) => res,
-                                    Err(ProviderError::Cancelled) => {
-                                        cancelled_during_tools = true;
-                                        break;
+                                    match native_outcome {
+                                        Ok(native_res) => {
+                                            if let Some(edit) = native_res.staged_edit {
+                                                created_artifact_path = Some(edit.rel_path.clone());
+                                                created_artifact_summary =
+                                                    Some(if edit.description.trim().is_empty() {
+                                                        "Staged for review".to_owned()
+                                                    } else {
+                                                        edit.description.clone()
+                                                    });
+                                                created_artifact_is_new =
+                                                    edit.original_content.is_empty();
+                                                ctx.activity
+                                                    .emit(
+                                                        &task_id,
+                                                        Some(&conversation_id),
+                                                        AgentEventPayload::ArtifactCreated {
+                                                            artifact_id: edit
+                                                                .id
+                                                                .as_str()
+                                                                .to_owned(),
+                                                            artifact_kind: ArtifactKind::StagedEdit,
+                                                            title: edit.rel_path.clone(),
+                                                            path: Some(edit.rel_path.clone()),
+                                                            summary: edit.description.clone(),
+                                                            is_partial: true,
+                                                        },
+                                                    )
+                                                    .await;
+                                                if let Ok(mut res) = Resource::new_workspace_file(
+                                                    edit.project_id.clone(),
+                                                    Some(conversation_id.clone()),
+                                                    &edit.rel_path,
+                                                    ResourceOrigin::AgentGenerated,
+                                                    if edit.original_content.is_empty() {
+                                                        ResourceLifecycleState::Created
+                                                    } else {
+                                                        ResourceLifecycleState::Modified
+                                                    },
+                                                ) {
+                                                    res.size_bytes =
+                                                        Some(edit.proposed_content.len() as u64);
+                                                    res.staged_edit_id = Some(edit.id.clone());
+                                                    res.task_id = Some(task_id.clone());
+                                                    if ctx
+                                                        .deps
+                                                        .resources
+                                                        .upsert_resource(res.clone())
+                                                        .await
+                                                        .is_ok()
+                                                    {
+                                                        let presentation = if edit
+                                                            .original_content
+                                                            .is_empty()
+                                                        {
+                                                            FilePresentation::GeneratedArtifactCard
+                                                        } else {
+                                                            FilePresentation::ModifiedFileCard
+                                                        };
+                                                        if !turn_resource_refs
+                                                            .iter()
+                                                            .any(|(id, _)| id == &res.id)
+                                                        {
+                                                            turn_resource_refs.push((
+                                                                res.id.clone(),
+                                                                presentation,
+                                                            ));
+                                                        }
+                                                        emit_ignoring_closed(
+                                                            &ctx,
+                                                            ControlEvent::ResourceUpdated(res),
+                                                        )
+                                                        .await;
+                                                    }
+                                                }
+                                                let snapshot = {
+                                                    let mut edits = ctx
+                                                        .staged_edits
+                                                        .lock()
+                                                        .unwrap_or_else(PoisonError::into_inner);
+                                                    edits.push(edit);
+                                                    edits.clone()
+                                                };
+                                                emit_ignoring_closed(
+                                                    &ctx,
+                                                    ControlEvent::StagedEditsUpdated(snapshot),
+                                                )
+                                                .await;
+                                            } else if tool_def.name == "read_file"
+                                                && !native_res.result.is_error
+                                                && let Some(ref rel_path) = target_path_arg
+                                                && let Ok(res) = Resource::new_workspace_file(
+                                                    plan.conversation.project_id.clone(),
+                                                    Some(conversation_id.clone()),
+                                                    rel_path,
+                                                    ResourceOrigin::ProjectExisting,
+                                                    ResourceLifecycleState::Existing,
+                                                )
+                                                && ctx
+                                                    .deps
+                                                    .resources
+                                                    .upsert_resource(res.clone())
+                                                    .await
+                                                    .is_ok()
+                                            {
+                                                if !turn_resource_refs
+                                                    .iter()
+                                                    .any(|(id, _)| id == &res.id)
+                                                {
+                                                    turn_resource_refs.push((
+                                                        res.id.clone(),
+                                                        FilePresentation::InlineChip,
+                                                    ));
+                                                }
+                                                emit_ignoring_closed(
+                                                    &ctx,
+                                                    ControlEvent::ResourceUpdated(res),
+                                                )
+                                                .await;
+                                            }
+                                            native_res.result
+                                        }
+                                        Err(ProviderError::Cancelled) => {
+                                            cancelled_during_tools = true;
+                                            break;
+                                        }
+                                        Err(err) => ToolExecutionResult {
+                                            tool_call_id: call.id.clone(),
+                                            content: format!("Native tool error: {err}"),
+                                            is_error: true,
+                                        },
                                     }
-                                    Err(err) => ToolExecutionResult {
+                                } else if let Some(cfg) =
+                                    server_configs.get(&tool_def.server_id).cloned()
+                                {
+                                    match ctx
+                                        .deps
+                                        .mcp_client
+                                        .call_tool(
+                                            cfg,
+                                            call.id.clone(),
+                                            tool_def.name.clone(),
+                                            parsed_args.clone(),
+                                            plan.cancel.clone(),
+                                        )
+                                        .await
+                                    {
+                                        Ok(res) => res,
+                                        Err(ProviderError::Cancelled) => {
+                                            cancelled_during_tools = true;
+                                            break;
+                                        }
+                                        Err(err) => ToolExecutionResult {
+                                            tool_call_id: call.id.clone(),
+                                            content: format!("Tool execution error: {err}"),
+                                            is_error: true,
+                                        },
+                                    }
+                                } else {
+                                    ToolExecutionResult {
                                         tool_call_id: call.id.clone(),
-                                        content: format!("Tool execution error: {err}"),
+                                        content: format!(
+                                            "MCP server '{}' is no longer configured.",
+                                            tool_def.server_name
+                                        ),
                                         is_error: true,
-                                    },
-                                }
-                            } else {
-                                ToolExecutionResult {
-                                    tool_call_id: call.id.clone(),
-                                    content: format!(
-                                        "MCP server '{}' is no longer configured.",
-                                        tool_def.server_name
-                                    ),
-                                    is_error: true,
+                                    }
                                 }
                             }
-                        }
-                    };
-                    let tool_elapsed_ms =
-                        u64::try_from(tool_started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                    total_tools_executed = total_tools_executed.saturating_add(1);
-                    if was_denied || exec_res.is_error {
-                        ctx.activity
-                            .emit(
-                                &task_id,
-                                Some(&conversation_id),
-                                AgentEventPayload::ToolFailed {
-                                    tool_call_id: call.id.clone(),
-                                    tool_name: tool_def.name.clone(),
-                                    error: exec_res.content.chars().take(240).collect(),
-                                    duration_ms: Some(tool_elapsed_ms),
-                                    recoverable: !was_denied,
-                                },
-                            )
-                            .await;
-                    } else {
-                        let result_summary: String =
-                            created_artifact_summary.unwrap_or_else(|| {
-                                exec_res
-                                    .content
-                                    .lines()
-                                    .next()
-                                    .unwrap_or_default()
-                                    .chars()
-                                    .take(140)
-                                    .collect()
-                            });
-                        let partial_result = partial_result_for_tool(
-                            &tool_def.name,
-                            &result_summary,
-                            created_artifact_path.or(target_path_arg),
-                            created_artifact_is_new,
-                        );
-                        ctx.activity
-                            .emit(
-                                &task_id,
-                                Some(&conversation_id),
-                                AgentEventPayload::ToolCompleted {
-                                    tool_call_id: call.id.clone(),
-                                    tool_name: tool_def.name.clone(),
-                                    result_summary,
-                                    duration_ms: Some(tool_elapsed_ms),
-                                    partial_result,
-                                },
-                            )
-                            .await;
-                    }
-                    emit_ignoring_closed(
-                        &ctx,
-                        ControlEvent::ToolActivityUpdated {
-                            conversation_id: conversation_id.clone(),
-                            tool_call_id: call.id.clone(),
-                            server_name: tool_def.server_name.clone(),
-                            tool_name: tool_def.name.clone(),
-                            action_summary: action_summary.clone(),
-                            phase: if was_denied {
-                                ToolActivityPhase::Denied
-                            } else if exec_res.is_error {
-                                ToolActivityPhase::Failed
-                            } else {
-                                ToolActivityPhase::Completed
-                            },
-                        },
-                    )
-                    .await;
-                    if !was_denied {
-                        let action_rec = ExecutedActionRecord {
-                            tool_name: tool_def.name.clone(),
-                            target_paths: extract_argument_paths(&parsed_args),
-                            mutating: !matches!(safety_class, ToolSafetyClass::ReadOnly),
-                            succeeded: !exec_res.is_error,
-                            plan_step_id: None,
                         };
-                        {
-                            let mut actions_map = ctx
-                                .executed_actions
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner);
-                            let list = actions_map.entry(conversation_id.clone()).or_default();
-                            list.push(action_rec);
-                            if list.len() > 128 {
-                                let excess = list.len() - 128;
-                                list.drain(0..excess);
-                            }
+                        let tool_elapsed_ms =
+                            u64::try_from(tool_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        total_tools_executed = total_tools_executed.saturating_add(1);
+                        if was_denied || exec_res.is_error {
+                            ctx.activity
+                                .emit(
+                                    &task_id,
+                                    Some(&conversation_id),
+                                    AgentEventPayload::ToolFailed {
+                                        tool_call_id: call.id.clone(),
+                                        tool_name: tool_def.name.clone(),
+                                        error: exec_res.content.chars().take(240).collect(),
+                                        duration_ms: Some(tool_elapsed_ms),
+                                        recoverable: !was_denied,
+                                    },
+                                )
+                                .await;
+                        } else {
+                            let result_summary: String =
+                                created_artifact_summary.unwrap_or_else(|| {
+                                    exec_res
+                                        .content
+                                        .lines()
+                                        .next()
+                                        .unwrap_or_default()
+                                        .chars()
+                                        .take(140)
+                                        .collect()
+                                });
+                            let partial_result = partial_result_for_tool(
+                                &tool_def.name,
+                                &result_summary,
+                                created_artifact_path.or(target_path_arg),
+                                created_artifact_is_new,
+                            );
+                            ctx.activity
+                                .emit(
+                                    &task_id,
+                                    Some(&conversation_id),
+                                    AgentEventPayload::ToolCompleted {
+                                        tool_call_id: call.id.clone(),
+                                        tool_name: tool_def.name.clone(),
+                                        result_summary,
+                                        duration_ms: Some(tool_elapsed_ms),
+                                        partial_result,
+                                    },
+                                )
+                                .await;
                         }
-                        if let Some(mut goal) = active_goal {
-                            if let Some(sub) = goal.subgoal_stack.last_mut() {
-                                sub.steps_taken = sub.steps_taken.saturating_add(1);
-                                let _ = ctx
-                                    .deps
-                                    .goal_contracts
-                                    .upsert_goal_contract(goal.clone())
+                        emit_ignoring_closed(
+                            &ctx,
+                            ControlEvent::ToolActivityUpdated {
+                                conversation_id: conversation_id.clone(),
+                                tool_call_id: call.id.clone(),
+                                server_name: tool_def.server_name.clone(),
+                                tool_name: tool_def.name.clone(),
+                                action_summary: action_summary.clone(),
+                                phase: if was_denied {
+                                    ToolActivityPhase::Denied
+                                } else if exec_res.is_error {
+                                    ToolActivityPhase::Failed
+                                } else {
+                                    ToolActivityPhase::Completed
+                                },
+                            },
+                        )
+                        .await;
+                        if !was_denied {
+                            let action_rec = ExecutedActionRecord {
+                                tool_name: tool_def.name.clone(),
+                                target_paths: extract_argument_paths(&parsed_args),
+                                mutating: !matches!(safety_class, ToolSafetyClass::ReadOnly),
+                                succeeded: !exec_res.is_error,
+                                plan_step_id: None,
+                            };
+                            {
+                                let mut actions_map = ctx
+                                    .executed_actions
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner);
+                                let list = actions_map.entry(conversation_id.clone()).or_default();
+                                list.push(action_rec);
+                                if list.len() > 128 {
+                                    let excess = list.len() - 128;
+                                    list.drain(0..excess);
+                                }
+                            }
+                            if let Some(mut goal) = active_goal {
+                                if let Some(sub) = goal.subgoal_stack.last_mut() {
+                                    sub.steps_taken = sub.steps_taken.saturating_add(1);
+                                    let _ = ctx
+                                        .deps
+                                        .goal_contracts
+                                        .upsert_goal_contract(goal.clone())
+                                        .await;
+                                }
+                                emit_goal_contract_snapshot(&ctx, &conversation_id, Some(goal))
                                     .await;
                             }
-                            emit_goal_contract_snapshot(&ctx, &conversation_id, Some(goal)).await;
                         }
+                        (
+                            exec_res,
+                            tool_def.name,
+                            tool_def.server_name,
+                            action_summary,
+                        )
                     }
-                    (exec_res, tool_def.name, tool_def.server_name)
-                }
-            };
+                };
 
             let tool_now = unix_timestamp_secs();
             let tool_msg = Message {
@@ -6016,6 +6190,7 @@ async fn run_persisted_chat_turn(
                     "tool_call_id": result.tool_call_id,
                     "tool_name": display_tool_name,
                     "server_name": display_server_name,
+                    "action_summary": display_action_summary,
                     "is_error": result.is_error,
                 }),
                 created_at: tool_now,
@@ -6141,6 +6316,7 @@ async fn run_persisted_chat_turn_inner(
     model_id: &ModelId,
     prompt_branch: &[Message],
     assistant_prefill: Option<String>,
+    recovery_attempt: u8,
     cancel: &CancellationToken,
     live_snapshot: Option<&Arc<StdMutex<Option<LiveStreamSnapshot>>>>,
     accumulated_content: &mut String,
@@ -6353,12 +6529,14 @@ async fn run_persisted_chat_turn_inner(
     let available_skills = load_resolved_skills(ctx, bound_project.as_ref().map(|p| &p.id))
         .await
         .unwrap_or_default();
-    let selected_skills = select_skills_for_turn(
+    let mut selected_skills = select_skills_for_turn(
         &available_skills,
         bound_project.as_ref().map(|p| &p.id),
         latest_user_query,
         2,
     );
+    // Prompt Cache-Aware ordering: keep active skills in deterministic slug order.
+    selected_skills.sort_by(|a, b| a.skill.slug.cmp(&b.skill.slug));
     let mut skill_ref_snippets: HashMap<(String, String), String> = HashMap::new();
     for item in &selected_skills {
         if item.explicit && !item.skill.source_dir.is_empty() {
@@ -6394,11 +6572,12 @@ async fn run_persisted_chat_turn_inner(
     };
 
     let tool_ctx = resolve_tool_ctx_for_conversation(ctx, conversation).await;
-    let tools = if caps.supports_tools == CapabilitySupport::Supported {
+    let mut tools = if caps.supports_tools == CapabilitySupport::Supported {
         active_unified_tools_for_turn(ctx, &tool_ctx).await
     } else {
         Vec::new()
     };
+    sort_tools_deterministically(&mut tools);
 
     let has_coding_tools = tools
         .iter()
@@ -6438,16 +6617,68 @@ async fn run_persisted_chat_turn_inner(
     }
     let effective_system_final = effective_parts.join("\n\n");
 
+    let mut context_cfg =
+        ContextBudgetConfig::for_context_length(caps.context_length, params.max_tokens)
+            .with_model_id(model_id.as_str());
+    if recovery_attempt > 0 {
+        context_cfg = context_cfg.compacted_for_recovery(recovery_attempt);
+    }
+
+    // M10.6b Adaptive Attachment Ingestion: choose DirectInclusion, ExtractedText,
+    // ChunkedSelectiveRetrieval, or SummaryOnly based on document size and remaining budget.
+    let mut attachment_traces: Vec<ContextTraceEntry> = Vec::new();
+    let doc_budget_hint = context_cfg.input_budget_tokens();
+    for docs in docs_by_message.values_mut() {
+        for doc in docs.iter_mut() {
+            let adapted = ingest_document_adaptively(
+                &doc.filename,
+                &doc.text,
+                latest_user_query,
+                doc_budget_hint,
+                context_cfg.tokenizer_profile,
+            );
+            doc.text = adapted.content;
+            attachment_traces.push(ContextTraceEntry {
+                category: "attachment".to_owned(),
+                label: format!("{} ({})", doc.filename, adapted.strategy.label()),
+                tokens: adapted.estimated_tokens,
+                disposition: if matches!(
+                    adapted.strategy,
+                    crate::context::AttachmentIngestionStrategy::DirectInclusion
+                        | crate::context::AttachmentIngestionStrategy::ExtractedText
+                ) {
+                    ContextItemDisposition::Included
+                } else {
+                    ContextItemDisposition::Compressed
+                },
+                reason: format!(
+                    "Adaptive ingestion selected {} ({}/{} chunks).",
+                    adapted.strategy.label(),
+                    adapted.selected_chunks,
+                    adapted.total_chunks
+                ),
+            });
+        }
+    }
+
     let mut raw_messages = build_chat_messages_with_attachments(
         &effective_system_final,
         prompt_branch,
         &images_by_message,
         &docs_by_message,
     );
-    // Enforce Trust Boundaries on tool outputs before sending to the model (keeping SQLite raw).
-    // Always wrap when a Goal Contract is active or when override/injection directives appear.
+    // M10.6b Context-Aware Tool Output Limits + M10.6a Trust Boundaries on outgoing tool outputs
+    // (preserving full raw outputs inside SQLite).
     for msg in &mut raw_messages {
         if msg.role == MessageRole::Tool && !msg.content.trim().is_empty() {
+            let (bounded, was_bounded) = bound_tool_output_for_budget(
+                &msg.content,
+                context_cfg.input_budget_tokens(),
+                context_cfg.tokenizer_profile,
+            );
+            if was_bounded {
+                msg.content = bounded;
+            }
             let label = msg.tool_call_id.as_deref().unwrap_or("tool");
             let isolated = wrap_untrusted_content(TrustSource::ToolOutput, label, &msg.content);
             if active_goal.is_some() || !isolated.flagged_directives.is_empty() {
@@ -6468,8 +6699,6 @@ async fn run_persisted_chat_turn_inner(
         Vec::new()
     };
 
-    let context_cfg =
-        ContextBudgetConfig::for_context_length(caps.context_length, params.max_tokens);
     let (messages, mut context_report) = assemble_context_adaptive(
         raw_messages,
         &rag_chunks,
@@ -6477,6 +6706,26 @@ async fn run_persisted_chat_turn_inner(
         latest_user_query,
         &context_cfg,
     );
+    let mut critical_facts: Vec<String> = Vec::new();
+    if let Some(ref goal) = active_goal {
+        critical_facts.push(goal.objective.clone());
+        critical_facts.extend(goal.constraints.iter().cloned());
+    }
+    let raw_for_quality = context_report
+        .estimated_prompt_tokens
+        .max(context_report.category_tokens.total_prompt_tokens());
+    let mut quality = evaluate_context_quality(
+        &messages,
+        &critical_facts,
+        raw_for_quality,
+        context_report.estimated_prompt_tokens,
+        context_report.quality.prefix_cache_stable,
+        context_report.quality.prefix_fingerprint,
+        context_report.category_tokens.output_reserve,
+    );
+    quality.overflow_recovery_attempts = recovery_attempt;
+    context_report.quality = quality;
+    context_report.trace.extend(attachment_traces);
     let output_reserve = u32::try_from(context_report.category_tokens.output_reserve)
         .unwrap_or(u32::MAX)
         .max(1);
@@ -9827,7 +10076,7 @@ async fn handle_propose_goal_plan_cmd(
             true,
         )
     });
-    if let Err(err) = contract.propose_plan(plan) {
+    if let Err(err) = contract.propose_plan(plan.clone()) {
         emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
         return;
     }
@@ -9840,7 +10089,79 @@ async fn handle_propose_goal_plan_cmd(
         emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
         return;
     }
-    emit_goal_contract_snapshot(ctx, &conversation_id, Some(contract)).await;
+    emit_goal_contract_snapshot(ctx, &conversation_id, Some(contract.clone())).await;
+
+    // Mirror into the full Plan Mode ExecutionPlan so the interactive Plan Review UI stays synced.
+    let plan_steps: Vec<PlanStepItem> = plan
+        .steps
+        .iter()
+        .enumerate()
+        .map(|(idx, step)| {
+            let op_class = if step.mutating {
+                PlanOperationClass::FileModification
+            } else {
+                PlanOperationClass::ReadOnly
+            };
+            PlanStepItem {
+                id: step.id.clone(),
+                order: idx + 1,
+                title: step.title.clone(),
+                short_description: step.tool_hint.clone().unwrap_or_default(),
+                detailed_description: String::new(),
+                expected_actions: Vec::new(),
+                operation_class: op_class,
+                depends_on: Vec::new(),
+                expected_files: step
+                    .target_paths
+                    .iter()
+                    .map(|p| PlanFileImpact {
+                        path: p.clone(),
+                        action: if step.mutating {
+                            PlannedFileAction::Modify
+                        } else {
+                            PlannedFileAction::Inspect
+                        },
+                        resource_id: None,
+                        lifecycle: ResourceLifecycleState::Planned,
+                        actual_performed: false,
+                    })
+                    .collect(),
+                risks: Vec::new(),
+                completion_criteria: Vec::new(),
+                status: if step.completed {
+                    PlanItemStatus::Completed
+                } else {
+                    PlanItemStatus::Pending
+                },
+                actual_summary: None,
+                non_idempotent: false,
+            }
+        })
+        .collect();
+    if !plan_steps.is_empty() {
+        let exec_plan = PlanManager::create_plan(
+            contract.project_id.clone(),
+            Some(conversation_id),
+            Some(contract.id),
+            if plan.summary.trim().is_empty() {
+                "Execution Plan".to_owned()
+            } else {
+                plan.summary.clone()
+            },
+            contract.objective,
+            plan.summary,
+            contract.constraints,
+            plan_steps,
+            Vec::new(),
+            Vec::new(),
+            contract
+                .success_criteria
+                .into_iter()
+                .map(|c| c.description)
+                .collect(),
+        );
+        persist_and_emit_plan(ctx, exec_plan).await;
+    }
 }
 
 async fn handle_approve_goal_plan_cmd(ctx: &RuntimeCtx, conversation_id: ConversationId) {

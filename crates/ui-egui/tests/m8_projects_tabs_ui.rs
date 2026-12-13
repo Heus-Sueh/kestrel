@@ -394,6 +394,7 @@ fn m8_ui_projects_view_session_tabs_fork_and_background_jobs_settle_zero_idle_re
                 disposition: ContextItemDisposition::Included,
                 reason: "Top lexical match from project files".into(),
             }],
+            ..Default::default()
         },
     });
     state.apply_control_event(ControlEvent::ContextAssembled {
@@ -428,6 +429,7 @@ fn m8_ui_projects_view_session_tabs_fork_and_background_jobs_settle_zero_idle_re
                 disposition: ContextItemDisposition::Pruned,
                 reason: "Trimmed oversized historical tool output".into(),
             }],
+            ..Default::default()
         },
     });
     assert_eq!(state.active_chat.context_history.len(), 2);

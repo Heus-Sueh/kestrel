@@ -1248,6 +1248,19 @@ fn render_message_stream(
                     });
                     let tool_title = activity
                         .map(|item| user_facing_tool_summary(&item.action_summary).to_owned())
+                        .or_else(|| {
+                            msg_metadata
+                                .get("action_summary")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.trim().is_empty())
+                                .map(|s| user_facing_tool_summary(s).to_owned())
+                        })
+                        .or_else(|| {
+                            derive_tool_message_title(
+                                msg_metadata.get("tool_name").and_then(|v| v.as_str()),
+                                &content,
+                            )
+                        })
                         .unwrap_or_else(|| "Agent action".to_owned());
                     let border = if is_err {
                         tokens.status_error
@@ -2331,10 +2344,12 @@ fn render_floating_composer(
                         });
                     });
                     ui.add_space(6.0);
+                    let desired_list_h = (suggestions.len() as f32 * 64.0).clamp(64.0, 240.0);
                     egui::ScrollArea::vertical()
                         .id_salt("kestrel_skill_picker_scroll")
+                        .min_scrolled_height(desired_list_h)
                         .max_height(240.0)
-                        .auto_shrink([false, true])
+                        .auto_shrink([false, false])
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             let total = suggestions.len();
@@ -2374,7 +2389,7 @@ fn render_floating_composer(
                                     ui.painter().rect_stroke(
                                         row_resp.rect,
                                         CornerRadius::same(8),
-                                        Stroke::new(1.0, tokens.accent_primary),
+                                        Stroke::new(1.0, tokens.border_control),
                                         egui::StrokeKind::Inside,
                                     );
                                 }
@@ -3621,4 +3636,32 @@ fn truncate_skill_desc(raw: &str, max_chars: usize) -> String {
         clipped.push('…');
         clipped
     }
+}
+
+fn derive_tool_message_title(tool_name: Option<&str>, content: &str) -> Option<String> {
+    let trimmed = content.trim();
+    if let Some(rest) = trimmed.strip_prefix("File: ")
+        && let Some(path) = rest.lines().next().map(str::trim).filter(|s| !s.is_empty())
+    {
+        return Some(format!("Read {path}"));
+    }
+    if let Some(for_pos) = trimmed.find(" for '") {
+        let after = &trimmed[for_pos + 6..];
+        if let Some(end_quote) = after.find('\'') {
+            let path = &after[..end_quote];
+            if !path.is_empty() {
+                return Some(format!("Proposed edit {path}"));
+            }
+        }
+    }
+    tool_name
+        .filter(|s| !s.trim().is_empty())
+        .map(|name| match name {
+            "propose_edit" => "Proposed file edit".to_owned(),
+            "read_file" => "Read workspace file".to_owned(),
+            "list_dir" => "Listed project files".to_owned(),
+            "search_code" => "Searched workspace".to_owned(),
+            "run_command" => "Ran command".to_owned(),
+            other => other.replace('_', " "),
+        })
 }
