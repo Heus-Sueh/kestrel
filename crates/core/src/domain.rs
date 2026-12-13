@@ -296,6 +296,9 @@ pub struct AppSettings {
     /// When `true`, exposes native `web__search` and `web__fetch_page` tools in chat turns (`M10.6c`).
     #[serde(default)]
     pub web_search_enabled: bool,
+    /// Optional slugs of Agent Skills pinned by the user for automatic inclusion (respecting enabled state).
+    #[serde(default)]
+    pub pinned_skills: Vec<String>,
 }
 
 impl AppSettings {
@@ -346,6 +349,7 @@ impl Default for AppSettings {
             advanced_mode: false,
             tool_approval_mode: ToolApprovalMode::AskEveryAction,
             web_search_enabled: false,
+            pinned_skills: Vec::new(),
         }
     }
 }

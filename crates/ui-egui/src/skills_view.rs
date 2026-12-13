@@ -336,6 +336,32 @@ fn render_skills_tab(
                         .color(tokens.text_muted),
                 );
 
+                let is_pinned = state
+                    .settings
+                    .pinned_skills
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case(&skill.slug));
+                let pin_btn = ui.small_button(if is_pinned { "Pinned" } else { "Pin" });
+                pin_btn.widget_info(|| {
+                    WidgetInfo::selected(
+                        Role::CheckBox,
+                        true,
+                        is_pinned,
+                        format!("Pin skill {}", skill.slug),
+                    )
+                });
+                if pin_btn.clicked() {
+                    if is_pinned {
+                        state
+                            .settings
+                            .pinned_skills
+                            .retain(|s| !s.eq_ignore_ascii_case(&skill.slug));
+                    } else {
+                        state.settings.pinned_skills.push(skill.slug.clone());
+                    }
+                    on_command(AppCommand::UpdateSettings(state.settings.clone()));
+                }
+
                 let use_btn = ui.small_button("Use in Chat");
                 use_btn.widget_info(|| {
                     WidgetInfo::labeled(Role::Button, true, format!("Use skill @{}", skill.slug))

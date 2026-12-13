@@ -18,6 +18,7 @@ pub mod retrieval;
 pub mod runtime;
 pub mod skill_packs;
 pub mod skills;
+pub mod small_model;
 pub mod structured;
 pub mod subagents;
 pub mod tools;

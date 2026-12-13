@@ -6,7 +6,7 @@ use kestrel_core::error::StorageError;
 use rusqlite::Connection;
 
 /// Current SQLite schema version supported by this build.
-pub const CURRENT_DB_SCHEMA_VERSION: u32 = 8;
+pub const CURRENT_DB_SCHEMA_VERSION: u32 = 9;
 
 const MIGRATION_V1_SQL: &str = r#"
 CREATE TABLE providers (
@@ -327,6 +327,48 @@ CREATE TABLE IF NOT EXISTS embedding_cache (
 );
 "#;
 
+const MIGRATION_V9_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS working_memory_states (
+    conversation_id TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
+    project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+    revision INTEGER NOT NULL,
+    state_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS skill_execution_stats (
+    skill_slug TEXT PRIMARY KEY,
+    samples INTEGER NOT NULL DEFAULT 0,
+    successes INTEGER NOT NULL DEFAULT 0,
+    total_token_overhead INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS execution_patterns (
+    id TEXT PRIMARY KEY,
+    project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+    task_type TEXT NOT NULL,
+    pattern_json TEXT NOT NULL,
+    verified INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_execution_patterns_project
+    ON execution_patterns(project_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS failure_patterns (
+    id TEXT PRIMARY KEY,
+    project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+    category TEXT NOT NULL,
+    signature TEXT NOT NULL,
+    pattern_json TEXT NOT NULL,
+    verified INTEGER NOT NULL DEFAULT 0,
+    expires_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_failure_patterns_project_expiry
+    ON failure_patterns(project_id, expires_at DESC);
+"#;
+
 pub(crate) fn map_db_err(err: rusqlite::Error) -> StorageError {
     StorageError::Database(err.to_string())
 }
@@ -478,6 +520,15 @@ fn run_migrations(conn: &mut Connection) -> Result<(), StorageError> {
         tx.execute_batch(MIGRATION_V8_SQL).map_err(map_db_err)?;
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (8, ?1)",
+            [applied_at],
+        )
+        .map_err(map_db_err)?;
+    }
+
+    if current_version < 9 {
+        tx.execute_batch(MIGRATION_V9_SQL).map_err(map_db_err)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (9, ?1)",
             [applied_at],
         )
         .map_err(map_db_err)?;

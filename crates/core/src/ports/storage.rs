@@ -20,6 +20,10 @@ use crate::plan_mode::{ExecutionPlan, PlanId};
 use crate::ports::BoxFuture;
 use crate::resources::{MessageResourceLink, Resource, ResourceId};
 use crate::retrieval::{VectorEntry, VectorSearchHit};
+use crate::small_model::{
+    ExecutionPatternRecord, FailurePatternRecord, SkillHistoricalStats, SkillMetadataManifest,
+    StructuredWorkingMemory,
+};
 
 /// Repository port for conversations, branched message trees, and FTS5 search.
 pub trait ConversationRepository: Send + Sync {
@@ -365,6 +369,16 @@ pub trait SkillStore: Send + Sync {
         rel_path: &'a str,
         max_bytes: usize,
     ) -> BoxFuture<'a, Result<String, StorageError>>;
+
+    /// Optionally discovers and validates Kestrel-specific `kestrel-skill.yaml` metadata manifests
+    /// alongside discovered `SKILL.md` directories (preserving full backward compatibility).
+    fn discover_skill_manifests<'a>(
+        &'a self,
+        _skills: &'a [SkillRecord],
+    ) -> BoxFuture<'a, Result<std::collections::HashMap<String, SkillMetadataManifest>, StorageError>>
+    {
+        Box::pin(async { Ok(std::collections::HashMap::new()) })
+    }
 }
 
 /// Repository port for persisted skill enable/disable overrides and reusable Prompt Templates
@@ -539,6 +553,54 @@ pub trait VectorStore: Send + Sync {
         doc_id: &'a str,
         model_id: &'a str,
     ) -> BoxFuture<'a, Result<Option<String>, StorageError>>;
+}
+
+/// Repository port for runtime-owned Structured Working Memory, Skill historical evaluation
+/// stats, and verified execution/failure patterns (`SQLite v9`, M9 Small-Model Optimization).
+pub trait WorkingMemoryRepository: Send + Sync {
+    fn upsert_working_memory(
+        &self,
+        memory: StructuredWorkingMemory,
+    ) -> BoxFuture<'_, Result<(), StorageError>>;
+
+    fn get_working_memory<'a>(
+        &'a self,
+        conversation_id: &'a ConversationId,
+    ) -> BoxFuture<'a, Result<Option<StructuredWorkingMemory>, StorageError>>;
+
+    fn record_skill_outcome<'a>(
+        &'a self,
+        skill_slug: &'a str,
+        succeeded: bool,
+        token_overhead: u32,
+    ) -> BoxFuture<'a, Result<(), StorageError>>;
+
+    fn list_skill_stats(
+        &self,
+    ) -> BoxFuture<'_, Result<std::collections::HashMap<String, SkillHistoricalStats>, StorageError>>;
+
+    fn upsert_execution_pattern(
+        &self,
+        pattern: ExecutionPatternRecord,
+    ) -> BoxFuture<'_, Result<(), StorageError>>;
+
+    fn list_execution_patterns<'a>(
+        &'a self,
+        project_id: Option<&'a ProjectId>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<ExecutionPatternRecord>, StorageError>>;
+
+    fn upsert_failure_pattern(
+        &self,
+        pattern: FailurePatternRecord,
+    ) -> BoxFuture<'_, Result<(), StorageError>>;
+
+    fn list_failure_patterns<'a>(
+        &'a self,
+        project_id: Option<&'a ProjectId>,
+        now_secs: i64,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<FailurePatternRecord>, StorageError>>;
 }
 
 /// Port for atomic UTF-8 export writes and size-bounded import reads outside `kestrel-core`.

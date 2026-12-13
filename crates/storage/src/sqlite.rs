@@ -27,11 +27,14 @@ use kestrel_core::ports::storage::{
     AgentEventRepository, AssistantRepository, BackgroundJobRepository, ConversationRepository,
     GoalContractRepository, McpServerRepository, ModelSettingsRepository, PlanRepository,
     ProjectRepository, ProviderRepository, ResourceRepository, SkillAndTemplateRepository,
-    VectorStore,
+    VectorStore, WorkingMemoryRepository,
 };
 use kestrel_core::resources::{FilePresentation, MessageResourceLink, Resource, ResourceId};
 use kestrel_core::retrieval::{
     VectorEntry, VectorSearchHit, cosine_similarity, pack_f32_le, unpack_f32_le,
+};
+use kestrel_core::small_model::{
+    ExecutionPatternRecord, FailurePatternRecord, SkillHistoricalStats, StructuredWorkingMemory,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -333,6 +336,42 @@ enum DbRequest {
         doc_id: String,
         model_id: String,
         reply: oneshot::Sender<Result<Option<String>, StorageError>>,
+    },
+    UpsertWorkingMemory {
+        memory: StructuredWorkingMemory,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    GetWorkingMemory {
+        conversation_id: ConversationId,
+        reply: oneshot::Sender<Result<Option<StructuredWorkingMemory>, StorageError>>,
+    },
+    RecordSkillOutcome {
+        skill_slug: String,
+        succeeded: bool,
+        token_overhead: u32,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    ListSkillStats {
+        reply: oneshot::Sender<Result<HashMap<String, SkillHistoricalStats>, StorageError>>,
+    },
+    UpsertExecutionPattern {
+        pattern: ExecutionPatternRecord,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    ListExecutionPatterns {
+        project_id: Option<ProjectId>,
+        limit: usize,
+        reply: oneshot::Sender<Result<Vec<ExecutionPatternRecord>, StorageError>>,
+    },
+    UpsertFailurePattern {
+        pattern: FailurePatternRecord,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    ListFailurePatterns {
+        project_id: Option<ProjectId>,
+        now_secs: i64,
+        limit: usize,
+        reply: oneshot::Sender<Result<Vec<FailurePatternRecord>, StorageError>>,
     },
     ListProviders {
         reply: oneshot::Sender<Result<Vec<ProviderConfig>, StorageError>>,
@@ -1324,6 +1363,110 @@ impl VectorStore for SqliteStore {
     }
 }
 
+impl WorkingMemoryRepository for SqliteStore {
+    fn upsert_working_memory(
+        &self,
+        memory: StructuredWorkingMemory,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async move {
+            self.call(|reply| DbRequest::UpsertWorkingMemory { memory, reply })
+                .await
+        })
+    }
+
+    fn get_working_memory<'a>(
+        &'a self,
+        conversation_id: &'a ConversationId,
+    ) -> BoxFuture<'a, Result<Option<StructuredWorkingMemory>, StorageError>> {
+        let conversation_id = conversation_id.clone();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::GetWorkingMemory {
+                conversation_id,
+                reply,
+            })
+            .await
+        })
+    }
+
+    fn record_skill_outcome<'a>(
+        &'a self,
+        skill_slug: &'a str,
+        succeeded: bool,
+        token_overhead: u32,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        let skill_slug = skill_slug.to_owned();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::RecordSkillOutcome {
+                skill_slug,
+                succeeded,
+                token_overhead,
+                reply,
+            })
+            .await
+        })
+    }
+
+    fn list_skill_stats(
+        &self,
+    ) -> BoxFuture<'_, Result<HashMap<String, SkillHistoricalStats>, StorageError>> {
+        Box::pin(async move { self.call(|reply| DbRequest::ListSkillStats { reply }).await })
+    }
+
+    fn upsert_execution_pattern(
+        &self,
+        pattern: ExecutionPatternRecord,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async move {
+            self.call(|reply| DbRequest::UpsertExecutionPattern { pattern, reply })
+                .await
+        })
+    }
+
+    fn list_execution_patterns<'a>(
+        &'a self,
+        project_id: Option<&'a ProjectId>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<ExecutionPatternRecord>, StorageError>> {
+        let project_id = project_id.cloned();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::ListExecutionPatterns {
+                project_id,
+                limit,
+                reply,
+            })
+            .await
+        })
+    }
+
+    fn upsert_failure_pattern(
+        &self,
+        pattern: FailurePatternRecord,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async move {
+            self.call(|reply| DbRequest::UpsertFailurePattern { pattern, reply })
+                .await
+        })
+    }
+
+    fn list_failure_patterns<'a>(
+        &'a self,
+        project_id: Option<&'a ProjectId>,
+        now_secs: i64,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<FailurePatternRecord>, StorageError>> {
+        let project_id = project_id.cloned();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::ListFailurePatterns {
+                project_id,
+                now_secs,
+                limit,
+                reply,
+            })
+            .await
+        })
+    }
+}
+
 impl ProviderRepository for SqliteStore {
     fn list_providers(&self) -> BoxFuture<'_, Result<Vec<ProviderConfig>, StorageError>> {
         Box::pin(async move { self.call(|reply| DbRequest::ListProviders { reply }).await })
@@ -1774,6 +1917,61 @@ fn worker_main(
                 reply,
             } => {
                 let _ = reply.send(handle_get_indexed_sha256(&conn, &doc_id, &model_id));
+            }
+            DbRequest::UpsertWorkingMemory { memory, reply } => {
+                let _ = reply.send(handle_upsert_working_memory(&conn, memory));
+            }
+            DbRequest::GetWorkingMemory {
+                conversation_id,
+                reply,
+            } => {
+                let _ = reply.send(handle_get_working_memory(&conn, &conversation_id));
+            }
+            DbRequest::RecordSkillOutcome {
+                skill_slug,
+                succeeded,
+                token_overhead,
+                reply,
+            } => {
+                let _ = reply.send(handle_record_skill_outcome(
+                    &conn,
+                    &skill_slug,
+                    succeeded,
+                    token_overhead,
+                ));
+            }
+            DbRequest::ListSkillStats { reply } => {
+                let _ = reply.send(handle_list_skill_stats(&conn));
+            }
+            DbRequest::UpsertExecutionPattern { pattern, reply } => {
+                let _ = reply.send(handle_upsert_execution_pattern(&conn, pattern));
+            }
+            DbRequest::ListExecutionPatterns {
+                project_id,
+                limit,
+                reply,
+            } => {
+                let _ = reply.send(handle_list_execution_patterns(
+                    &conn,
+                    project_id.as_ref(),
+                    limit,
+                ));
+            }
+            DbRequest::UpsertFailurePattern { pattern, reply } => {
+                let _ = reply.send(handle_upsert_failure_pattern(&conn, pattern));
+            }
+            DbRequest::ListFailurePatterns {
+                project_id,
+                now_secs,
+                limit,
+                reply,
+            } => {
+                let _ = reply.send(handle_list_failure_patterns(
+                    &conn,
+                    project_id.as_ref(),
+                    now_secs,
+                    limit,
+                ));
             }
             DbRequest::ListProviders { reply } => {
                 let _ = reply.send(handle_list_providers(&conn));
@@ -4738,4 +4936,272 @@ fn handle_get_indexed_sha256(
     )
     .optional()
     .map_err(map_db_err)
+}
+
+fn handle_upsert_working_memory(
+    conn: &Connection,
+    memory: StructuredWorkingMemory,
+) -> Result<(), StorageError> {
+    let state_json = serialize_json(&memory)?;
+    conn.execute(
+        "INSERT INTO working_memory_states (
+            conversation_id, project_id, revision, state_json, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(conversation_id) DO UPDATE SET
+            project_id = excluded.project_id,
+            revision = excluded.revision,
+            state_json = excluded.state_json,
+            updated_at = excluded.updated_at",
+        params![
+            memory.conversation_id.as_str(),
+            memory.project_id.as_ref().map(ProjectId::as_str),
+            i64::from(memory.revision),
+            state_json,
+            memory.updated_at,
+        ],
+    )
+    .map_err(map_db_err)?;
+    Ok(())
+}
+
+fn handle_get_working_memory(
+    conn: &Connection,
+    conversation_id: &ConversationId,
+) -> Result<Option<StructuredWorkingMemory>, StorageError> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT state_json FROM working_memory_states WHERE conversation_id = ?1",
+            [conversation_id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(map_db_err)?;
+    match raw {
+        Some(json) => deserialize_json(&json).map(Some),
+        None => Ok(None),
+    }
+}
+
+fn handle_record_skill_outcome(
+    conn: &Connection,
+    skill_slug: &str,
+    succeeded: bool,
+    token_overhead: u32,
+) -> Result<(), StorageError> {
+    let slug = skill_slug.trim().to_ascii_lowercase();
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let updated_at = i64::try_from(now_secs).unwrap_or(i64::MAX);
+    let succ_inc: i64 = if succeeded { 1 } else { 0 };
+    conn.execute(
+        "INSERT INTO skill_execution_stats (
+            skill_slug, samples, successes, total_token_overhead, updated_at
+         ) VALUES (?1, 1, ?2, ?3, ?4)
+         ON CONFLICT(skill_slug) DO UPDATE SET
+            samples = skill_execution_stats.samples + 1,
+            successes = skill_execution_stats.successes + excluded.successes,
+            total_token_overhead = skill_execution_stats.total_token_overhead + excluded.total_token_overhead,
+            updated_at = excluded.updated_at",
+        params![slug, succ_inc, i64::from(token_overhead), updated_at],
+    )
+    .map_err(map_db_err)?;
+    Ok(())
+}
+
+fn handle_list_skill_stats(
+    conn: &Connection,
+) -> Result<HashMap<String, SkillHistoricalStats>, StorageError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT skill_slug, samples, successes, total_token_overhead
+             FROM skill_execution_stats",
+        )
+        .map_err(map_db_err)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })
+        .map_err(map_db_err)?;
+    let mut out = HashMap::new();
+    for row in rows {
+        let (slug, samples_i, successes_i, total_tok_i) = row.map_err(map_db_err)?;
+        let samples = u32::try_from(samples_i.max(0)).unwrap_or(u32::MAX);
+        let successes = u32::try_from(successes_i.max(0)).unwrap_or(0);
+        let total_tok = u64::try_from(total_tok_i.max(0)).unwrap_or(0);
+        let success_rate = if samples > 0 {
+            (successes as f32 / samples as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let avg_token_overhead = if samples > 0 {
+            u32::try_from(total_tok / u64::from(samples)).unwrap_or(u32::MAX)
+        } else {
+            0
+        };
+        out.insert(
+            slug,
+            SkillHistoricalStats {
+                samples,
+                success_rate,
+                avg_token_overhead,
+            },
+        );
+    }
+    Ok(out)
+}
+
+fn handle_upsert_execution_pattern(
+    conn: &Connection,
+    pattern: ExecutionPatternRecord,
+) -> Result<(), StorageError> {
+    let pattern_json = serialize_json(&pattern)?;
+    conn.execute(
+        "INSERT INTO execution_patterns (
+            id, project_id, task_type, pattern_json, verified, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(id) DO UPDATE SET
+            pattern_json = excluded.pattern_json,
+            verified = excluded.verified",
+        params![
+            pattern.id,
+            pattern.project_id.as_ref().map(ProjectId::as_str),
+            pattern.task_type.as_str(),
+            pattern_json,
+            i64::from(pattern.verified),
+            pattern.created_at,
+        ],
+    )
+    .map_err(map_db_err)?;
+    Ok(())
+}
+
+fn handle_list_execution_patterns(
+    conn: &Connection,
+    project_id: Option<&ProjectId>,
+    limit: usize,
+) -> Result<Vec<ExecutionPatternRecord>, StorageError> {
+    let lim = i64::try_from(limit.max(1)).unwrap_or(32);
+    let mut out = Vec::new();
+    match project_id {
+        Some(pid) => {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT pattern_json FROM execution_patterns
+                     WHERE project_id = ?1 OR project_id IS NULL
+                     ORDER BY verified DESC, created_at DESC
+                     LIMIT ?2",
+                )
+                .map_err(map_db_err)?;
+            let rows = stmt
+                .query_map(params![pid.as_str(), lim], |row| row.get::<_, String>(0))
+                .map_err(map_db_err)?;
+            for row in rows {
+                let raw = row.map_err(map_db_err)?;
+                out.push(deserialize_json(&raw)?);
+            }
+        }
+        None => {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT pattern_json FROM execution_patterns
+                     WHERE project_id IS NULL
+                     ORDER BY verified DESC, created_at DESC
+                     LIMIT ?1",
+                )
+                .map_err(map_db_err)?;
+            let rows = stmt
+                .query_map([lim], |row| row.get::<_, String>(0))
+                .map_err(map_db_err)?;
+            for row in rows {
+                let raw = row.map_err(map_db_err)?;
+                out.push(deserialize_json(&raw)?);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn handle_upsert_failure_pattern(
+    conn: &Connection,
+    pattern: FailurePatternRecord,
+) -> Result<(), StorageError> {
+    let pattern_json = serialize_json(&pattern)?;
+    conn.execute(
+        "INSERT INTO failure_patterns (
+            id, project_id, category, signature, pattern_json, verified, expires_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(id) DO UPDATE SET
+            pattern_json = excluded.pattern_json,
+            verified = excluded.verified,
+            expires_at = excluded.expires_at,
+            updated_at = excluded.updated_at",
+        params![
+            pattern.id,
+            pattern.project_id.as_ref().map(ProjectId::as_str),
+            pattern.category.as_str(),
+            pattern.signature,
+            pattern_json,
+            i64::from(pattern.verified),
+            pattern.expires_at,
+            pattern.updated_at,
+        ],
+    )
+    .map_err(map_db_err)?;
+    Ok(())
+}
+
+fn handle_list_failure_patterns(
+    conn: &Connection,
+    project_id: Option<&ProjectId>,
+    now_secs: i64,
+    limit: usize,
+) -> Result<Vec<FailurePatternRecord>, StorageError> {
+    let lim = i64::try_from(limit.max(1)).unwrap_or(32);
+    let mut out = Vec::new();
+    match project_id {
+        Some(pid) => {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT pattern_json FROM failure_patterns
+                     WHERE (project_id = ?1 OR project_id IS NULL) AND expires_at > ?2
+                     ORDER BY verified DESC, updated_at DESC
+                     LIMIT ?3",
+                )
+                .map_err(map_db_err)?;
+            let rows = stmt
+                .query_map(params![pid.as_str(), now_secs, lim], |row| {
+                    row.get::<_, String>(0)
+                })
+                .map_err(map_db_err)?;
+            for row in rows {
+                let raw = row.map_err(map_db_err)?;
+                out.push(deserialize_json(&raw)?);
+            }
+        }
+        None => {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT pattern_json FROM failure_patterns
+                     WHERE project_id IS NULL AND expires_at > ?1
+                     ORDER BY verified DESC, updated_at DESC
+                     LIMIT ?2",
+                )
+                .map_err(map_db_err)?;
+            let rows = stmt
+                .query_map(params![now_secs, lim], |row| row.get::<_, String>(0))
+                .map_err(map_db_err)?;
+            for row in rows {
+                let raw = row.map_err(map_db_err)?;
+                out.push(deserialize_json(&raw)?);
+            }
+        }
+    }
+    Ok(out)
 }

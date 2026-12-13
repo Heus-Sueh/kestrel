@@ -626,6 +626,7 @@ async fn toml_settings_atomic_roundtrip_reset_and_rejects_corrupt_or_future_sche
         advanced_mode: true,
         tool_approval_mode: kestrel_core::domain::ToolApprovalMode::AskEveryAction,
         web_search_enabled: true,
+        pinned_skills: vec!["rust-audit".into()],
     };
     store.save(&custom).await.unwrap();
     assert_eq!(store.load().await.unwrap(), custom);

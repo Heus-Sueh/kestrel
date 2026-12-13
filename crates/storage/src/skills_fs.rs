@@ -14,6 +14,7 @@ use kestrel_core::error::StorageError;
 use kestrel_core::ports::BoxFuture;
 use kestrel_core::ports::storage::SkillStore;
 use kestrel_core::skills::{format_skill_markdown, normalize_skill_slug, parse_skill_markdown};
+use kestrel_core::small_model::{SkillMetadataManifest, parse_skill_manifest_yaml};
 
 const MAX_SKILL_MD_BYTES: u64 = 512 * 1024;
 const MAX_REFERENCE_FILES_PER_SKILL: usize = 128;
@@ -147,6 +148,43 @@ impl SkillStore for LocalSkillStore {
             })
             .await
             .map_err(|err| StorageError::Io(format!("read skill reference task failed: {err}")))?
+        })
+    }
+
+    fn discover_skill_manifests<'a>(
+        &'a self,
+        skills: &'a [SkillRecord],
+    ) -> BoxFuture<'a, Result<std::collections::HashMap<String, SkillMetadataManifest>, StorageError>>
+    {
+        let pairs: Vec<(String, PathBuf)> = skills
+            .iter()
+            .filter(|s| !s.source_dir.is_empty())
+            .map(|s| (s.slug.to_ascii_lowercase(), PathBuf::from(&s.source_dir)))
+            .collect();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let mut map = std::collections::HashMap::new();
+                for (slug, dir) in pairs {
+                    let manifest_path = dir.join("kestrel-skill.yaml");
+                    if !manifest_path.is_file() {
+                        continue;
+                    }
+                    let Ok(meta) = fs::metadata(&manifest_path) else {
+                        continue;
+                    };
+                    if meta.len() > 64 * 1024 {
+                        continue;
+                    }
+                    if let Ok(raw) = fs::read_to_string(&manifest_path)
+                        && let Ok(parsed) = parse_skill_manifest_yaml(&raw, &slug)
+                    {
+                        map.insert(slug, parsed);
+                    }
+                }
+                Ok(map)
+            })
+            .await
+            .map_err(|err| StorageError::Io(format!("manifest discovery task failed: {err}")))?
         })
     }
 }
