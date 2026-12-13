@@ -6,7 +6,7 @@ use kestrel_core::error::StorageError;
 use rusqlite::Connection;
 
 /// Current SQLite schema version supported by this build.
-pub const CURRENT_DB_SCHEMA_VERSION: u32 = 7;
+pub const CURRENT_DB_SCHEMA_VERSION: u32 = 8;
 
 const MIGRATION_V1_SQL: &str = r#"
 CREATE TABLE providers (
@@ -301,6 +301,32 @@ CREATE TABLE IF NOT EXISTS plan_revisions (
 );
 "#;
 
+const MIGRATION_V8_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS vector_entries (
+    id TEXT PRIMARY KEY,
+    scope_key TEXT NOT NULL,
+    content_sha256 TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    dims INTEGER NOT NULL,
+    embedding BLOB NOT NULL,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_vector_entries_scope_model
+    ON vector_entries(scope_key, model_id);
+CREATE INDEX IF NOT EXISTS idx_vector_entries_doc_model
+    ON vector_entries(id, model_id);
+
+CREATE TABLE IF NOT EXISTS embedding_cache (
+    content_sha256 TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    dims INTEGER NOT NULL,
+    embedding BLOB NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY(content_sha256, model_id)
+);
+"#;
+
 pub(crate) fn map_db_err(err: rusqlite::Error) -> StorageError {
     StorageError::Database(err.to_string())
 }
@@ -443,6 +469,15 @@ fn run_migrations(conn: &mut Connection) -> Result<(), StorageError> {
         tx.execute_batch(MIGRATION_V7_SQL).map_err(map_db_err)?;
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (7, ?1)",
+            [applied_at],
+        )
+        .map_err(map_db_err)?;
+    }
+
+    if current_version < 8 {
+        tx.execute_batch(MIGRATION_V8_SQL).map_err(map_db_err)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (8, ?1)",
             [applied_at],
         )
         .map_err(map_db_err)?;

@@ -15,6 +15,7 @@ use crate::domain::{
 };
 use crate::error::ProviderError;
 use crate::ports::{BoxFuture, BoxStream};
+use crate::web_tools::{WebFetchResult, WebSearchHit};
 
 /// Streaming event sequence returned by `AiProvider::chat_stream`.
 pub type ChatEventStream = BoxStream<'static, Result<ChatStreamEvent, ProviderError>>;
@@ -124,6 +125,25 @@ pub trait RerankProvider: Send + Sync {
         top_n: Option<usize>,
         cancel: CancellationToken,
     ) -> BoxFuture<'a, Result<Vec<RerankScore>, ProviderError>>;
+}
+
+/// Provider-agnostic Native Web Search & Page Extraction port (`M10.6c`).
+///
+/// Implemented in `kestrel-providers` via `reqwest` (`rustls`) for SearXNG, Tavily, Exa,
+/// and compatible backends without tying `kestrel-core` to any HTTP client or search vendor.
+pub trait WebSearchProvider: Send + Sync {
+    fn search<'a>(
+        &'a self,
+        query: &'a str,
+        max_results: usize,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<Vec<WebSearchHit>, ProviderError>>;
+
+    fn fetch_page<'a>(
+        &'a self,
+        url: &'a str,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<WebFetchResult, ProviderError>>;
 }
 
 /// Port for zero-configuration lifecycle management of the local inference runtime (`M10.5`).

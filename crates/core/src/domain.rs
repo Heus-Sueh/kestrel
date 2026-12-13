@@ -2400,6 +2400,8 @@ pub enum ToolSafetyClass {
     ExecuteCommand,
     /// Creates a Git commit or mutates Git history (requires explicit approval).
     GitCommit,
+    /// Accesses external network endpoints such as web search or page fetch (requires explicit approval).
+    ExternalNetwork,
 }
 
 impl ToolSafetyClass {
@@ -2416,6 +2418,7 @@ impl ToolSafetyClass {
             Self::MutateWorkspace => "mutate_workspace",
             Self::ExecuteCommand => "execute_command",
             Self::GitCommit => "git_commit",
+            Self::ExternalNetwork => "external_network",
         }
     }
 }

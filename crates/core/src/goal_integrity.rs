@@ -240,6 +240,8 @@ pub struct GoalScope {
     pub allow_shell_commands: bool,
     #[serde(default = "default_true")]
     pub allow_git_commit: bool,
+    #[serde(default = "default_true")]
+    pub allow_network: bool,
     #[serde(default)]
     pub allowed_tools: Vec<String>,
     #[serde(default)]
@@ -258,6 +260,7 @@ impl Default for GoalScope {
             allow_mutations: true,
             allow_shell_commands: true,
             allow_git_commit: true,
+            allow_network: true,
             allowed_tools: Vec::new(),
             denied_tools: Vec::new(),
         }
@@ -272,6 +275,7 @@ impl GoalScope {
             allow_mutations: false,
             allow_shell_commands: false,
             allow_git_commit: false,
+            allow_network: false,
             ..Self::default()
         }
     }
@@ -330,6 +334,7 @@ impl GoalScope {
             allow_mutations: self.allow_mutations && requested.allow_mutations,
             allow_shell_commands: self.allow_shell_commands && requested.allow_shell_commands,
             allow_git_commit: self.allow_git_commit && requested.allow_git_commit,
+            allow_network: self.allow_network && requested.allow_network,
             allowed_tools,
             denied_tools,
         }
@@ -882,6 +887,7 @@ pub enum PolicyDenialCode {
     MutationsDisallowed,
     ShellCommandsDisallowed,
     GitCommitDisallowed,
+    NetworkDisallowed,
     PathDeniedByScope,
     PathOutsideScope,
 }
@@ -1036,6 +1042,16 @@ impl PolicyGate {
                     return PolicyDecision::Deny {
                         code: PolicyDenialCode::GitCommitDisallowed,
                         reason: "Git commits are disabled by the active Goal Contract.".to_owned(),
+                    };
+                }
+            }
+            ToolSafetyClass::ExternalNetwork => {
+                if !scope.allow_network {
+                    return PolicyDecision::Deny {
+                        code: PolicyDenialCode::NetworkDisallowed,
+                        reason:
+                            "External web/network access is disabled by the active Goal Contract."
+                                .to_owned(),
                     };
                 }
             }
@@ -1402,6 +1418,7 @@ mod tests {
                 allow_mutations: true,
                 allow_shell_commands: true,
                 allow_git_commit: false,
+                allow_network: true,
                 allowed_tools: Vec::new(),
                 denied_tools: Vec::new(),
             },
@@ -1569,6 +1586,7 @@ mod tests {
                 allow_mutations: false,
                 allow_shell_commands: false,
                 allow_git_commit: false,
+                allow_network: false,
                 allowed_tools: vec!["read_file".into(), "search_code".into()],
                 denied_tools: vec!["run_command".into()],
             },
@@ -1583,6 +1601,7 @@ mod tests {
             allow_mutations: true,
             allow_shell_commands: true,
             allow_git_commit: true,
+            allow_network: true,
             allowed_tools: vec!["read_file".into(), "propose_edit".into()],
             denied_tools: Vec::new(),
         };

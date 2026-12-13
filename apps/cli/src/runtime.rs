@@ -131,6 +131,7 @@ impl HeadlessSession {
         .with_agent_events(sqlite.clone())
         .with_resources(sqlite.clone())
         .with_plans(sqlite.clone())
+        .with_vector_store(sqlite.clone())
         .with_jobs(sqlite.clone())
         .with_skill_store(skill_store.clone())
         .with_skills_repo(sqlite.clone())

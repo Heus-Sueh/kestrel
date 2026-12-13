@@ -75,7 +75,7 @@ use crate::ports::storage::{
     ConversationRepository, ExportFileStore, FilePicker, GoalContractRepository,
     McpServerRepository, ModelSettingsRepository, PlanRepository, ProjectRepository,
     ProviderRepository, ResourceRepository, SecretStore, SettingsStore, SkillAndTemplateRepository,
-    SkillStore,
+    SkillStore, VectorStore,
 };
 use crate::resources::{
     FilePresentation, MAX_RESOURCE_PREVIEW_BYTES, MessageBlock, MessageResourceLink, PreviewKind,
@@ -83,6 +83,7 @@ use crate::resources::{
     ResourceType, attach_message_blocks, extract_resource_links, parse_tabular_preview,
     select_preview_kind, validate_resource_access,
 };
+use crate::retrieval::{HybridRetriever, VectorEntry, VectorSearchHit};
 use crate::skills::{
     extract_template_variables, render_skills_system_block, select_skills_for_turn,
 };
@@ -592,6 +593,64 @@ impl PlanRepository for NoopPlanRepository {
     }
 }
 
+struct NoopVectorStore;
+
+impl VectorStore for NoopVectorStore {
+    fn upsert_vector(&self, _entry: VectorEntry) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn delete_vectors_for_scope<'a>(
+        &'a self,
+        _scope_key: &'a str,
+    ) -> BoxFuture<'a, Result<usize, StorageError>> {
+        Box::pin(async { Ok(0) })
+    }
+
+    fn list_scope_vectors<'a>(
+        &'a self,
+        _scope_key: &'a str,
+        _model_id: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<VectorEntry>, StorageError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn search_similar<'a>(
+        &'a self,
+        _scope_key: &'a str,
+        _model_id: &'a str,
+        _query_embedding: &'a [f32],
+        _top_k: usize,
+    ) -> BoxFuture<'a, Result<Vec<VectorSearchHit>, StorageError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn get_cached_embedding<'a>(
+        &'a self,
+        _content_sha256: &'a str,
+        _model_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Vec<f32>>, StorageError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn put_cached_embedding<'a>(
+        &'a self,
+        _content_sha256: &'a str,
+        _model_id: &'a str,
+        _embedding: Vec<f32>,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn get_indexed_sha256<'a>(
+        &'a self,
+        _doc_id: &'a str,
+        _model_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<String>, StorageError>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
 /// Port dependencies injected into [`AppCore::spawn`] by the composition root.
 #[derive(Clone)]
 pub struct CoreDependencies {
@@ -605,6 +664,7 @@ pub struct CoreDependencies {
     pub agent_events: Arc<dyn AgentEventRepository>,
     pub resources: Arc<dyn ResourceRepository>,
     pub plans: Arc<dyn PlanRepository>,
+    pub vector_store: Arc<dyn VectorStore>,
     pub jobs: Arc<dyn BackgroundJobRepository>,
     pub skill_store: Arc<dyn SkillStore>,
     pub skills_repo: Arc<dyn SkillAndTemplateRepository>,
@@ -642,6 +702,7 @@ impl CoreDependencies {
             agent_events: Arc::new(NoopAgentEventRepository),
             resources: Arc::new(NoopResourceRepository),
             plans: Arc::new(NoopPlanRepository),
+            vector_store: Arc::new(NoopVectorStore),
             jobs: Arc::new(NoopBackgroundJobRepository),
             skill_store: Arc::new(NoopSkillStore),
             skills_repo: Arc::new(NoopSkillAndTemplateRepository),
@@ -731,6 +792,13 @@ impl CoreDependencies {
     #[must_use]
     pub fn with_plans(mut self, plans: Arc<dyn PlanRepository>) -> Self {
         self.plans = plans;
+        self
+    }
+
+    /// Replaces the [`VectorStore`] used for persistent dense vectors and embedding cache.
+    #[must_use]
+    pub fn with_vector_store(mut self, vector_store: Arc<dyn VectorStore>) -> Self {
+        self.vector_store = vector_store;
         self
     }
 
@@ -6690,11 +6758,24 @@ async fn run_persisted_chat_turn_inner(
     let rag_chunks = if let Some(ref project) = bound_project
         && !latest_user_query.trim().is_empty()
     {
-        ctx.deps
+        let lexical = ctx
+            .deps
             .projects
-            .search_project_chunks(&project.id, latest_user_query, 4)
+            .search_project_chunks(&project.id, latest_user_query, 8)
             .await
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let retriever = HybridRetriever::new(Arc::clone(&ctx.deps.vector_store));
+        retriever
+            .retrieve_project_chunks(
+                &format!("project:{}", project.id),
+                latest_user_query,
+                lexical,
+                provider.as_embedding_provider(),
+                None,
+                4,
+                cancel.clone(),
+            )
+            .await
     } else {
         Vec::new()
     };

@@ -19,6 +19,7 @@ use crate::goal_integrity::{GoalContract, GoalContractId};
 use crate::plan_mode::{ExecutionPlan, PlanId};
 use crate::ports::BoxFuture;
 use crate::resources::{MessageResourceLink, Resource, ResourceId};
+use crate::retrieval::{VectorEntry, VectorSearchHit};
 
 /// Repository port for conversations, branched message trees, and FTS5 search.
 pub trait ConversationRepository: Send + Sync {
@@ -494,6 +495,50 @@ pub trait PlanRepository: Send + Sync {
         &'a self,
         plan_id: &'a PlanId,
     ) -> BoxFuture<'a, Result<Vec<ExecutionPlan>, StorageError>>;
+}
+
+/// Storage port for persistent Vector Retrieval & Content-Addressed Embedding Cache
+/// (`vector_entries` & `embedding_cache` tables in SQLite v8).
+pub trait VectorStore: Send + Sync {
+    fn upsert_vector(&self, entry: VectorEntry) -> BoxFuture<'_, Result<(), StorageError>>;
+
+    fn delete_vectors_for_scope<'a>(
+        &'a self,
+        scope_key: &'a str,
+    ) -> BoxFuture<'a, Result<usize, StorageError>>;
+
+    fn list_scope_vectors<'a>(
+        &'a self,
+        scope_key: &'a str,
+        model_id: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<VectorEntry>, StorageError>>;
+
+    fn search_similar<'a>(
+        &'a self,
+        scope_key: &'a str,
+        model_id: &'a str,
+        query_embedding: &'a [f32],
+        top_k: usize,
+    ) -> BoxFuture<'a, Result<Vec<VectorSearchHit>, StorageError>>;
+
+    fn get_cached_embedding<'a>(
+        &'a self,
+        content_sha256: &'a str,
+        model_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Vec<f32>>, StorageError>>;
+
+    fn put_cached_embedding<'a>(
+        &'a self,
+        content_sha256: &'a str,
+        model_id: &'a str,
+        embedding: Vec<f32>,
+    ) -> BoxFuture<'a, Result<(), StorageError>>;
+
+    fn get_indexed_sha256<'a>(
+        &'a self,
+        doc_id: &'a str,
+        model_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<String>, StorageError>>;
 }
 
 /// Port for atomic UTF-8 export writes and size-bounded import reads outside `kestrel-core`.

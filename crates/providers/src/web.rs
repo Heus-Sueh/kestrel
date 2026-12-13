@@ -1,0 +1,421 @@
+//! Provider-agnostic Native Web Search & Page Extraction adapter (`M10.6c`).
+//!
+//! Uses `reqwest` over `rustls` (no OpenSSL), enforces SSRF & redirect validation via
+//! [`validate_web_url`], never leaks API keys in logs or debug output, and supports
+//! SearXNG, Tavily, Exa, and compatible custom endpoints.
+
+use std::fmt;
+use std::time::{Duration, Instant};
+
+use futures_util::StreamExt;
+use kestrel_core::error::ProviderError;
+use kestrel_core::ports::BoxFuture;
+use kestrel_core::ports::provider::WebSearchProvider;
+use kestrel_core::web_tools::{
+    MAX_WEB_FETCH_CHARS, WebFetchResult, WebSearchBackendKind, WebSearchConfig, WebSearchHit,
+    extract_readable_text_from_html, validate_web_url,
+};
+use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderValue, USER_AGENT};
+use reqwest::redirect::Policy as RedirectPolicy;
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+use url::Url;
+
+/// Maximum raw response bytes downloaded by `fetch_page` (512 KiB).
+pub const MAX_WEB_FETCH_BYTES: usize = 512 * 1024;
+const MAX_REDIRECT_HOPS: usize = 5;
+
+/// `rustls`-backed implementation of [`WebSearchProvider`] supporting SearXNG, Tavily, Exa,
+/// and custom JSON search endpoints, plus SSRF-hardened HTML/text page fetching.
+pub struct HttpWebSearchProvider {
+    config: WebSearchConfig,
+    api_key: Option<String>,
+    client: reqwest::Client,
+}
+
+impl fmt::Debug for HttpWebSearchProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpWebSearchProvider")
+            .field("backend", &self.config.backend)
+            .field("endpoint_url", &self.config.endpoint_url)
+            .field("has_api_key", &self.api_key.is_some())
+            .field("allow_insecure_http", &self.config.allow_insecure_http)
+            .field("max_results", &self.config.max_results)
+            .field("timeout_secs", &self.config.timeout_secs)
+            .finish()
+    }
+}
+
+impl HttpWebSearchProvider {
+    /// Builds a new HTTP web search and page-fetch provider from `config` and an optional
+    /// resolved API key (never stored on disk).
+    pub fn new(config: WebSearchConfig, api_key: Option<String>) -> Result<Self, ProviderError> {
+        let allow_private_and_http = config.allow_insecure_http;
+        if let Err(reason) = validate_web_url(&config.endpoint_url, allow_private_and_http) {
+            return Err(ProviderError::InvalidEndpoint {
+                endpoint: config.endpoint_url,
+                reason,
+            });
+        }
+
+        let timeout = Duration::from_secs(config.timeout_secs.clamp(2, 120));
+        let redirect_policy = RedirectPolicy::custom(move |attempt| {
+            if attempt.previous().len() >= MAX_REDIRECT_HOPS {
+                return attempt.error("too many HTTP redirects");
+            }
+            let target = attempt.url().as_str();
+            if let Err(reason) = validate_web_url(target, allow_private_and_http) {
+                return attempt.error(format!("redirect target blocked: {reason}"));
+            }
+            attempt.follow()
+        });
+
+        let is_loopback_endpoint = Url::parse(&config.endpoint_url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+            .is_some_and(|h| h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "[::1]");
+
+        let mut client_builder = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5).min(timeout))
+            .timeout(timeout)
+            .redirect(redirect_policy)
+            .user_agent("Kestrel/0.1 (+https://github.com/kestrel-ai)");
+        if is_loopback_endpoint {
+            // Never route loopback search backends (e.g., local SearXNG or tests) through HTTP_PROXY.
+            client_builder = client_builder.no_proxy();
+        }
+        let client = client_builder
+            .build()
+            .map_err(|err| ProviderError::ProtocolError {
+                status: None,
+                message: format!("failed to build web HTTP client: {err}"),
+            })?;
+
+        Ok(Self {
+            config,
+            api_key,
+            client,
+        })
+    }
+
+    async fn send_cancellable(
+        &self,
+        request: reqwest::RequestBuilder,
+        endpoint_label: &str,
+        cancel: &CancellationToken,
+    ) -> Result<reqwest::Response, ProviderError> {
+        if cancel.is_cancelled() {
+            return Err(ProviderError::Cancelled);
+        }
+        let started = Instant::now();
+        let response = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(ProviderError::Cancelled),
+            res = request.send() => res,
+        };
+        let response = response.map_err(|err| {
+            if err.is_timeout() {
+                ProviderError::Timeout {
+                    elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                }
+            } else {
+                ProviderError::Unreachable {
+                    endpoint: endpoint_label.to_owned(),
+                    message: err.to_string(),
+                }
+            }
+        })?;
+
+        let status = response.status();
+        if status.as_u16() == 401 || status.as_u16() == 403 {
+            return Err(ProviderError::Unauthorized {
+                status: status.as_u16(),
+            });
+        }
+        if status.as_u16() == 429 {
+            return Err(ProviderError::RateLimited {
+                retry_after_secs: None,
+            });
+        }
+        if !status.is_success() {
+            return Err(ProviderError::ProtocolError {
+                status: Some(status.as_u16()),
+                message: format!("web endpoint returned HTTP {}", status.as_u16()),
+            });
+        }
+        Ok(response)
+    }
+}
+
+impl WebSearchProvider for HttpWebSearchProvider {
+    fn search<'a>(
+        &'a self,
+        query: &'a str,
+        max_results: usize,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<Vec<WebSearchHit>, ProviderError>> {
+        Box::pin(async move {
+            let trimmed = query.trim();
+            if trimmed.is_empty() {
+                return Ok(Vec::new());
+            }
+            let limit = max_results.min(self.config.max_results.max(1)).clamp(1, 20);
+
+            let response = match &self.config.backend {
+                WebSearchBackendKind::Searxng => {
+                    let base = self.config.endpoint_url.trim_end_matches('/');
+                    let base_url = if base.ends_with("/search") {
+                        base.to_owned()
+                    } else {
+                        format!("{base}/search")
+                    };
+                    let mut parsed =
+                        Url::parse(&base_url).map_err(|err| ProviderError::InvalidEndpoint {
+                            endpoint: base_url.clone(),
+                            reason: err.to_string(),
+                        })?;
+                    parsed
+                        .query_pairs_mut()
+                        .append_pair("format", "json")
+                        .append_pair("q", trimmed);
+                    let url = parsed.to_string();
+                    let req = self
+                        .client
+                        .get(&url)
+                        .header(ACCEPT, HeaderValue::from_static("application/json"));
+                    self.send_cancellable(req, &base_url, &cancel).await?
+                }
+                WebSearchBackendKind::Tavily => {
+                    let url = self.config.endpoint_url.trim_end_matches('/').to_owned();
+                    let mut body = json!({
+                        "query": trimmed,
+                        "max_results": limit,
+                        "include_answer": false,
+                    });
+                    if let Some(key) = self.api_key.as_deref()
+                        && let Some(obj) = body.as_object_mut()
+                    {
+                        obj.insert("api_key".to_owned(), Value::String(key.to_owned()));
+                    }
+                    let req = self
+                        .client
+                        .post(&url)
+                        .header(ACCEPT, HeaderValue::from_static("application/json"))
+                        .json(&body);
+                    self.send_cancellable(req, &url, &cancel).await?
+                }
+                WebSearchBackendKind::Exa => {
+                    let url = self.config.endpoint_url.trim_end_matches('/').to_owned();
+                    let body = json!({
+                        "query": trimmed,
+                        "numResults": limit,
+                        "contents": {
+                            "text": true
+                        }
+                    });
+                    let mut req = self
+                        .client
+                        .post(&url)
+                        .header(ACCEPT, HeaderValue::from_static("application/json"))
+                        .json(&body);
+                    if let Some(key) = self.api_key.as_deref() {
+                        req = req.header("x-api-key", key);
+                    }
+                    self.send_cancellable(req, &url, &cancel).await?
+                }
+                WebSearchBackendKind::Custom(_) => {
+                    let mut parsed = Url::parse(&self.config.endpoint_url).map_err(|err| {
+                        ProviderError::InvalidEndpoint {
+                            endpoint: self.config.endpoint_url.clone(),
+                            reason: err.to_string(),
+                        }
+                    })?;
+                    parsed
+                        .query_pairs_mut()
+                        .append_pair("format", "json")
+                        .append_pair("q", trimmed);
+                    let url = parsed.to_string();
+                    let mut req = self
+                        .client
+                        .get(&url)
+                        .header(ACCEPT, HeaderValue::from_static("application/json"));
+                    if let Some(key) = self.api_key.as_deref() {
+                        req = req.bearer_auth(key);
+                    }
+                    self.send_cancellable(req, &self.config.endpoint_url, &cancel)
+                        .await?
+                }
+            };
+
+            let body_bytes = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(ProviderError::Cancelled),
+                bytes = response.bytes() => bytes.map_err(|err| ProviderError::ProtocolError {
+                    status: None,
+                    message: format!("failed to read web search response body: {err}"),
+                })?,
+            };
+            let parsed: Value = serde_json::from_slice(&body_bytes).map_err(|err| {
+                ProviderError::ProtocolError {
+                    status: None,
+                    message: format!("invalid JSON from web search backend: {err}"),
+                }
+            })?;
+
+            Ok(parse_search_hits(&parsed, limit))
+        })
+    }
+
+    fn fetch_page<'a>(
+        &'a self,
+        url: &'a str,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<WebFetchResult, ProviderError>> {
+        Box::pin(async move {
+            let validated_url =
+                validate_web_url(url, self.config.allow_insecure_http).map_err(|reason| {
+                    ProviderError::InvalidEndpoint {
+                        endpoint: url.to_owned(),
+                        reason,
+                    }
+                })?;
+
+            let req = self
+                .client
+                .get(&validated_url)
+                .header(
+                    ACCEPT,
+                    HeaderValue::from_static(
+                        "text/html,text/plain,application/json;q=0.9,*/*;q=0.1",
+                    ),
+                )
+                .header(USER_AGENT, HeaderValue::from_static("Kestrel/0.1"));
+
+            let response = self.send_cancellable(req, &validated_url, &cancel).await?;
+            let final_url = response.url().as_str().to_owned();
+            validate_web_url(&final_url, self.config.allow_insecure_http).map_err(|reason| {
+                ProviderError::InvalidEndpoint {
+                    endpoint: final_url.clone(),
+                    reason,
+                }
+            })?;
+
+            let content_type = response
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("text/plain")
+                .to_owned();
+
+            if !is_text_like_content_type(&content_type) {
+                return Err(ProviderError::ProtocolError {
+                    status: Some(response.status().as_u16()),
+                    message: format!("unsupported non-text content-type: {content_type}"),
+                });
+            }
+
+            let mut stream = response.bytes_stream();
+            let mut raw = Vec::new();
+            let mut byte_truncated = false;
+            while let Some(next_chunk) = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(ProviderError::Cancelled),
+                chunk = stream.next() => chunk,
+            } {
+                let chunk = next_chunk.map_err(|err| ProviderError::ProtocolError {
+                    status: None,
+                    message: format!("failed reading page stream: {err}"),
+                })?;
+                if raw.len().saturating_add(chunk.len()) > MAX_WEB_FETCH_BYTES {
+                    let remaining = MAX_WEB_FETCH_BYTES.saturating_sub(raw.len());
+                    raw.extend_from_slice(&chunk[..remaining]);
+                    byte_truncated = true;
+                    break;
+                }
+                raw.extend_from_slice(&chunk);
+            }
+
+            let body_text = String::from_utf8_lossy(&raw);
+            let is_html = content_type.to_ascii_lowercase().contains("html");
+            let (title, extracted_text, text_truncated) = if is_html {
+                extract_readable_text_from_html(&body_text, MAX_WEB_FETCH_CHARS)
+            } else {
+                let count = body_text.chars().count();
+                if count > MAX_WEB_FETCH_CHARS {
+                    let prefix: String = body_text.chars().take(MAX_WEB_FETCH_CHARS).collect();
+                    (None, format!("{prefix}…"), true)
+                } else {
+                    (None, body_text.into_owned(), false)
+                }
+            };
+
+            Ok(WebFetchResult {
+                url: validated_url,
+                final_url,
+                content_type,
+                title,
+                extracted_text,
+                truncated: byte_truncated || text_truncated,
+            })
+        })
+    }
+}
+
+fn parse_search_hits(payload: &Value, limit: usize) -> Vec<WebSearchHit> {
+    let Some(items) = payload.get("results").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut hits = Vec::new();
+    for item in items.iter().take(limit) {
+        let Some(url) = item.get("url").and_then(Value::as_str) else {
+            continue;
+        };
+        let title = item
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or(url)
+            .trim()
+            .to_owned();
+        let snippet = item
+            .get("content")
+            .or_else(|| item.get("snippet"))
+            .or_else(|| item.get("text"))
+            .or_else(|| item.get("summary"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .take(1_200)
+            .collect::<String>();
+        let published_at = item
+            .get("publishedDate")
+            .or_else(|| item.get("published_date"))
+            .or_else(|| item.get("published_at"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+
+        hits.push(WebSearchHit {
+            title,
+            url: url.trim().to_owned(),
+            snippet,
+            published_at,
+        });
+    }
+    hits
+}
+
+fn is_text_like_content_type(content_type: &str) -> bool {
+    let lower = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    lower.is_empty()
+        || lower.starts_with("text/")
+        || lower == "application/xhtml+xml"
+        || lower == "application/json"
+        || lower == "application/xml"
+        || lower.ends_with("+json")
+        || lower.ends_with("+xml")
+}

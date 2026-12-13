@@ -63,6 +63,7 @@ async fn sqlite_v5_persists_goal_contracts_checkpoints_and_cascades_on_conversat
             allow_mutations: true,
             allow_shell_commands: false,
             allow_git_commit: false,
+            allow_network: true,
             allowed_tools: Vec::new(),
             denied_tools: Vec::new(),
         },

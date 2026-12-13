@@ -27,8 +27,12 @@ use kestrel_core::ports::storage::{
     AgentEventRepository, AssistantRepository, BackgroundJobRepository, ConversationRepository,
     GoalContractRepository, McpServerRepository, ModelSettingsRepository, PlanRepository,
     ProjectRepository, ProviderRepository, ResourceRepository, SkillAndTemplateRepository,
+    VectorStore,
 };
 use kestrel_core::resources::{FilePresentation, MessageResourceLink, Resource, ResourceId};
+use kestrel_core::retrieval::{
+    VectorEntry, VectorSearchHit, cosine_similarity, pack_f32_le, unpack_f32_le,
+};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
@@ -293,6 +297,42 @@ enum DbRequest {
     ListPlanRevisions {
         plan_id: PlanId,
         reply: oneshot::Sender<Result<Vec<ExecutionPlan>, StorageError>>,
+    },
+    UpsertVector {
+        entry: VectorEntry,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    DeleteVectorsForScope {
+        scope_key: String,
+        reply: oneshot::Sender<Result<usize, StorageError>>,
+    },
+    ListScopeVectors {
+        scope_key: String,
+        model_id: String,
+        reply: oneshot::Sender<Result<Vec<VectorEntry>, StorageError>>,
+    },
+    SearchSimilarVectors {
+        scope_key: String,
+        model_id: String,
+        query_embedding: Vec<f32>,
+        top_k: usize,
+        reply: oneshot::Sender<Result<Vec<VectorSearchHit>, StorageError>>,
+    },
+    GetCachedEmbedding {
+        content_sha256: String,
+        model_id: String,
+        reply: oneshot::Sender<Result<Option<Vec<f32>>, StorageError>>,
+    },
+    PutCachedEmbedding {
+        content_sha256: String,
+        model_id: String,
+        embedding: Vec<f32>,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    GetIndexedSha256 {
+        doc_id: String,
+        model_id: String,
+        reply: oneshot::Sender<Result<Option<String>, StorageError>>,
     },
     ListProviders {
         reply: oneshot::Sender<Result<Vec<ProviderConfig>, StorageError>>,
@@ -1172,6 +1212,118 @@ impl PlanRepository for SqliteStore {
     }
 }
 
+impl VectorStore for SqliteStore {
+    fn upsert_vector(&self, entry: VectorEntry) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async move {
+            self.call(|reply| DbRequest::UpsertVector { entry, reply })
+                .await
+        })
+    }
+
+    fn delete_vectors_for_scope<'a>(
+        &'a self,
+        scope_key: &'a str,
+    ) -> BoxFuture<'a, Result<usize, StorageError>> {
+        let scope_key = scope_key.to_owned();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::DeleteVectorsForScope { scope_key, reply })
+                .await
+        })
+    }
+
+    fn list_scope_vectors<'a>(
+        &'a self,
+        scope_key: &'a str,
+        model_id: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<VectorEntry>, StorageError>> {
+        let scope_key = scope_key.to_owned();
+        let model_id = model_id.to_owned();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::ListScopeVectors {
+                scope_key,
+                model_id,
+                reply,
+            })
+            .await
+        })
+    }
+
+    fn search_similar<'a>(
+        &'a self,
+        scope_key: &'a str,
+        model_id: &'a str,
+        query_embedding: &'a [f32],
+        top_k: usize,
+    ) -> BoxFuture<'a, Result<Vec<VectorSearchHit>, StorageError>> {
+        let scope_key = scope_key.to_owned();
+        let model_id = model_id.to_owned();
+        let query_embedding = query_embedding.to_vec();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::SearchSimilarVectors {
+                scope_key,
+                model_id,
+                query_embedding,
+                top_k,
+                reply,
+            })
+            .await
+        })
+    }
+
+    fn get_cached_embedding<'a>(
+        &'a self,
+        content_sha256: &'a str,
+        model_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Vec<f32>>, StorageError>> {
+        let content_sha256 = content_sha256.to_owned();
+        let model_id = model_id.to_owned();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::GetCachedEmbedding {
+                content_sha256,
+                model_id,
+                reply,
+            })
+            .await
+        })
+    }
+
+    fn put_cached_embedding<'a>(
+        &'a self,
+        content_sha256: &'a str,
+        model_id: &'a str,
+        embedding: Vec<f32>,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        let content_sha256 = content_sha256.to_owned();
+        let model_id = model_id.to_owned();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::PutCachedEmbedding {
+                content_sha256,
+                model_id,
+                embedding,
+                reply,
+            })
+            .await
+        })
+    }
+
+    fn get_indexed_sha256<'a>(
+        &'a self,
+        doc_id: &'a str,
+        model_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<String>, StorageError>> {
+        let doc_id = doc_id.to_owned();
+        let model_id = model_id.to_owned();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::GetIndexedSha256 {
+                doc_id,
+                model_id,
+                reply,
+            })
+            .await
+        })
+    }
+}
+
 impl ProviderRepository for SqliteStore {
     fn list_providers(&self) -> BoxFuture<'_, Result<Vec<ProviderConfig>, StorageError>> {
         Box::pin(async move { self.call(|reply| DbRequest::ListProviders { reply }).await })
@@ -1563,6 +1715,65 @@ fn worker_main(
             }
             DbRequest::ListPlanRevisions { plan_id, reply } => {
                 let _ = reply.send(handle_list_plan_revisions(&conn, &plan_id));
+            }
+            DbRequest::UpsertVector { entry, reply } => {
+                let _ = reply.send(handle_upsert_vector(&conn, entry));
+            }
+            DbRequest::DeleteVectorsForScope { scope_key, reply } => {
+                let _ = reply.send(handle_delete_vectors_for_scope(&conn, &scope_key));
+            }
+            DbRequest::ListScopeVectors {
+                scope_key,
+                model_id,
+                reply,
+            } => {
+                let _ = reply.send(handle_list_scope_vectors(&conn, &scope_key, &model_id));
+            }
+            DbRequest::SearchSimilarVectors {
+                scope_key,
+                model_id,
+                query_embedding,
+                top_k,
+                reply,
+            } => {
+                let _ = reply.send(handle_search_similar_vectors(
+                    &conn,
+                    &scope_key,
+                    &model_id,
+                    &query_embedding,
+                    top_k,
+                ));
+            }
+            DbRequest::GetCachedEmbedding {
+                content_sha256,
+                model_id,
+                reply,
+            } => {
+                let _ = reply.send(handle_get_cached_embedding(
+                    &conn,
+                    &content_sha256,
+                    &model_id,
+                ));
+            }
+            DbRequest::PutCachedEmbedding {
+                content_sha256,
+                model_id,
+                embedding,
+                reply,
+            } => {
+                let _ = reply.send(handle_put_cached_embedding(
+                    &conn,
+                    &content_sha256,
+                    &model_id,
+                    &embedding,
+                ));
+            }
+            DbRequest::GetIndexedSha256 {
+                doc_id,
+                model_id,
+                reply,
+            } => {
+                let _ = reply.send(handle_get_indexed_sha256(&conn, &doc_id, &model_id));
             }
             DbRequest::ListProviders { reply } => {
                 let _ = reply.send(handle_list_providers(&conn));
@@ -4323,4 +4534,208 @@ fn handle_list_plan_revisions(
         out.push(deserialize_json(&raw)?);
     }
     Ok(out)
+}
+
+fn handle_upsert_vector(conn: &Connection, entry: VectorEntry) -> Result<(), StorageError> {
+    let dims = i64::try_from(entry.embedding.len())
+        .map_err(|_| StorageError::Database("embedding dimensions overflow i64".to_owned()))?;
+    let blob = pack_f32_le(&entry.embedding);
+    conn.execute(
+        "INSERT INTO vector_entries (
+            id, scope_key, content_sha256, model_id, dims, embedding, metadata_json, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(id) DO UPDATE SET
+            scope_key = excluded.scope_key,
+            content_sha256 = excluded.content_sha256,
+            model_id = excluded.model_id,
+            dims = excluded.dims,
+            embedding = excluded.embedding,
+            metadata_json = excluded.metadata_json,
+            updated_at = excluded.updated_at",
+        params![
+            entry.id,
+            entry.scope_key,
+            entry.content_sha256,
+            entry.model_id,
+            dims,
+            blob,
+            entry.metadata_json,
+            entry.updated_at,
+        ],
+    )
+    .map_err(map_db_err)?;
+    Ok(())
+}
+
+fn handle_delete_vectors_for_scope(
+    conn: &Connection,
+    scope_key: &str,
+) -> Result<usize, StorageError> {
+    let deleted = conn
+        .execute(
+            "DELETE FROM vector_entries WHERE scope_key = ?1",
+            [scope_key],
+        )
+        .map_err(map_db_err)?;
+    Ok(deleted)
+}
+
+fn handle_list_scope_vectors(
+    conn: &Connection,
+    scope_key: &str,
+    model_id: &str,
+) -> Result<Vec<VectorEntry>, StorageError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, scope_key, content_sha256, model_id, embedding, metadata_json, updated_at
+             FROM vector_entries
+             WHERE scope_key = ?1 AND model_id = ?2
+             ORDER BY id ASC",
+        )
+        .map_err(map_db_err)?;
+    let rows = stmt
+        .query_map(params![scope_key, model_id], |row| {
+            let blob: Vec<u8> = row.get(4)?;
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                blob,
+                row.get::<_, String>(5)?,
+                row.get::<_, i64>(6)?,
+            ))
+        })
+        .map_err(map_db_err)?;
+
+    let mut out = Vec::new();
+    for row in rows {
+        let (id, scope_key, content_sha256, model_id, blob, metadata_json, updated_at) =
+            row.map_err(map_db_err)?;
+        let embedding = unpack_f32_le(&blob).ok_or_else(|| {
+            StorageError::Database(format!("corrupt vector blob length for entry '{id}'"))
+        })?;
+        out.push(VectorEntry {
+            id,
+            scope_key,
+            content_sha256,
+            model_id,
+            embedding,
+            metadata_json,
+            updated_at,
+        });
+    }
+    Ok(out)
+}
+
+fn handle_search_similar_vectors(
+    conn: &Connection,
+    scope_key: &str,
+    model_id: &str,
+    query_embedding: &[f32],
+    top_k: usize,
+) -> Result<Vec<VectorSearchHit>, StorageError> {
+    if query_embedding.is_empty() || top_k == 0 {
+        return Ok(Vec::new());
+    }
+    let query_dims = i64::try_from(query_embedding.len()).unwrap_or(0);
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, embedding, metadata_json
+             FROM vector_entries
+             WHERE scope_key = ?1 AND model_id = ?2 AND dims = ?3",
+        )
+        .map_err(map_db_err)?;
+    let rows = stmt
+        .query_map(params![scope_key, model_id, query_dims], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Vec<u8>>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(map_db_err)?;
+
+    let mut scored = Vec::new();
+    for row in rows {
+        let (id, blob, metadata_json) = row.map_err(map_db_err)?;
+        let Some(embedding) = unpack_f32_le(&blob) else {
+            continue;
+        };
+        let score = cosine_similarity(query_embedding, &embedding);
+        if score.is_finite() {
+            scored.push(VectorSearchHit {
+                id,
+                score,
+                metadata_json,
+            });
+        }
+    }
+
+    scored.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
+    scored.truncate(top_k);
+    Ok(scored)
+}
+
+fn handle_get_cached_embedding(
+    conn: &Connection,
+    content_sha256: &str,
+    model_id: &str,
+) -> Result<Option<Vec<f32>>, StorageError> {
+    let raw: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT embedding FROM embedding_cache
+             WHERE content_sha256 = ?1 AND model_id = ?2",
+            params![content_sha256, model_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(map_db_err)?;
+    match raw {
+        Some(blob) => unpack_f32_le(&blob)
+            .map(Some)
+            .ok_or_else(|| StorageError::Database("corrupt cached embedding blob".to_owned())),
+        None => Ok(None),
+    }
+}
+
+fn handle_put_cached_embedding(
+    conn: &Connection,
+    content_sha256: &str,
+    model_id: &str,
+    embedding: &[f32],
+) -> Result<(), StorageError> {
+    let dims = i64::try_from(embedding.len())
+        .map_err(|_| StorageError::Database("embedding dimensions overflow i64".to_owned()))?;
+    let blob = pack_f32_le(embedding);
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let created_at = i64::try_from(now_secs).unwrap_or(i64::MAX);
+    conn.execute(
+        "INSERT INTO embedding_cache (content_sha256, model_id, dims, embedding, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(content_sha256, model_id) DO UPDATE SET
+            dims = excluded.dims,
+            embedding = excluded.embedding,
+            created_at = excluded.created_at",
+        params![content_sha256, model_id, dims, blob, created_at],
+    )
+    .map_err(map_db_err)?;
+    Ok(())
+}
+
+fn handle_get_indexed_sha256(
+    conn: &Connection,
+    doc_id: &str,
+    model_id: &str,
+) -> Result<Option<String>, StorageError> {
+    conn.query_row(
+        "SELECT content_sha256 FROM vector_entries WHERE id = ?1 AND model_id = ?2",
+        params![doc_id, model_id],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(map_db_err)
 }
