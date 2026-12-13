@@ -136,12 +136,7 @@ fn render_activity(ui: &mut Ui, state: &UiViewState, tokens: &ThemeTokens) {
 }
 
 fn active_workspace_project(state: &UiViewState) -> Option<ProjectId> {
-    state
-        .active_chat
-        .conversation
-        .as_ref()
-        .and_then(|conversation| conversation.project_id.clone())
-        .or_else(|| state.active_project_id.clone())
+    state.effective_project_id().cloned()
 }
 
 fn render_files(
@@ -151,13 +146,67 @@ fn render_files(
     on_command: &mut dyn FnMut(AppCommand),
 ) {
     let Some(project_id) = active_workspace_project(state) else {
+        let folder_projects: Vec<(ProjectId, String)> = state
+            .projects
+            .iter()
+            .filter(|p| {
+                !p.archived
+                    && p.root_dir
+                        .as_deref()
+                        .is_some_and(|dir| !dir.trim().is_empty())
+            })
+            .take(4)
+            .map(|p| (p.id.clone(), p.name.clone()))
+            .collect();
         ui.add(
             Empty::new()
                 .icon(Icon::Folder.image(tokens.text_muted, 20.0))
                 .title("No project selected")
-                .description("Choose a project with a working folder to browse files.")
-                .min_height(180.0),
+                .description(if folder_projects.is_empty() {
+                    "Choose a project with a working folder to browse files."
+                } else {
+                    "Attach this chat to a project folder to browse its files."
+                })
+                .min_height(150.0),
         );
+        if !folder_projects.is_empty() {
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                for (pid, name) in folder_projects {
+                    let btn = ui.add(
+                        fastframe_ui::Button::new(&name)
+                            .icon(Icon::Folder.image(tokens.text_secondary, 13.0))
+                            .small(),
+                    );
+                    btn.widget_info(|| {
+                        WidgetInfo::labeled(Role::Button, true, format!("Attach project {name}"))
+                    });
+                    if btn.clicked() {
+                        let mut commands = Vec::new();
+                        if let Some(conv) = state.active_chat.conversation.as_ref()
+                            && !state.active_chat.ephemeral
+                        {
+                            commands.push(AppCommand::AssignConversationProject {
+                                conversation_id: conv.id.clone(),
+                                project_id: Some(pid.clone()),
+                            });
+                            commands.push(AppCommand::LoadProjectFiles {
+                                project_id: pid.clone(),
+                            });
+                            commands.push(AppCommand::ReloadSkills {
+                                project_id: Some(pid),
+                            });
+                        } else {
+                            state.select_project(Some(pid), &mut commands);
+                        }
+                        for command in commands {
+                            on_command(command);
+                        }
+                    }
+                }
+            });
+        }
         return;
     };
     let project = state

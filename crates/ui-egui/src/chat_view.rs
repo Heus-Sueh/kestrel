@@ -633,7 +633,10 @@ fn render_active_project_chip(
     tokens: &ThemeTokens,
     on_command: &mut dyn FnMut(AppCommand),
 ) {
-    let Some(project_name) = state.active_project().map(|project| project.name.clone()) else {
+    let Some((project_id, project_name)) = state
+        .effective_project()
+        .map(|project| (project.id.clone(), project.name.clone()))
+    else {
         return;
     };
     Frame::NONE
@@ -661,7 +664,18 @@ fn render_active_project_chip(
                 });
                 if clear.clicked() {
                     let mut commands = Vec::new();
-                    state.select_project(None, &mut commands);
+                    if let Some(conv) = state.active_chat.conversation.as_ref()
+                        && !state.active_chat.ephemeral
+                        && conv.project_id.as_ref() == Some(&project_id)
+                    {
+                        commands.push(AppCommand::AssignConversationProject {
+                            conversation_id: conv.id.clone(),
+                            project_id: None,
+                        });
+                    }
+                    if state.active_project_id.as_ref() == Some(&project_id) {
+                        state.select_project(None, &mut commands);
+                    }
                     for command in commands {
                         on_command(command);
                     }

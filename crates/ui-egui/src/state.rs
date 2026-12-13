@@ -1987,6 +1987,19 @@ impl UiViewState {
                 }
                 self.pending_stream_deltas
                     .retain(|(cid, _), _| cid != &conversation.id);
+                let prev_project_id = self
+                    .active_chat
+                    .conversation
+                    .as_ref()
+                    .and_then(|c| c.project_id.clone())
+                    .or_else(|| self.active_project_id.clone());
+                let next_project_id = conversation
+                    .project_id
+                    .clone()
+                    .or_else(|| self.active_project_id.clone());
+                if prev_project_id != next_project_id {
+                    self.reset_workspace_browser_for_project(next_project_id.as_ref());
+                }
                 let prev_conv = self.active_chat.conversation.as_ref();
                 let same_conv = prev_conv.is_some_and(|c| c.id == conversation.id);
                 let params_unchanged = same_conv
@@ -3454,7 +3467,23 @@ impl UiViewState {
         }
         self.active_view = ActiveView::Home;
         self.sidebar_renaming = None;
+        let prev_effective_project = self.effective_project_id().cloned();
+        let bound_project = self
+            .conversations
+            .iter()
+            .find(|c| c.id == conversation_id)
+            .and_then(|c| c.project_id.clone());
         commands.push(AppCommand::LoadConversation { conversation_id });
+        if let Some(pid) = bound_project
+            && prev_effective_project.as_ref() != Some(&pid)
+        {
+            commands.push(AppCommand::LoadProjectFiles {
+                project_id: pid.clone(),
+            });
+            commands.push(AppCommand::ReloadSkills {
+                project_id: Some(pid),
+            });
+        }
     }
 
     /// Submits the active chat composer using the selected model (lazy load on send).
@@ -3633,7 +3662,12 @@ impl UiViewState {
         } else {
             None
         };
-        if staged.is_empty() && assistant_id.is_none() {
+        let project_id = if conversation_id.is_none() {
+            self.active_project_id.clone()
+        } else {
+            None
+        };
+        if staged.is_empty() && assistant_id.is_none() && project_id.is_none() {
             commands.push(AppCommand::SendMessage {
                 conversation_id,
                 provider_id,
@@ -3653,6 +3687,7 @@ impl UiViewState {
                 provider_id,
                 model_id,
                 assistant_id,
+                project_id,
                 content,
                 images,
             });
@@ -3925,6 +3960,9 @@ impl UiViewState {
         project_id: Option<ProjectId>,
         commands: &mut Vec<AppCommand>,
     ) {
+        if self.active_project_id != project_id {
+            self.reset_workspace_browser_for_project(project_id.as_ref());
+        }
         self.active_project_id = project_id.clone();
         if let Some(pid) = project_id.clone() {
             commands.push(AppCommand::LoadProjectFiles { project_id: pid });
@@ -3932,23 +3970,71 @@ impl UiViewState {
         commands.push(AppCommand::ReloadSkills { project_id });
     }
 
+    /// Opens a project workspace in the chat view: activates the project scope and either keeps
+    /// an already-open conversation in that project, loads its most recent chat, or opens a
+    /// clean Home composer bound to that project.
+    pub fn open_project(&mut self, project_id: ProjectId, commands: &mut Vec<AppCommand>) {
+        self.select_project(Some(project_id.clone()), commands);
+        let already_in_project = self
+            .active_chat
+            .conversation
+            .as_ref()
+            .is_some_and(|c| c.project_id.as_ref() == Some(&project_id));
+        if already_in_project {
+            self.active_view = ActiveView::Home;
+            return;
+        }
+        if let Some(latest_id) = self
+            .conversations
+            .iter()
+            .find(|c| !c.archived && c.project_id.as_ref() == Some(&project_id))
+            .map(|c| c.id.clone())
+        {
+            self.select_conversation(latest_id, commands);
+        } else {
+            self.begin_new_chat(commands);
+        }
+    }
+
+    fn reset_workspace_browser_for_project(&mut self, next_project: Option<&ProjectId>) {
+        self.workspace_browser_path = ".".to_owned();
+        if let Some((ref selected_project, _)) = self.workspace_selected_file
+            && Some(selected_project) != next_project
+        {
+            self.workspace_selected_file = None;
+        }
+    }
+
+    /// Returns the project governing the current chat view: the loaded conversation's bound
+    /// project if present, otherwise the active workspace project filter.
+    #[must_use]
+    pub fn effective_project_id(&self) -> Option<&ProjectId> {
+        self.active_chat
+            .conversation
+            .as_ref()
+            .and_then(|c| c.project_id.as_ref())
+            .or(self.active_project_id.as_ref())
+    }
+
+    /// Returns the [`ProjectRecord`] for [`Self::effective_project_id`], if loaded.
+    #[must_use]
+    pub fn effective_project(&self) -> Option<&ProjectRecord> {
+        let pid = self.effective_project_id()?;
+        self.projects.iter().find(|p| &p.id == pid)
+    }
+
     /// Switches to the Skills & Prompt Templates view and reloads skills for the active scope.
     pub fn open_skills(&mut self, commands: &mut Vec<AppCommand>) {
         self.active_view = ActiveView::Skills;
         commands.push(AppCommand::ReloadSkills {
-            project_id: self.active_project_id.clone(),
+            project_id: self.effective_project_id().cloned(),
         });
     }
 
-    /// Returns true if an active project is selected and has a non-empty local `root_dir`.
+    /// Returns true if the effective active project has a non-empty local `root_dir`.
     #[must_use]
     pub fn active_project_has_root_dir(&self) -> bool {
-        let Some(ref pid) = self.active_project_id else {
-            return false;
-        };
-        self.projects
-            .iter()
-            .find(|p| &p.id == pid)
+        self.effective_project()
             .and_then(|p| p.root_dir.as_deref())
             .is_some_and(|r| !r.trim().is_empty())
     }

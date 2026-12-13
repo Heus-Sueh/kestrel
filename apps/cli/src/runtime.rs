@@ -1033,6 +1033,7 @@ async fn cmd_chat(
                     provider_id: provider_id.clone(),
                     model_id: model_id.clone(),
                     assistant_id: Some(asst_id),
+                    project_id: None,
                     content: prompt,
                     images: Vec::new(),
                 })?;

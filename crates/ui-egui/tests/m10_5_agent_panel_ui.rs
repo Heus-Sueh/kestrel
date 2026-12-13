@@ -791,3 +791,204 @@ fn m10_5_agent_panel_file_tree_lazy_expands_subdirectories_without_idle_repaints
         ctx.repaint_causes()
     );
 }
+
+#[test]
+fn m10_5_sidebar_project_chat_recognizes_workspace_files_and_first_turn_binds_project() {
+    use kestrel_core::domain::{
+        ConversationRecord, ConversationSummary, ModelId, ProviderId, SamplingParams,
+    };
+
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let mut state = UiViewState::default();
+    let project_id = ProjectId::new("proj-sidebar-test");
+    let conv_id = ConversationId::new("conv-in-project");
+
+    state.apply_control_event(ControlEvent::InitialStateLoaded {
+        settings: AppSettings::default(),
+        conversations: vec![ConversationSummary {
+            id: conv_id.clone(),
+            title: "Project Chat".into(),
+            project_id: Some(project_id.clone()),
+            provider_id: Some(ProviderId::new("lemonade")),
+            model_id: Some(ModelId::new("gemma-4")),
+            active_leaf_message_id: None,
+            archived: false,
+            created_at: 10,
+            updated_at: 20,
+        }],
+        providers: Vec::new(),
+    });
+    state.apply_control_event(ControlEvent::ProjectsUpdated(vec![ProjectRecord {
+        id: project_id.clone(),
+        name: "test".into(),
+        goal: String::new(),
+        instructions: String::new(),
+        root_dir: Some("/tmp/kestrel-test-project".into()),
+        default_provider_id: None,
+        default_model_id: None,
+        archived: false,
+        created_at: 1,
+        updated_at: 1,
+    }]));
+
+    // 1. Starting fresh with active_project_id == None (never visiting Projects page),
+    // clicking a project chat in the sidebar loads it and hydrates project files & skills.
+    assert!(state.active_project_id.is_none());
+    let mut select_cmds = Vec::new();
+    state.select_conversation(conv_id.clone(), &mut select_cmds);
+    assert!(select_cmds.iter().any(|cmd| matches!(
+        cmd,
+        AppCommand::LoadConversation { conversation_id } if conversation_id == &conv_id
+    )));
+    assert!(select_cmds.iter().any(|cmd| matches!(
+        cmd,
+        AppCommand::LoadProjectFiles { project_id: pid } if pid == &project_id
+    )));
+
+    state.apply_control_event(ControlEvent::ConversationLoaded {
+        conversation: ConversationRecord {
+            id: conv_id.clone(),
+            title: "Project Chat".into(),
+            project_id: Some(project_id.clone()),
+            provider_id: Some(ProviderId::new("lemonade")),
+            model_id: Some(ModelId::new("gemma-4")),
+            assistant_id: None,
+            active_leaf_message_id: None,
+            system_prompt: String::new(),
+            params: SamplingParams::default(),
+            archived: false,
+            created_at: 10,
+            updated_at: 20,
+        },
+        messages: Vec::new(),
+    });
+    state.agent_panel_open = true;
+    state.agent_panel_tab = kestrel_ui::state::AgentPanelTab::Files;
+
+    let info = UiLaunchInfo {
+        data_dir: PathBuf::from("/tmp/kestrel-agent-panel-ui-test"),
+        config_path: PathBuf::from("/tmp/kestrel-agent-panel-ui-test/settings.toml"),
+        measure_startup_origin: None,
+        measure_frames: false,
+        lemonade_binary_detected: false,
+        on_open_folder: Box::new(|_| Ok(())),
+    };
+    let mut cache = MarkdownBlockCache::new();
+    let mut ime = false;
+    let viewport = Vec2::new(1280.0, 800.0);
+
+    let (out, cmds) = run_frame_with_events(
+        &ctx,
+        &mut state,
+        &info,
+        &mut cache,
+        &mut ime,
+        viewport,
+        Vec::new(),
+    );
+    assert!(
+        cmds.iter().any(|cmd| matches!(
+            cmd,
+            AppCommand::BrowseWorkspace { project_id: pid, relative_path }
+                if pid == &project_id && relative_path == "."
+        )),
+        "opening Agent workspace on a sidebar project chat must immediately browse its folder: {cmds:?}"
+    );
+    let all_labels = labels(&out);
+    assert!(
+        all_labels
+            .iter()
+            .any(|l| l == "Remove project from this chat")
+            && out.shapes.iter().any(|clipped| matches!(
+                &clipped.shape,
+                egui::Shape::Text(text) if text.galley.job.text == "test"
+            )),
+        "chat header should show the conversation's project chip even when active_project_id is None: {all_labels:?}"
+    );
+    assert!(
+        !out.shapes.iter().any(|clipped| matches!(
+            &clipped.shape,
+            egui::Shape::Text(text) if text.galley.job.text == "No project selected"
+        )),
+        "Agent workspace must not show 'No project selected' for a project chat"
+    );
+
+    // 2. Starting a brand-new chat while inside an active project binds project_id on first send.
+    state.active_project_id = Some(project_id.clone());
+    let mut new_chat_cmds = Vec::new();
+    state.begin_new_chat(&mut new_chat_cmds);
+    state.selected_model = Some((ProviderId::new("lemonade"), ModelId::new("gemma-4")));
+    state.active_chat.composer_text = "Crie um README".into();
+    let mut send_cmds = Vec::new();
+    state.submit_composer(&mut send_cmds);
+    assert!(
+        matches!(
+            send_cmds.as_slice(),
+            [AppCommand::SendMessageWithImages {
+                conversation_id: None,
+                project_id: Some(pid),
+                content,
+                images,
+                ..
+            }] if pid == &project_id && content == "Crie um README" && images.is_empty()
+        ),
+        "first message inside an active project must carry project_id: {send_cmds:?}"
+    );
+
+    // 3. An existing unassigned chat offers one-click project attachment inside Agent workspace.
+    state.active_project_id = None;
+    let orphan_id = ConversationId::new("conv-orphan");
+    state.apply_control_event(ControlEvent::ConversationLoaded {
+        conversation: ConversationRecord {
+            id: orphan_id.clone(),
+            title: "Orphan Chat".into(),
+            project_id: None,
+            provider_id: None,
+            model_id: None,
+            assistant_id: None,
+            active_leaf_message_id: None,
+            system_prompt: String::new(),
+            params: SamplingParams::default(),
+            archived: false,
+            created_at: 10,
+            updated_at: 20,
+        },
+        messages: Vec::new(),
+    });
+    let (orphan_out, _) = run_frame_with_events(
+        &ctx,
+        &mut state,
+        &info,
+        &mut cache,
+        &mut ime,
+        viewport,
+        Vec::new(),
+    );
+    assert!(
+        labels(&orphan_out)
+            .iter()
+            .any(|l| l == "Attach project test"),
+        "unassigned chat should offer quick attach for folder projects: {:?}",
+        labels(&orphan_out)
+    );
+    let (_, attach_cmds) = run_frame_with_events(
+        &ctx,
+        &mut state,
+        &info,
+        &mut cache,
+        &mut ime,
+        viewport,
+        click_accesskit_label(&orphan_out, "Attach project test"),
+    );
+    assert!(
+        attach_cmds.iter().any(|cmd| matches!(
+            cmd,
+            AppCommand::AssignConversationProject {
+                conversation_id,
+                project_id: Some(pid),
+            } if conversation_id == &orphan_id && pid == &project_id
+        )),
+        "clicking Attach project should persist AssignConversationProject: {attach_cmds:?}"
+    );
+}

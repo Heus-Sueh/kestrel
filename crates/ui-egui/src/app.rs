@@ -215,7 +215,8 @@ impl KestrelApp {
 
     fn dispatch_command(&mut self, cmd: AppCommand) {
         let rollback = match &cmd {
-            AppCommand::SendMessage { content, .. } => {
+            AppCommand::SendMessage { content, .. }
+            | AppCommand::SendMessageWithImages { content, .. } => {
                 Some(RollbackAction::Composer(content.clone()))
             }
             AppCommand::SendEphemeralMessage {

@@ -620,6 +620,7 @@ async fn text_only_model_accepts_documents_and_file_picker_emits_picked_paths() 
             provider_id: pid,
             model_id: text_model,
             assistant_id: None,
+            project_id: None,
             content: "Summarize the doc".into(),
             images: vec![StagedImageInput {
                 filename: "notes.md".into(),
@@ -762,6 +763,7 @@ async fn vision_capability_gates_persisted_override_and_ephemeral_zero_disk() {
             provider_id: pid.clone(),
             model_id: text_model.clone(),
             assistant_id: None,
+            project_id: None,
             content: "What is in this image?".into(),
             images: vec![StagedImageInput {
                 filename: "dot.png".into(),
@@ -845,6 +847,7 @@ async fn vision_capability_gates_persisted_override_and_ephemeral_zero_disk() {
             provider_id: pid.clone(),
             model_id: unknown_model.clone(),
             assistant_id: None,
+            project_id: None,
             content: "Analyze".into(),
             images: vec![StagedImageInput {
                 filename: "pixel.png".into(),

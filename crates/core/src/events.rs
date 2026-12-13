@@ -162,13 +162,14 @@ pub enum AppCommand {
         content: String,
     },
     /// Sends a user message with optional staged attachments (images and/or documents) and optional
-    /// lazy assistant binding on the first turn (`conversation_id: None`).
+    /// lazy assistant/project binding on the first turn (`conversation_id: None`).
     /// Images are gated by `supports_vision == Supported`; text/code/PDF documents work on all models.
     SendMessageWithImages {
         conversation_id: Option<ConversationId>,
         provider_id: ProviderId,
         model_id: ModelId,
         assistant_id: Option<AssistantId>,
+        project_id: Option<ProjectId>,
         content: String,
         images: Vec<StagedImageInput>,
     },

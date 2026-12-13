@@ -1266,6 +1266,7 @@ async fn dispatch_command(
             provider_id,
             model_id,
             assistant_id,
+            project_id,
             content,
             images,
         } => {
@@ -1276,6 +1277,7 @@ async fn dispatch_command(
                 provider_id,
                 model_id,
                 assistant_id,
+                project_id,
                 content,
                 images,
                 tasks,
@@ -3064,6 +3066,7 @@ async fn handle_send_message_cmd(
         provider_id,
         model_id,
         None,
+        None,
         content,
         Vec::new(),
         tasks,
@@ -3094,6 +3097,7 @@ async fn handle_send_message_with_images_cmd(
     provider_id: ProviderId,
     model_id: ModelId,
     assistant_id: Option<AssistantId>,
+    project_id: Option<ProjectId>,
     content: String,
     images: Vec<StagedImageInput>,
     tasks: &mut JoinSet<()>,
@@ -3269,15 +3273,27 @@ async fn handle_send_message_with_images_cmd(
             } else {
                 None
             };
+            let bound_project_id = if let Some(ref pid) = project_id {
+                match ctx.deps.projects.get_project(pid).await {
+                    Ok(Some(_)) => Some(pid.clone()),
+                    _ => None,
+                }
+            } else {
+                None
+            };
             let new_conv = ConversationRecord {
                 id: ConversationId::new_ulid(),
                 title: auto_title_from_prompt(&title_seed),
-                project_id: None,
+                project_id: bound_project_id.clone(),
                 provider_id: Some(provider_id.clone()),
                 model_id: Some(model_id.clone()),
                 assistant_id: bound_assistant_id,
                 active_leaf_message_id: None,
-                system_prompt: settings.default_system_prompt.clone(),
+                system_prompt: if bound_project_id.is_some() {
+                    String::new()
+                } else {
+                    settings.default_system_prompt.clone()
+                },
                 params: SamplingParams::default(),
                 archived: false,
                 created_at: now,

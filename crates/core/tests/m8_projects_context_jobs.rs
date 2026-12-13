@@ -882,8 +882,8 @@ async fn m8_core_project_instructions_shared_file_job_rag_and_fork_conversation(
     handle
         .send_command(AppCommand::SendMessage {
             conversation_id: Some(conv_id.clone()),
-            provider_id: pid,
-            model_id: mid,
+            provider_id: pid.clone(),
+            model_id: mid.clone(),
             content: "What is the orbiter beacon_frequency?".into(),
         })
         .unwrap();
@@ -928,10 +928,71 @@ async fn m8_core_project_instructions_shared_file_job_rag_and_fork_conversation(
             conversation,
             messages,
         } => {
-            assert_eq!(conversation.project_id, Some(proj_id));
+            assert_eq!(conversation.project_id, Some(proj_id.clone()));
             assert!(conversation.title.ends_with("(Fork)"));
             assert_eq!(messages.len(), 2);
             assert_eq!(messages[1].content, "Project reply ok.");
+        }
+        _ => unreachable!(),
+    }
+
+    // 5. Lazy first-turn send with project_id persists project binding and reloads cleanly.
+    handle
+        .send_command(AppCommand::SendMessageWithImages {
+            conversation_id: None,
+            provider_id: pid,
+            model_id: mid,
+            assistant_id: None,
+            project_id: Some(proj_id.clone()),
+            content: "First lazy message inside project".into(),
+            images: Vec::new(),
+        })
+        .unwrap();
+    let lazy_conv_id = match recv_until(&mut handle, |e| {
+        matches!(
+            e,
+            ControlEvent::ConversationLoaded { conversation, .. }
+                if conversation.id != conv_id
+                    && !conversation.title.ends_with("(Fork)")
+                    && conversation.project_id.as_ref() == Some(&proj_id)
+        )
+    })
+    .await
+    {
+        ControlEvent::ConversationLoaded { conversation, .. } => {
+            assert_eq!(conversation.project_id, Some(proj_id.clone()));
+            assert!(
+                conversation.system_prompt.is_empty(),
+                "project-bound lazy conversation should defer to dynamic project instructions"
+            );
+            conversation.id
+        }
+        _ => unreachable!(),
+    };
+    recv_until(&mut handle, |e| {
+        matches!(
+            e,
+            ControlEvent::GenerationCompleted { conversation_id, .. }
+                if conversation_id == &lazy_conv_id
+        )
+    })
+    .await;
+    handle
+        .send_command(AppCommand::LoadConversation {
+            conversation_id: lazy_conv_id.clone(),
+        })
+        .unwrap();
+    match recv_until(&mut handle, |e| {
+        matches!(
+            e,
+            ControlEvent::ConversationLoaded { conversation, .. }
+                if conversation.id == lazy_conv_id
+        )
+    })
+    .await
+    {
+        ControlEvent::ConversationLoaded { conversation, .. } => {
+            assert_eq!(conversation.project_id, Some(proj_id));
         }
         _ => unreachable!(),
     }

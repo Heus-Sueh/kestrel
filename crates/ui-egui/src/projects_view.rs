@@ -11,7 +11,7 @@ use kestrel_core::domain::{ModelId, ProjectRecord, ProviderId};
 use kestrel_core::events::AppCommand;
 
 use crate::icons::{Icon, icon_atom};
-use crate::state::{ActiveView, UiViewState};
+use crate::state::UiViewState;
 use crate::theme::ThemeTokens;
 
 /// Renders the Projects management view.
@@ -673,8 +673,7 @@ fn render_project_card(
                 });
                 if open_btn.clicked() {
                     let mut cmds = Vec::new();
-                    state.select_project(Some(project.id.clone()), &mut cmds);
-                    state.active_view = ActiveView::Home;
+                    state.open_project(project.id.clone(), &mut cmds);
                     for cmd in cmds {
                         on_command(cmd);
                     }
