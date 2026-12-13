@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 pub use tokio_util::sync::CancellationToken;
 
+use crate::activity::{AgentEvent, AgentTaskId};
 use crate::domain::{
     AppSettings, AssistantId, AssistantProfile, BackgroundJobRecord, ClipboardAttachment,
     ConversationId, ConversationRecord, ConversationSummary, ImageAttachment, ImportSummary,
@@ -413,6 +414,33 @@ pub trait GoalContractRepository: Send + Sync {
         &'a self,
         goal_id: &'a GoalContractId,
     ) -> BoxFuture<'a, Result<(), StorageError>>;
+}
+
+/// Repository port for persisted real-time agent activity lifecycle events (`agent_activity_events`
+/// table in SQLite v6). Never stores raw secrets or per-token `TextDelta` chunks.
+pub trait AgentEventRepository: Send + Sync {
+    /// Appends one sanitized lifecycle event and enforces per-session retention bounds.
+    fn append_agent_event(&self, event: AgentEvent) -> BoxFuture<'_, Result<(), StorageError>>;
+
+    /// Lists persisted lifecycle events for a conversation in deterministic `(timestamp, sequence)` order.
+    fn list_session_agent_events<'a>(
+        &'a self,
+        session_id: &'a ConversationId,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<AgentEvent>, StorageError>>;
+
+    /// Lists persisted lifecycle events for a single task in monotonic `sequence` order.
+    fn list_task_agent_events<'a>(
+        &'a self,
+        task_id: &'a AgentTaskId,
+    ) -> BoxFuture<'a, Result<Vec<AgentEvent>, StorageError>>;
+
+    /// Deletes older completed activity events beyond `max_events_per_session`.
+    fn prune_session_agent_events<'a>(
+        &'a self,
+        session_id: &'a ConversationId,
+        max_events: usize,
+    ) -> BoxFuture<'a, Result<usize, StorageError>>;
 }
 
 /// Port for atomic UTF-8 export writes and size-bounded import reads outside `kestrel-core`.

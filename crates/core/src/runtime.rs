@@ -11,6 +11,11 @@ use tokio::sync::{RwLock as AsyncRwLock, mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
+use crate::activity::{
+    ActivityState, AgentEvent, AgentEventDispatcher, AgentEventPayload, AgentKind, AgentTaskId,
+    ArtifactKind, MAX_PERSISTED_EVENTS_PER_SESSION, ProgressIndicator, StatusSource, WaitingReason,
+    deterministic_status_for_tool, partial_result_for_tool,
+};
 use crate::chat_service::{
     CheckpointPolicy, DEFAULT_CONVERSATION_TITLE, StreamCheckpointTracker, auto_title_from_prompt,
     build_chat_messages_with_attachments, error_code_for_provider_error,
@@ -59,10 +64,10 @@ use crate::ports::provider::{
     UnsupportedProviderFactory,
 };
 use crate::ports::storage::{
-    AssistantRepository, BackgroundJobRepository, BlobStore, ConversationRepository,
-    ExportFileStore, FilePicker, GoalContractRepository, McpServerRepository,
-    ModelSettingsRepository, ProjectRepository, ProviderRepository, SecretStore, SettingsStore,
-    SkillAndTemplateRepository, SkillStore,
+    AgentEventRepository, AssistantRepository, BackgroundJobRepository, BlobStore,
+    ConversationRepository, ExportFileStore, FilePicker, GoalContractRepository,
+    McpServerRepository, ModelSettingsRepository, ProjectRepository, ProviderRepository,
+    SecretStore, SettingsStore, SkillAndTemplateRepository, SkillStore,
 };
 use crate::skills::{
     extract_template_variables, render_skills_system_block, select_skills_for_turn,
@@ -470,6 +475,37 @@ impl GoalContractRepository for NoopGoalContractRepository {
     }
 }
 
+struct NoopAgentEventRepository;
+
+impl AgentEventRepository for NoopAgentEventRepository {
+    fn append_agent_event(&self, _event: AgentEvent) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn list_session_agent_events<'a>(
+        &'a self,
+        _session_id: &'a ConversationId,
+        _limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<AgentEvent>, StorageError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn list_task_agent_events<'a>(
+        &'a self,
+        _task_id: &'a AgentTaskId,
+    ) -> BoxFuture<'a, Result<Vec<AgentEvent>, StorageError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn prune_session_agent_events<'a>(
+        &'a self,
+        _session_id: &'a ConversationId,
+        _max_events: usize,
+    ) -> BoxFuture<'a, Result<usize, StorageError>> {
+        Box::pin(async { Ok(0) })
+    }
+}
+
 /// Port dependencies injected into [`AppCore::spawn`] by the composition root.
 #[derive(Clone)]
 pub struct CoreDependencies {
@@ -480,6 +516,7 @@ pub struct CoreDependencies {
     pub assistants: Arc<dyn AssistantRepository>,
     pub projects: Arc<dyn ProjectRepository>,
     pub goal_contracts: Arc<dyn GoalContractRepository>,
+    pub agent_events: Arc<dyn AgentEventRepository>,
     pub jobs: Arc<dyn BackgroundJobRepository>,
     pub skill_store: Arc<dyn SkillStore>,
     pub skills_repo: Arc<dyn SkillAndTemplateRepository>,
@@ -514,6 +551,7 @@ impl CoreDependencies {
             assistants: Arc::new(NoopAssistantRepository),
             projects: Arc::new(NoopProjectRepository),
             goal_contracts: Arc::new(NoopGoalContractRepository),
+            agent_events: Arc::new(NoopAgentEventRepository),
             jobs: Arc::new(NoopBackgroundJobRepository),
             skill_store: Arc::new(NoopSkillStore),
             skills_repo: Arc::new(NoopSkillAndTemplateRepository),
@@ -582,6 +620,13 @@ impl CoreDependencies {
     #[must_use]
     pub fn with_goal_contracts(mut self, goal_contracts: Arc<dyn GoalContractRepository>) -> Self {
         self.goal_contracts = goal_contracts;
+        self
+    }
+
+    /// Replaces the [`AgentEventRepository`] used for durable real-time agent activity history.
+    #[must_use]
+    pub fn with_agent_events(mut self, agent_events: Arc<dyn AgentEventRepository>) -> Self {
+        self.agent_events = agent_events;
         self
     }
 
@@ -931,6 +976,7 @@ struct RuntimeCtx {
     coalescer: StreamDeltaCoalescer,
     control_tx: mpsc::Sender<ControlEvent>,
     repaint: Arc<dyn RepaintSignal>,
+    activity: AgentEventDispatcher,
     shutdown_token: CancellationToken,
 }
 
@@ -942,6 +988,9 @@ async fn run_event_loop(
     control_tx: mpsc::Sender<ControlEvent>,
     shutdown_token: CancellationToken,
 ) {
+    let activity = AgentEventDispatcher::new()
+        .with_runtime_bridge(control_tx.clone(), Arc::clone(&repaint), coalescer.clone())
+        .with_repository(Arc::clone(&deps.agent_events));
     let ctx = RuntimeCtx {
         settings_service: SettingsService::new(Arc::clone(&deps.settings)),
         model_service: ModelService::new(),
@@ -962,6 +1011,7 @@ async fn run_event_loop(
         coalescer,
         control_tx,
         repaint,
+        activity,
         shutdown_token,
     };
 
@@ -2939,6 +2989,22 @@ async fn handle_load_conversation_cmd(ctx: &RuntimeCtx, conversation_id: Convers
             emit_branch_siblings_if_any(ctx, &conversation_id, &branch_for_siblings).await;
             emit_conversation_attachments_if_any(ctx, &conversation_id).await;
             emit_goal_contract_if_any(ctx, &conversation_id).await;
+            if let Ok(events) = ctx
+                .deps
+                .agent_events
+                .list_session_agent_events(&conversation_id, MAX_PERSISTED_EVENTS_PER_SESSION)
+                .await
+                && !events.is_empty()
+            {
+                emit_ignoring_closed(
+                    ctx,
+                    ControlEvent::AgentActivityLoaded {
+                        conversation_id: conversation_id.clone(),
+                        events,
+                    },
+                )
+                .await;
+            }
         }
         Err(err) => {
             emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
@@ -4811,6 +4877,21 @@ async fn run_persisted_chat_turn(
     let mut last_message_id: Option<MessageId> = None;
     let mut last_completion_stats: Option<InferenceStats> = None;
     let mut final_terminal_event: Option<ControlEvent> = None;
+    let task_id = AgentTaskId::new_ulid();
+    let turn_started_at = Instant::now();
+    let mut activity_started = false;
+    let mut total_tools_executed: usize = 0;
+    let agent_kind = if plan.conversation.project_id.is_some() {
+        AgentKind::Coding
+    } else {
+        AgentKind::Chat
+    };
+    let latest_prompt_title: String = current_branch
+        .iter()
+        .rev()
+        .find(|m| m.role == MessageRole::User && !m.content.trim().is_empty())
+        .map(|m| m.content.trim().chars().take(72).collect())
+        .unwrap_or_else(|| "Working on your request".to_owned());
 
     for round in 0..MAX_TOOL_ROUNDS {
         let now = unix_timestamp_secs();
@@ -4875,6 +4956,45 @@ async fn run_persisted_chat_turn(
             return;
         }
 
+        if !activity_started {
+            activity_started = true;
+            ctx.activity
+                .emit(
+                    &task_id,
+                    Some(&conversation_id),
+                    AgentEventPayload::AgentStarted {
+                        agent_kind: agent_kind.clone(),
+                        title: latest_prompt_title.clone(),
+                        message_id: Some(message_id.clone()),
+                        goal_summary: None,
+                    },
+                )
+                .await;
+            ctx.activity
+                .emit(
+                    &task_id,
+                    Some(&conversation_id),
+                    AgentEventPayload::StatusUpdated {
+                        status_text: "Analyzing your request...".to_owned(),
+                        state: ActivityState::Running,
+                        source: StatusSource::Runtime,
+                    },
+                )
+                .await;
+        } else {
+            ctx.activity
+                .emit(
+                    &task_id,
+                    Some(&conversation_id),
+                    AgentEventPayload::StatusUpdated {
+                        status_text: "Preparing final response...".to_owned(),
+                        state: ActivityState::Running,
+                        source: StatusSource::Runtime,
+                    },
+                )
+                .await;
+        }
+
         let mut accumulated_content = assistant_msg.content.clone();
         let mut accumulated_reasoning = assistant_msg.reasoning.clone().unwrap_or_default();
         let mut accumulated_tool_calls: Vec<ToolCall> = Vec::new();
@@ -4933,6 +5053,29 @@ async fn run_persisted_chat_turn(
                 "provider rejected malformed/truncated tool-call JSON; retrying once with split/escape repair guidance"
             );
             let retry_activity_id = format!("tool_json_retry_{}", message_id);
+            ctx.activity
+                .emit(
+                    &task_id,
+                    Some(&conversation_id),
+                    AgentEventPayload::StepFailed {
+                        step_id: retry_activity_id.clone(),
+                        title: "Tool call JSON validation".to_owned(),
+                        error: "Tool call arguments were truncated or invalid JSON".to_owned(),
+                        will_retry: true,
+                    },
+                )
+                .await;
+            ctx.activity
+                .emit(
+                    &task_id,
+                    Some(&conversation_id),
+                    AgentEventPayload::StatusUpdated {
+                        status_text: "Retrying with a smaller, valid change...".to_owned(),
+                        state: ActivityState::Running,
+                        source: StatusSource::Runtime,
+                    },
+                )
+                .await;
             emit_ignoring_closed(
                 &ctx,
                 ControlEvent::ToolActivityUpdated {
@@ -5152,6 +5295,8 @@ async fn run_persisted_chat_turn(
             .collect();
 
         let mut cancelled_during_tools = false;
+        let round_parallel_group =
+            (accumulated_tool_calls.len() > 1).then(|| format!("pg-round-{round}-{}", new_ulid()));
         for call in accumulated_tool_calls {
             let matched = available_tools
                 .iter()
@@ -5176,6 +5321,10 @@ async fn run_persisted_chat_turn(
                     let arguments_pretty = serde_json::to_string_pretty(&parsed_args)
                         .unwrap_or_else(|_| call.arguments_json.clone());
                     let action_summary = tool_activity_summary(&tool_def.name, &parsed_args);
+                    let target_path_arg = parsed_args
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned);
 
                     let safety_class = ctx
                         .deps
@@ -5216,6 +5365,20 @@ async fn run_persisted_chat_turn(
                         },
                     )
                     .await;
+                    ctx.activity
+                        .emit(
+                            &task_id,
+                            Some(&conversation_id),
+                            AgentEventPayload::ToolStarted {
+                                tool_call_id: call.id.clone(),
+                                step_id: None,
+                                tool_name: tool_def.name.clone(),
+                                server_name: tool_def.server_name.clone(),
+                                description: action_summary.clone(),
+                                parallel_group_id: round_parallel_group.clone(),
+                            },
+                        )
+                        .await;
                     let decision = match policy_decision {
                         PolicyDecision::Deny { reason, .. }
                         | PolicyDecision::RequirePlanApproval { reason } => {
@@ -5240,6 +5403,31 @@ async fn run_persisted_chat_turn(
                             )
                             .await;
                             let approval_id = new_ulid();
+                            ctx.activity
+                                .emit(
+                                    &task_id,
+                                    Some(&conversation_id),
+                                    AgentEventPayload::ApprovalRequired {
+                                        approval_id: approval_id.clone(),
+                                        tool_call_id: Some(call.id.clone()),
+                                        title: action_summary.clone(),
+                                        description: format!(
+                                            "{} requested {}",
+                                            tool_def.server_name, tool_def.name
+                                        ),
+                                    },
+                                )
+                                .await;
+                            ctx.activity
+                                .emit(
+                                    &task_id,
+                                    Some(&conversation_id),
+                                    AgentEventPayload::AgentWaiting {
+                                        reason: WaitingReason::UserApproval,
+                                        message: "Waiting for approval...".to_owned(),
+                                    },
+                                )
+                                .await;
                             let (tx, rx) = oneshot::channel();
                             ctx.pending_approvals
                                 .lock()
@@ -5276,6 +5464,18 @@ async fn run_persisted_chat_turn(
                                 ControlEvent::ToolApprovalResolved { approval_id },
                             )
                             .await;
+                            if matches!(decision, Some(ToolApprovalDecision::Approve)) {
+                                ctx.activity
+                                    .emit(
+                                        &task_id,
+                                        Some(&conversation_id),
+                                        AgentEventPayload::AgentResumed {
+                                            message: deterministic_status_for_tool(&tool_def.name)
+                                                .to_owned(),
+                                        },
+                                    )
+                                    .await;
+                            }
                             decision
                         }
                     };
@@ -5300,6 +5500,9 @@ async fn run_persisted_chat_turn(
                         .await;
                     }
 
+                    let tool_started = Instant::now();
+                    let mut created_artifact_path: Option<String> = None;
+                    let mut created_artifact_is_new = false;
                     let exec_res = match decision {
                         ToolApprovalDecision::Deny { reason } => ToolExecutionResult {
                             tool_call_id: call.id.clone(),
@@ -5323,6 +5526,23 @@ async fn run_persisted_chat_turn(
                                 match native_outcome {
                                     Ok(native_res) => {
                                         if let Some(edit) = native_res.staged_edit {
+                                            created_artifact_path = Some(edit.rel_path.clone());
+                                            created_artifact_is_new =
+                                                edit.original_content.is_empty();
+                                            ctx.activity
+                                                .emit(
+                                                    &task_id,
+                                                    Some(&conversation_id),
+                                                    AgentEventPayload::ArtifactCreated {
+                                                        artifact_id: edit.id.as_str().to_owned(),
+                                                        artifact_kind: ArtifactKind::StagedEdit,
+                                                        title: edit.rel_path.clone(),
+                                                        path: Some(edit.rel_path.clone()),
+                                                        summary: edit.description.clone(),
+                                                        is_partial: true,
+                                                    },
+                                                )
+                                                .await;
                                             let snapshot = {
                                                 let mut edits = ctx
                                                     .staged_edits
@@ -5387,6 +5607,45 @@ async fn run_persisted_chat_turn(
                             }
                         }
                     };
+                    let tool_elapsed_ms =
+                        u64::try_from(tool_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    total_tools_executed = total_tools_executed.saturating_add(1);
+                    if was_denied || exec_res.is_error {
+                        ctx.activity
+                            .emit(
+                                &task_id,
+                                Some(&conversation_id),
+                                AgentEventPayload::ToolFailed {
+                                    tool_call_id: call.id.clone(),
+                                    tool_name: tool_def.name.clone(),
+                                    error: exec_res.content.chars().take(240).collect(),
+                                    duration_ms: Some(tool_elapsed_ms),
+                                    recoverable: !was_denied,
+                                },
+                            )
+                            .await;
+                    } else {
+                        let result_summary: String = exec_res.content.chars().take(200).collect();
+                        let partial_result = partial_result_for_tool(
+                            &tool_def.name,
+                            &result_summary,
+                            created_artifact_path.or(target_path_arg),
+                            created_artifact_is_new,
+                        );
+                        ctx.activity
+                            .emit(
+                                &task_id,
+                                Some(&conversation_id),
+                                AgentEventPayload::ToolCompleted {
+                                    tool_call_id: call.id.clone(),
+                                    tool_name: tool_def.name.clone(),
+                                    result_summary,
+                                    duration_ms: Some(tool_elapsed_ms),
+                                    partial_result,
+                                },
+                            )
+                            .await;
+                    }
                     emit_ignoring_closed(
                         &ctx,
                         ControlEvent::ToolActivityUpdated {
@@ -5506,6 +5765,44 @@ async fn run_persisted_chat_turn(
         guard.release();
         return;
     };
+
+    if activity_started {
+        let elapsed_ms = u64::try_from(turn_started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let terminal_activity = match &terminal_event {
+            ControlEvent::GenerationCompleted { .. } => AgentEventPayload::AgentCompleted {
+                summary: if total_tools_executed > 0 {
+                    format!(
+                        "Completed ({} tool {})",
+                        total_tools_executed,
+                        if total_tools_executed == 1 {
+                            "action"
+                        } else {
+                            "actions"
+                        }
+                    )
+                } else {
+                    "Completed".to_owned()
+                },
+                duration_ms: Some(elapsed_ms),
+            },
+            ControlEvent::GenerationStopped { .. } => AgentEventPayload::AgentCancelled {
+                reason: "Stopped by user".to_owned(),
+                interrupted_by_restart: false,
+            },
+            ControlEvent::GenerationFailed { error, .. } => AgentEventPayload::AgentFailed {
+                error_code: Some("generation_failed".to_owned()),
+                error: error.clone(),
+                recoverable: true,
+            },
+            _ => AgentEventPayload::AgentCompleted {
+                summary: "Completed".to_owned(),
+                duration_ms: Some(elapsed_ms),
+            },
+        };
+        ctx.activity
+            .emit(&task_id, Some(&conversation_id), terminal_activity)
+            .await;
+    }
 
     let emitted_ok = match ctx.control_tx.reserve().await {
         Ok(permit) => {
@@ -8477,6 +8774,36 @@ async fn handle_add_project_file_cmd(
     let _ = ctx.deps.jobs.upsert_job(job.clone()).await;
     emit_background_jobs_list(ctx).await;
 
+    let job_task_id = AgentTaskId::new(job_id.as_str());
+    let job_tool_call_id = format!("job_index_{}", job_id.as_str());
+    let job_started_at = Instant::now();
+    ctx.activity
+        .emit(
+            &job_task_id,
+            None,
+            AgentEventPayload::AgentStarted {
+                agent_kind: AgentKind::BackgroundJob,
+                title: job.title.clone(),
+                message_id: None,
+                goal_summary: Some(format!("Index {}", file.filename)),
+            },
+        )
+        .await;
+    ctx.activity
+        .emit(
+            &job_task_id,
+            None,
+            AgentEventPayload::ToolStarted {
+                tool_call_id: job_tool_call_id.clone(),
+                step_id: None,
+                tool_name: "index_project_file".to_owned(),
+                server_name: "Background Jobs".to_owned(),
+                description: format!("Index {}", file.filename),
+                parallel_group_id: None,
+            },
+        )
+        .await;
+
     let ctx_clone = ctx.clone();
     tasks.spawn(async move {
         let outcome: Result<(ProjectFileRecord, usize), String> = async {
@@ -8524,6 +8851,24 @@ async fn handle_add_project_file_cmd(
                 chunk_document_text(&text, 1200, 180)
             };
             let chunk_count = chunks.len();
+            if chunk_count > 0 {
+                ctx_clone
+                    .activity
+                    .emit(
+                        &job_task_id,
+                        None,
+                        AgentEventPayload::ToolProgress {
+                            tool_call_id: job_tool_call_id.clone(),
+                            message: format!("Indexing {chunk_count} text chunks..."),
+                            progress: ProgressIndicator::Determinate {
+                                current: chunk_count as u64,
+                                total: chunk_count as u64,
+                                unit: "chunks".to_owned(),
+                            },
+                        },
+                    )
+                    .await;
+            }
 
             let record = ProjectFileRecord {
                 id: ProjectFileId::new_ulid(),
@@ -8552,31 +8897,95 @@ async fn handle_add_project_file_cmd(
             .remove(&job_id);
 
         let finished_at = unix_timestamp_secs();
+        let elapsed_ms = u64::try_from(job_started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
         job.updated_at = finished_at;
         job.completed_at = Some(finished_at);
         match outcome {
             Ok((rec, chunk_count)) => {
+                let summary = format!("Indexed '{}' ({chunk_count} chunks)", rec.filename);
                 job.status = BackgroundJobStatus::Completed;
                 job.progress = 1.0;
-                job.summary = format!("Indexed '{}' ({chunk_count} chunks)", rec.filename);
+                job.summary = summary.clone();
                 job.checkpoint_json = serde_json::json!({
                     "file_id": rec.id.as_str(),
                     "filename": rec.filename,
                     "chunks": chunk_count,
                 });
                 let _ = ctx_clone.deps.jobs.upsert_job(job).await;
+                ctx_clone
+                    .activity
+                    .emit(
+                        &job_task_id,
+                        None,
+                        AgentEventPayload::ToolCompleted {
+                            tool_call_id: job_tool_call_id,
+                            tool_name: "index_project_file".to_owned(),
+                            result_summary: summary.clone(),
+                            duration_ms: Some(elapsed_ms),
+                            partial_result: None,
+                        },
+                    )
+                    .await;
+                ctx_clone
+                    .activity
+                    .emit(
+                        &job_task_id,
+                        None,
+                        AgentEventPayload::AgentCompleted {
+                            summary,
+                            duration_ms: Some(elapsed_ms),
+                        },
+                    )
+                    .await;
                 handle_load_project_files_cmd(&ctx_clone, project_id).await;
             }
             Err(err) if cancel.is_cancelled() || err == "cancelled" => {
                 job.status = BackgroundJobStatus::Cancelled;
                 job.summary = "Cancelled".to_owned();
                 let _ = ctx_clone.deps.jobs.upsert_job(job).await;
+                ctx_clone
+                    .activity
+                    .emit(
+                        &job_task_id,
+                        None,
+                        AgentEventPayload::AgentCancelled {
+                            reason: "Cancelled by user".to_owned(),
+                            interrupted_by_restart: false,
+                        },
+                    )
+                    .await;
             }
             Err(err) => {
                 job.status = BackgroundJobStatus::Failed;
                 job.error_message = Some(err.clone());
                 job.summary = format!("Failed: {err}");
                 let _ = ctx_clone.deps.jobs.upsert_job(job).await;
+                ctx_clone
+                    .activity
+                    .emit(
+                        &job_task_id,
+                        None,
+                        AgentEventPayload::ToolFailed {
+                            tool_call_id: job_tool_call_id,
+                            tool_name: "index_project_file".to_owned(),
+                            error: err.clone(),
+                            duration_ms: Some(elapsed_ms),
+                            recoverable: true,
+                        },
+                    )
+                    .await;
+                ctx_clone
+                    .activity
+                    .emit(
+                        &job_task_id,
+                        None,
+                        AgentEventPayload::AgentFailed {
+                            error_code: Some("job_failed".to_owned()),
+                            error: err.clone(),
+                            recoverable: true,
+                        },
+                    )
+                    .await;
                 emit_ignoring_closed(&ctx_clone, ControlEvent::ErrorBanner(err)).await;
             }
         }

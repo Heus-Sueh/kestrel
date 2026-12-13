@@ -6,6 +6,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::thread::JoinHandle;
 
+use kestrel_core::activity::{
+    AgentEvent, AgentEventId, AgentEventPayload, AgentEventType, AgentTaskId,
+    MAX_PERSISTED_EVENTS_PER_SESSION,
+};
 use kestrel_core::domain::{
     AssistantId, AssistantProfile, AttachmentId, BackgroundJobId, BackgroundJobRecord,
     BackgroundJobStatus, ConversationId, ConversationRecord, ConversationSummary, ImageAttachment,
@@ -19,9 +23,9 @@ use kestrel_core::error::StorageError;
 use kestrel_core::goal_integrity::{GoalContract, GoalContractId};
 use kestrel_core::ports::BoxFuture;
 use kestrel_core::ports::storage::{
-    AssistantRepository, BackgroundJobRepository, ConversationRepository, GoalContractRepository,
-    McpServerRepository, ModelSettingsRepository, ProjectRepository, ProviderRepository,
-    SkillAndTemplateRepository,
+    AgentEventRepository, AssistantRepository, BackgroundJobRepository, ConversationRepository,
+    GoalContractRepository, McpServerRepository, ModelSettingsRepository, ProjectRepository,
+    ProviderRepository, SkillAndTemplateRepository,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -229,6 +233,24 @@ enum DbRequest {
     DeleteGoalContract {
         goal_id: GoalContractId,
         reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    AppendAgentEvent {
+        event: AgentEvent,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    ListSessionAgentEvents {
+        session_id: ConversationId,
+        limit: usize,
+        reply: oneshot::Sender<Result<Vec<AgentEvent>, StorageError>>,
+    },
+    ListTaskAgentEvents {
+        task_id: AgentTaskId,
+        reply: oneshot::Sender<Result<Vec<AgentEvent>, StorageError>>,
+    },
+    PruneSessionAgentEvents {
+        session_id: ConversationId,
+        max_events: usize,
+        reply: oneshot::Sender<Result<usize, StorageError>>,
     },
     ListProviders {
         reply: oneshot::Sender<Result<Vec<ProviderConfig>, StorageError>>,
@@ -951,6 +973,58 @@ impl GoalContractRepository for SqliteStore {
     }
 }
 
+impl AgentEventRepository for SqliteStore {
+    fn append_agent_event(&self, event: AgentEvent) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async move {
+            self.call(|reply| DbRequest::AppendAgentEvent { event, reply })
+                .await
+        })
+    }
+
+    fn list_session_agent_events<'a>(
+        &'a self,
+        session_id: &'a ConversationId,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<AgentEvent>, StorageError>> {
+        let session_id = session_id.clone();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::ListSessionAgentEvents {
+                session_id,
+                limit,
+                reply,
+            })
+            .await
+        })
+    }
+
+    fn list_task_agent_events<'a>(
+        &'a self,
+        task_id: &'a AgentTaskId,
+    ) -> BoxFuture<'a, Result<Vec<AgentEvent>, StorageError>> {
+        let task_id = task_id.clone();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::ListTaskAgentEvents { task_id, reply })
+                .await
+        })
+    }
+
+    fn prune_session_agent_events<'a>(
+        &'a self,
+        session_id: &'a ConversationId,
+        max_events: usize,
+    ) -> BoxFuture<'a, Result<usize, StorageError>> {
+        let session_id = session_id.clone();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::PruneSessionAgentEvents {
+                session_id,
+                max_events,
+                reply,
+            })
+            .await
+        })
+    }
+}
+
 impl ProviderRepository for SqliteStore {
     fn list_providers(&self) -> BoxFuture<'_, Result<Vec<ProviderConfig>, StorageError>> {
         Box::pin(async move { self.call(|reply| DbRequest::ListProviders { reply }).await })
@@ -1288,6 +1362,30 @@ fn worker_main(
             }
             DbRequest::DeleteGoalContract { goal_id, reply } => {
                 let _ = reply.send(handle_delete_goal_contract(&conn, &goal_id));
+            }
+            DbRequest::AppendAgentEvent { event, reply } => {
+                let _ = reply.send(handle_append_agent_event(&conn, event));
+            }
+            DbRequest::ListSessionAgentEvents {
+                session_id,
+                limit,
+                reply,
+            } => {
+                let _ = reply.send(handle_list_session_agent_events(&conn, &session_id, limit));
+            }
+            DbRequest::ListTaskAgentEvents { task_id, reply } => {
+                let _ = reply.send(handle_list_task_agent_events(&conn, &task_id));
+            }
+            DbRequest::PruneSessionAgentEvents {
+                session_id,
+                max_events,
+                reply,
+            } => {
+                let _ = reply.send(handle_prune_session_agent_events(
+                    &conn,
+                    &session_id,
+                    max_events,
+                ));
             }
             DbRequest::ListProviders { reply } => {
                 let _ = reply.send(handle_list_providers(&conn));
@@ -3630,4 +3728,125 @@ fn handle_delete_goal_contract(
     )
     .map_err(map_db_err)?;
     Ok(())
+}
+
+fn handle_append_agent_event(conn: &Connection, event: AgentEvent) -> Result<(), StorageError> {
+    // Defense-in-depth: never persist high-frequency TextDelta chunks row-by-row and always
+    // sanitize payloads before writing to SQLite.
+    if event.event_type == AgentEventType::TextDelta {
+        return Ok(());
+    }
+    let sanitized_payload = event.payload.sanitized();
+    let payload_json = serialize_json(&sanitized_payload)?;
+    let seq_i64 = i64::try_from(event.sequence).unwrap_or(i64::MAX);
+    conn.execute(
+        "INSERT OR IGNORE INTO agent_activity_events (
+            event_id, task_id, session_id, sequence, timestamp, event_type, payload_json
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            event.event_id.as_str(),
+            event.task_id.as_str(),
+            event.session_id.as_ref().map(ConversationId::as_str),
+            seq_i64,
+            event.timestamp,
+            event.event_type.as_str(),
+            payload_json,
+        ],
+    )
+    .map_err(map_db_err)?;
+
+    if event.event_type.is_terminal()
+        && let Some(ref sid) = event.session_id
+    {
+        let _ = handle_prune_session_agent_events(conn, sid, MAX_PERSISTED_EVENTS_PER_SESSION);
+    }
+    Ok(())
+}
+
+fn decode_agent_event_row(row: &rusqlite::Row<'_>) -> Result<AgentEvent, rusqlite::Error> {
+    let event_id: String = row.get(0)?;
+    let task_id: String = row.get(1)?;
+    let session_id: Option<String> = row.get(2)?;
+    let sequence_i64: i64 = row.get(3)?;
+    let timestamp: i64 = row.get(4)?;
+    let payload_json: String = row.get(5)?;
+    let payload: AgentEventPayload = serde_json::from_str(&payload_json).map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, Box::new(err))
+    })?;
+    let event_type = payload.event_type();
+    Ok(AgentEvent {
+        event_id: AgentEventId::new(event_id),
+        task_id: AgentTaskId::new(task_id),
+        session_id: session_id.map(ConversationId::new),
+        sequence: u64::try_from(sequence_i64).unwrap_or(0),
+        timestamp,
+        event_type,
+        payload,
+    })
+}
+
+fn handle_list_session_agent_events(
+    conn: &Connection,
+    session_id: &ConversationId,
+    limit: usize,
+) -> Result<Vec<AgentEvent>, StorageError> {
+    let cap = i64::try_from(limit.max(1)).unwrap_or(500);
+    let mut stmt = conn
+        .prepare(
+            "SELECT event_id, task_id, session_id, sequence, timestamp, payload_json
+             FROM (
+                 SELECT event_id, task_id, session_id, sequence, timestamp, payload_json
+                 FROM agent_activity_events
+                 WHERE session_id = ?1
+                 ORDER BY timestamp DESC, sequence DESC
+                 LIMIT ?2
+             )
+             ORDER BY timestamp ASC, sequence ASC",
+        )
+        .map_err(map_db_err)?;
+    let rows = stmt
+        .query_map(params![session_id.as_str(), cap], decode_agent_event_row)
+        .map_err(map_db_err)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(map_db_err)
+}
+
+fn handle_list_task_agent_events(
+    conn: &Connection,
+    task_id: &AgentTaskId,
+) -> Result<Vec<AgentEvent>, StorageError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT event_id, task_id, session_id, sequence, timestamp, payload_json
+             FROM agent_activity_events
+             WHERE task_id = ?1
+             ORDER BY sequence ASC",
+        )
+        .map_err(map_db_err)?;
+    let rows = stmt
+        .query_map([task_id.as_str()], decode_agent_event_row)
+        .map_err(map_db_err)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(map_db_err)
+}
+
+fn handle_prune_session_agent_events(
+    conn: &Connection,
+    session_id: &ConversationId,
+    max_events: usize,
+) -> Result<usize, StorageError> {
+    let keep = i64::try_from(max_events.max(1)).unwrap_or(500);
+    let deleted = conn
+        .execute(
+            "DELETE FROM agent_activity_events
+             WHERE session_id = ?1
+               AND event_id NOT IN (
+                   SELECT event_id
+                   FROM agent_activity_events
+                   WHERE session_id = ?1
+                   ORDER BY timestamp DESC, sequence DESC
+                   LIMIT ?2
+               )",
+            params![session_id.as_str(), keep],
+        )
+        .map_err(map_db_err)?;
+    Ok(deleted)
 }

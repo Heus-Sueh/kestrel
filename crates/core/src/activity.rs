@@ -1,0 +1,1935 @@
+//! Provider-independent Real-Time Agent Activity & Feedback System (`kestrel-core`).
+//!
+//! Separates agent execution, typed event generation & dispatch, durable persistence,
+//! and pure UI state projection. Reuses Kestrel's existing reliable [`ControlEvent`]
+//! bounded channel and [`StreamDeltaCoalescer`] rather than introducing a duplicate
+//! parallel event bus.
+
+use std::collections::{HashMap, VecDeque};
+use std::fmt;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::{broadcast, mpsc};
+
+use crate::domain::{ConversationId, MessageId, new_ulid};
+use crate::events::{ControlEvent, RepaintSignal, StreamDeltaCoalescer, emit_control_event};
+use crate::ports::storage::AgentEventRepository;
+
+/// Default capacity for the multi-subscriber broadcast fanout channel.
+pub const AGENT_EVENT_BROADCAST_CAPACITY: usize = 512;
+
+/// Maximum lifecycle events retained in memory per active task to prevent unbounded growth.
+pub const MAX_IN_MEMORY_EVENTS_PER_TASK: usize = 256;
+
+/// Maximum lifecycle events retained in SQLite per session by default.
+pub const MAX_PERSISTED_EVENTS_PER_SESSION: usize = 500;
+
+/// Minimum interval between non-terminal `ToolProgress` updates for the same `(task_id, tool_call_id)`
+/// to coalesce high-frequency telemetry without stalling UI updates.
+pub const DEFAULT_TOOL_PROGRESS_COALESCE_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Maximum character length of user-facing summaries persisted in activity events.
+const MAX_SUMMARY_CHARS: usize = 280;
+
+/// Unique identifier for a single [`AgentEvent`] (ULID).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct AgentEventId(pub String);
+
+impl AgentEventId {
+    #[must_use]
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
+    #[must_use]
+    pub fn new_ulid() -> Self {
+        Self(new_ulid())
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for AgentEventId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Unique identifier for one logical agent execution run / task (ULID).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct AgentTaskId(pub String);
+
+impl AgentTaskId {
+    #[must_use]
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
+    #[must_use]
+    pub fn new_ulid() -> Self {
+        Self(new_ulid())
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for AgentTaskId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Reusable classification of the agent producing activity events across Kestrel.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "name", rename_all = "snake_case")]
+pub enum AgentKind {
+    Chat,
+    Coding,
+    Work,
+    Research,
+    BackgroundJob,
+    Custom(String),
+}
+
+impl AgentKind {
+    #[must_use]
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Chat => "Assistant",
+            Self::Coding => "Coding Agent",
+            Self::Work => "Work Agent",
+            Self::Research => "Deep Research",
+            Self::BackgroundJob => "Background Task",
+            Self::Custom(name) => name.as_str(),
+        }
+    }
+}
+
+/// Canonical visual & lifecycle activity states supported across Kestrel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityState {
+    Pending,
+    Running,
+    Completed,
+    Failed,
+    Waiting,
+    Cancelled,
+    RequiresApproval,
+}
+
+impl ActivityState {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Pending => "Pending",
+            Self::Running => "Running",
+            Self::Completed => "Completed",
+            Self::Failed => "Failed",
+            Self::Waiting => "Waiting",
+            Self::Cancelled => "Cancelled",
+            Self::RequiresApproval => "Requires approval",
+        }
+    }
+
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+    }
+
+    #[must_use]
+    pub const fn is_active(self) -> bool {
+        matches!(
+            self,
+            Self::Pending | Self::Running | Self::Waiting | Self::RequiresApproval
+        )
+    }
+}
+
+/// Distinguishes authoritative runtime execution state from optional model-generated text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatusSource {
+    /// Deterministic status generated by Kestrel's execution runtime.
+    Runtime,
+    /// Optional supplementary description from model output (never overrides runtime state).
+    ModelSupplement,
+}
+
+/// Measurable or indeterminate progress indicator (never fabricated from elapsed time).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ProgressIndicator {
+    Indeterminate,
+    Determinate {
+        current: u64,
+        total: u64,
+        unit: String,
+    },
+    StepBased {
+        completed: usize,
+        total: usize,
+    },
+}
+
+impl ProgressIndicator {
+    /// Returns a validated `[0.0, 1.0]` fraction only when real determinate or step progress exists.
+    #[must_use]
+    pub fn fraction(&self) -> Option<f32> {
+        match self {
+            Self::Indeterminate => None,
+            Self::Determinate { current, total, .. } if *total > 0 => {
+                let clamped = (*current).min(*total);
+                Some((clamped as f64 / *total as f64) as f32)
+            }
+            Self::StepBased { completed, total } if *total > 0 => {
+                let clamped = (*completed).min(*total);
+                Some((clamped as f64 / *total as f64) as f32)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Category of an intermediate partial result surfaced before final task completion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PartialResultKind {
+    GeneratedFile,
+    ModifiedFile,
+    SearchResults,
+    TestResults,
+    ExtractedInfo,
+    IntermediateReport,
+}
+
+impl PartialResultKind {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::GeneratedFile => "Generated file",
+            Self::ModifiedFile => "Modified file",
+            Self::SearchResults => "Search results",
+            Self::TestResults => "Test results",
+            Self::ExtractedInfo => "Extracted info",
+            Self::IntermediateReport => "Intermediate report",
+        }
+    }
+}
+
+/// Structured reference to a useful intermediate output produced prior to task completion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartialResultRef {
+    pub kind: PartialResultKind,
+    pub title: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Always `false` for partial results so the UI distinguishes them from final results.
+    #[serde(default)]
+    pub is_final: bool,
+}
+
+/// Category of a created file or artifact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactKind {
+    File,
+    StagedEdit,
+    Document,
+    Spreadsheet,
+    Report,
+    Other,
+}
+
+/// Reason an agent is explicitly waiting for an external operation or user input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitingReason {
+    UserApproval,
+    UserInput,
+    ModelLoading,
+    ExternalTool,
+    NetworkOperation,
+}
+
+/// Compact summary of one planned step inside [`AgentEventPayload::PlanCreated`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityPlanStepSummary {
+    pub step_id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+/// Category tag for all 18 required [`AgentEvent`] types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentEventType {
+    AgentStarted,
+    StatusUpdated,
+    PlanCreated,
+    StepStarted,
+    StepCompleted,
+    StepFailed,
+    ToolStarted,
+    ToolProgress,
+    ToolCompleted,
+    ToolFailed,
+    TextDelta,
+    ArtifactCreated,
+    ApprovalRequired,
+    AgentWaiting,
+    AgentResumed,
+    AgentCompleted,
+    AgentFailed,
+    AgentCancelled,
+}
+
+impl AgentEventType {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AgentStarted => "agent_started",
+            Self::StatusUpdated => "status_updated",
+            Self::PlanCreated => "plan_created",
+            Self::StepStarted => "step_started",
+            Self::StepCompleted => "step_completed",
+            Self::StepFailed => "step_failed",
+            Self::ToolStarted => "tool_started",
+            Self::ToolProgress => "tool_progress",
+            Self::ToolCompleted => "tool_completed",
+            Self::ToolFailed => "tool_failed",
+            Self::TextDelta => "text_delta",
+            Self::ArtifactCreated => "artifact_created",
+            Self::ApprovalRequired => "approval_required",
+            Self::AgentWaiting => "agent_waiting",
+            Self::AgentResumed => "agent_resumed",
+            Self::AgentCompleted => "agent_completed",
+            Self::AgentFailed => "agent_failed",
+            Self::AgentCancelled => "agent_cancelled",
+        }
+    }
+
+    /// Returns `true` for lifecycle events that must NEVER be silently dropped and should be
+    /// persisted for recovery across application restarts.
+    #[must_use]
+    pub const fn is_critical_lifecycle(self) -> bool {
+        !matches!(self, Self::TextDelta | Self::ToolProgress)
+    }
+
+    /// Returns `true` for terminal task events.
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::AgentCompleted | Self::AgentFailed | Self::AgentCancelled
+        )
+    }
+}
+
+/// Typed structured payload for each of the 18 [`AgentEventType`] variants.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AgentEventPayload {
+    AgentStarted {
+        agent_kind: AgentKind,
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_id: Option<MessageId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        goal_summary: Option<String>,
+    },
+    StatusUpdated {
+        status_text: String,
+        state: ActivityState,
+        source: StatusSource,
+    },
+    PlanCreated {
+        goal: String,
+        steps: Vec<ActivityPlanStepSummary>,
+    },
+    StepStarted {
+        step_id: String,
+        title: String,
+        step_index: usize,
+        total_steps: usize,
+    },
+    StepCompleted {
+        step_id: String,
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result_summary: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+    },
+    StepFailed {
+        step_id: String,
+        title: String,
+        error: String,
+        #[serde(default)]
+        will_retry: bool,
+    },
+    ToolStarted {
+        tool_call_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        step_id: Option<String>,
+        tool_name: String,
+        server_name: String,
+        description: String,
+        /// Shared identifier when multiple tools execute concurrently so the UI does not
+        /// imply a false sequential order.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parallel_group_id: Option<String>,
+    },
+    ToolProgress {
+        tool_call_id: String,
+        message: String,
+        progress: ProgressIndicator,
+    },
+    ToolCompleted {
+        tool_call_id: String,
+        tool_name: String,
+        result_summary: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        partial_result: Option<PartialResultRef>,
+    },
+    ToolFailed {
+        tool_call_id: String,
+        tool_name: String,
+        error: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+        #[serde(default)]
+        recoverable: bool,
+    },
+    TextDelta {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_id: Option<MessageId>,
+        delta: String,
+        #[serde(default)]
+        is_reasoning: bool,
+    },
+    ArtifactCreated {
+        artifact_id: String,
+        artifact_kind: ArtifactKind,
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        summary: String,
+        #[serde(default)]
+        is_partial: bool,
+    },
+    ApprovalRequired {
+        approval_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_call_id: Option<String>,
+        title: String,
+        description: String,
+    },
+    AgentWaiting {
+        reason: WaitingReason,
+        message: String,
+    },
+    AgentResumed {
+        message: String,
+    },
+    AgentCompleted {
+        summary: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+    },
+    AgentFailed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error_code: Option<String>,
+        error: String,
+        #[serde(default)]
+        recoverable: bool,
+    },
+    AgentCancelled {
+        reason: String,
+        #[serde(default)]
+        interrupted_by_restart: bool,
+    },
+}
+
+impl AgentEventPayload {
+    #[must_use]
+    pub const fn event_type(&self) -> AgentEventType {
+        match self {
+            Self::AgentStarted { .. } => AgentEventType::AgentStarted,
+            Self::StatusUpdated { .. } => AgentEventType::StatusUpdated,
+            Self::PlanCreated { .. } => AgentEventType::PlanCreated,
+            Self::StepStarted { .. } => AgentEventType::StepStarted,
+            Self::StepCompleted { .. } => AgentEventType::StepCompleted,
+            Self::StepFailed { .. } => AgentEventType::StepFailed,
+            Self::ToolStarted { .. } => AgentEventType::ToolStarted,
+            Self::ToolProgress { .. } => AgentEventType::ToolProgress,
+            Self::ToolCompleted { .. } => AgentEventType::ToolCompleted,
+            Self::ToolFailed { .. } => AgentEventType::ToolFailed,
+            Self::TextDelta { .. } => AgentEventType::TextDelta,
+            Self::ArtifactCreated { .. } => AgentEventType::ArtifactCreated,
+            Self::ApprovalRequired { .. } => AgentEventType::ApprovalRequired,
+            Self::AgentWaiting { .. } => AgentEventType::AgentWaiting,
+            Self::AgentResumed { .. } => AgentEventType::AgentResumed,
+            Self::AgentCompleted { .. } => AgentEventType::AgentCompleted,
+            Self::AgentFailed { .. } => AgentEventType::AgentFailed,
+            Self::AgentCancelled { .. } => AgentEventType::AgentCancelled,
+        }
+    }
+
+    /// Returns a sanitized copy suitable for UI display and SQLite persistence, ensuring
+    /// secrets, bearer tokens, and oversized raw dumps are never stored.
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        match self {
+            Self::AgentStarted {
+                agent_kind,
+                title,
+                message_id,
+                goal_summary,
+            } => Self::AgentStarted {
+                agent_kind,
+                title: sanitize_activity_text(&title, MAX_SUMMARY_CHARS),
+                message_id,
+                goal_summary: goal_summary.map(|g| sanitize_activity_text(&g, MAX_SUMMARY_CHARS)),
+            },
+            Self::StatusUpdated {
+                status_text,
+                state,
+                source,
+            } => Self::StatusUpdated {
+                status_text: sanitize_activity_text(&status_text, MAX_SUMMARY_CHARS),
+                state,
+                source,
+            },
+            Self::PlanCreated { goal, steps } => Self::PlanCreated {
+                goal: sanitize_activity_text(&goal, MAX_SUMMARY_CHARS),
+                steps: steps
+                    .into_iter()
+                    .map(|s| ActivityPlanStepSummary {
+                        step_id: s.step_id,
+                        title: sanitize_activity_text(&s.title, MAX_SUMMARY_CHARS),
+                        tool_name: s.tool_name,
+                        read_only: s.read_only,
+                    })
+                    .collect(),
+            },
+            Self::StepStarted {
+                step_id,
+                title,
+                step_index,
+                total_steps,
+            } => Self::StepStarted {
+                step_id,
+                title: sanitize_activity_text(&title, MAX_SUMMARY_CHARS),
+                step_index,
+                total_steps,
+            },
+            Self::StepCompleted {
+                step_id,
+                title,
+                result_summary,
+                duration_ms,
+            } => Self::StepCompleted {
+                step_id,
+                title: sanitize_activity_text(&title, MAX_SUMMARY_CHARS),
+                result_summary: result_summary
+                    .map(|s| sanitize_activity_text(&s, MAX_SUMMARY_CHARS)),
+                duration_ms,
+            },
+            Self::StepFailed {
+                step_id,
+                title,
+                error,
+                will_retry,
+            } => Self::StepFailed {
+                step_id,
+                title: sanitize_activity_text(&title, MAX_SUMMARY_CHARS),
+                error: sanitize_activity_text(&error, MAX_SUMMARY_CHARS),
+                will_retry,
+            },
+            Self::ToolStarted {
+                tool_call_id,
+                step_id,
+                tool_name,
+                server_name,
+                description,
+                parallel_group_id,
+            } => Self::ToolStarted {
+                tool_call_id,
+                step_id,
+                tool_name,
+                server_name,
+                description: sanitize_activity_text(&description, MAX_SUMMARY_CHARS),
+                parallel_group_id,
+            },
+            Self::ToolProgress {
+                tool_call_id,
+                message,
+                progress,
+            } => Self::ToolProgress {
+                tool_call_id,
+                message: sanitize_activity_text(&message, MAX_SUMMARY_CHARS),
+                progress,
+            },
+            Self::ToolCompleted {
+                tool_call_id,
+                tool_name,
+                result_summary,
+                duration_ms,
+                partial_result,
+            } => Self::ToolCompleted {
+                tool_call_id,
+                tool_name,
+                result_summary: sanitize_activity_text(&result_summary, MAX_SUMMARY_CHARS),
+                duration_ms,
+                partial_result: partial_result.map(|mut pr| {
+                    pr.title = sanitize_activity_text(&pr.title, MAX_SUMMARY_CHARS);
+                    pr.summary = sanitize_activity_text(&pr.summary, MAX_SUMMARY_CHARS);
+                    pr.is_final = false;
+                    pr
+                }),
+            },
+            Self::ToolFailed {
+                tool_call_id,
+                tool_name,
+                error,
+                duration_ms,
+                recoverable,
+            } => Self::ToolFailed {
+                tool_call_id,
+                tool_name,
+                error: sanitize_activity_text(&error, MAX_SUMMARY_CHARS),
+                duration_ms,
+                recoverable,
+            },
+            Self::TextDelta {
+                message_id,
+                delta,
+                is_reasoning,
+            } => Self::TextDelta {
+                message_id,
+                delta,
+                is_reasoning,
+            },
+            Self::ArtifactCreated {
+                artifact_id,
+                artifact_kind,
+                title,
+                path,
+                summary,
+                is_partial,
+            } => Self::ArtifactCreated {
+                artifact_id,
+                artifact_kind,
+                title: sanitize_activity_text(&title, MAX_SUMMARY_CHARS),
+                path,
+                summary: sanitize_activity_text(&summary, MAX_SUMMARY_CHARS),
+                is_partial,
+            },
+            Self::ApprovalRequired {
+                approval_id,
+                tool_call_id,
+                title,
+                description,
+            } => Self::ApprovalRequired {
+                approval_id,
+                tool_call_id,
+                title: sanitize_activity_text(&title, MAX_SUMMARY_CHARS),
+                description: sanitize_activity_text(&description, MAX_SUMMARY_CHARS),
+            },
+            Self::AgentWaiting { reason, message } => Self::AgentWaiting {
+                reason,
+                message: sanitize_activity_text(&message, MAX_SUMMARY_CHARS),
+            },
+            Self::AgentResumed { message } => Self::AgentResumed {
+                message: sanitize_activity_text(&message, MAX_SUMMARY_CHARS),
+            },
+            Self::AgentCompleted {
+                summary,
+                duration_ms,
+            } => Self::AgentCompleted {
+                summary: sanitize_activity_text(&summary, MAX_SUMMARY_CHARS),
+                duration_ms,
+            },
+            Self::AgentFailed {
+                error_code,
+                error,
+                recoverable,
+            } => Self::AgentFailed {
+                error_code,
+                error: sanitize_activity_text(&error, MAX_SUMMARY_CHARS),
+                recoverable,
+            },
+            Self::AgentCancelled {
+                reason,
+                interrupted_by_restart,
+            } => Self::AgentCancelled {
+                reason: sanitize_activity_text(&reason, MAX_SUMMARY_CHARS),
+                interrupted_by_restart,
+            },
+        }
+    }
+}
+
+/// Unified, provider-independent agent activity event envelope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentEvent {
+    pub event_id: AgentEventId,
+    pub task_id: AgentTaskId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<ConversationId>,
+    pub sequence: u64,
+    /// Creation timestamp in Unix epoch milliseconds.
+    pub timestamp: i64,
+    pub event_type: AgentEventType,
+    pub payload: AgentEventPayload,
+}
+
+impl AgentEvent {
+    #[must_use]
+    pub fn new(
+        task_id: AgentTaskId,
+        session_id: Option<ConversationId>,
+        sequence: u64,
+        payload: AgentEventPayload,
+    ) -> Self {
+        let sanitized = payload.sanitized();
+        let event_type = sanitized.event_type();
+        Self {
+            event_id: AgentEventId::new_ulid(),
+            task_id,
+            session_id,
+            sequence,
+            timestamp: unix_timestamp_millis(),
+            event_type,
+            payload: sanitized,
+        }
+    }
+}
+
+/// Returns current Unix timestamp in milliseconds.
+#[must_use]
+pub fn unix_timestamp_millis() -> i64 {
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    i64::try_from(ms).unwrap_or(i64::MAX)
+}
+
+/// Redacts common credential / secret patterns and normalizes whitespace before persisting or
+/// surfacing activity descriptions.
+#[must_use]
+pub fn sanitize_activity_text(input: &str, max_chars: usize) -> String {
+    let single_line: String = input
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim()
+        .to_owned();
+    let redacted = redact_secret_tokens(&single_line);
+    if redacted.chars().count() <= max_chars {
+        redacted
+    } else {
+        let mut out: String = redacted.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn redact_secret_tokens(input: &str) -> String {
+    let mut words: Vec<String> = Vec::new();
+    let mut redact_next = false;
+
+    for token in input.split(' ') {
+        if redact_next {
+            words.push("[REDACTED]".to_owned());
+            redact_next = false;
+            continue;
+        }
+        let lower = token.to_ascii_lowercase();
+        if lower == "bearer" || lower == "authorization:" {
+            words.push(token.to_owned());
+            redact_next = true;
+            continue;
+        }
+        if let Some((lhs, rhs)) = token.split_once('=') {
+            let key_lower = lhs.to_ascii_lowercase();
+            if is_sensitive_key_name(&key_lower) && !rhs.is_empty() {
+                words.push(format!("{lhs}=[REDACTED]"));
+                continue;
+            }
+        }
+        if looks_like_raw_secret(token) {
+            words.push("[REDACTED]".to_owned());
+        } else {
+            words.push(token.to_owned());
+        }
+    }
+
+    words.join(" ")
+}
+
+fn is_sensitive_key_name(key: &str) -> bool {
+    const SENSITIVE: &[&str] = &[
+        "api_key",
+        "apikey",
+        "secret",
+        "token",
+        "password",
+        "passwd",
+        "private_key",
+        "authorization",
+        "auth",
+    ];
+    SENSITIVE.iter().any(|needle| key.contains(needle))
+}
+
+fn looks_like_raw_secret(token: &str) -> bool {
+    let trimmed = token.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '('));
+    if trimmed.len() >= 20
+        && (trimmed.starts_with("sk-")
+            || trimmed.starts_with("pk-")
+            || trimmed.starts_with("ghp_")
+            || trimmed.starts_with("gho_")
+            || trimmed.starts_with("xoxb-")
+            || trimmed.starts_with("AIza")
+            || trimmed.starts_with("AKIA"))
+    {
+        return true;
+    }
+    trimmed.starts_with("keyring:") && trimmed.len() > 8
+}
+
+/// Deterministic user-facing runtime status derived strictly from real execution activity
+/// (never fabricated or asked of the model).
+#[must_use]
+pub fn deterministic_status_for_tool(tool_name: &str) -> &'static str {
+    let short = tool_name
+        .rsplit_once("__")
+        .map_or(tool_name, |(_, name)| name);
+    match short {
+        "list_dir" | "find_files" | "read_file" | "ast_outline" | "lsp_definition"
+        | "lsp_references" => "Exploring project files...",
+        "search_code" | "hybrid_search" | "web_search" | "fetch_url" => {
+            "Searching relevant documentation..."
+        }
+        "propose_edit" | "write_file" | "edit_file" | "git_commit" => "Preparing changes...",
+        "run_command" | "run_tests" => "Running tests...",
+        "git_status" | "git_diff" | "git_log" => "Inspecting repository status...",
+        "parse_document" | "generate_document" | "export_document" => "Generating document...",
+        "run_sql" | "validate_sql" => "Analyzing structured data...",
+        _ => "Running tool...",
+    }
+}
+
+/// Classifies a completed tool invocation into an optional intermediate [`PartialResultRef`].
+#[must_use]
+pub fn partial_result_for_tool(
+    tool_name: &str,
+    summary: &str,
+    path: Option<String>,
+    is_new_file: bool,
+) -> Option<PartialResultRef> {
+    let short = tool_name
+        .rsplit_once("__")
+        .map_or(tool_name, |(_, name)| name);
+    let kind = match short {
+        "propose_edit" | "write_file" | "edit_file" => {
+            if is_new_file {
+                PartialResultKind::GeneratedFile
+            } else {
+                PartialResultKind::ModifiedFile
+            }
+        }
+        "search_code" | "hybrid_search" | "web_search" => PartialResultKind::SearchResults,
+        "run_command" | "run_tests" => PartialResultKind::TestResults,
+        "read_file" | "parse_document" | "ast_outline" => PartialResultKind::ExtractedInfo,
+        _ => return None,
+    };
+    let title = path.clone().unwrap_or_else(|| kind.label().to_owned());
+    Some(PartialResultRef {
+        kind,
+        title,
+        summary: sanitize_activity_text(summary, MAX_SUMMARY_CHARS),
+        path,
+        is_final: false,
+    })
+}
+
+/// Callback interface allowing tools and background jobs to report real measurable progress
+/// without depending on UI or provider types.
+pub trait ToolProgressReporter: Send + Sync {
+    fn report(&self, message: String, progress: ProgressIndicator);
+}
+
+struct DispatcherInner {
+    sequences: HashMap<AgentTaskId, u64>,
+    task_history: HashMap<AgentTaskId, VecDeque<AgentEvent>>,
+    last_progress_at: HashMap<(AgentTaskId, String), Instant>,
+}
+
+/// Centralized, thread-safe dispatcher coordinating monotonic sequencing, subscriber fanout,
+/// high-frequency delta separation, progress coalescing, reliable UI control delivery, and
+/// durable SQLite persistence.
+#[derive(Clone)]
+pub struct AgentEventDispatcher {
+    inner: Arc<Mutex<DispatcherInner>>,
+    broadcast_tx: broadcast::Sender<AgentEvent>,
+    control_tx: Option<mpsc::Sender<ControlEvent>>,
+    repaint: Option<Arc<dyn RepaintSignal>>,
+    coalescer: Option<StreamDeltaCoalescer>,
+    repository: Option<Arc<dyn AgentEventRepository>>,
+    progress_coalesce_interval: Duration,
+}
+
+impl fmt::Debug for AgentEventDispatcher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let active_tasks = self.lock_inner().sequences.len();
+        f.debug_struct("AgentEventDispatcher")
+            .field("active_tasks", &active_tasks)
+            .field("subscribers", &self.broadcast_tx.receiver_count())
+            .field("has_control_channel", &self.control_tx.is_some())
+            .field("has_repository", &self.repository.is_some())
+            .finish()
+    }
+}
+
+impl Default for AgentEventDispatcher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AgentEventDispatcher {
+    /// Creates an in-memory dispatcher with broadcast fanout (useful for headless services & tests).
+    #[must_use]
+    pub fn new() -> Self {
+        let (broadcast_tx, _) = broadcast::channel(AGENT_EVENT_BROADCAST_CAPACITY);
+        Self {
+            inner: Arc::new(Mutex::new(DispatcherInner {
+                sequences: HashMap::new(),
+                task_history: HashMap::new(),
+                last_progress_at: HashMap::new(),
+            })),
+            broadcast_tx,
+            control_tx: None,
+            repaint: None,
+            coalescer: None,
+            repository: None,
+            progress_coalesce_interval: DEFAULT_TOOL_PROGRESS_COALESCE_INTERVAL,
+        }
+    }
+
+    /// Bridges critical lifecycle events into Kestrel's reliable [`ControlEvent`] channel and
+    /// routes high-frequency [`AgentEventPayload::TextDelta`] fragments into [`StreamDeltaCoalescer`].
+    #[must_use]
+    pub fn with_runtime_bridge(
+        mut self,
+        control_tx: mpsc::Sender<ControlEvent>,
+        repaint: Arc<dyn RepaintSignal>,
+        coalescer: StreamDeltaCoalescer,
+    ) -> Self {
+        self.control_tx = Some(control_tx);
+        self.repaint = Some(repaint);
+        self.coalescer = Some(coalescer);
+        self
+    }
+
+    /// Attaches a durable [`AgentEventRepository`] for persisting critical lifecycle events.
+    #[must_use]
+    pub fn with_repository(mut self, repository: Arc<dyn AgentEventRepository>) -> Self {
+        self.repository = Some(repository);
+        self
+    }
+
+    /// Overrides the `ToolProgress` throttling interval (useful for deterministic tests).
+    #[must_use]
+    pub fn with_progress_coalesce_interval(mut self, interval: Duration) -> Self {
+        self.progress_coalesce_interval = interval;
+        self
+    }
+
+    /// Subscribes a new receiver to the ordered stream of published [`AgentEvent`]s.
+    #[must_use]
+    pub fn subscribe(&self) -> broadcast::Receiver<AgentEvent> {
+        self.broadcast_tx.subscribe()
+    }
+
+    /// Returns bounded retained in-memory lifecycle events for `task_id` in sequence order.
+    #[must_use]
+    pub fn retained_events_for_task(&self, task_id: &AgentTaskId) -> Vec<AgentEvent> {
+        self.lock_inner()
+            .task_history
+            .get(task_id)
+            .map(|ring| ring.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Publishes an event under `task_id` and `session_id`, assigning the next monotonic
+    /// sequence number atomically and enforcing critical vs high-frequency delivery rules.
+    pub async fn emit(
+        &self,
+        task_id: &AgentTaskId,
+        session_id: Option<&ConversationId>,
+        payload: AgentEventPayload,
+    ) -> AgentEvent {
+        let is_text_delta = matches!(payload, AgentEventPayload::TextDelta { .. });
+        let is_tool_progress = matches!(payload, AgentEventPayload::ToolProgress { .. });
+
+        // Throttle high-frequency non-final ToolProgress updates per (task_id, tool_call_id),
+        // while always letting 100% completion progress through.
+        if let AgentEventPayload::ToolProgress {
+            ref tool_call_id,
+            ref progress,
+            ..
+        } = payload
+        {
+            let is_complete_progress = progress.fraction().is_some_and(|f| f >= 0.9999);
+            if !is_complete_progress && !self.progress_coalesce_interval.is_zero() {
+                let mut guard = self.lock_inner();
+                let key = (task_id.clone(), tool_call_id.clone());
+                let now = Instant::now();
+                if let Some(prev) = guard.last_progress_at.get(&key)
+                    && now.saturating_duration_since(*prev) < self.progress_coalesce_interval
+                {
+                    let seq = *guard.sequences.get(task_id).unwrap_or(&0);
+                    return AgentEvent::new(task_id.clone(), session_id.cloned(), seq, payload);
+                }
+                guard.last_progress_at.insert(key, now);
+            }
+        }
+
+        let event = {
+            let mut guard = self.lock_inner();
+            let seq = guard.sequences.entry(task_id.clone()).or_insert(0);
+            *seq = seq.saturating_add(1);
+            let event = AgentEvent::new(task_id.clone(), session_id.cloned(), *seq, payload);
+
+            if !is_text_delta {
+                let ring = guard.task_history.entry(task_id.clone()).or_default();
+                if ring.len() >= MAX_IN_MEMORY_EVENTS_PER_TASK {
+                    // Preserve the initial AgentStarted/PlanCreated context by dropping the
+                    // oldest non-terminal progress/status event when possible.
+                    if let Some(pos) = ring.iter().position(|e| {
+                        matches!(
+                            e.event_type,
+                            AgentEventType::ToolProgress | AgentEventType::StatusUpdated
+                        )
+                    }) {
+                        ring.remove(pos);
+                    } else {
+                        ring.pop_front();
+                    }
+                }
+                ring.push_back(event.clone());
+            }
+
+            if event.event_type.is_terminal() {
+                guard.last_progress_at.retain(|(tid, _), _| tid != task_id);
+            }
+            event
+        };
+
+        // High-frequency TextDelta is coalesced via StreamDeltaCoalescer and never sent over
+        // ControlEvent or persisted row-by-row to SQLite.
+        if let AgentEventPayload::TextDelta {
+            message_id: Some(ref mid),
+            ref delta,
+            is_reasoning,
+        } = event.payload
+        {
+            if let (Some(coalescer), Some(cid)) = (&self.coalescer, session_id) {
+                if is_reasoning {
+                    coalescer.push_reasoning(cid, mid, delta);
+                } else {
+                    coalescer.push_content(cid, mid, delta);
+                }
+            }
+            let _ = self.broadcast_tx.send(event.clone());
+            return event;
+        }
+
+        // Persist critical lifecycle events (never TextDelta, never high-frequency ToolProgress).
+        if !is_text_delta
+            && !is_tool_progress
+            && let Some(ref repo) = self.repository
+            && let Err(err) = repo.append_agent_event(event.clone()).await
+        {
+            tracing::warn!(
+                task_id = %event.task_id,
+                event_type = event.event_type.as_str(),
+                error = %err,
+                "failed to persist agent activity event"
+            );
+        }
+
+        // Fan out to any active broadcast subscribers (disconnected receivers are safely ignored).
+        let _ = self.broadcast_tx.send(event.clone());
+
+        // Deliver reliably to UI over Kestrel's bounded ControlEvent channel (async backpressure;
+        // never silently drops critical lifecycle events).
+        if let (Some(control_tx), Some(repaint)) = (&self.control_tx, &self.repaint) {
+            if is_tool_progress {
+                // Non-critical telemetry may yield to try_send if UI channel is saturated,
+                // guaranteeing ToolProgress never blocks tool execution or delays critical events.
+                if control_tx
+                    .try_send(ControlEvent::AgentEvent(event.clone()))
+                    .is_ok()
+                {
+                    repaint.request_repaint();
+                }
+            } else {
+                let _ = emit_control_event(
+                    control_tx,
+                    repaint.as_ref(),
+                    ControlEvent::AgentEvent(event.clone()),
+                )
+                .await;
+            }
+        }
+
+        event
+    }
+
+    fn lock_inner(&self) -> std::sync::MutexGuard<'_, DispatcherInner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Pure view projection of a single planned/executed step inside [`AgentTaskProjection`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivityStepView {
+    pub step_id: String,
+    pub title: String,
+    pub tool_name: Option<String>,
+    pub state: ActivityState,
+    pub result_summary: Option<String>,
+    pub error: Option<String>,
+    pub duration_ms: Option<u64>,
+    pub retry_count: usize,
+}
+
+/// Pure view projection of a single tool invocation, preserving concurrent group metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolActivityView {
+    pub tool_call_id: String,
+    pub step_id: Option<String>,
+    pub tool_name: String,
+    pub server_name: String,
+    pub description: String,
+    pub state: ActivityState,
+    pub started_at: i64,
+    pub duration_ms: Option<u64>,
+    pub progress_message: Option<String>,
+    pub progress: Option<ProgressIndicator>,
+    pub result_summary: Option<String>,
+    pub error: Option<String>,
+    pub recoverable: bool,
+    pub parallel_group_id: Option<String>,
+}
+
+/// Pure view projection of a created file or artifact event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivityArtifactView {
+    pub artifact_id: String,
+    pub artifact_kind: ArtifactKind,
+    pub title: String,
+    pub path: Option<String>,
+    pub summary: String,
+    pub is_partial: bool,
+}
+
+/// Pure view projection of a pending or historical approval prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivityApprovalView {
+    pub approval_id: String,
+    pub tool_call_id: Option<String>,
+    pub title: String,
+    pub description: String,
+    pub resolved: bool,
+}
+
+/// Complete, UI-ready deterministic projection folded strictly from an ordered stream of
+/// [`AgentEvent`]s. Consumed passively by `kestrel-ui` and `kestrel-cli` with zero UI logic.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentTaskProjection {
+    pub task_id: AgentTaskId,
+    pub session_id: Option<ConversationId>,
+    pub message_id: Option<MessageId>,
+    pub agent_kind: AgentKind,
+    pub title: String,
+    pub goal_summary: Option<String>,
+    pub state: ActivityState,
+    pub status_text: String,
+    pub status_source: StatusSource,
+    pub progress: ProgressIndicator,
+    pub steps: Vec<ActivityStepView>,
+    pub tools: Vec<ToolActivityView>,
+    pub partial_results: Vec<PartialResultRef>,
+    pub artifacts: Vec<ActivityArtifactView>,
+    pub approvals: Vec<ActivityApprovalView>,
+    pub waiting_reason: Option<WaitingReason>,
+    pub error_message: Option<String>,
+    pub cancel_reason: Option<String>,
+    pub interrupted_by_restart: bool,
+    pub started_at: i64,
+    pub updated_at: i64,
+    pub duration_ms: Option<u64>,
+    pub last_sequence: u64,
+    pub timeline_event_count: usize,
+}
+
+impl AgentTaskProjection {
+    #[must_use]
+    pub fn from_first_event(event: &AgentEvent) -> Self {
+        let mut projection = Self {
+            task_id: event.task_id.clone(),
+            session_id: event.session_id.clone(),
+            message_id: None,
+            agent_kind: AgentKind::Chat,
+            title: "Working on your request".to_owned(),
+            goal_summary: None,
+            state: ActivityState::Pending,
+            status_text: "Starting...".to_owned(),
+            status_source: StatusSource::Runtime,
+            progress: ProgressIndicator::Indeterminate,
+            steps: Vec::new(),
+            tools: Vec::new(),
+            partial_results: Vec::new(),
+            artifacts: Vec::new(),
+            approvals: Vec::new(),
+            waiting_reason: None,
+            error_message: None,
+            cancel_reason: None,
+            interrupted_by_restart: false,
+            started_at: event.timestamp,
+            updated_at: event.timestamp,
+            duration_ms: None,
+            last_sequence: 0,
+            timeline_event_count: 0,
+        };
+        projection.apply(event);
+        projection
+    }
+
+    /// Folds one [`AgentEvent`] idempotently in sequence order into this projection.
+    pub fn apply(&mut self, event: &AgentEvent) {
+        if event.sequence > 0 && event.sequence <= self.last_sequence {
+            return;
+        }
+        if event.sequence > 0 {
+            self.last_sequence = event.sequence;
+        }
+        self.updated_at = event.timestamp;
+        if self.session_id.is_none() {
+            self.session_id = event.session_id.clone();
+        }
+        if !matches!(event.payload, AgentEventPayload::TextDelta { .. }) {
+            self.timeline_event_count = self.timeline_event_count.saturating_add(1);
+        }
+
+        match &event.payload {
+            AgentEventPayload::AgentStarted {
+                agent_kind,
+                title,
+                message_id,
+                goal_summary,
+            } => {
+                self.agent_kind = agent_kind.clone();
+                if !title.is_empty() {
+                    self.title = title.clone();
+                }
+                if message_id.is_some() {
+                    self.message_id = message_id.clone();
+                }
+                if goal_summary.is_some() {
+                    self.goal_summary = goal_summary.clone();
+                }
+                self.state = ActivityState::Running;
+                self.status_text = "Analyzing your request...".to_owned();
+                self.status_source = StatusSource::Runtime;
+                self.started_at = event.timestamp;
+            }
+            AgentEventPayload::StatusUpdated {
+                status_text,
+                state,
+                source,
+            } => {
+                if *source == StatusSource::Runtime || !self.state.is_terminal() {
+                    self.status_text = status_text.clone();
+                    self.status_source = *source;
+                }
+                if *source == StatusSource::Runtime {
+                    self.state = *state;
+                    if *state == ActivityState::Running {
+                        self.waiting_reason = None;
+                    }
+                }
+            }
+            AgentEventPayload::PlanCreated { goal, steps } => {
+                if !goal.is_empty() {
+                    self.goal_summary = Some(goal.clone());
+                }
+                self.steps = steps
+                    .iter()
+                    .map(|s| ActivityStepView {
+                        step_id: s.step_id.clone(),
+                        title: s.title.clone(),
+                        tool_name: s.tool_name.clone(),
+                        state: ActivityState::Pending,
+                        result_summary: None,
+                        error: None,
+                        duration_ms: None,
+                        retry_count: 0,
+                    })
+                    .collect();
+                if !self.steps.is_empty() {
+                    self.progress = ProgressIndicator::StepBased {
+                        completed: 0,
+                        total: self.steps.len(),
+                    };
+                }
+                self.state = ActivityState::Running;
+            }
+            AgentEventPayload::StepStarted {
+                step_id,
+                title,
+                total_steps,
+                ..
+            } => {
+                if let Some(step) = self.steps.iter_mut().find(|s| s.step_id == *step_id) {
+                    step.state = ActivityState::Running;
+                    if !title.is_empty() {
+                        step.title = title.clone();
+                    }
+                } else {
+                    self.steps.push(ActivityStepView {
+                        step_id: step_id.clone(),
+                        title: title.clone(),
+                        tool_name: None,
+                        state: ActivityState::Running,
+                        result_summary: None,
+                        error: None,
+                        duration_ms: None,
+                        retry_count: 0,
+                    });
+                }
+                let total = (*total_steps).max(self.steps.len());
+                let completed = self
+                    .steps
+                    .iter()
+                    .filter(|s| s.state == ActivityState::Completed)
+                    .count();
+                if total > 0 {
+                    self.progress = ProgressIndicator::StepBased { completed, total };
+                }
+                self.state = ActivityState::Running;
+                self.status_text = title.clone();
+                self.status_source = StatusSource::Runtime;
+            }
+            AgentEventPayload::StepCompleted {
+                step_id,
+                title,
+                result_summary,
+                duration_ms,
+            } => {
+                if let Some(step) = self.steps.iter_mut().find(|s| s.step_id == *step_id) {
+                    step.state = ActivityState::Completed;
+                    step.result_summary = result_summary.clone();
+                    step.duration_ms = *duration_ms;
+                } else {
+                    self.steps.push(ActivityStepView {
+                        step_id: step_id.clone(),
+                        title: title.clone(),
+                        tool_name: None,
+                        state: ActivityState::Completed,
+                        result_summary: result_summary.clone(),
+                        error: None,
+                        duration_ms: *duration_ms,
+                        retry_count: 0,
+                    });
+                }
+                self.recompute_step_progress();
+            }
+            AgentEventPayload::StepFailed {
+                step_id,
+                title,
+                error,
+                will_retry,
+            } => {
+                if let Some(step) = self.steps.iter_mut().find(|s| s.step_id == *step_id) {
+                    step.state = if *will_retry {
+                        ActivityState::Running
+                    } else {
+                        ActivityState::Failed
+                    };
+                    step.error = Some(error.clone());
+                    if *will_retry {
+                        step.retry_count = step.retry_count.saturating_add(1);
+                    }
+                } else {
+                    self.steps.push(ActivityStepView {
+                        step_id: step_id.clone(),
+                        title: title.clone(),
+                        tool_name: None,
+                        state: if *will_retry {
+                            ActivityState::Running
+                        } else {
+                            ActivityState::Failed
+                        },
+                        result_summary: None,
+                        error: Some(error.clone()),
+                        duration_ms: None,
+                        retry_count: usize::from(*will_retry),
+                    });
+                }
+                if *will_retry {
+                    self.status_text = format!("Retrying {title}...");
+                    self.status_source = StatusSource::Runtime;
+                }
+            }
+            AgentEventPayload::ToolStarted {
+                tool_call_id,
+                step_id,
+                tool_name,
+                server_name,
+                description,
+                parallel_group_id,
+            } => {
+                if let Some(tool) = self
+                    .tools
+                    .iter_mut()
+                    .find(|t| t.tool_call_id == *tool_call_id)
+                {
+                    tool.state = ActivityState::Running;
+                    tool.description = description.clone();
+                    tool.parallel_group_id = parallel_group_id.clone();
+                } else {
+                    self.tools.push(ToolActivityView {
+                        tool_call_id: tool_call_id.clone(),
+                        step_id: step_id.clone(),
+                        tool_name: tool_name.clone(),
+                        server_name: server_name.clone(),
+                        description: description.clone(),
+                        state: ActivityState::Running,
+                        started_at: event.timestamp,
+                        duration_ms: None,
+                        progress_message: None,
+                        progress: None,
+                        result_summary: None,
+                        error: None,
+                        recoverable: false,
+                        parallel_group_id: parallel_group_id.clone(),
+                    });
+                }
+                self.state = ActivityState::Running;
+                self.waiting_reason = None;
+                self.status_text = deterministic_status_for_tool(tool_name).to_owned();
+                self.status_source = StatusSource::Runtime;
+            }
+            AgentEventPayload::ToolProgress {
+                tool_call_id,
+                message,
+                progress,
+            } => {
+                if let Some(tool) = self
+                    .tools
+                    .iter_mut()
+                    .find(|t| t.tool_call_id == *tool_call_id)
+                {
+                    tool.progress_message = Some(message.clone());
+                    tool.progress = Some(progress.clone());
+                }
+                if matches!(progress, ProgressIndicator::Determinate { .. }) {
+                    self.progress = progress.clone();
+                }
+                if !message.is_empty() && self.state == ActivityState::Running {
+                    self.status_text = message.clone();
+                    self.status_source = StatusSource::Runtime;
+                }
+            }
+            AgentEventPayload::ToolCompleted {
+                tool_call_id,
+                tool_name,
+                result_summary,
+                duration_ms,
+                partial_result,
+            } => {
+                if let Some(tool) = self
+                    .tools
+                    .iter_mut()
+                    .find(|t| t.tool_call_id == *tool_call_id)
+                {
+                    tool.state = ActivityState::Completed;
+                    tool.result_summary = Some(result_summary.clone());
+                    tool.duration_ms = *duration_ms;
+                } else {
+                    self.tools.push(ToolActivityView {
+                        tool_call_id: tool_call_id.clone(),
+                        step_id: None,
+                        tool_name: tool_name.clone(),
+                        server_name: String::new(),
+                        description: tool_name.clone(),
+                        state: ActivityState::Completed,
+                        started_at: event.timestamp,
+                        duration_ms: *duration_ms,
+                        progress_message: None,
+                        progress: None,
+                        result_summary: Some(result_summary.clone()),
+                        error: None,
+                        recoverable: false,
+                        parallel_group_id: None,
+                    });
+                }
+                if let Some(partial) = partial_result {
+                    self.partial_results.push(partial.clone());
+                }
+            }
+            AgentEventPayload::ToolFailed {
+                tool_call_id,
+                tool_name,
+                error,
+                duration_ms,
+                recoverable,
+            } => {
+                if let Some(tool) = self
+                    .tools
+                    .iter_mut()
+                    .find(|t| t.tool_call_id == *tool_call_id)
+                {
+                    tool.state = ActivityState::Failed;
+                    tool.error = Some(error.clone());
+                    tool.duration_ms = *duration_ms;
+                    tool.recoverable = *recoverable;
+                } else {
+                    self.tools.push(ToolActivityView {
+                        tool_call_id: tool_call_id.clone(),
+                        step_id: None,
+                        tool_name: tool_name.clone(),
+                        server_name: String::new(),
+                        description: tool_name.clone(),
+                        state: ActivityState::Failed,
+                        started_at: event.timestamp,
+                        duration_ms: *duration_ms,
+                        progress_message: None,
+                        progress: None,
+                        result_summary: None,
+                        error: Some(error.clone()),
+                        recoverable: *recoverable,
+                        parallel_group_id: None,
+                    });
+                }
+            }
+            AgentEventPayload::TextDelta { .. } => {
+                // High-frequency text fragments are rendered directly in the chat message stream;
+                // they never mutate authoritative execution state.
+            }
+            AgentEventPayload::ArtifactCreated {
+                artifact_id,
+                artifact_kind,
+                title,
+                path,
+                summary,
+                is_partial,
+            } => {
+                if !self.artifacts.iter().any(|a| a.artifact_id == *artifact_id) {
+                    self.artifacts.push(ActivityArtifactView {
+                        artifact_id: artifact_id.clone(),
+                        artifact_kind: *artifact_kind,
+                        title: title.clone(),
+                        path: path.clone(),
+                        summary: summary.clone(),
+                        is_partial: *is_partial,
+                    });
+                }
+            }
+            AgentEventPayload::ApprovalRequired {
+                approval_id,
+                tool_call_id,
+                title,
+                description,
+            } => {
+                self.state = ActivityState::RequiresApproval;
+                self.waiting_reason = Some(WaitingReason::UserApproval);
+                self.status_text = "Waiting for approval...".to_owned();
+                self.status_source = StatusSource::Runtime;
+                if let Some(tcid) = tool_call_id
+                    && let Some(tool) = self.tools.iter_mut().find(|t| t.tool_call_id == *tcid)
+                {
+                    tool.state = ActivityState::RequiresApproval;
+                }
+                if !self.approvals.iter().any(|a| a.approval_id == *approval_id) {
+                    self.approvals.push(ActivityApprovalView {
+                        approval_id: approval_id.clone(),
+                        tool_call_id: tool_call_id.clone(),
+                        title: title.clone(),
+                        description: description.clone(),
+                        resolved: false,
+                    });
+                }
+            }
+            AgentEventPayload::AgentWaiting { reason, message } => {
+                if *reason == WaitingReason::UserApproval {
+                    self.state = ActivityState::RequiresApproval;
+                } else {
+                    self.state = ActivityState::Waiting;
+                }
+                self.waiting_reason = Some(*reason);
+                self.status_text = message.clone();
+                self.status_source = StatusSource::Runtime;
+            }
+            AgentEventPayload::AgentResumed { message } => {
+                self.state = ActivityState::Running;
+                self.waiting_reason = None;
+                for approval in &mut self.approvals {
+                    approval.resolved = true;
+                }
+                if !message.is_empty() {
+                    self.status_text = message.clone();
+                    self.status_source = StatusSource::Runtime;
+                }
+            }
+            AgentEventPayload::AgentCompleted {
+                summary,
+                duration_ms,
+            } => {
+                self.state = ActivityState::Completed;
+                self.waiting_reason = None;
+                self.duration_ms = (*duration_ms).or_else(|| {
+                    u64::try_from(event.timestamp.saturating_sub(self.started_at)).ok()
+                });
+                self.status_text = if summary.is_empty() {
+                    "Completed".to_owned()
+                } else {
+                    summary.clone()
+                };
+                self.status_source = StatusSource::Runtime;
+                for approval in &mut self.approvals {
+                    approval.resolved = true;
+                }
+                self.recompute_step_progress();
+            }
+            AgentEventPayload::AgentFailed { error, .. } => {
+                self.state = ActivityState::Failed;
+                self.waiting_reason = None;
+                self.error_message = Some(error.clone());
+                self.duration_ms =
+                    u64::try_from(event.timestamp.saturating_sub(self.started_at)).ok();
+                self.status_text = "Execution failed".to_owned();
+                self.status_source = StatusSource::Runtime;
+                for approval in &mut self.approvals {
+                    approval.resolved = true;
+                }
+            }
+            AgentEventPayload::AgentCancelled {
+                reason,
+                interrupted_by_restart,
+            } => {
+                self.state = ActivityState::Cancelled;
+                self.waiting_reason = None;
+                self.cancel_reason = Some(reason.clone());
+                self.interrupted_by_restart = *interrupted_by_restart;
+                self.duration_ms =
+                    u64::try_from(event.timestamp.saturating_sub(self.started_at)).ok();
+                self.status_text = if *interrupted_by_restart {
+                    "Interrupted by previous shutdown".to_owned()
+                } else if reason.is_empty() {
+                    "Cancelled".to_owned()
+                } else {
+                    reason.clone()
+                };
+                self.status_source = StatusSource::Runtime;
+                for step in &mut self.steps {
+                    if step.state.is_active() {
+                        step.state = ActivityState::Cancelled;
+                    }
+                }
+                for tool in &mut self.tools {
+                    if tool.state.is_active() {
+                        tool.state = ActivityState::Cancelled;
+                    }
+                }
+                for approval in &mut self.approvals {
+                    approval.resolved = true;
+                }
+            }
+        }
+    }
+
+    /// Normalizes a task loaded from durable storage after an application restart:
+    /// a recovered task MUST NEVER appear as actively running unless execution is truly live.
+    pub fn mark_recovered_if_active(&mut self) {
+        if self.state.is_active() {
+            self.state = ActivityState::Cancelled;
+            self.waiting_reason = None;
+            self.interrupted_by_restart = true;
+            self.cancel_reason = Some("Interrupted by previous shutdown".to_owned());
+            self.status_text = "Interrupted by previous shutdown".to_owned();
+            for step in &mut self.steps {
+                if step.state.is_active() {
+                    step.state = ActivityState::Cancelled;
+                }
+            }
+            for tool in &mut self.tools {
+                if tool.state.is_active() {
+                    tool.state = ActivityState::Cancelled;
+                }
+            }
+            for approval in &mut self.approvals {
+                approval.resolved = true;
+            }
+        }
+    }
+
+    /// Returns the number of currently running tools (can be > 1 during concurrent execution).
+    #[must_use]
+    pub fn running_tool_count(&self) -> usize {
+        self.tools
+            .iter()
+            .filter(|t| t.state == ActivityState::Running)
+            .count()
+    }
+
+    fn recompute_step_progress(&mut self) {
+        if !self.steps.is_empty() {
+            let completed = self
+                .steps
+                .iter()
+                .filter(|s| s.state == ActivityState::Completed)
+                .count();
+            self.progress = ProgressIndicator::StepBased {
+                completed,
+                total: self.steps.len(),
+            };
+        }
+    }
+}
+
+/// Folds a slice of persisted or streamed [`AgentEvent`]s into ordered [`AgentTaskProjection`]s
+/// preserving insertion order by task start time.
+#[must_use]
+pub fn project_agent_tasks(
+    events: &[AgentEvent],
+    normalize_recovered: bool,
+) -> Vec<AgentTaskProjection> {
+    let mut order: Vec<AgentTaskId> = Vec::new();
+    let mut by_task: HashMap<AgentTaskId, AgentTaskProjection> = HashMap::new();
+
+    for event in events {
+        if let Some(existing) = by_task.get_mut(&event.task_id) {
+            existing.apply(event);
+        } else {
+            order.push(event.task_id.clone());
+            by_task.insert(
+                event.task_id.clone(),
+                AgentTaskProjection::from_first_event(event),
+            );
+        }
+    }
+
+    order
+        .into_iter()
+        .filter_map(|id| {
+            let mut proj = by_task.remove(&id)?;
+            if normalize_recovered {
+                proj.mark_recovered_if_active();
+            }
+            Some(proj)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_redacts_secrets_bearer_tokens_and_env_assignments() {
+        let raw = "Called API with Bearer sk-1234567890abcdefghijklmnop and api_key=mysecretvalue keyring:openai";
+        let clean = sanitize_activity_text(raw, 280);
+        assert!(!clean.contains("sk-1234567890"));
+        assert!(!clean.contains("mysecretvalue"));
+        assert!(!clean.contains("keyring:openai"));
+        assert!(clean.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn progress_indicator_never_invents_fraction_for_indeterminate() {
+        assert_eq!(ProgressIndicator::Indeterminate.fraction(), None);
+        assert_eq!(
+            ProgressIndicator::Determinate {
+                current: 3,
+                total: 10,
+                unit: "files".to_owned(),
+            }
+            .fraction(),
+            Some(0.3)
+        );
+        assert_eq!(
+            ProgressIndicator::Determinate {
+                current: 5,
+                total: 0,
+                unit: "files".to_owned(),
+            }
+            .fraction(),
+            None
+        );
+        assert_eq!(
+            ProgressIndicator::StepBased {
+                completed: 2,
+                total: 4,
+            }
+            .fraction(),
+            Some(0.5)
+        );
+    }
+
+    #[test]
+    fn all_18_event_variants_roundtrip_json_with_matching_event_type() {
+        let task = AgentTaskId::new("task-1");
+        let session = Some(ConversationId::new("conv-1"));
+        let payloads = vec![
+            AgentEventPayload::AgentStarted {
+                agent_kind: AgentKind::Coding,
+                title: "Build portfolio".to_owned(),
+                message_id: Some(MessageId::new("m-1")),
+                goal_summary: Some("Create HTML portfolio".to_owned()),
+            },
+            AgentEventPayload::StatusUpdated {
+                status_text: "Exploring project files...".to_owned(),
+                state: ActivityState::Running,
+                source: StatusSource::Runtime,
+            },
+            AgentEventPayload::PlanCreated {
+                goal: "Create HTML portfolio".to_owned(),
+                steps: vec![ActivityPlanStepSummary {
+                    step_id: "s1".to_owned(),
+                    title: "Inspect folder".to_owned(),
+                    tool_name: Some("list_dir".to_owned()),
+                    read_only: true,
+                }],
+            },
+            AgentEventPayload::StepStarted {
+                step_id: "s1".to_owned(),
+                title: "Inspect folder".to_owned(),
+                step_index: 0,
+                total_steps: 1,
+            },
+            AgentEventPayload::StepCompleted {
+                step_id: "s1".to_owned(),
+                title: "Inspect folder".to_owned(),
+                result_summary: Some("Found 2 files".to_owned()),
+                duration_ms: Some(12),
+            },
+            AgentEventPayload::StepFailed {
+                step_id: "s1".to_owned(),
+                title: "Inspect folder".to_owned(),
+                error: "Transient timeout".to_owned(),
+                will_retry: true,
+            },
+            AgentEventPayload::ToolStarted {
+                tool_call_id: "tc1".to_owned(),
+                step_id: Some("s1".to_owned()),
+                tool_name: "list_dir".to_owned(),
+                server_name: "Coding Agent".to_owned(),
+                description: "List workspace files".to_owned(),
+                parallel_group_id: Some("pg-1".to_owned()),
+            },
+            AgentEventPayload::ToolProgress {
+                tool_call_id: "tc1".to_owned(),
+                message: "Indexed 4/10 files".to_owned(),
+                progress: ProgressIndicator::Determinate {
+                    current: 4,
+                    total: 10,
+                    unit: "files".to_owned(),
+                },
+            },
+            AgentEventPayload::ToolCompleted {
+                tool_call_id: "tc1".to_owned(),
+                tool_name: "list_dir".to_owned(),
+                result_summary: "2 files".to_owned(),
+                duration_ms: Some(15),
+                partial_result: Some(PartialResultRef {
+                    kind: PartialResultKind::ExtractedInfo,
+                    title: "Workspace tree".to_owned(),
+                    summary: "2 files".to_owned(),
+                    path: None,
+                    is_final: false,
+                }),
+            },
+            AgentEventPayload::ToolFailed {
+                tool_call_id: "tc2".to_owned(),
+                tool_name: "run_command".to_owned(),
+                error: "Exit code 1".to_owned(),
+                duration_ms: Some(90),
+                recoverable: true,
+            },
+            AgentEventPayload::TextDelta {
+                message_id: Some(MessageId::new("m-1")),
+                delta: "Hello".to_owned(),
+                is_reasoning: false,
+            },
+            AgentEventPayload::ArtifactCreated {
+                artifact_id: "art-1".to_owned(),
+                artifact_kind: ArtifactKind::StagedEdit,
+                title: "index.html".to_owned(),
+                path: Some("index.html".to_owned()),
+                summary: "Proposed new file".to_owned(),
+                is_partial: true,
+            },
+            AgentEventPayload::ApprovalRequired {
+                approval_id: "appr-1".to_owned(),
+                tool_call_id: Some("tc2".to_owned()),
+                title: "Allow file edit?".to_owned(),
+                description: "Edit index.html".to_owned(),
+            },
+            AgentEventPayload::AgentWaiting {
+                reason: WaitingReason::UserApproval,
+                message: "Waiting for approval...".to_owned(),
+            },
+            AgentEventPayload::AgentResumed {
+                message: "Approval granted".to_owned(),
+            },
+            AgentEventPayload::AgentCompleted {
+                summary: "Completed 1 step".to_owned(),
+                duration_ms: Some(150),
+            },
+            AgentEventPayload::AgentFailed {
+                error_code: Some("tool_error".to_owned()),
+                error: "Command failed".to_owned(),
+                recoverable: false,
+            },
+            AgentEventPayload::AgentCancelled {
+                reason: "Stopped by user".to_owned(),
+                interrupted_by_restart: false,
+            },
+        ];
+
+        assert_eq!(payloads.len(), 18);
+        for (i, payload) in payloads.into_iter().enumerate() {
+            let expected_type = payload.event_type();
+            let ev = AgentEvent::new(task.clone(), session.clone(), (i + 1) as u64, payload);
+            assert_eq!(ev.event_type, expected_type);
+            let encoded = serde_json::to_string(&ev).expect("serialize");
+            let decoded: AgentEvent = serde_json::from_str(&encoded).expect("deserialize");
+            assert_eq!(decoded, ev);
+        }
+    }
+}

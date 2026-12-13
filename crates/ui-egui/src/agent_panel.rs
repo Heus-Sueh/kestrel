@@ -9,10 +9,12 @@ use fastframe_ui::{
     TextView, Tree, TreeItem, TreeState, tab_bar_styles,
 };
 use fastframe_ui_editor::{CodeEditor, Language};
-use kestrel_core::domain::ProjectId;
+use kestrel_core::activity::AgentKind;
+use kestrel_core::domain::{BackgroundJobId, ProjectId};
 use kestrel_core::events::{AppCommand, ToolActivityPhase};
 use kestrel_core::goal_integrity::GoalState;
 
+use crate::activity_view::{ActivityCardActions, render_activity_card};
 use crate::icons::Icon;
 use crate::state::{AgentPanelTab, UiViewState};
 use crate::theme::{KestrelCodeEditorStyle, ThemeTokens};
@@ -89,7 +91,7 @@ pub fn render_agent_panel(
 
 fn render_activity(
     ui: &mut Ui,
-    state: &UiViewState,
+    state: &mut UiViewState,
     tokens: &ThemeTokens,
     on_command: &mut dyn FnMut(AppCommand),
 ) {
@@ -264,14 +266,26 @@ fn render_activity(
         ui.add_space(8.0);
     }
 
-    let activity: Vec<_> = state
+    let font_scale = state.settings.font_scale.clamp(0.85, 1.60);
+    let unified_tasks: Vec<_> = state
+        .agent_task_order
+        .iter()
+        .rev()
+        .filter_map(|tid| state.agent_tasks.get(tid))
+        .filter(|task| {
+            task.session_id == conversation_id || task.agent_kind == AgentKind::BackgroundJob
+        })
+        .cloned()
+        .collect();
+
+    let legacy_activity: Vec<_> = state
         .tool_activity_order
         .iter()
         .filter(|(id, _)| Some(id) == conversation_id.as_ref())
         .filter_map(|key| state.tool_activity.get(key).cloned())
         .collect();
 
-    if activity.is_empty() {
+    if unified_tasks.is_empty() && legacy_activity.is_empty() {
         ui.add(
             Empty::new()
                 .icon(Icon::FileText.image(tokens.text_muted, 20.0))
@@ -282,32 +296,75 @@ fn render_activity(
         return;
     }
 
+    let mut actions = ActivityCardActions::default();
     ScrollArea::vertical()
         .id_salt("kestrel_agent_activity_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            for item in activity {
-                let (status, color) = match item.phase {
-                    ToolActivityPhase::Requested => ("Queued", tokens.text_secondary),
-                    ToolActivityPhase::AwaitingApproval => ("Needs approval", tokens.status_warn),
-                    ToolActivityPhase::Running => ("Working", tokens.accent_primary),
-                    ToolActivityPhase::Completed => ("Done", tokens.status_ok),
-                    ToolActivityPhase::Denied => ("Denied", tokens.text_muted),
-                    ToolActivityPhase::Failed => ("Failed", tokens.status_error),
-                };
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    ui.label(RichText::new(&item.action_summary).color(tokens.text_primary));
-                    ui.add(
-                        Tag::custom(status, tokens.bg_elevated, color, tokens.border_subtle)
-                            .small(),
-                    );
-                });
-                ui.add_space(6.0);
-                ui.separator();
-                ui.add_space(4.0);
+            if !unified_tasks.is_empty() {
+                for task in &unified_tasks {
+                    let expanded = state.expanded_activity_tasks.contains(&task.task_id);
+                    ui.push_id(task.task_id.as_str(), |ui| {
+                        render_activity_card(
+                            ui,
+                            task,
+                            expanded,
+                            tokens,
+                            font_scale,
+                            true,
+                            &mut actions,
+                        );
+                    });
+                    ui.add_space(8.0);
+                }
+            } else {
+                for item in legacy_activity {
+                    let (status, color) = match item.phase {
+                        ToolActivityPhase::Requested => ("Queued", tokens.text_secondary),
+                        ToolActivityPhase::AwaitingApproval => {
+                            ("Needs approval", tokens.status_warn)
+                        }
+                        ToolActivityPhase::Running => ("Working", tokens.accent_primary),
+                        ToolActivityPhase::Completed => ("Done", tokens.status_ok),
+                        ToolActivityPhase::Denied => ("Denied", tokens.text_muted),
+                        ToolActivityPhase::Failed => ("Failed", tokens.status_error),
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.label(RichText::new(&item.action_summary).color(tokens.text_primary));
+                        ui.add(
+                            Tag::custom(status, tokens.bg_elevated, color, tokens.border_subtle)
+                                .small(),
+                        );
+                    });
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                }
             }
         });
+
+    if let Some(tid) = actions.toggle_expand
+        && !state.expanded_activity_tasks.remove(&tid)
+    {
+        state.expanded_activity_tasks.insert(tid);
+    }
+    if let Some(tid) = actions.cancel_task
+        && let Some(task) = state.agent_tasks.get(&tid)
+    {
+        if let Some(ref cid) = task.session_id {
+            on_command(AppCommand::CancelGeneration {
+                conversation_id: cid.clone(),
+            });
+        } else {
+            on_command(AppCommand::CancelBackgroundJob {
+                job_id: BackgroundJobId::new(tid.as_str()),
+            });
+        }
+    }
+    if actions.open_staged_diffs {
+        state.staged_diffs_modal_open = true;
+    }
 }
 
 fn active_workspace_project(state: &UiViewState) -> Option<ProjectId> {

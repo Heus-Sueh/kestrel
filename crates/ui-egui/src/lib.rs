@@ -1,5 +1,6 @@
 //! Minimal event-driven `egui`/`eframe` shell and design system for Kestrel.
 
+pub mod activity_view;
 pub mod agent_panel;
 pub mod app;
 pub mod assistants_view;

@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
+use kestrel_core::activity::{AgentTaskId, AgentTaskProjection, project_agent_tasks};
 use kestrel_core::chat_service::resolve_model_capabilities;
 use kestrel_core::context::ContextAssemblyReport;
 use kestrel_core::domain::{
@@ -1340,6 +1341,9 @@ pub struct UiViewState {
     pub goal_contracts: BTreeMap<ConversationId, GoalContract>,
     pub goal_drift: BTreeMap<ConversationId, DriftReport>,
     pub goal_omissions: BTreeMap<ConversationId, OmissionReport>,
+    pub agent_tasks: BTreeMap<AgentTaskId, AgentTaskProjection>,
+    pub agent_task_order: Vec<AgentTaskId>,
+    pub expanded_activity_tasks: HashSet<AgentTaskId>,
     pub managed_runtime: Option<ManagedRuntimeStatus>,
     pub host_hardware: HostHardwareProfile,
     pub mcp_servers: Vec<McpServerConfig>,
@@ -1446,6 +1450,9 @@ impl Default for UiViewState {
             goal_contracts: BTreeMap::new(),
             goal_drift: BTreeMap::new(),
             goal_omissions: BTreeMap::new(),
+            agent_tasks: BTreeMap::new(),
+            agent_task_order: Vec::new(),
+            expanded_activity_tasks: HashSet::new(),
             managed_runtime: None,
             host_hardware: HostHardwareProfile::default(),
             mcp_servers: Vec::new(),
@@ -2646,6 +2653,49 @@ impl UiViewState {
                     }
                     None => {
                         self.goal_omissions.remove(&conversation_id);
+                    }
+                }
+            }
+            ControlEvent::AgentEvent(event) => {
+                let task_id = event.task_id.clone();
+                if let Some(existing) = self.agent_tasks.get_mut(&task_id) {
+                    existing.apply(&event);
+                } else {
+                    self.agent_tasks.insert(
+                        task_id.clone(),
+                        AgentTaskProjection::from_first_event(&event),
+                    );
+                    self.agent_task_order.push(task_id);
+                    const MAX_UI_ACTIVITY_TASKS: usize = 200;
+                    if self.agent_task_order.len() > MAX_UI_ACTIVITY_TASKS {
+                        let excess = self.agent_task_order.len() - MAX_UI_ACTIVITY_TASKS;
+                        for old_id in self.agent_task_order.drain(0..excess) {
+                            self.agent_tasks.remove(&old_id);
+                            self.expanded_activity_tasks.remove(&old_id);
+                        }
+                    }
+                }
+            }
+            ControlEvent::AgentActivityLoaded {
+                conversation_id,
+                events,
+            } => {
+                // Fold persisted session events with restart-recovery normalization so no
+                // recovered task ever appears actively running unless truly live.
+                let is_live_stream = self.streaming_conversations.contains_key(&conversation_id);
+                let projections = project_agent_tasks(&events, !is_live_stream);
+                for proj in projections {
+                    let tid = proj.task_id.clone();
+                    if !self.agent_tasks.contains_key(&tid) {
+                        self.agent_task_order.push(tid.clone());
+                    }
+                    // Preserve any fresher live state if the task is already active in memory.
+                    let should_replace = self
+                        .agent_tasks
+                        .get(&tid)
+                        .is_none_or(|cur| cur.last_sequence <= proj.last_sequence);
+                    if should_replace {
+                        self.agent_tasks.insert(tid, proj);
                     }
                 }
             }

@@ -6,7 +6,7 @@ use kestrel_core::error::StorageError;
 use rusqlite::Connection;
 
 /// Current SQLite schema version supported by this build.
-pub const CURRENT_DB_SCHEMA_VERSION: u32 = 5;
+pub const CURRENT_DB_SCHEMA_VERSION: u32 = 6;
 
 const MIGRATION_V1_SQL: &str = r#"
 CREATE TABLE providers (
@@ -223,6 +223,23 @@ CREATE INDEX IF NOT EXISTS idx_goal_contracts_project
     ON goal_contracts(project_id, updated_at DESC);
 "#;
 
+const MIGRATION_V6_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS agent_activity_events (
+    event_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    session_id TEXT REFERENCES conversations(id) ON DELETE CASCADE,
+    sequence INTEGER NOT NULL,
+    timestamp INTEGER NOT NULL,
+    event_type TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    UNIQUE(task_id, sequence)
+);
+CREATE INDEX IF NOT EXISTS idx_agent_activity_session
+    ON agent_activity_events(session_id, timestamp ASC, sequence ASC);
+CREATE INDEX IF NOT EXISTS idx_agent_activity_task
+    ON agent_activity_events(task_id, sequence ASC);
+"#;
+
 pub(crate) fn map_db_err(err: rusqlite::Error) -> StorageError {
     StorageError::Database(err.to_string())
 }
@@ -352,6 +369,15 @@ fn run_migrations(conn: &mut Connection) -> Result<(), StorageError> {
         .map_err(map_db_err)?;
     }
 
+    if current_version < 6 {
+        tx.execute_batch(MIGRATION_V6_SQL).map_err(map_db_err)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (6, ?1)",
+            [applied_at],
+        )
+        .map_err(map_db_err)?;
+    }
+
     tx.commit().map_err(map_db_err)?;
     Ok(())
 }
@@ -406,6 +432,55 @@ fn recover_orphaned_streams(conn: &mut Connection) -> Result<(), StorageError> {
          WHERE status IN ('queued', 'running')",
         [],
     );
+
+    // Recover orphaned active agent activity tasks so no persisted task ever appears
+    // actively running after an application restart.
+    let orphaned_tasks: Vec<(String, Option<String>, i64)> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT task_id, MAX(session_id), MAX(sequence)
+                 FROM agent_activity_events
+                 GROUP BY task_id
+                 HAVING SUM(CASE WHEN event_type IN ('agent_completed', 'agent_failed', 'agent_cancelled') THEN 1 ELSE 0 END) = 0",
+            )
+            .map_err(map_db_err)?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .map_err(map_db_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(map_db_err)?
+    };
+    if !orphaned_tasks.is_empty() {
+        let now_ms = i64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis(),
+        )
+        .unwrap_or(i64::MAX);
+        let cancel_payload = serde_json::json!({
+            "kind": "agent_cancelled",
+            "reason": "Interrupted by previous shutdown",
+            "interrupted_by_restart": true,
+        })
+        .to_string();
+        for (idx, (task_id, session_id, max_seq)) in orphaned_tasks.iter().enumerate() {
+            let event_id = format!("recovered_{task_id}_{idx}");
+            let next_seq = max_seq.saturating_add(1);
+            let _ = tx.execute(
+                "INSERT OR IGNORE INTO agent_activity_events (
+                    event_id, task_id, session_id, sequence, timestamp, event_type, payload_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, 'agent_cancelled', ?6)",
+                rusqlite::params![
+                    event_id,
+                    task_id,
+                    session_id.as_deref(),
+                    next_seq,
+                    now_ms,
+                    cancel_payload,
+                ],
+            );
+        }
+    }
     tx.commit().map_err(map_db_err)?;
 
     if recovered > 0 {

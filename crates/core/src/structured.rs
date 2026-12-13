@@ -11,9 +11,12 @@ use serde_json::Value;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
+use crate::activity::{
+    ActivityState, AgentEventDispatcher, AgentEventPayload, AgentTaskId, StatusSource,
+};
 use crate::domain::{
-    CapabilitySupport, ChatMessage, ChatRequest, ChatStreamEvent, MessageRole, ModelCapabilities,
-    ResponseFormat,
+    CapabilitySupport, ChatMessage, ChatRequest, ChatStreamEvent, ConversationId, MessageRole,
+    ModelCapabilities, ResponseFormat,
 };
 use crate::error::ProviderError;
 use crate::ports::provider::AiProvider;
@@ -200,14 +203,50 @@ pub struct StructuredOutputSpec<'a> {
     pub max_repair_attempts: usize,
 }
 
+/// Optional activity context allowing structured output validation & repair attempts to emit
+/// real lifecycle events (`StepFailed { will_retry: true }` / `StatusUpdated`).
+pub struct StructuredActivityContext<'a> {
+    pub dispatcher: &'a AgentEventDispatcher,
+    pub task_id: &'a AgentTaskId,
+    pub session_id: Option<&'a ConversationId>,
+    pub step_id: &'a str,
+    pub step_title: &'a str,
+}
+
 /// Executes a structured completion with runtime Grammar-Constrained Decoding (when supported),
 /// deterministic JSON Schema + domain validation, and a bounded targeted Retry & Repair loop.
 pub async fn execute_structured_with_repair<F>(
+    provider: &dyn AiProvider,
+    base_request: ChatRequest,
+    capabilities: ModelCapabilities,
+    spec: StructuredOutputSpec<'_>,
+    domain_validator: Option<&F>,
+    cancel: CancellationToken,
+) -> Result<StructuredOutputOutcome, StructuredOutputError>
+where
+    F: Fn(&Value) -> Vec<ValidationIssue> + Sync + ?Sized,
+{
+    execute_structured_with_repair_and_activity(
+        provider,
+        base_request,
+        capabilities,
+        spec,
+        domain_validator,
+        None,
+        cancel,
+    )
+    .await
+}
+
+/// Same as [`execute_structured_with_repair`], emitting real validation & repair retry events
+/// when `activity` is provided.
+pub async fn execute_structured_with_repair_and_activity<F>(
     provider: &dyn AiProvider,
     mut base_request: ChatRequest,
     capabilities: ModelCapabilities,
     spec: StructuredOutputSpec<'_>,
     domain_validator: Option<&F>,
+    activity: Option<StructuredActivityContext<'_>>,
     cancel: CancellationToken,
 ) -> Result<StructuredOutputOutcome, StructuredOutputError>
 where
@@ -281,7 +320,42 @@ where
                     issues: issues.clone(),
                 });
 
-                if attempt == total_budget {
+                let will_retry = attempt < total_budget;
+                if let Some(ref act) = activity {
+                    let err_summary = format_issues(&issues);
+                    act.dispatcher
+                        .emit(
+                            act.task_id,
+                            act.session_id,
+                            AgentEventPayload::StepFailed {
+                                step_id: act.step_id.to_owned(),
+                                title: act.step_title.to_owned(),
+                                error: format!(
+                                    "Validation failed (attempt {attempt}/{total_budget}): {err_summary}"
+                                ),
+                                will_retry,
+                            },
+                        )
+                        .await;
+                    if will_retry {
+                        act.dispatcher
+                            .emit(
+                                act.task_id,
+                                act.session_id,
+                                AgentEventPayload::StatusUpdated {
+                                    status_text: format!(
+                                        "Repairing structured output (attempt {}/{total_budget})...",
+                                        attempt + 1
+                                    ),
+                                    state: ActivityState::Running,
+                                    source: StatusSource::Runtime,
+                                },
+                            )
+                            .await;
+                    }
+                }
+
+                if !will_retry {
                     return Err(StructuredOutputError::ValidationExhausted {
                         attempts: attempt,
                         last_raw: raw_text,

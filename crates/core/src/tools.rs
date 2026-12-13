@@ -6,6 +6,7 @@ use std::sync::Arc;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
+use crate::activity::ToolProgressReporter;
 use crate::domain::{
     StagedEdit, ToolDefinition, ToolExecutionContext, ToolExecutionResult, ToolSafetyClass,
 };
@@ -41,6 +42,20 @@ pub trait NativeToolProvider: Send + Sync {
         arguments: Value,
         cancel: CancellationToken,
     ) -> BoxFuture<'a, Result<NativeToolCallResult, ProviderError>>;
+
+    /// Optional progress-aware execution hook for native tools that can report real measurable
+    /// progress. Defaults to [`Self::call_tool`] without fabricating progress.
+    fn call_tool_with_progress<'a>(
+        &'a self,
+        ctx: &'a ToolExecutionContext,
+        tool_call_id: String,
+        tool_name: &'a str,
+        arguments: Value,
+        _progress: Option<Arc<dyn ToolProgressReporter>>,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<NativeToolCallResult, ProviderError>> {
+        self.call_tool(ctx, tool_call_id, tool_name, arguments, cancel)
+    }
 
     /// Applies an explicitly accepted [`StagedEdit`] to disk after verifying its base SHA-256.
     fn apply_staged_edit<'a>(
@@ -160,10 +175,24 @@ impl ToolRegistry {
         arguments: Value,
         cancel: CancellationToken,
     ) -> Option<Result<NativeToolCallResult, ProviderError>> {
+        self.call_native_with_progress(ctx, tool_call_id, tool_name, arguments, None, cancel)
+            .await
+    }
+
+    /// Dispatches a native tool invocation with an optional real [`ToolProgressReporter`].
+    pub async fn call_native_with_progress(
+        &self,
+        ctx: &ToolExecutionContext,
+        tool_call_id: String,
+        tool_name: &str,
+        arguments: Value,
+        progress: Option<Arc<dyn ToolProgressReporter>>,
+        cancel: CancellationToken,
+    ) -> Option<Result<NativeToolCallResult, ProviderError>> {
         let (provider, def) = self.find_native(ctx, tool_name)?;
         Some(
             provider
-                .call_tool(ctx, tool_call_id, &def.name, arguments, cancel)
+                .call_tool_with_progress(ctx, tool_call_id, &def.name, arguments, progress, cancel)
                 .await,
         )
     }

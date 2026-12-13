@@ -10,12 +10,19 @@
 //!   optional **Parallel Task Execution** for independent `read_only` steps, and **Self-Verification**.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Instant;
 
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
+use crate::activity::{
+    ActivityPlanStepSummary, ActivityState, AgentEventDispatcher, AgentEventPayload, AgentKind,
+    AgentTaskId, ArtifactKind, ProgressIndicator, StatusSource, ToolProgressReporter,
+    WaitingReason, deterministic_status_for_tool, partial_result_for_tool,
+};
 use crate::chat_service::unix_timestamp_secs;
 use crate::context::estimate_tokens;
 use crate::domain::{
@@ -30,7 +37,10 @@ use crate::goal_integrity::{
 use crate::ports::BoxFuture;
 use crate::ports::provider::AiProvider;
 use crate::ports::storage::BackgroundJobRepository;
-use crate::structured::{StructuredOutputSpec, ValidationIssue, execute_structured_with_repair};
+use crate::structured::{
+    StructuredActivityContext, StructuredOutputSpec, ValidationIssue,
+    execute_structured_with_repair_and_activity,
+};
 use crate::tools::ToolRegistry;
 
 /// Hard configurable guardrails preventing small models from entering unproductive loops.
@@ -436,6 +446,30 @@ pub async fn plan_task_structured(
     budget: &ExecutionBudget,
     cancel: CancellationToken,
 ) -> Result<(AgentPlan, usize, usize), String> {
+    plan_task_structured_with_activity(
+        provider,
+        model_id,
+        capabilities,
+        goal,
+        available_tools,
+        budget,
+        None,
+        cancel,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn plan_task_structured_with_activity(
+    provider: &dyn AiProvider,
+    model_id: &ModelId,
+    capabilities: ModelCapabilities,
+    goal: &str,
+    available_tools: &[ToolDefinition],
+    budget: &ExecutionBudget,
+    activity: Option<StructuredActivityContext<'_>>,
+    cancel: CancellationToken,
+) -> Result<(AgentPlan, usize, usize), String> {
     let schema = agent_plan_json_schema(budget.max_plan_steps);
     let known_tools: HashSet<String> = available_tools
         .iter()
@@ -471,7 +505,7 @@ pub async fn plan_task_structured(
     let max_steps = budget.max_plan_steps;
     let domain_validator =
         |val: &Value| validate_plan_invariants(val, &known_tools, &empty_completed, max_steps);
-    let outcome = execute_structured_with_repair(
+    let outcome = execute_structured_with_repair_and_activity(
         provider,
         request,
         capabilities,
@@ -481,6 +515,7 @@ pub async fn plan_task_structured(
             max_repair_attempts: 2,
         },
         Some(&domain_validator),
+        activity,
         cancel,
     )
     .await
@@ -508,6 +543,36 @@ pub async fn replan_downstream_steps(
     failed_error: &str,
     available_tools: &[ToolDefinition],
     remaining_step_budget: usize,
+    cancel: CancellationToken,
+) -> Result<(Vec<PlanStep>, usize, usize), String> {
+    replan_downstream_steps_with_activity(
+        provider,
+        model_id,
+        capabilities,
+        goal,
+        completed_ids,
+        failed_step,
+        failed_error,
+        available_tools,
+        remaining_step_budget,
+        None,
+        cancel,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn replan_downstream_steps_with_activity(
+    provider: &dyn AiProvider,
+    model_id: &ModelId,
+    capabilities: ModelCapabilities,
+    goal: &str,
+    completed_ids: &HashSet<String>,
+    failed_step: &PlanStep,
+    failed_error: &str,
+    available_tools: &[ToolDefinition],
+    remaining_step_budget: usize,
+    activity: Option<StructuredActivityContext<'_>>,
     cancel: CancellationToken,
 ) -> Result<(Vec<PlanStep>, usize, usize), String> {
     let schema = agent_plan_json_schema(remaining_step_budget.max(1));
@@ -542,7 +607,7 @@ pub async fn replan_downstream_steps(
     let limit = remaining_step_budget.max(1);
     let domain_validator =
         |val: &Value| validate_plan_invariants(val, &known_tools, completed_ids, limit);
-    let outcome = execute_structured_with_repair(
+    let outcome = execute_structured_with_repair_and_activity(
         provider,
         request,
         capabilities,
@@ -552,6 +617,7 @@ pub async fn replan_downstream_steps(
             max_repair_attempts: 2,
         },
         Some(&domain_validator),
+        activity,
         cancel,
     )
     .await
@@ -587,25 +653,117 @@ pub struct AgentRunOutput {
     pub staged_edits: Vec<StagedEdit>,
 }
 
+struct DispatcherToolProgressReporter {
+    dispatcher: AgentEventDispatcher,
+    task_id: AgentTaskId,
+    session_id: Option<ConversationId>,
+    tool_call_id: String,
+    runtime_handle: tokio::runtime::Handle,
+}
+
+impl ToolProgressReporter for DispatcherToolProgressReporter {
+    fn report(&self, message: String, progress: ProgressIndicator) {
+        let dispatcher = self.dispatcher.clone();
+        let task_id = self.task_id.clone();
+        let session_id = self.session_id.clone();
+        let tool_call_id = self.tool_call_id.clone();
+        self.runtime_handle.spawn(async move {
+            dispatcher
+                .emit(
+                    &task_id,
+                    session_id.as_ref(),
+                    AgentEventPayload::ToolProgress {
+                        tool_call_id,
+                        message,
+                        progress,
+                    },
+                )
+                .await;
+        });
+    }
+}
+
 /// Executes a new structured Planner + Executor + Self-Verification run from a natural-language goal.
 pub async fn execute_agent_run(goal: &str, inputs: AgentRunInputs<'_>) -> AgentRunOutput {
+    execute_agent_run_with_activity(goal, inputs, None, None).await
+}
+
+/// Executes a new structured Planner + Executor + Self-Verification run emitting structured
+/// real-time [`crate::activity::AgentEvent`]s when `activity` is supplied.
+pub async fn execute_agent_run_with_activity(
+    goal: &str,
+    inputs: AgentRunInputs<'_>,
+    goal_contract: Option<&GoalContract>,
+    activity: Option<&AgentEventDispatcher>,
+) -> AgentRunOutput {
     let run_id = BackgroundJobId::new_ulid();
+    let task_id = AgentTaskId::new(run_id.as_str());
+    let session_id = inputs.tool_ctx.conversation_id.clone();
+    let run_started = Instant::now();
     let available_tools = inputs.registry.list_native_tools(inputs.tool_ctx);
     let mut usage = ExecutionUsage::default();
 
-    let (plan, model_calls, est_tokens) = match plan_task_structured(
+    if let Some(dispatcher) = activity {
+        dispatcher
+            .emit(
+                &task_id,
+                session_id.as_ref(),
+                AgentEventPayload::AgentStarted {
+                    agent_kind: AgentKind::Coding,
+                    title: goal.chars().take(80).collect(),
+                    message_id: None,
+                    goal_summary: Some(goal.to_owned()),
+                },
+            )
+            .await;
+        dispatcher
+            .emit(
+                &task_id,
+                session_id.as_ref(),
+                AgentEventPayload::StatusUpdated {
+                    status_text: "Analyzing your request...".to_owned(),
+                    state: ActivityState::Running,
+                    source: StatusSource::Runtime,
+                },
+            )
+            .await;
+    }
+
+    let plan_activity = activity.map(|dispatcher| StructuredActivityContext {
+        dispatcher,
+        task_id: &task_id,
+        session_id: session_id.as_ref(),
+        step_id: "plan",
+        step_title: "Creating execution plan",
+    });
+
+    let (plan, model_calls, est_tokens) = match plan_task_structured_with_activity(
         inputs.provider,
         inputs.model_id,
         inputs.capabilities,
         goal,
         &available_tools,
         &inputs.budget,
+        plan_activity,
         inputs.cancel.clone(),
     )
     .await
     {
         Ok(res) => res,
         Err(detail) => {
+            if let Some(dispatcher) = activity {
+                dispatcher
+                    .emit(
+                        &task_id,
+                        session_id.as_ref(),
+                        AgentEventPayload::AgentFailed {
+                            error_code: Some("plan_error".to_owned()),
+                            error: detail.clone(),
+                            recoverable: true,
+                        },
+                    )
+                    .await;
+            }
             let checkpoint = AgentRunCheckpoint {
                 run_id,
                 project_id: inputs.tool_ctx.project_id.clone(),
@@ -633,6 +791,29 @@ pub async fn execute_agent_run(goal: &str, inputs: AgentRunInputs<'_>) -> AgentR
     usage.model_calls += model_calls;
     usage.estimated_tokens += est_tokens;
 
+    if let Some(dispatcher) = activity {
+        let step_summaries = plan
+            .steps
+            .iter()
+            .map(|s| ActivityPlanStepSummary {
+                step_id: s.id.clone(),
+                title: s.title.clone(),
+                tool_name: Some(s.tool_name.clone()),
+                read_only: s.read_only,
+            })
+            .collect();
+        dispatcher
+            .emit(
+                &task_id,
+                session_id.as_ref(),
+                AgentEventPayload::PlanCreated {
+                    goal: plan.goal.clone(),
+                    steps: step_summaries,
+                },
+            )
+            .await;
+    }
+
     let checkpoint = AgentRunCheckpoint {
         run_id,
         project_id: inputs.tool_ctx.project_id.clone(),
@@ -648,7 +829,15 @@ pub async fn execute_agent_run(goal: &str, inputs: AgentRunInputs<'_>) -> AgentR
     };
     persist_checkpoint(inputs.jobs, &checkpoint).await;
 
-    resume_agent_run(checkpoint, inputs).await
+    resume_agent_run_internal(
+        checkpoint,
+        inputs,
+        goal_contract,
+        activity,
+        false,
+        run_started,
+    )
+    .await
 }
 
 /// Resumes a previously persisted [`AgentRunCheckpoint`] from the first uncompleted step
@@ -663,10 +852,57 @@ pub async fn resume_agent_run(
 /// Resumes an [`AgentRunCheckpoint`] under an optional anchored [`GoalContract`], validating
 /// every step against the single central [`PolicyGate`] before execution (`M10.6a`).
 pub async fn resume_agent_run_with_contract(
-    mut checkpoint: AgentRunCheckpoint,
+    checkpoint: AgentRunCheckpoint,
     inputs: AgentRunInputs<'_>,
     goal_contract: Option<&GoalContract>,
 ) -> AgentRunOutput {
+    resume_agent_run_with_activity(checkpoint, inputs, goal_contract, None).await
+}
+
+/// Resumes an [`AgentRunCheckpoint`] under an optional anchored [`GoalContract`] and optional
+/// [`AgentEventDispatcher`] emitting live execution events.
+pub async fn resume_agent_run_with_activity(
+    checkpoint: AgentRunCheckpoint,
+    inputs: AgentRunInputs<'_>,
+    goal_contract: Option<&GoalContract>,
+    activity: Option<&AgentEventDispatcher>,
+) -> AgentRunOutput {
+    resume_agent_run_internal(
+        checkpoint,
+        inputs,
+        goal_contract,
+        activity,
+        true,
+        Instant::now(),
+    )
+    .await
+}
+
+async fn resume_agent_run_internal(
+    mut checkpoint: AgentRunCheckpoint,
+    inputs: AgentRunInputs<'_>,
+    goal_contract: Option<&GoalContract>,
+    activity: Option<&AgentEventDispatcher>,
+    emit_resume_header: bool,
+    run_started: Instant,
+) -> AgentRunOutput {
+    let task_id = AgentTaskId::new(checkpoint.run_id.as_str());
+    let session_id = checkpoint
+        .conversation_id
+        .clone()
+        .or_else(|| inputs.tool_ctx.conversation_id.clone());
+    if emit_resume_header && let Some(dispatcher) = activity {
+        dispatcher
+            .emit(
+                &task_id,
+                session_id.as_ref(),
+                AgentEventPayload::AgentResumed {
+                    message: "Resuming execution from saved checkpoint...".to_owned(),
+                },
+            )
+            .await;
+    }
+
     let mut staged_edits: Vec<StagedEdit> = Vec::new();
     let mut loop_detector = LoopDetector::new(
         inputs.budget.max_identical_tool_repeats,
@@ -686,6 +922,10 @@ pub async fn resume_agent_run_with_contract(
                 AgentRunStatus::Stopped,
                 AgentStopReason::Cancelled,
                 inputs.jobs,
+                activity,
+                &task_id,
+                session_id.as_ref(),
+                run_started,
             )
             .await;
         }
@@ -699,6 +939,10 @@ pub async fn resume_agent_run_with_contract(
                     max_steps: inputs.budget.max_plan_steps,
                 },
                 inputs.jobs,
+                activity,
+                &task_id,
+                session_id.as_ref(),
+                run_started,
             )
             .await;
         }
@@ -711,6 +955,10 @@ pub async fn resume_agent_run_with_contract(
                     max_calls: inputs.budget.max_model_calls,
                 },
                 inputs.jobs,
+                activity,
+                &task_id,
+                session_id.as_ref(),
+                run_started,
             )
             .await;
         }
@@ -723,6 +971,10 @@ pub async fn resume_agent_run_with_contract(
                     max_tokens: inputs.budget.max_token_budget,
                 },
                 inputs.jobs,
+                activity,
+                &task_id,
+                session_id.as_ref(),
+                run_started,
             )
             .await;
         }
@@ -770,6 +1022,10 @@ pub async fn resume_agent_run_with_contract(
                 AgentRunStatus::Failed,
                 AgentStopReason::DependencyBlocked { step_ids: blocked },
                 inputs.jobs,
+                activity,
+                &task_id,
+                session_id.as_ref(),
+                run_started,
             )
             .await;
         }
@@ -804,6 +1060,10 @@ pub async fn resume_agent_run_with_contract(
                         max_calls: inputs.budget.max_tool_calls,
                     },
                     inputs.jobs,
+                    activity,
+                    &task_id,
+                    session_id.as_ref(),
+                    run_started,
                 )
                 .await;
             }
@@ -823,6 +1083,10 @@ pub async fn resume_agent_run_with_contract(
                         max_calls: inputs.budget.max_tool_calls,
                     },
                     inputs.jobs,
+                    activity,
+                    &task_id,
+                    session_id.as_ref(),
+                    run_started,
                 )
                 .await;
             }
@@ -839,13 +1103,25 @@ pub async fn resume_agent_run_with_contract(
                         count,
                     },
                     inputs.jobs,
+                    activity,
+                    &task_id,
+                    session_id.as_ref(),
+                    run_started,
                 )
                 .await;
             }
         }
 
+        // Pre-assign deterministic call IDs and parallel group ID when executing concurrently.
+        let parallel_group_id = (batch.len() > 1).then(|| format!("pg-{}", new_ulid()));
+        let batch_call_ids: Vec<(usize, String)> = batch
+            .iter()
+            .map(|&idx| (idx, format!("agent-{}", new_ulid())))
+            .collect();
+        let total_steps = checkpoint.plan.steps.len();
+
         // Central PolicyGate + explicit user approval check for every step in the batch.
-        for &idx in &batch {
+        for &(idx, ref call_id) in &batch_call_ids {
             let step = checkpoint.plan.steps[idx].clone();
             let safety = inputs
                 .registry
@@ -869,6 +1145,20 @@ pub async fn resume_agent_run_with_contract(
                 | PolicyDecision::RequirePlanApproval { reason } => {
                     checkpoint.plan.steps[idx].status = PlanStepStatus::Skipped;
                     checkpoint.plan.steps[idx].error = Some(reason.clone());
+                    if let Some(dispatcher) = activity {
+                        dispatcher
+                            .emit(
+                                &task_id,
+                                session_id.as_ref(),
+                                AgentEventPayload::StepFailed {
+                                    step_id: step.id.clone(),
+                                    title: step.title.clone(),
+                                    error: reason.clone(),
+                                    will_retry: false,
+                                },
+                            )
+                            .await;
+                    }
                     return finish_run(
                         checkpoint,
                         staged_edits,
@@ -879,17 +1169,74 @@ pub async fn resume_agent_run_with_contract(
                             reason,
                         },
                         inputs.jobs,
+                        activity,
+                        &task_id,
+                        session_id.as_ref(),
+                        run_started,
                     )
                     .await;
                 }
             }
             if safety.requires_explicit_approval() {
+                if let Some(dispatcher) = activity {
+                    dispatcher
+                        .emit(
+                            &task_id,
+                            session_id.as_ref(),
+                            AgentEventPayload::ApprovalRequired {
+                                approval_id: format!("appr-{}", call_id),
+                                tool_call_id: Some(call_id.clone()),
+                                title: format!("Approval needed for {}", short_name),
+                                description: step.title.clone(),
+                            },
+                        )
+                        .await;
+                    dispatcher
+                        .emit(
+                            &task_id,
+                            session_id.as_ref(),
+                            AgentEventPayload::AgentWaiting {
+                                reason: WaitingReason::UserApproval,
+                                message: "Waiting for approval...".to_owned(),
+                            },
+                        )
+                        .await;
+                }
                 match inputs.approval_gate.request_approval(&step, safety).await {
-                    ToolApprovalDecision::Approve => {}
+                    ToolApprovalDecision::Approve => {
+                        if let Some(dispatcher) = activity {
+                            dispatcher
+                                .emit(
+                                    &task_id,
+                                    session_id.as_ref(),
+                                    AgentEventPayload::AgentResumed {
+                                        message: deterministic_status_for_tool(&step.tool_name)
+                                            .to_owned(),
+                                    },
+                                )
+                                .await;
+                        }
+                    }
                     ToolApprovalDecision::Deny { reason } => {
+                        let deny_msg = reason
+                            .clone()
+                            .unwrap_or_else(|| "Denied by user approval gate.".to_owned());
                         checkpoint.plan.steps[idx].status = PlanStepStatus::Failed;
-                        checkpoint.plan.steps[idx].error =
-                            reason.or_else(|| Some("Denied by user approval gate.".to_owned()));
+                        checkpoint.plan.steps[idx].error = Some(deny_msg.clone());
+                        if let Some(dispatcher) = activity {
+                            dispatcher
+                                .emit(
+                                    &task_id,
+                                    session_id.as_ref(),
+                                    AgentEventPayload::StepFailed {
+                                        step_id: step.id.clone(),
+                                        title: step.title.clone(),
+                                        error: deny_msg,
+                                        will_retry: false,
+                                    },
+                                )
+                                .await;
+                        }
                         return finish_run(
                             checkpoint,
                             staged_edits,
@@ -899,6 +1246,10 @@ pub async fn resume_agent_run_with_contract(
                                 tool_name: step.tool_name,
                             },
                             inputs.jobs,
+                            activity,
+                            &task_id,
+                            session_id.as_ref(),
+                            run_started,
                         )
                         .await;
                     }
@@ -906,23 +1257,74 @@ pub async fn resume_agent_run_with_contract(
             }
         }
 
-        for &idx in &batch {
+        for &(idx, ref call_id) in &batch_call_ids {
             checkpoint.plan.steps[idx].status = PlanStepStatus::Running;
             checkpoint.usage.tool_calls += 1;
+            if let Some(dispatcher) = activity {
+                let step = &checkpoint.plan.steps[idx];
+                dispatcher
+                    .emit(
+                        &task_id,
+                        session_id.as_ref(),
+                        AgentEventPayload::StepStarted {
+                            step_id: step.id.clone(),
+                            title: step.title.clone(),
+                            step_index: idx,
+                            total_steps,
+                        },
+                    )
+                    .await;
+                dispatcher
+                    .emit(
+                        &task_id,
+                        session_id.as_ref(),
+                        AgentEventPayload::ToolStarted {
+                            tool_call_id: call_id.clone(),
+                            step_id: Some(step.id.clone()),
+                            tool_name: step.tool_name.clone(),
+                            server_name: "Coding Agent".to_owned(),
+                            description: step.title.clone(),
+                            parallel_group_id: parallel_group_id.clone(),
+                        },
+                    )
+                    .await;
+            }
         }
 
         // Execute batch (concurrently when >1 read-only step, sequentially otherwise).
-        let futs = batch.iter().map(|&idx| {
+        let rt_handle = tokio::runtime::Handle::try_current().ok();
+        let futs = batch_call_ids.iter().map(|(idx, call_id)| {
+            let idx = *idx;
+            let call_id = call_id.clone();
             let step = checkpoint.plan.steps[idx].clone();
             let registry = inputs.registry;
             let tool_ctx = inputs.tool_ctx;
             let cancel = inputs.cancel.clone();
+            let progress_reporter: Option<Arc<dyn ToolProgressReporter>> = activity
+                .zip(rt_handle.as_ref())
+                .map(|(dispatcher, handle)| {
+                    Arc::new(DispatcherToolProgressReporter {
+                        dispatcher: dispatcher.clone(),
+                        task_id: task_id.clone(),
+                        session_id: session_id.clone(),
+                        tool_call_id: call_id.clone(),
+                        runtime_handle: handle.clone(),
+                    }) as Arc<dyn ToolProgressReporter>
+                });
             async move {
-                let call_id = format!("agent-{}", new_ulid());
+                let started = Instant::now();
                 let res = registry
-                    .call_native(tool_ctx, call_id, &step.tool_name, step.arguments, cancel)
+                    .call_native_with_progress(
+                        tool_ctx,
+                        call_id.clone(),
+                        &step.tool_name,
+                        step.arguments,
+                        progress_reporter,
+                        cancel,
+                    )
                     .await;
-                (idx, res)
+                let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                (idx, call_id, elapsed_ms, res)
             }
         });
         let results = join_all(futs).await;
@@ -930,12 +1332,41 @@ pub async fn resume_agent_run_with_contract(
         let mut progressed_in_batch = false;
         let mut first_failure: Option<(usize, String)> = None;
 
-        for (idx, maybe_res) in results {
+        for (idx, call_id, elapsed_ms, maybe_res) in results {
+            let step_id = checkpoint.plan.steps[idx].id.clone();
+            let step_title = checkpoint.plan.steps[idx].title.clone();
+            let tool_name = checkpoint.plan.steps[idx].tool_name.clone();
+            let path_arg = checkpoint.plan.steps[idx]
+                .arguments
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(ToOwned::to_owned);
+
             match maybe_res {
                 Some(Ok(native_res)) => {
                     let tokens = estimate_tokens(&native_res.result.content);
                     checkpoint.usage.estimated_tokens += tokens;
+                    let mut created_artifact_path: Option<String> = None;
+                    let mut created_is_new = false;
                     if let Some(edit) = native_res.staged_edit {
+                        created_artifact_path = Some(edit.rel_path.clone());
+                        created_is_new = edit.original_content.is_empty();
+                        if let Some(dispatcher) = activity {
+                            dispatcher
+                                .emit(
+                                    &task_id,
+                                    session_id.as_ref(),
+                                    AgentEventPayload::ArtifactCreated {
+                                        artifact_id: edit.id.as_str().to_owned(),
+                                        artifact_kind: ArtifactKind::StagedEdit,
+                                        title: edit.rel_path.clone(),
+                                        path: Some(edit.rel_path.clone()),
+                                        summary: edit.description.clone(),
+                                        is_partial: true,
+                                    },
+                                )
+                                .await;
+                        }
                         checkpoint.staged_edit_ids.push(edit.id.clone());
                         staged_edits.push(edit);
                     }
@@ -943,16 +1374,79 @@ pub async fn resume_agent_run_with_contract(
                         checkpoint.plan.steps[idx].status = PlanStepStatus::Failed;
                         checkpoint.plan.steps[idx].error = Some(native_res.result.content.clone());
                         checkpoint.usage.failed_steps += 1;
+                        let will_retry = checkpoint.usage.replans < inputs.budget.max_replans;
+                        if let Some(dispatcher) = activity {
+                            dispatcher
+                                .emit(
+                                    &task_id,
+                                    session_id.as_ref(),
+                                    AgentEventPayload::ToolFailed {
+                                        tool_call_id: call_id,
+                                        tool_name,
+                                        error: native_res.result.content.clone(),
+                                        duration_ms: Some(elapsed_ms),
+                                        recoverable: will_retry,
+                                    },
+                                )
+                                .await;
+                            dispatcher
+                                .emit(
+                                    &task_id,
+                                    session_id.as_ref(),
+                                    AgentEventPayload::StepFailed {
+                                        step_id,
+                                        title: step_title,
+                                        error: native_res.result.content.clone(),
+                                        will_retry,
+                                    },
+                                )
+                                .await;
+                        }
                         if first_failure.is_none() {
                             first_failure = Some((idx, native_res.result.content));
                         }
                     } else {
+                        let summary_text: String =
+                            native_res.result.content.chars().take(240).collect();
                         checkpoint.plan.steps[idx].status = PlanStepStatus::Completed;
                         checkpoint.plan.steps[idx].output_summary =
                             Some(native_res.result.content.chars().take(500).collect());
                         checkpoint.usage.completed_steps += 1;
                         progressed_in_batch = true;
                         loop_detector.record_success();
+                        if let Some(dispatcher) = activity {
+                            let partial_result = partial_result_for_tool(
+                                &tool_name,
+                                &summary_text,
+                                created_artifact_path.or(path_arg),
+                                created_is_new,
+                            );
+                            dispatcher
+                                .emit(
+                                    &task_id,
+                                    session_id.as_ref(),
+                                    AgentEventPayload::ToolCompleted {
+                                        tool_call_id: call_id,
+                                        tool_name,
+                                        result_summary: summary_text.clone(),
+                                        duration_ms: Some(elapsed_ms),
+                                        partial_result,
+                                    },
+                                )
+                                .await;
+                            dispatcher
+                                .emit(
+                                    &task_id,
+                                    session_id.as_ref(),
+                                    AgentEventPayload::StepCompleted {
+                                        step_id,
+                                        title: step_title,
+                                        result_summary: Some(summary_text),
+                                        duration_ms: Some(elapsed_ms),
+                                    },
+                                )
+                                .await;
+                        }
                     }
                 }
                 Some(Err(err)) => {
@@ -960,6 +1454,34 @@ pub async fn resume_agent_run_with_contract(
                     checkpoint.plan.steps[idx].status = PlanStepStatus::Failed;
                     checkpoint.plan.steps[idx].error = Some(msg.clone());
                     checkpoint.usage.failed_steps += 1;
+                    let will_retry = checkpoint.usage.replans < inputs.budget.max_replans;
+                    if let Some(dispatcher) = activity {
+                        dispatcher
+                            .emit(
+                                &task_id,
+                                session_id.as_ref(),
+                                AgentEventPayload::ToolFailed {
+                                    tool_call_id: call_id,
+                                    tool_name,
+                                    error: msg.clone(),
+                                    duration_ms: Some(elapsed_ms),
+                                    recoverable: will_retry,
+                                },
+                            )
+                            .await;
+                        dispatcher
+                            .emit(
+                                &task_id,
+                                session_id.as_ref(),
+                                AgentEventPayload::StepFailed {
+                                    step_id,
+                                    title: step_title,
+                                    error: msg.clone(),
+                                    will_retry,
+                                },
+                            )
+                            .await;
+                    }
                     if first_failure.is_none() {
                         first_failure = Some((idx, msg));
                     }
@@ -972,6 +1494,33 @@ pub async fn resume_agent_run_with_contract(
                     checkpoint.plan.steps[idx].status = PlanStepStatus::Failed;
                     checkpoint.plan.steps[idx].error = Some(msg.clone());
                     checkpoint.usage.failed_steps += 1;
+                    if let Some(dispatcher) = activity {
+                        dispatcher
+                            .emit(
+                                &task_id,
+                                session_id.as_ref(),
+                                AgentEventPayload::ToolFailed {
+                                    tool_call_id: call_id,
+                                    tool_name,
+                                    error: msg.clone(),
+                                    duration_ms: Some(elapsed_ms),
+                                    recoverable: false,
+                                },
+                            )
+                            .await;
+                        dispatcher
+                            .emit(
+                                &task_id,
+                                session_id.as_ref(),
+                                AgentEventPayload::StepFailed {
+                                    step_id,
+                                    title: step_title,
+                                    error: msg.clone(),
+                                    will_retry: false,
+                                },
+                            )
+                            .await;
+                    }
                     if first_failure.is_none() {
                         first_failure = Some((idx, msg));
                     }
@@ -995,6 +1544,10 @@ pub async fn resume_agent_run_with_contract(
                         count,
                     },
                     inputs.jobs,
+                    activity,
+                    &task_id,
+                    session_id.as_ref(),
+                    run_started,
                 )
                 .await;
             }
@@ -1006,6 +1559,10 @@ pub async fn resume_agent_run_with_contract(
                     stagnant_steps: stagnant,
                 },
                 inputs.jobs,
+                activity,
+                &task_id,
+                session_id.as_ref(),
+                run_started,
             )
             .await;
         }
@@ -1021,6 +1578,10 @@ pub async fn resume_agent_run_with_contract(
                         count,
                     },
                     inputs.jobs,
+                    activity,
+                    &task_id,
+                    session_id.as_ref(),
+                    run_started,
                 )
                 .await;
             }
@@ -1046,19 +1607,41 @@ pub async fn resume_agent_run_with_contract(
                     .max(1);
 
                 checkpoint.usage.replans += 1;
-                if let Ok((replacement_steps, calls, tokens)) = replan_downstream_steps(
-                    inputs.provider,
-                    inputs.model_id,
-                    inputs.capabilities,
-                    &checkpoint.goal,
-                    &completed_now,
-                    &failed_step,
-                    &err_msg,
-                    &available_tools,
-                    remaining_budget,
-                    inputs.cancel.clone(),
-                )
-                .await
+                if let Some(dispatcher) = activity {
+                    dispatcher
+                        .emit(
+                            &task_id,
+                            session_id.as_ref(),
+                            AgentEventPayload::StatusUpdated {
+                                status_text: "Adjusting plan after step failure...".to_owned(),
+                                state: ActivityState::Running,
+                                source: StatusSource::Runtime,
+                            },
+                        )
+                        .await;
+                }
+                let replan_activity = activity.map(|dispatcher| StructuredActivityContext {
+                    dispatcher,
+                    task_id: &task_id,
+                    session_id: session_id.as_ref(),
+                    step_id: &failed_id,
+                    step_title: "Replanning recovery steps",
+                });
+                if let Ok((replacement_steps, calls, tokens)) =
+                    replan_downstream_steps_with_activity(
+                        inputs.provider,
+                        inputs.model_id,
+                        inputs.capabilities,
+                        &checkpoint.goal,
+                        &completed_now,
+                        &failed_step,
+                        &err_msg,
+                        &available_tools,
+                        remaining_budget,
+                        replan_activity,
+                        inputs.cancel.clone(),
+                    )
+                    .await
                 {
                     checkpoint.usage.model_calls += calls;
                     checkpoint.usage.estimated_tokens += tokens;
@@ -1078,6 +1661,19 @@ pub async fn resume_agent_run_with_contract(
     }
 
     // Objective Self-Verification before declaring completion.
+    if let Some(dispatcher) = activity {
+        dispatcher
+            .emit(
+                &task_id,
+                session_id.as_ref(),
+                AgentEventPayload::StatusUpdated {
+                    status_text: "Verifying results...".to_owned(),
+                    state: ActivityState::Running,
+                    source: StatusSource::Runtime,
+                },
+            )
+            .await;
+    }
     let verification = inputs
         .verifier
         .verify(&checkpoint, inputs.cancel.clone())
@@ -1090,6 +1686,10 @@ pub async fn resume_agent_run_with_contract(
             AgentRunStatus::Completed,
             AgentStopReason::GoalVerified,
             inputs.jobs,
+            activity,
+            &task_id,
+            session_id.as_ref(),
+            run_started,
         )
         .await
     } else {
@@ -1103,18 +1703,62 @@ pub async fn resume_agent_run_with_contract(
                     .unwrap_or_else(|| "objective self-verification failed".to_owned()),
             },
             inputs.jobs,
+            activity,
+            &task_id,
+            session_id.as_ref(),
+            run_started,
         )
         .await
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn finish_run(
     mut checkpoint: AgentRunCheckpoint,
     staged_edits: Vec<StagedEdit>,
     status: AgentRunStatus,
     reason: AgentStopReason,
     jobs: &dyn BackgroundJobRepository,
+    activity: Option<&AgentEventDispatcher>,
+    task_id: &AgentTaskId,
+    session_id: Option<&ConversationId>,
+    run_started: Instant,
 ) -> AgentRunOutput {
+    let duration_ms = u64::try_from(run_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    if let Some(dispatcher) = activity {
+        let terminal_payload = match status {
+            AgentRunStatus::Completed => AgentEventPayload::AgentCompleted {
+                summary: format!(
+                    "Completed {}/{} steps",
+                    checkpoint.usage.completed_steps,
+                    checkpoint.plan.steps.len()
+                ),
+                duration_ms: Some(duration_ms),
+            },
+            AgentRunStatus::Stopped => AgentEventPayload::AgentCancelled {
+                reason: match &reason {
+                    AgentStopReason::Cancelled => "Cancelled by user".to_owned(),
+                    AgentStopReason::ApprovalDenied { tool_name, .. } => {
+                        format!("Approval denied for {tool_name}")
+                    }
+                    AgentStopReason::PolicyDenied { reason, .. } => reason.clone(),
+                    other => format!("{other:?}"),
+                },
+                interrupted_by_restart: false,
+            },
+            AgentRunStatus::Failed | AgentRunStatus::Running => AgentEventPayload::AgentFailed {
+                error_code: Some("agent_run_failed".to_owned()),
+                error: match &reason {
+                    AgentStopReason::VerificationFailed { detail }
+                    | AgentStopReason::PlanError { detail } => detail.clone(),
+                    other => format!("{other:?}"),
+                },
+                recoverable: true,
+            },
+        };
+        dispatcher.emit(task_id, session_id, terminal_payload).await;
+    }
+
     checkpoint.status = status;
     checkpoint.stop_reason = Some(reason);
     checkpoint.updated_at = unix_timestamp_secs();

@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 
+use crate::activity::AgentEvent;
 use crate::context::ContextAssemblyReport;
 use crate::domain::{
     AppSettings, AssistantId, AssistantProfile, BackgroundJobId, BackgroundJobRecord, ChatMessage,
@@ -697,6 +698,13 @@ pub enum ControlEvent {
         contract: Option<GoalContract>,
         drift: Option<DriftReport>,
         omissions: Option<OmissionReport>,
+    },
+    /// Unified real-time agent activity lifecycle or progress event.
+    AgentEvent(AgentEvent),
+    /// Persisted agent activity history hydrated for a loaded conversation (post-restart recovery).
+    AgentActivityLoaded {
+        conversation_id: ConversationId,
+        events: Vec<AgentEvent>,
     },
     /// Non-fatal operational or validation error banner surfaced to the UI.
     ErrorBanner(String),

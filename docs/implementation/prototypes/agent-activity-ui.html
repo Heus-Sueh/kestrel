@@ -1,0 +1,1171 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Kestrel — Real-Time Agent Activity UI Prototype (Design Review)</title>
+  <style>
+    :root,
+    [data-theme="dark"] {
+      --bg-canvas: #121212;
+      --bg-sidebar: #171717;
+      --bg-elevated: #1e1e1e;
+      --bg-surface-hover: #252525;
+      --bg-surface-selected: #2a2a2a;
+      --bg-user-bubble: #262626;
+      --bg-callout: #241e1c;
+      --border-subtle: #2e2e2e;
+      --border-control: #525252;
+      --text-primary: #f0f0f0;
+      --text-secondary: #b0b0b0;
+      --text-muted: #9a9a9a;
+      --accent: #b84e34;
+      --accent-soft: rgba(184, 78, 52, 0.16);
+      --ok: #4ade80;
+      --ok-soft: rgba(74, 222, 128, 0.12);
+      --warn: #f5b95e;
+      --warn-soft: rgba(245, 185, 94, 0.13);
+      --error: #f07878;
+      --error-soft: rgba(240, 120, 120, 0.13);
+      --info: #7dd3fc;
+      --info-soft: rgba(125, 211, 252, 0.12);
+      --radius-card: 12px;
+      --radius-inner: 8px;
+      --radius-pill: 999px;
+      --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+
+    [data-theme="light"] {
+      --bg-canvas: #ffffff;
+      --bg-sidebar: #f5f5f4;
+      --bg-elevated: #ffffff;
+      --bg-surface-hover: #eeeeec;
+      --bg-surface-selected: #ebebea;
+      --bg-user-bubble: #f2f2f0;
+      --bg-callout: #faf3f0;
+      --border-subtle: #e0e0dd;
+      --border-control: #8a8a88;
+      --text-primary: #171717;
+      --text-secondary: #525252;
+      --text-muted: #666666;
+      --accent: #b0442a;
+      --accent-soft: rgba(176, 68, 42, 0.11);
+      --ok: #137344;
+      --ok-soft: rgba(19, 115, 68, 0.10);
+      --warn: #964a0c;
+      --warn-soft: rgba(150, 74, 12, 0.11);
+      --error: #ba282e;
+      --error-soft: rgba(186, 40, 46, 0.10);
+      --info: #0369a1;
+      --info-soft: rgba(3, 105, 161, 0.10);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      background: var(--bg-canvas);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 15px;
+      line-height: 1.55;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+
+    /* Prototype review toolbar (not part of Kestrel app chrome) */
+    .review-bar {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      background: var(--bg-sidebar);
+      border-bottom: 1px solid var(--border-subtle);
+      padding: 10px 18px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .review-title {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text-primary);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .review-badge {
+      font-size: 11px;
+      font-weight: 500;
+      padding: 2px 8px;
+      border-radius: var(--radius-pill);
+      background: var(--accent-soft);
+      color: var(--accent);
+      border: 1px solid var(--border-subtle);
+    }
+
+    .review-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .ctrl-btn {
+      font-family: var(--font-sans);
+      font-size: 12px;
+      font-weight: 500;
+      padding: 5px 10px;
+      border-radius: 7px;
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-elevated);
+      color: var(--text-secondary);
+      cursor: pointer;
+    }
+
+    .ctrl-btn:hover {
+      background: var(--bg-surface-hover);
+      color: var(--text-primary);
+    }
+
+    .ctrl-btn.active {
+      background: var(--bg-surface-selected);
+      color: var(--text-primary);
+      border-color: var(--border-control);
+    }
+
+    .ctrl-btn.primary {
+      background: var(--accent);
+      color: #ffffff;
+      border-color: var(--accent);
+    }
+
+    /* App shell layout matching Kestrel (760px chat column + Agent workspace right rail) */
+    .app-shell {
+      flex: 1;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 340px;
+      min-height: calc(100vh - 50px);
+    }
+
+    @media (max-width: 980px) {
+      .app-shell {
+        grid-template-columns: 1fr;
+      }
+      .workspace-rail {
+        border-left: none;
+        border-top: 1px solid var(--border-subtle);
+      }
+    }
+
+    .chat-pane {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+    }
+
+    .chat-header {
+      height: 48px;
+      padding: 0 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid transparent;
+    }
+
+    .chat-header-title {
+      font-size: 14.5px;
+      font-weight: 500;
+      color: var(--text-primary);
+    }
+
+    .chat-header-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      color: var(--text-secondary);
+    }
+
+    .icon-btn {
+      width: 28px;
+      height: 28px;
+      border-radius: 6px;
+      border: none;
+      background: transparent;
+      color: var(--text-secondary);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+    }
+
+    .icon-btn:hover {
+      background: var(--bg-surface-hover);
+      color: var(--text-primary);
+    }
+
+    .chat-scroll {
+      flex: 1;
+      padding: 20px 24px 36px;
+      display: flex;
+      justify-content: center;
+    }
+
+    .chat-column {
+      width: 100%;
+      max-width: 760px;
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+
+    .user-turn {
+      display: flex;
+      justify-content: flex-end;
+    }
+
+    .user-bubble {
+      max-width: 82%;
+      background: var(--bg-user-bubble);
+      color: var(--text-primary);
+      padding: 11px 16px;
+      border-radius: 18px;
+      font-size: 15px;
+    }
+
+    .assistant-turn {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .assistant-meta {
+      font-size: 12.5px;
+      color: var(--text-muted);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    /* =========================================================================
+       KESTREL UNIFIED AGENT ACTIVITY COMPONENT (Designed for direct egui mapping)
+       ========================================================================= */
+    .activity-card {
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-card);
+      overflow: hidden;
+    }
+
+    .activity-card[data-state="requires_approval"] {
+      border-color: var(--warn);
+    }
+
+    .activity-card[data-state="failed"] {
+      border-color: var(--error);
+    }
+
+    .activity-header {
+      padding: 11px 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      cursor: pointer;
+      user-select: none;
+    }
+
+    .activity-header:hover {
+      background: var(--bg-surface-hover);
+    }
+
+    .activity-header-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+      flex: 1;
+    }
+
+    .state-icon {
+      width: 16px;
+      height: 16px;
+      flex-shrink: 0;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .spinner {
+      width: 14px;
+      height: 14px;
+      border: 2px solid var(--border-subtle);
+      border-top-color: var(--accent);
+      border-radius: 50%;
+      animation: spin 0.85s linear infinite;
+    }
+
+    @keyframes spin {
+      to { transform: rotate(360deg); }
+    }
+
+    .activity-titles {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      gap: 1px;
+    }
+
+    .activity-status-line {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .activity-status-text {
+      font-size: 13.5px;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .activity-subtitle {
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .state-pill {
+      font-size: 11.5px;
+      font-weight: 500;
+      padding: 1px 8px;
+      border-radius: var(--radius-pill);
+      border: 1px solid transparent;
+      white-space: nowrap;
+    }
+
+    .state-pill.running { background: var(--accent-soft); color: var(--accent); }
+    .state-pill.completed { background: var(--ok-soft); color: var(--ok); }
+    .state-pill.failed { background: var(--error-soft); color: var(--error); }
+    .state-pill.requires_approval { background: var(--warn-soft); color: var(--warn); }
+    .state-pill.waiting { background: var(--info-soft); color: var(--info); }
+    .state-pill.pending, .state-pill.cancelled {
+      background: var(--bg-surface-selected);
+      color: var(--text-secondary);
+    }
+
+    .activity-header-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .duration-text {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--text-muted);
+    }
+
+    .stop-btn {
+      font-family: var(--font-sans);
+      font-size: 12px;
+      font-weight: 500;
+      padding: 3px 9px;
+      border-radius: 6px;
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-sidebar);
+      color: var(--text-secondary);
+      cursor: pointer;
+    }
+
+    .stop-btn:hover {
+      border-color: var(--error);
+      color: var(--error);
+    }
+
+    .chevron {
+      width: 15px;
+      height: 15px;
+      color: var(--text-muted);
+      transition: transform 0.14s ease;
+    }
+
+    .activity-card.expanded .chevron {
+      transform: rotate(90deg);
+    }
+
+    /* Progress bar strip (real determinate / step-based / subtle indeterminate only) */
+    .progress-track {
+      height: 3px;
+      background: var(--border-subtle);
+      width: 100%;
+      overflow: hidden;
+      position: relative;
+    }
+
+    .progress-fill {
+      height: 100%;
+      background: var(--accent);
+      transition: width 0.2s ease;
+    }
+
+    .progress-fill.ok { background: var(--ok); }
+    .progress-fill.warn { background: var(--warn); }
+    .progress-fill.error { background: var(--error); }
+
+    .progress-indeterminate {
+      position: absolute;
+      inset: 0;
+      width: 34%;
+      background: var(--accent);
+      animation: slide-indet 1.3s ease-in-out infinite;
+    }
+
+    @keyframes slide-indet {
+      0% { transform: translateX(-100%); }
+      100% { transform: translateX(320%); }
+    }
+
+    /* Compact step list (shown in Compact View while active) */
+    .compact-body {
+      padding: 8px 14px 12px;
+      border-top: 1px solid var(--border-subtle);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .step-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      font-size: 13px;
+    }
+
+    .step-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .step-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      flex-shrink: 0;
+    }
+
+    .step-dot.completed { background: var(--ok); }
+    .step-dot.running { background: var(--accent); }
+    .step-dot.pending { background: var(--border-control); }
+    .step-dot.failed { background: var(--error); }
+    .step-dot.requires_approval { background: var(--warn); }
+    .step-dot.cancelled { background: var(--text-muted); }
+
+    .step-title {
+      color: var(--text-primary);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .step-title.muted {
+      color: var(--text-muted);
+    }
+
+    .step-state-label {
+      font-size: 12px;
+      color: var(--text-muted);
+      white-space: nowrap;
+    }
+
+    /* Approval / Waiting inline callout inside card */
+    .inline-callout {
+      margin: 4px 14px 12px;
+      padding: 10px 12px;
+      border-radius: var(--radius-inner);
+      background: var(--bg-callout);
+      border: 1px solid var(--border-subtle);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .callout-copy {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      font-size: 13px;
+    }
+
+    .callout-title {
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .callout-desc {
+      font-size: 12.5px;
+      color: var(--text-secondary);
+    }
+
+    .callout-action {
+      font-family: var(--font-sans);
+      font-size: 12.5px;
+      font-weight: 600;
+      padding: 6px 12px;
+      border-radius: 7px;
+      border: none;
+      background: var(--accent);
+      color: #ffffff;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+
+    /* Expanded Activity Timeline */
+    .expanded-timeline {
+      border-top: 1px solid var(--border-subtle);
+      padding: 12px 14px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      background: var(--bg-sidebar);
+    }
+
+    .section-heading {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-secondary);
+      margin-bottom: 6px;
+    }
+
+    /* Concurrent tool grid (explicitly communicates parallel execution) */
+    .parallel-group {
+      border: 1px dashed var(--border-subtle);
+      border-radius: var(--radius-inner);
+      padding: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .parallel-label {
+      font-size: 11.5px;
+      color: var(--text-muted);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .parallel-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 8px;
+    }
+
+    .tool-row {
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-inner);
+      padding: 8px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .tool-row-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .tool-name-wrap {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+    }
+
+    .tool-name {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--text-primary);
+    }
+
+    .tool-desc {
+      font-size: 12.5px;
+      color: var(--text-secondary);
+    }
+
+    .tool-result {
+      font-size: 12px;
+      color: var(--text-muted);
+      border-top: 1px solid var(--border-subtle);
+      padding-top: 4px;
+      margin-top: 2px;
+    }
+
+    .tool-error {
+      font-size: 12px;
+      color: var(--error);
+      border-top: 1px solid var(--border-subtle);
+      padding-top: 4px;
+      margin-top: 2px;
+    }
+
+    /* Partial results strip (visually distinguished from final response) */
+    .partial-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .partial-chip {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 10px;
+      border-radius: var(--radius-inner);
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-subtle);
+      font-size: 12.5px;
+    }
+
+    .partial-tag {
+      font-size: 11px;
+      padding: 1px 6px;
+      border-radius: 5px;
+      background: var(--bg-surface-selected);
+      color: var(--text-muted);
+    }
+
+    .mono-path {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--text-primary);
+    }
+
+    /* Assistant prose response (distinct from activity card) */
+    .assistant-prose {
+      color: var(--text-primary);
+      font-size: 15px;
+      line-height: 1.6;
+    }
+
+    .assistant-prose p + p {
+      margin-top: 10px;
+    }
+
+    /* Right rail: Agent Workspace (reuses exact same components) */
+    .workspace-rail {
+      background: var(--bg-sidebar);
+      border-left: 1px solid var(--border-subtle);
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .rail-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 15px;
+      font-weight: 600;
+    }
+
+    .segmented-tabs {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-subtle);
+      border-radius: 8px;
+      padding: 2px;
+      gap: 2px;
+    }
+
+    .seg-tab {
+      text-align: center;
+      font-size: 12.5px;
+      font-weight: 500;
+      padding: 5px 8px;
+      border-radius: 6px;
+      color: var(--text-secondary);
+    }
+
+    .seg-tab.active {
+      background: var(--bg-surface-selected);
+      color: var(--text-primary);
+    }
+
+    .rail-note {
+      font-size: 12px;
+      color: var(--text-muted);
+      line-height: 1.45;
+    }
+  </style>
+</head>
+<body>
+  <div class="review-bar">
+    <div class="review-title">
+      <span>Kestrel Activity UI Prototype</span>
+      <span class="review-badge">Design Review Only · Zero Runtime Dependency</span>
+    </div>
+    <div class="review-controls" id="stateControls">
+      <button class="ctrl-btn active" data-scenario="running">Running + Parallel</button>
+      <button class="ctrl-btn" data-scenario="approval">Requires Approval</button>
+      <button class="ctrl-btn" data-scenario="waiting">Waiting / Determinate</button>
+      <button class="ctrl-btn" data-scenario="completed">Completed</button>
+      <button class="ctrl-btn" data-scenario="failed">Failed + Retry</button>
+      <button class="ctrl-btn" data-scenario="cancelled">Recovered / Cancelled</button>
+      <button class="ctrl-btn" data-scenario="pending">Pending</button>
+      <button class="ctrl-btn primary" id="simulateBtn">Play live sequence</button>
+      <button class="ctrl-btn" id="themeBtn">Switch to Light</button>
+    </div>
+  </div>
+
+  <div class="app-shell">
+    <main class="chat-pane">
+      <header class="chat-header">
+        <div class="chat-header-title">Create developer portfolio</div>
+        <div class="chat-header-actions" aria-label="Chat actions">
+          <button class="icon-btn" title="More options">•••</button>
+          <button class="icon-btn" title="Export">↑</button>
+          <button class="icon-btn" title="Agent workspace">◫</button>
+        </div>
+      </header>
+
+      <div class="chat-scroll">
+        <div class="chat-column">
+          <div class="user-turn">
+            <div class="user-bubble">
+              Analyze this project folder, inspect the existing layout, and create a clean responsive portfolio with separate HTML and CSS files.
+            </div>
+          </div>
+
+          <div class="assistant-turn">
+            <div class="assistant-meta">
+              <span>Assistant</span>
+              <span>·</span>
+              <span>Gemma-4-E4B-it-GGUF</span>
+            </div>
+
+            <!-- Main Chat Activity Component -->
+            <div id="chatActivityHost"></div>
+
+            <!-- Partial / Final Assistant Response -->
+            <div class="assistant-prose" id="assistantProseHost"></div>
+          </div>
+        </div>
+      </div>
+    </main>
+
+    <aside class="workspace-rail">
+      <div class="rail-header">
+        <span>Agent workspace</span>
+        <span style="color: var(--text-muted); font-size: 13px;">✕</span>
+      </div>
+      <div class="segmented-tabs">
+        <div class="seg-tab active">Activity</div>
+        <div class="seg-tab">Files</div>
+      </div>
+      <div id="railActivityHost"></div>
+      <p class="rail-note">
+        Consistent experience: the Activity card and Tool Activity rows reuse the exact same projection across Coding Agent, Work Agent, Deep Research, and Background Jobs.
+      </p>
+    </aside>
+  </div>
+
+  <script>
+    const SCENARIOS = {
+      running: {
+        state: "running",
+        stateLabel: "Running",
+        agentKind: "Coding Agent",
+        statusText: "Exploring project files...",
+        subtitle: "Step 2 of 4 · 2 tools running in parallel",
+        duration: "2.4s",
+        progress: { kind: "step_based", completed: 1, total: 4 },
+        canCancel: true,
+        steps: [
+          { title: "Inspect project structure", state: "completed", label: "Completed", duration: "42ms" },
+          { title: "Read existing layout & assets", state: "running", label: "Running" },
+          { title: "Generate index.html and styles.css", state: "pending", label: "Pending" },
+          { title: "Verify HTML and CSS links", state: "pending", label: "Pending" }
+        ],
+        parallelTools: [
+          { name: "read_file", desc: "Read README.md", state: "running", label: "Running" },
+          { name: "search_code", desc: "Search existing styles", state: "running", label: "Running" }
+        ],
+        sequentialTools: [
+          { name: "list_dir", desc: "List workspace root", state: "completed", label: "Completed", duration: "18ms", result: "Found 4 files in workspace root" }
+        ],
+        partialResults: [
+          { kind: "Extracted info", title: "README.md", summary: "Project uses static HTML/CSS (no bundler)" }
+        ],
+        prose: ""
+      },
+      approval: {
+        state: "requires_approval",
+        stateLabel: "Requires approval",
+        agentKind: "Coding Agent",
+        statusText: "Waiting for approval...",
+        subtitle: "Step 3 of 4 · Paused until you decide",
+        duration: "3.1s",
+        progress: { kind: "step_based", completed: 2, total: 4 },
+        canCancel: true,
+        callout: {
+          title: "Allow file edit for index.html?",
+          desc: "Coding Agent wants to stage a new file in your project folder.",
+          cta: "Review request"
+        },
+        steps: [
+          { title: "Inspect project structure", state: "completed", label: "Completed", duration: "42ms" },
+          { title: "Read existing layout & assets", state: "completed", label: "Completed", duration: "190ms" },
+          { title: "Generate index.html and styles.css", state: "requires_approval", label: "Requires approval" },
+          { title: "Verify HTML and CSS links", state: "pending", label: "Pending" }
+        ],
+        parallelTools: [],
+        sequentialTools: [
+          { name: "propose_edit", desc: "Stage index.html", state: "requires_approval", label: "Requires approval" }
+        ],
+        partialResults: [
+          { kind: "Extracted info", title: "Workspace scan", summary: "2 read-only checks completed" }
+        ],
+        prose: ""
+      },
+      waiting: {
+        state: "waiting",
+        stateLabel: "Waiting",
+        agentKind: "Background Task",
+        statusText: "Indexing 18 / 24 chunks...",
+        subtitle: "Determinate progress reported by file indexer",
+        duration: "1.8s",
+        progress: { kind: "determinate", current: 18, total: 24, unit: "chunks" },
+        canCancel: true,
+        steps: [
+          { title: "Extract document text", state: "completed", label: "Completed", duration: "310ms" },
+          { title: "Index searchable chunks (18 / 24)", state: "running", label: "75%" }
+        ],
+        parallelTools: [],
+        sequentialTools: [
+          { name: "index_project_file", desc: "Index architecture-notes.pdf", state: "running", label: "18 / 24 chunks" }
+        ],
+        partialResults: [],
+        prose: ""
+      },
+      completed: {
+        state: "completed",
+        stateLabel: "Completed",
+        agentKind: "Coding Agent",
+        statusText: "Completed 4 steps",
+        subtitle: "4 steps · 4 tools · 2 files staged",
+        duration: "4.6s",
+        progress: { kind: "step_based", completed: 4, total: 4 },
+        canCancel: false,
+        steps: [
+          { title: "Inspect project structure", state: "completed", label: "Completed", duration: "42ms" },
+          { title: "Read existing layout & assets", state: "completed", label: "Completed", duration: "190ms" },
+          { title: "Generate index.html and styles.css", state: "completed", label: "Completed", duration: "1.9s" },
+          { title: "Verify HTML and CSS links", state: "completed", label: "Completed", duration: "110ms" }
+        ],
+        parallelTools: [],
+        sequentialTools: [
+          { name: "propose_edit", desc: "Create index.html", state: "completed", label: "Completed", duration: "620ms", result: "Staged 94 lines for review" },
+          { name: "propose_edit", desc: "Create styles.css", state: "completed", label: "Completed", duration: "540ms", result: "Staged 118 lines for review" }
+        ],
+        partialResults: [
+          { kind: "Generated file", title: "index.html", summary: "Staged for review (94 lines)" },
+          { kind: "Generated file", title: "styles.css", summary: "Staged for review (118 lines)" }
+        ],
+        prose: "<p>I inspected your project folder and staged <strong>index.html</strong> and <strong>styles.css</strong> with a responsive layout and clean semantic structure.</p><p>Review the staged diffs in the <strong>Diffs</strong> drawer when you are ready to write them to disk.</p>"
+      },
+      failed: {
+        state: "failed",
+        stateLabel: "Failed",
+        agentKind: "Coding Agent",
+        statusText: "Execution failed",
+        subtitle: "Step 3 failed after 1 automatic retry",
+        duration: "3.9s",
+        progress: { kind: "step_based", completed: 2, total: 4 },
+        canCancel: false,
+        steps: [
+          { title: "Inspect project structure", state: "completed", label: "Completed", duration: "42ms" },
+          { title: "Read existing layout & assets", state: "completed", label: "Completed", duration: "190ms" },
+          { title: "Run test verification", state: "failed", label: "Failed (retried 1×)" },
+          { title: "Prepare final summary", state: "cancelled", label: "Skipped" }
+        ],
+        parallelTools: [],
+        sequentialTools: [
+          { name: "run_command", desc: "Run project validation", state: "failed", label: "Failed", duration: "1.2s", error: "Command exited with code 1: missing stylesheet reference in index.html" }
+        ],
+        partialResults: [
+          { kind: "Test results", title: "Validation run", summary: "1 check failed — safe error summary shown without secrets" }
+        ],
+        prose: "<p>Validation failed on step 3. You can inspect the failed step above or retry after adjusting the file.</p>"
+      },
+      cancelled: {
+        state: "cancelled",
+        stateLabel: "Cancelled",
+        agentKind: "Coding Agent",
+        statusText: "Interrupted by previous shutdown",
+        subtitle: "Recovered from SQLite · Never falsely shown as running",
+        duration: "1.9s",
+        progress: { kind: "step_based", completed: 1, total: 3 },
+        canCancel: false,
+        steps: [
+          { title: "Inspect project structure", state: "completed", label: "Completed", duration: "42ms" },
+          { title: "Analyze dependencies", state: "cancelled", label: "Interrupted" },
+          { title: "Generate report", state: "cancelled", label: "Cancelled" }
+        ],
+        parallelTools: [],
+        sequentialTools: [
+          { name: "list_dir", desc: "List workspace root", state: "completed", label: "Completed", duration: "42ms", result: "Completed prior to restart" }
+        ],
+        partialResults: [],
+        prose: "<p>This task was interrupted when the application closed. Completed steps are preserved in your session history.</p>"
+      },
+      pending: {
+        state: "pending",
+        stateLabel: "Pending",
+        agentKind: "Work Agent",
+        statusText: "Queued to start...",
+        subtitle: "Waiting for execution slot",
+        duration: "—",
+        progress: { kind: "indeterminate" },
+        canCancel: true,
+        steps: [
+          { title: "Parse quarterly-sales.xlsx", state: "pending", label: "Pending" },
+          { title: "Validate read-only SQL query", state: "pending", label: "Pending" },
+          { title: "Generate executive summary", state: "pending", label: "Pending" }
+        ],
+        parallelTools: [],
+        sequentialTools: [],
+        partialResults: [],
+        prose: ""
+      }
+    };
+
+    let currentScenarioKey = "running";
+    let isExpanded = false;
+    let simTimer = null;
+
+    function stateIconHtml(state) {
+      if (state === "running") return '<span class="spinner" aria-hidden="true"></span>';
+      if (state === "completed") return '<span style="color:var(--ok);font-weight:700">✓</span>';
+      if (state === "failed") return '<span style="color:var(--error);font-weight:700">✕</span>';
+      if (state === "requires_approval") return '<span style="color:var(--warn);font-weight:700">!</span>';
+      if (state === "waiting") return '<span style="color:var(--info);font-weight:700">◷</span>';
+      if (state === "cancelled") return '<span style="color:var(--text-muted);font-weight:700">■</span>';
+      return '<span style="color:var(--text-muted)">○</span>';
+    }
+
+    function progressBarHtml(scenario) {
+      const p = scenario.progress;
+      if (!p) return "";
+      if (p.kind === "indeterminate") {
+        if (scenario.state === "running" || scenario.state === "waiting") {
+          return '<div class="progress-track"><div class="progress-indeterminate"></div></div>';
+        }
+        return "";
+      }
+      const pct = p.kind === "determinate"
+        ? Math.round((p.current / Math.max(1, p.total)) * 100)
+        : Math.round((p.completed / Math.max(1, p.total)) * 100);
+      const fillClass = scenario.state === "completed" ? "ok"
+        : scenario.state === "requires_approval" ? "warn"
+        : scenario.state === "failed" ? "error" : "";
+      return `<div class="progress-track"><div class="progress-fill ${fillClass}" style="width:${pct}%"></div></div>`;
+    }
+
+    function renderActivityCard(scenario, expanded, compactRail = false) {
+      const showCompactSteps = !expanded && !compactRail && scenario.state !== "completed" && scenario.steps.length > 0;
+      const calloutHtml = scenario.callout ? `
+        <div class="inline-callout">
+          <div class="callout-copy">
+            <span class="callout-title">${scenario.callout.title}</span>
+            <span class="callout-desc">${scenario.callout.desc}</span>
+          </div>
+          <button class="callout-action" type="button" onclick="event.stopPropagation(); setScenario('completed')">${scenario.callout.cta}</button>
+        </div>` : "";
+
+      const compactStepsHtml = showCompactSteps ? `
+        <div class="compact-body">
+          ${scenario.steps.map(s => `
+            <div class="step-row">
+              <div class="step-left">
+                <span class="step-dot ${s.state}"></span>
+                <span class="step-title ${s.state === 'pending' || s.state === 'cancelled' ? 'muted' : ''}">${s.title}</span>
+              </div>
+              <span class="step-state-label">${s.label}${s.duration ? ' · ' + s.duration : ''}</span>
+            </div>`).join("")}
+        </div>` : "";
+
+      const parallelHtml = scenario.parallelTools.length > 0 ? `
+        <div>
+          <div class="section-heading">Concurrent tool executions</div>
+          <div class="parallel-group">
+            <div class="parallel-label">Running in parallel (${scenario.parallelTools.length} independent read-only calls)</div>
+            <div class="parallel-grid">
+              ${scenario.parallelTools.map(t => `
+                <div class="tool-row">
+                  <div class="tool-row-top">
+                    <div class="tool-name-wrap">
+                      ${stateIconHtml(t.state)}
+                      <span class="tool-name">${t.name}</span>
+                    </div>
+                    <span class="state-pill ${t.state}">${t.label}</span>
+                  </div>
+                  <div class="tool-desc">${t.desc}</div>
+                </div>`).join("")}
+            </div>
+          </div>
+        </div>` : "";
+
+      const toolsHtml = scenario.sequentialTools.length > 0 ? `
+        <div>
+          <div class="section-heading">Tool activity</div>
+          <div style="display:flex;flex-direction:column;gap:6px;">
+            ${scenario.sequentialTools.map(t => `
+              <div class="tool-row">
+                <div class="tool-row-top">
+                  <div class="tool-name-wrap">
+                    ${stateIconHtml(t.state)}
+                    <span class="tool-name">${t.name}</span>
+                    <span class="tool-desc">${t.desc}</span>
+                  </div>
+                  <div style="display:flex;align-items:center;gap:6px;">
+                    ${t.duration ? `<span class="duration-text">${t.duration}</span>` : ""}
+                    <span class="state-pill ${t.state}">${t.label}</span>
+                  </div>
+                </div>
+                ${t.result ? `<div class="tool-result">${t.result}</div>` : ""}
+                ${t.error ? `<div class="tool-error">${t.error}</div>` : ""}
+              </div>`).join("")}
+          </div>
+        </div>` : "";
+
+      const partialHtml = scenario.partialResults.length > 0 ? `
+        <div>
+          <div class="section-heading">Partial results</div>
+          <div class="partial-strip">
+            ${scenario.partialResults.map(pr => `
+              <div class="partial-chip">
+                <span class="partial-tag">Partial · ${pr.kind}</span>
+                <span class="mono-path">${pr.title}</span>
+                <span style="color:var(--text-muted)">${pr.summary}</span>
+              </div>`).join("")}
+          </div>
+        </div>` : "";
+
+      const expandedHtml = expanded ? `
+        <div class="expanded-timeline">
+          ${scenario.steps.length > 0 ? `
+            <div>
+              <div class="section-heading">Execution steps</div>
+              <div style="display:flex;flex-direction:column;gap:6px;">
+                ${scenario.steps.map(s => `
+                  <div class="step-row">
+                    <div class="step-left">
+                      <span class="step-dot ${s.state}"></span>
+                      <span class="step-title ${s.state === 'pending' || s.state === 'cancelled' ? 'muted' : ''}">${s.title}</span>
+                    </div>
+                    <span class="step-state-label">${s.label}${s.duration ? ' · ' + s.duration : ''}</span>
+                  </div>`).join("")}
+              </div>
+            </div>` : ""}
+          ${parallelHtml}
+          ${toolsHtml}
+          ${partialHtml}
+        </div>` : "";
+
+      return `
+        <section class="activity-card ${expanded ? 'expanded' : ''}" data-state="${scenario.state}" aria-label="Agent activity: ${scenario.statusText}">
+          <div class="activity-header" onclick="toggleExpanded()">
+            <div class="activity-header-left">
+              <span class="state-icon">${stateIconHtml(scenario.state)}</span>
+              <div class="activity-titles">
+                <div class="activity-status-line">
+                  <span class="activity-status-text">${scenario.statusText}</span>
+                  <span class="state-pill ${scenario.state}">${scenario.stateLabel}</span>
+                </div>
+                <span class="activity-subtitle">${scenario.agentKind} · ${scenario.subtitle}</span>
+              </div>
+            </div>
+            <div class="activity-header-right">
+              <span class="duration-text">${scenario.duration}</span>
+              ${scenario.canCancel ? `<button class="stop-btn" type="button" onclick="event.stopPropagation(); setScenario('cancelled')">Stop</button>` : ""}
+              <svg class="chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
+            </div>
+          </div>
+          ${progressBarHtml(scenario)}
+          ${calloutHtml}
+          ${compactStepsHtml}
+          ${expandedHtml}
+        </section>
+      `;
+    }
+
+    function render() {
+      const scenario = SCENARIOS[currentScenarioKey];
+      document.getElementById("chatActivityHost").innerHTML = renderActivityCard(scenario, isExpanded, false);
+      document.getElementById("railActivityHost").innerHTML = renderActivityCard(scenario, true, true);
+      document.getElementById("assistantProseHost").innerHTML = scenario.prose || "";
+
+      document.querySelectorAll("[data-scenario]").forEach(btn => {
+        btn.classList.toggle("active", btn.dataset.scenario === currentScenarioKey);
+      });
+    }
+
+    function setScenario(key) {
+      if (simTimer) { clearInterval(simTimer); simTimer = null; }
+      currentScenarioKey = key;
+      render();
+    }
+
+    function toggleExpanded() {
+      isExpanded = !isExpanded;
+      render();
+    }
+
+    document.querySelectorAll("[data-scenario]").forEach(btn => {
+      btn.addEventListener("click", () => setScenario(btn.dataset.scenario));
+    });
+
+    document.getElementById("themeBtn").addEventListener("click", (e) => {
+      const root = document.documentElement;
+      const next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
+      root.setAttribute("data-theme", next);
+      e.target.textContent = next === "dark" ? "Switch to Light" : "Switch to Dark";
+    });
+
+    document.getElementById("simulateBtn").addEventListener("click", () => {
+      if (simTimer) { clearInterval(simTimer); simTimer = null; }
+      const seq = ["pending", "running", "waiting", "approval", "completed"];
+      let idx = 0;
+      isExpanded = true;
+      currentScenarioKey = seq[0];
+      render();
+      simTimer = setInterval(() => {
+        idx += 1;
+        if (idx >= seq.length) {
+          clearInterval(simTimer);
+          simTimer = null;
+          return;
+        }
+        currentScenarioKey = seq[idx];
+        render();
+      }, 1400);
+    });
+
+    render();
+  </script>
+</body>
+</html>

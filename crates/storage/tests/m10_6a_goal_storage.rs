@@ -106,7 +106,7 @@ async fn sqlite_v5_persists_goal_contracts_checkpoints_and_cascades_on_conversat
             })
             .unwrap();
         assert_eq!(max_ver, CURRENT_DB_SCHEMA_VERSION);
-        assert_eq!(CURRENT_DB_SCHEMA_VERSION, 5);
+        assert!(max_ver >= 5);
     }
 
     let loaded = reopened

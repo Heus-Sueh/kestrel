@@ -24,6 +24,7 @@ use kestrel_core::domain::{
 use kestrel_core::events::{AppCommand, ToolActivityPhase};
 use kestrel_core::export::suggested_export_filename;
 
+use crate::activity_view::{ActivityCardActions, render_activity_card};
 use crate::icons::{Icon, icon_atom};
 use crate::markdown::{MarkdownBlockCache, MarkdownRenderStyle};
 use crate::state::{AgentPanelTab, QuickStreamStatus, UiViewState};
@@ -894,6 +895,7 @@ fn render_message_stream(
     let mut request_regen: Option<MessageId> = None;
     let mut request_continue: Option<MessageId> = None;
     let mut request_branch_switch: Option<MessageId> = None;
+    let mut activity_actions = ActivityCardActions::default();
     let is_ephemeral = state.active_chat.ephemeral;
 
     let scroll_to_bottom_now = state.active_chat.pending_scroll_to_bottom;
@@ -1389,6 +1391,46 @@ fn render_message_stream(
 
                         ui.add_space(6.0);
 
+                        let linked_task = conv_id.as_ref().and_then(|cid| {
+                            state
+                                .agent_task_order
+                                .iter()
+                                .rev()
+                                .filter_map(|tid| state.agent_tasks.get(tid))
+                                .find(|task| {
+                                    task.session_id.as_ref() == Some(cid)
+                                        && (task.message_id.as_ref() == Some(&msg_id)
+                                            || (is_leaf && task.message_id.is_none()))
+                                })
+                                .cloned()
+                        });
+                        let has_rendered_activity_card = if let Some(ref task) = linked_task
+                            && (task.state.is_active()
+                                || !task.steps.is_empty()
+                                || !task.tools.is_empty()
+                                || !task.partial_results.is_empty()
+                                || !task.artifacts.is_empty()
+                                || task.error_message.is_some()
+                                || task.interrupted_by_restart)
+                        {
+                            let expanded = state.expanded_activity_tasks.contains(&task.task_id);
+                            render_activity_card(
+                                ui,
+                                task,
+                                expanded,
+                                tokens,
+                                font_scale,
+                                false,
+                                &mut activity_actions,
+                            );
+                            if !content.is_empty() {
+                                ui.add_space(10.0);
+                            }
+                            true
+                        } else {
+                            false
+                        };
+
                         if is_editing_this {
                             render_inline_message_editor(
                                 ui,
@@ -1402,10 +1444,11 @@ fn render_message_stream(
                             let _ = md_cache.render_message(
                                 ui, tokens, &msg_id, rev, &content, md_style,
                             );
-                        } else if let Some(calls) = msg_metadata
-                            .get("tool_calls")
-                            .and_then(|v| v.as_array())
-                            .filter(|arr| !arr.is_empty())
+                        } else if !has_rendered_activity_card
+                            && let Some(calls) = msg_metadata
+                                .get("tool_calls")
+                                .and_then(|v| v.as_array())
+                                .filter(|arr| !arr.is_empty())
                         {
                             Frame::NONE
                                 .fill(tokens.bg_elevated)
@@ -1462,7 +1505,7 @@ fn render_message_stream(
                                         }
                                     }
                                 });
-                        } else if status == MessageStatus::Streaming {
+                        } else if !has_rendered_activity_card && status == MessageStatus::Streaming {
                             if let Some(loading_name) = state.active_loading_model_label() {
                                 Frame::NONE
                                     .fill(tokens.bg_elevated)
@@ -1759,6 +1802,27 @@ fn render_message_stream(
     }
     if let Some(target_id) = request_branch_switch {
         state.request_switch_branch(target_id, &mut pending_cmds);
+    }
+    if let Some(tid) = activity_actions.toggle_expand
+        && !state.expanded_activity_tasks.remove(&tid)
+    {
+        state.expanded_activity_tasks.insert(tid);
+    }
+    if let Some(tid) = activity_actions.cancel_task
+        && let Some(task) = state.agent_tasks.get(&tid)
+    {
+        if let Some(ref cid) = task.session_id {
+            pending_cmds.push(AppCommand::CancelGeneration {
+                conversation_id: cid.clone(),
+            });
+        } else {
+            pending_cmds.push(AppCommand::CancelBackgroundJob {
+                job_id: kestrel_core::domain::BackgroundJobId::new(tid.as_str()),
+            });
+        }
+    }
+    if activity_actions.open_staged_diffs {
+        state.staged_diffs_modal_open = true;
     }
     for cmd in pending_cmds {
         on_command(cmd);
