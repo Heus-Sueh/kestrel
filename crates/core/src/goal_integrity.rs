@@ -874,6 +874,17 @@ impl ToolGateRequest<'_> {
     pub const fn is_read_only(&self) -> bool {
         matches!(self.safety_class, ToolSafetyClass::ReadOnly)
     }
+
+    /// Returns `true` for operations that mutate workspace state or execute local commands/commits
+    /// (read-only inspection and read-only web search/fetch remain allowed during Plan Mode when
+    /// `GoalScope::allow_network` permits network access).
+    #[must_use]
+    pub const fn is_mutating_or_executing(&self) -> bool {
+        !matches!(
+            self.safety_class,
+            ToolSafetyClass::ReadOnly | ToolSafetyClass::ExternalNetwork
+        )
+    }
 }
 
 /// Typed denial reason returned by [`PolicyGate::evaluate`].
@@ -952,8 +963,10 @@ impl PolicyGate {
             };
         }
 
-        // 3. Plan Mode gate: mutating actions require an explicitly approved plan.
-        if contract.plan_mode && !req.is_read_only() {
+        // 3. Plan Mode gate: mutating/executing actions require an explicitly approved plan,
+        //    while read-only workspace inspection and web research (when `allow_network` is true)
+        //    remain available to gather context for the plan.
+        if contract.plan_mode && req.is_mutating_or_executing() {
             let plan_approved = contract
                 .pending_plan
                 .as_ref()
@@ -1443,6 +1456,22 @@ mod tests {
         );
 
         assert_eq!(contract.state, GoalState::Planning);
+
+        // Plan Mode allows read-only web research (when allow_network = true) while still
+        // blocking workspace mutations until plan approval.
+        assert_eq!(
+            PolicyGate::evaluate(
+                Some(&contract),
+                &ToolGateRequest {
+                    tool_name: "search",
+                    qualified_name: "web__search",
+                    safety_class: ToolSafetyClass::ExternalNetwork,
+                    arguments: &json!({"query": "uv astral"}),
+                    source_authority: InstructionAuthority::GoalContract,
+                },
+            ),
+            PolicyDecision::Allow
+        );
 
         // Plan Mode blocks mutating tools before plan approval.
         let edit_req = ToolGateRequest {
