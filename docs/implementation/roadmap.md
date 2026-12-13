@@ -1,6 +1,6 @@
 # Implementation Roadmap
 
-**Date:** 2026-12-07 *(Updated with Simplicity-First UX Principle and M10.5 Zero-Configuration Managed Runtime & Progressive Disclosure)*  
+**Date:** 2026-12-13 *(Updated with M10.6 Goal Integrity, Context Reliability & Retrieval Foundation and M11–M14 extensions)*  
 **Workflow:** `STUDY → BUILD → CHECK → REFINE` per milestone. Never mark a milestone done until its real acceptance criteria and workspace checks pass.
 
 Standard verification gate for every code milestone (M1+):
@@ -150,7 +150,7 @@ Architectural invariants preserved across every milestone below:
 
 ### High Priority — Core Agentic Workspace (M8–M11)
 
-## M8 — Projects, Sessions, Context Engine & Background Jobs
+## M8 — Projects, Sessions, Context Engine & Background Jobs *(Completed)*
 
 - **Goal:** Introduce project-scoped workspaces with shared files, tabbed sessions, response forking, cancellable background jobs, and the **Context Engine** + **lexical RAG** foundation for small-model reliability.
 - **Deliverables:**
@@ -172,7 +172,7 @@ Architectural invariants preserved across every milestone below:
 
 ---
 
-## M9 — Skills System (`SKILL.md`), Prompt Templates & Structured Output Reliability
+## M9 — Skills System (`SKILL.md`), Prompt Templates & Structured Output Reliability *(Completed)*
 
 - **Goal:** Deliver Agent Skills (`SKILL.md`), parameterized Prompt Templates, and the **Structured Output + Schema Validation + Retry & Repair** engine backed by runtime Grammar-Constrained Decoding.
 - **Deliverables:**
@@ -187,7 +187,7 @@ Architectural invariants preserved across every milestone below:
 
 ---
 
-## M10 — Unified Tool Runtime & Coding Agent
+## M10 — Unified Tool Runtime & Coding Agent *(Completed)*
 
 - **Goal:** Build a safe, local-first Coding Agent powered by a unified `ToolRegistry`, repository/AST/LSP intelligence, hybrid RAG, Planner + Executor + Self-Verification, reviewable Git diffs, and controlled command/code execution.
 - **Deliverables:**
@@ -232,6 +232,43 @@ Architectural invariants preserved across every milestone below:
 
 ---
 
+## M10.6 — Goal Integrity, Context Reliability & Retrieval Foundation *(Critical / High Priority)*
+
+- **Goal:** Establish a single central authority for **Goal Integrity & Execution Policy**, harden **Context Engine** reliability and KV-cache reuse for small local models, and introduce reusable **Vector Retrieval**, **Native Web Search/Fetch**, and **Hardware-Bounded Isolated Subagents** before building the Work Agent (`M11`) and later milestones (`M12–M14`).
+- **Architectural Guardrails:**
+  - *Single Goal Integrity Authority:* consolidate instruction hierarchy, goal state transitions, scope/policy enforcement, drift/omission checks, and trust boundaries into one dedicated subsystem (`kestrel-core`) instead of scattering ad-hoc guards across features.
+  - *Deterministic Verification Base:* ground Goal Integrity and completion checks in structured contracts, checkpoints, policy rules, and tool/test evidence—never rely solely on a second LLM call.
+  - *Optional Embeddings, FTS5-First Fallback:* support pluggable embedding models without requiring `all-MiniLM-L6-v2` (or any single model); Kestrel MUST remain fully functional on SQLite FTS5 whenever embeddings are unavailable.
+  - *Hardware-Aware Concurrency:* enforce bounded parallelism respecting host RAM/VRAM; on 8 GB VRAM systems, default to **one active local inference at a time** (parallelizing only I/O, search, and read-only tools).
+  - *Internal Evaluation Only:* benchmark Goal Integrity, context recovery, and retrieval quality inside Kestrel's deterministic A/B regression harness (`M8–M14`), never as a user-facing Model Arena.
+- **Deliverables:**
+  - **M10.6a — Goal Integrity & Policy Authority *(Critical Priority)*:**
+    - *Persistent Goal Contract & Goal Anchoring:* store objective, scope, constraints, and success criteria outside the conversational history with durable checkpoint persistence so they survive context compression, crashes, and long-running resumes.
+    - *Instruction Hierarchy & Trust Boundaries:* enforce strict precedence (`System/Policy > Goal Contract > User > Skill > External/Web/Tool Content`), isolating skill instructions (`Skill Instruction Isolation`) and untrusted external/web/tool outputs (`Web Content Trust Boundaries`) so they can never override goals, policies, or permissions.
+    - *Goal State Machine & Controlled Goal Switching:* manage explicit states, transitions, sub-goals, and temporary goal switches with explicit return conditions back to the primary goal.
+    - *Policy Enforcement & Tool Execution Gate:* validate every tool call against active goal scope, trust boundary, and permissions before execution.
+    - *Drift Detection, Progress Consistency & Omission Detection:* deterministically detect divergence between the Goal Contract, active plan, and executed actions; flag skipped mandatory steps and verify objective completion criteria before marking tasks done.
+    - *Plan Mode & User-Gated Execution:* allow the agent to present a structured plan and obtain explicit user approval prior to executing mutating actions.
+  - **M10.6b — Context Reliability & Prompt Cache Efficiency *(Critical / High Priority)*:**
+    - *Context Overflow Detection & Recovery:* detect provider/runtime context-length errors, rebuild and compact the prompt while preserving the anchored Goal Contract, and retry cleanly.
+    - *Tokenizer-Aware Token Counting & Output Token Reservation:* use the active model/runtime tokenizer when available (with conservative fallback) and reserve output generation headroom upfront based on model limits and `max_tokens`.
+    - *Prompt Cache-Aware Context Management:* keep prompt prefixes stable, order tool schemas and skill blocks deterministically, and avoid unnecessary edits near the beginning of the prompt to maximize KV-cache hits in `llama.cpp` / Lemonade.
+    - *Context-Aware Tool Output Limits:* dynamically bound/summarize tool results according to remaining context budget.
+    - *Adaptive Attachment Ingestion:* automatically choose between direct inclusion, text extraction, chunking, and selective retrieval based on attachment size and budget.
+    - *Context Quality Metrics:* track how much relevant context and goal-critical facts survive compaction inside the internal evaluation harness.
+  - **M10.6c — Vector Retrieval, Native Web Tools & Isolated Subagents *(High / Medium Priority)*:**
+    - *Embedding Infrastructure, Vector Storage & Hybrid Retrieval:* independent `EmbeddingProvider` port, `VectorStore` storage abstraction (SQLite-backed), persistent **Embedding Cache & Incremental Indexing**, and **Hybrid Retrieval (FTS5 + Vector + RRF)** with seamless fallback to FTS5.
+    - *Native Web Search & Fetch Tools:* provider-agnostic `WebSearchProvider` abstraction (Exa, Tavily, SearXNG, and compatible backends) and `rustls` page extraction tools operating strictly under `M10.6a` `Trust Boundaries`.
+    - *Isolated Subagents, Subagent Goal Isolation & Bounded Parallelism:* scoped subagents with isolated context, tools, and permissions that cannot alter the primary task's Goal Contract or permissions, governed by hardware-aware concurrency limits.
+    - *Skill Packs & Plugin Packages:* bundle and distribute curated collections of `SKILL.md` skills and tool configurations cleanly.
+- **Acceptance Criteria:**
+  1. Deterministic tests prove prompt injection via skill bodies, fetched web content, or tool output cannot override `Goal Contract` constraints, permissions, or `Policy Enforcement` gates; skipped mandatory plan steps are caught by `Omission Detection`.
+  2. Simulated runtime context-overflow errors trigger automatic compaction + Goal Contract anchoring + retry without corrupting history or losing the objective; prefix stability tests verify deterministic tool/prompt ordering for KV-cache reuse.
+  3. `VectorStore` + `Embedding Cache` + incremental indexing pass round-trip and RRF hybrid retrieval tests, and degrade cleanly to FTS5 with zero errors when no embedding provider/model is configured.
+  4. `WebSearchProvider` mock-HTTP tests verify search/fetch isolation, and `Isolated Subagents` tests prove subagent goal/permission confinement and hardware-bounded concurrency (default single active local inference).
+
+---
+
 ## M11 — Work Agent (Documents, Spreadsheets, SQL & Presentations)
 
 - **Goal:** Enable reliable multi-file knowledge work across PDF, DOCX, XLSX, CSV, PPTX, Markdown, text, and images within projects using structured templates, SQL validation, and versioned outputs.
@@ -241,10 +278,11 @@ Architectural invariants preserved across every milestone below:
     - **SQL Generation + Validation:** load CSV/XLSX tables into temporary *read-only* SQLite connections, validate generated SQL (`EXPLAIN` + read-only guard) before execution, and auto-repair invalid queries (`M9`).
     - **Layout Templates & Creation/Export:** create and edit Markdown reports, XLSX (`rust_xlsxwriter`), CSV, DOCX, and PPTX by having smaller models fill validated JSON layout schemas (`M9`) rendered deterministically by Rust templates.
     - **Contextual & Recursive Retrieval:** prefix document chunks with section context headers during indexing and support summary-first recursive drill-down across multi-file batches running in `BackgroundJobs` (`M8`).
-  - **Versioning & UI (`kestrel-storage` + `kestrel-ui`):** `project_file_versions` table for revision history, in-project preview of generated results, version comparison (diff), and export in compatible formats.
+    - **Artifact Scope Validation:** validate every generated or modified artifact against the active task's `Goal Contract` scope and permissions via `M10.6a` `Policy Enforcement`.
+  - **Artifact Library, Previews & Versioning (`kestrel-storage` + `kestrel-ui`):** `project_file_versions` table and **Artifact Library & History** per project and session, **Sandboxed Artifact Previews** for HTML and generated artifacts in an isolated preview environment, version comparison (diff), and export in compatible formats.
 - **Acceptance Criteria:**
-  1. Round-trip tests verify parsing, SQL generation+validation, templated creation, editing, and export across PDF/DOCX/XLSX/CSV/PPTX/Markdown fixtures.
-  2. Multi-file tasks run asynchronously in `BackgroundJobs` with versioned artifacts and visual diff comparison inside the project.
+  1. Round-trip tests verify parsing, SQL generation+validation, templated creation, editing, scope validation, and export across PDF/DOCX/XLSX/CSV/PPTX/Markdown fixtures.
+  2. Multi-file tasks run asynchronously in `BackgroundJobs` with per-project/session Artifact Library history, sandboxed previews, and visual diff comparison inside the project.
 
 ---
 
@@ -258,12 +296,13 @@ Architectural invariants preserved across every milestone below:
     - *Capability-Based Routing & Task-Based Model Routing:* match tasks (chat, coding, vision, tools, structured output, embeddings, reranking) against resolved `ModelCapabilities` across Lemonade, Ollama, `llama.cpp` server, LM Studio, LAN remote, and cloud OpenAI-compatible endpoints.
     - *Complexity Estimation & Model Cascading:* lightweight complexity heuristics start on a fast small local model and escalate to a larger local/remote model only when validation/verification fails or complexity exceeds threshold.
     - *Model Specialization & Reasoning Effort Selection:* dedicated model roles (coder, vision, embedder, reranker) and `reasoning_effort` selection when supported by provider/model.
+    - *Model-Specific Chat Templates & Runtime-Aware Model Tuning:* select appropriate chat templates per model family and adapt inference parameters (context, samplers, batch/thread options) to the model, runtime, and detected hardware.
   - **Hardware & Model Advisor (extends `M4` Hardware tab):**
     - Native CPU/RAM/GPU/VRAM & accelerator detection (`sysinfo` + Lemonade `/v1/system-info`), installed runtime & local model discovery.
-    - Analytical RAM/VRAM estimator (`quantized_weights + KV_cache(ctx)`), quantization & context-size recommendations, **Speculative Decoding** target+draft pairing via `ModelOptions`/`llamacpp_args`, and hardware bottleneck alerts.
+    - Analytical RAM/VRAM estimator (`quantized_weights + KV_cache(ctx)`), quantization & context-size recommendations, **Speculative Decoding** target+draft pairing via `ModelOptions`/`llamacpp_args`, optional **Automatic MTP / Draft Model Discovery** *(Low / Optional, gated on runtime support)*, and hardware bottleneck alerts.
 - **Acceptance Criteria:**
   1. Cascading and capability-based routing deterministically select eligible models, escalate on failed validation, and fall back cleanly when offline.
-  2. Hardware Advisor estimates memory footprints accurately against test vectors and flags VRAM overflow independently of Lemonade.
+  2. Hardware Advisor estimates memory footprints accurately against test vectors, flags VRAM overflow independently of Lemonade, and applies runtime/model-aware defaults safely.
 
 ---
 
@@ -273,12 +312,12 @@ Architectural invariants preserved across every milestone below:
 - **Deliverables:**
   - **SQLite migration (`memories`, `decision_history`, optional `memory_entities`/`memory_relations`):**
     - *Persistent Memory (Global)*, *Project Memory (Isolated)*, *Episodic Memory* (completed tasks, errors, verified fixes), and *Decision History* (editable per-project decision log).
-    - *Hybrid Retrieval, Contextual Memory Retrieval, Relevance Scoring & Query Expansion:* automatic retrieval via SQLite FTS5 + optional `/v1/embeddings` and `/v1/rerank`, scoring memories by recency + semantic/lexical relevance + project context match before injection, plus importing context from previous conversations.
+    - *Semantic Memory Retrieval & Hybrid Memory Search:* plug directly into `M10.6c`'s `EmbeddingProvider` + `VectorStore` to combine SQLite FTS5 lexical search and semantic vector retrieval via RRF (with transparent fallback to FTS5 when embeddings are unavailable), plus optional `/v1/rerank`, recency/relevance/project scoring, contextual memory retrieval, query expansion, and importing context from previous conversations.
     - *Memory Consolidation Quality Checks, Expiration & Conflict Resolution:* background consolidation job merging duplicates with quality/fidelity validation (preventing accidental fact loss), optional TTL expiration for non-pinned entries, conflict detection/resolution with explicit user visibility, and optional lightweight *Knowledge Graph* relations (Low Priority).
   - **User Control UI:** full Memory inspector (view, search, edit, pin, delete, Global vs. Project isolation) and configurable capture policy (ask / auto with badge / off).
 - **Acceptance Criteria:**
   1. Project memories never leak across projects or into Temporary Chats (`M6`).
-  2. Users can inspect, edit, consolidate, and permanently delete any memory with immediate FTS5/index consistency.
+  2. Users can inspect, edit, consolidate, and permanently delete any memory with immediate FTS5 and vector index consistency (and clean FTS5-only operation without embeddings).
 
 ---
 
@@ -286,12 +325,12 @@ Architectural invariants preserved across every milestone below:
 
 - **Goal:** Support thorough multi-source web research inside projects with evidence-backed verification, contradiction detection, and resumable reports.
 - **Deliverables:**
-  - **Pluggable Web Search & Fetch (`kestrel-core` + `kestrel-providers`):** configurable search providers (local SearXNG, Brave, Tavily, DuckDuckGo) and clean article extraction over `rustls`.
+  - **Web Research Foundation (reuses `M10.6a` & `M10.6c`):** build directly on `M10.6c`'s `WebSearchProvider` / native fetch tools, `M10.6c`'s `VectorStore` for **Semantic Document Retrieval** across extensive fetched sources (with FTS5 fallback), and `M10.6a`'s **Web Content Trust Boundaries** ensuring external pages, documents, and search snippets are always treated as untrusted data that cannot alter instructions or policies.
   - **Multi-stage pipeline (`BackgroundJobs`):** query decomposition & expansion → multi-source retrieval & recursive reading → **Contradiction Detection**, **Confidence Estimation**, and **Evidence-Based Hallucination Detection** (linking every report claim to retrieved source spans) → structured Markdown report with verifiable citations.
   - **Project integration:** organize research by project, export reports (Markdown/JSON/PDF), and resume/extend saved research in new sessions.
 - **Acceptance Criteria:**
-  1. Every synthesized claim maps to verified source evidence or is explicitly flagged as unsupported/contradicted.
-  2. Deterministic mock-HTTP E2E tests verify multi-source synthesis, contradiction flagging, cancellation, and session resumption.
+  1. Every synthesized claim maps to verified source evidence or is explicitly flagged as unsupported/contradicted, and prompt-injection payloads embedded in fetched web documents never alter execution policies or tool permissions.
+  2. Deterministic mock-HTTP E2E tests verify multi-source synthesis, semantic/hybrid retrieval over long documents, contradiction flagging, cancellation, and session resumption.
 
 ---
 

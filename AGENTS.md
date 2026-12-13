@@ -25,7 +25,7 @@ Build a native, high-performance desktop AI client in Rust + `egui`/`eframe` ins
   - `M9 — Skills System (SKILL.md), Prompt Templates & Structured Output Reliability` (merged to `main` at `1280b75`; SQLite v4, open `SKILL.md` discovery/install, `@skill` + auto-selection, Prompt Templates `{{var}}`, `response_format`/`grammar` wire support, Schema Validation + Retry & Repair, A/B eval suite; 245 tests passing).
   - `M10 — Unified Tool Runtime & Coding Agent` (merged to `main` at `5621db3`; Unified `ToolRegistry`, `crates/tools-coding`, Planner + Executor + Self-Verification + Loop/Budget/Progress guardrails + Checkpointing/Recovery + Dynamic Replanning, AST, LSP stdio client, Hybrid Search RRF + `/v1/embeddings`/`/v1/rerank`, Staged Diff Review UI, real-Git E2E; 257 tests passing).
 - **Active milestone:** `M10.5 — Zero-Configuration Managed Runtime, First-Run Onboarding & Progressive Disclosure` (per `docs/implementation/roadmap.md`).
-- **Next milestone:** `M11 — Work Agent (Documents, Spreadsheets, SQL & Presentations)`.
+- **Next milestone:** `M10.6 — Goal Integrity, Context Reliability & Retrieval Foundation` (followed by `M11 — Work Agent`).
 - **Rule:** Do not start implementing a milestone before the preceding milestone's acceptance criteria are verified. Never claim M2+ Lemonade milestones complete using only mocked HTTP servers; live Lemonade server verification is mandatory for sign-off.
 
 ## 3. Workspace & Crate Responsibilities *(Target M1+ Layout)*
