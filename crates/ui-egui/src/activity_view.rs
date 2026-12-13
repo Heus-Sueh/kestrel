@@ -46,7 +46,10 @@ pub fn render_activity_card(
         _ => tokens.border_subtle,
     };
 
-    let card_width = ui.available_width().max(180.0);
+    // Subtract 4px for the 1px card border stroke + rounding so resizable side panels
+    // never enter an auto-expansion feedback loop when rendering cards inside a ScrollArea.
+    let card_width = (ui.available_width() - 4.0).max(160.0);
+    let inner_width = (card_width - 28.0).max(120.0);
     Frame::NONE
         .fill(tokens.bg_elevated)
         .stroke(Stroke::new(1.0, border_color))
@@ -60,42 +63,55 @@ pub fn render_activity_card(
             Frame::NONE
                 .inner_margin(Margin::symmetric(14, 10))
                 .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
+                    ui.set_max_width(inner_width);
+                    ui.set_width(inner_width);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
 
                         render_state_icon(ui, task.state, tokens, 14.0);
 
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 2.0;
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                let status_lbl = ui.label(
-                                    RichText::new(&task.status_text)
-                                        .font(
-                                            fastframe_fonts::Weight::SemiBold
-                                                .font_id(13.5 * font_scale),
+                        let title_col_w = (inner_width - 96.0).max(90.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(title_col_w, 0.0),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.set_max_width(title_col_w);
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    let status_lbl = ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&task.status_text)
+                                                .font(
+                                                    fastframe_fonts::Weight::SemiBold
+                                                        .font_id(13.5 * font_scale),
+                                                )
+                                                .color(tokens.text_primary),
                                         )
-                                        .color(tokens.text_primary),
-                                );
-                                status_lbl.widget_info(|| {
-                                    WidgetInfo::labeled(
-                                        Role::Label,
-                                        true,
-                                        format!("Agent status: {}", task.status_text),
-                                    )
+                                        .wrap(),
+                                    );
+                                    status_lbl.widget_info(|| {
+                                        WidgetInfo::labeled(
+                                            Role::Label,
+                                            true,
+                                            format!("Agent status: {}", task.status_text),
+                                        )
+                                    });
+
+                                    render_state_pill(ui, task.state, tokens);
                                 });
 
-                                render_state_pill(ui, task.state, tokens);
-                            });
-
-                            let subtitle = build_task_subtitle(task);
-                            ui.label(
-                                RichText::new(subtitle)
-                                    .size(12.0 * font_scale)
-                                    .color(tokens.text_muted),
-                            );
-                        });
+                                let subtitle = build_task_subtitle(task);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(subtitle)
+                                            .size(12.0 * font_scale)
+                                            .color(tokens.text_muted),
+                                    )
+                                    .wrap(),
+                                );
+                            },
+                        );
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;

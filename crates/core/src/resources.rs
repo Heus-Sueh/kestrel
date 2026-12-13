@@ -421,11 +421,19 @@ pub fn validate_resource_access(
     if let Some(ref rel) = resource.rel_path {
         validate_safe_relative_path(rel)?;
     }
-    if let Some(ref res_proj) = resource.project_id
-        && let Some(act_proj) = active_project_id
-        && res_proj != act_proj
-    {
-        return Err("resource belongs to a different project workspace".to_owned());
+    if let Some(ref res_proj) = resource.project_id {
+        match active_project_id {
+            Some(act_proj) if act_proj != res_proj => {
+                return Err("resource belongs to a different project workspace".to_owned());
+            }
+            None if active_session_id.is_some() => {
+                return Err(
+                    "project resource cannot be accessed from a chat outside that project"
+                        .to_owned(),
+                );
+            }
+            _ => {}
+        }
     }
     if resource.project_id.is_none()
         && let Some(ref res_sess) = resource.session_id

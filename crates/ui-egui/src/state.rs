@@ -2019,21 +2019,17 @@ impl UiViewState {
                 }
                 self.pending_stream_deltas
                     .retain(|(cid, _), _| cid != &conversation.id);
-                let prev_project_id = self
-                    .active_chat
-                    .conversation
-                    .as_ref()
-                    .and_then(|c| c.project_id.clone())
-                    .or_else(|| self.active_project_id.clone());
-                let next_project_id = conversation
-                    .project_id
-                    .clone()
-                    .or_else(|| self.active_project_id.clone());
+                let prev_project_id = self.effective_project_id().cloned();
+                let next_project_id = conversation.project_id.clone();
                 if prev_project_id != next_project_id {
                     self.reset_workspace_browser_for_project(next_project_id.as_ref());
                 }
                 let prev_conv = self.active_chat.conversation.as_ref();
                 let same_conv = prev_conv.is_some_and(|c| c.id == conversation.id);
+                if !same_conv {
+                    self.open_resource_previews.clear();
+                    self.active_preview_resource_id = None;
+                }
                 let params_unchanged = same_conv
                     && prev_conv.is_some_and(|prev| {
                         prev.system_prompt == conversation.system_prompt
@@ -3490,6 +3486,9 @@ impl UiViewState {
         }
         self.active_view = ActiveView::Home;
         self.sidebar_renaming = None;
+        self.open_resource_previews.clear();
+        self.active_preview_resource_id = None;
+        self.workspace_selected_file = None;
         self.active_chat = ActiveConversationState {
             system_prompt_draft: self.settings.default_system_prompt.clone(),
             focus_composer_requested: true,
@@ -4151,15 +4150,17 @@ impl UiViewState {
         }
     }
 
-    /// Returns the project governing the current chat view: the loaded conversation's bound
-    /// project if present, otherwise the active workspace project filter.
+    /// Returns the project governing the current chat view:
+    /// - When a conversation is loaded, returns **strictly** that conversation's bound `project_id`
+    ///   (never leaking another project's workspace into an unrelated chat).
+    /// - When drafting a brand-new conversation on Home, returns `active_project_id` if opened from a project.
     #[must_use]
     pub fn effective_project_id(&self) -> Option<&ProjectId> {
-        self.active_chat
-            .conversation
-            .as_ref()
-            .and_then(|c| c.project_id.as_ref())
-            .or(self.active_project_id.as_ref())
+        if let Some(conv) = self.active_chat.conversation.as_ref() {
+            conv.project_id.as_ref()
+        } else {
+            self.active_project_id.as_ref()
+        }
     }
 
     /// Returns the [`ProjectRecord`] for [`Self::effective_project_id`], if loaded.
@@ -4889,6 +4890,9 @@ impl UiViewState {
             };
         self.active_view = ActiveView::Home;
         self.sidebar_renaming = None;
+        self.open_resource_previews.clear();
+        self.active_preview_resource_id = None;
+        self.workspace_selected_file = None;
         self.active_chat = ActiveConversationState {
             pending_assistant_id: Some(assistant.id.clone()),
             composer_text: preserved_draft,

@@ -123,6 +123,9 @@ fn render_sidebar_contents(
         Some(&format!("Start a new conversation ({MOD_LABEL}+N)")),
         || {
             let mut cmds = Vec::new();
+            if state.active_project_id.is_some() {
+                state.select_project(None, &mut cmds);
+            }
             state.begin_new_chat(&mut cmds);
             for cmd in cmds {
                 on_command(cmd);

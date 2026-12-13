@@ -546,6 +546,15 @@ fn security_blocks_traversal_sensitive_files_cross_project_and_non_idempotent_re
         )
         .is_err()
     );
+    // Standalone chat (active_project_id = None) MUST NOT access a project's files.
+    assert!(
+        validate_resource_access(
+            &project_res,
+            None,
+            Some(&ConversationId::new("conv-standalone"))
+        )
+        .is_err()
+    );
     assert!(
         validate_resource_access(
             &project_res,

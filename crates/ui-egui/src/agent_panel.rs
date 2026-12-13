@@ -33,7 +33,7 @@ pub fn render_agent_panel(
     let panel_width = ui.available_width().max(180.0);
 
     ui.vertical(|ui| {
-        ui.set_width(panel_width);
+        ui.set_max_width(panel_width);
 
         ui.horizontal(|ui| {
             ui.label(
@@ -130,13 +130,15 @@ fn render_activity(
 
         if let Some(goal) = active_goal {
             ui.add_space(6.0);
+            let goal_inner_w = (ui.available_width() - 24.0).max(160.0);
             Frame::NONE
                 .fill(tokens.bg_sidebar)
                 .stroke(Stroke::new(1.0, tokens.border_subtle))
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(Margin::symmetric(10, 8))
                 .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
+                    ui.set_max_width(goal_inner_w);
+                    ui.set_width(goal_inner_w);
                     let state_color = match goal.state {
                         GoalState::Active => tokens.accent_primary,
                         GoalState::Planning | GoalState::AwaitingPlanApproval => tokens.status_warn,
@@ -298,10 +300,12 @@ fn render_activity(
     }
 
     let mut actions = ActivityCardActions::default();
+    let list_max_w = (ui.available_width() - 12.0).max(160.0);
     ScrollArea::vertical()
         .id_salt("kestrel_agent_activity_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            ui.set_max_width(list_max_w);
             if !unified_tasks.is_empty() {
                 for task in &unified_tasks {
                     let expanded = state.expanded_activity_tasks.contains(&task.task_id);
@@ -386,67 +390,15 @@ fn render_files(
             render_resource_preview_pane(ui, state, tokens, on_command);
             return;
         }
-        let folder_projects: Vec<(ProjectId, String)> = state
-            .projects
-            .iter()
-            .filter(|p| {
-                !p.archived
-                    && p.root_dir
-                        .as_deref()
-                        .is_some_and(|dir| !dir.trim().is_empty())
-            })
-            .take(4)
-            .map(|p| (p.id.clone(), p.name.clone()))
-            .collect();
         ui.add(
             Empty::new()
                 .icon(Icon::Folder.image(tokens.text_muted, 20.0))
-                .title("No project selected")
-                .description(if folder_projects.is_empty() {
-                    "Choose a project with a working folder to browse files."
-                } else {
-                    "Attach this chat to a project folder to browse its files."
-                })
-                .min_height(150.0),
+                .title("No project linked to this chat")
+                .description(
+                    "Files from other projects are isolated from standalone chats. Open a project from Projects to access its workspace.",
+                )
+                .min_height(160.0),
         );
-        if !folder_projects.is_empty() {
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-                for (pid, name) in folder_projects {
-                    let btn = ui.add(
-                        fastframe_ui::Button::new(&name)
-                            .icon(Icon::Folder.image(tokens.text_secondary, 13.0))
-                            .small(),
-                    );
-                    btn.widget_info(|| {
-                        WidgetInfo::labeled(Role::Button, true, format!("Attach project {name}"))
-                    });
-                    if btn.clicked() {
-                        let mut commands = Vec::new();
-                        if let Some(conv) = state.active_chat.conversation.as_ref()
-                            && !state.active_chat.ephemeral
-                        {
-                            commands.push(AppCommand::AssignConversationProject {
-                                conversation_id: conv.id.clone(),
-                                project_id: Some(pid.clone()),
-                            });
-                            commands.push(AppCommand::LoadProjectFiles {
-                                project_id: pid.clone(),
-                            });
-                            commands.push(AppCommand::ReloadSkills {
-                                project_id: Some(pid),
-                            });
-                        } else {
-                            state.select_project(Some(pid), &mut commands);
-                        }
-                        for command in commands {
-                            on_command(command);
-                        }
-                    }
-                }
-            });
-        }
         return;
     };
     let project = state

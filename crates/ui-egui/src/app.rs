@@ -611,6 +611,9 @@ fn handle_global_shortcuts(
         }
     } else if ctx.input_mut(|i| i.consume_shortcut(&SHORTCUT_NEW_CHAT)) {
         let mut cmds = Vec::new();
+        if state.active_project_id.is_some() {
+            state.select_project(None, &mut cmds);
+        }
         state.begin_new_chat(&mut cmds);
         for cmd in cmds {
             on_command(cmd);
@@ -720,12 +723,12 @@ fn render_central_workspace(
         ActiveView::Home => {
             if state.agent_panel_open && ui.available_width() >= 860.0 {
                 let avail_w = ui.available_width();
-                let default_w = 540.0_f32.min((avail_w * 0.50).max(340.0));
-                let max_w = (avail_w * 0.65).max(380.0);
+                let default_w = 360.0_f32.min((avail_w * 0.34).max(300.0));
+                let max_w = (avail_w * 0.48).clamp(340.0, 620.0);
                 Panel::right("kestrel_agent_workspace_panel")
                     .resizable(true)
                     .default_size(default_w)
-                    .min_size(320.0)
+                    .min_size(280.0)
                     .max_size(max_w)
                     .frame(
                         Frame::NONE
@@ -733,6 +736,7 @@ fn render_central_workspace(
                             .inner_margin(Margin::symmetric(14, 12)),
                     )
                     .show(ui, |ui| {
+                        ui.set_max_width(ui.available_width());
                         render_agent_panel(ui, state, tokens, on_command);
                     });
             } else if state.agent_panel_open {

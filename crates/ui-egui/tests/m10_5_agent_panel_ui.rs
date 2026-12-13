@@ -956,7 +956,7 @@ fn m10_5_sidebar_project_chat_recognizes_workspace_files_and_first_turn_binds_pr
         },
         messages: Vec::new(),
     });
-    let (orphan_out, _) = run_frame_with_events(
+    let (orphan_out, orphan_cmds) = run_frame_with_events(
         &ctx,
         &mut state,
         &info,
@@ -965,32 +965,21 @@ fn m10_5_sidebar_project_chat_recognizes_workspace_files_and_first_turn_binds_pr
         viewport,
         Vec::new(),
     );
+    assert_eq!(state.effective_project_id(), None);
     assert!(
-        labels(&orphan_out)
+        !labels(&orphan_out)
             .iter()
             .any(|l| l == "Attach project test"),
-        "unassigned chat should offer quick attach for folder projects: {:?}",
+        "standalone chat must stay strictly isolated from other projects: {:?}",
         labels(&orphan_out)
     );
-    let (_, attach_cmds) = run_frame_with_events(
-        &ctx,
-        &mut state,
-        &info,
-        &mut cache,
-        &mut ime,
-        viewport,
-        click_accesskit_label(&orphan_out, "Attach project test"),
-    );
     assert!(
-        attach_cmds.iter().any(|cmd| matches!(
-            cmd,
-            AppCommand::AssignConversationProject {
-                conversation_id,
-                project_id: Some(pid),
-            } if conversation_id == &orphan_id && pid == &project_id
-        )),
-        "clicking Attach project should persist AssignConversationProject: {attach_cmds:?}"
+        !orphan_cmds
+            .iter()
+            .any(|cmd| matches!(cmd, AppCommand::BrowseWorkspace { .. })),
+        "standalone chat must never browse another project's workspace: {orphan_cmds:?}"
     );
+    let _ = (&orphan_id, &project_id);
 }
 
 #[test]

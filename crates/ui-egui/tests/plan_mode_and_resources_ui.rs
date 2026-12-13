@@ -405,3 +405,146 @@ fn resource_preview_opens_workspace_panel_automatically_and_skill_picker_scrolls
     );
     assert!(text.contains("@skill-00"), "first skill visible");
 }
+
+#[test]
+fn project_files_stay_isolated_from_standalone_chats_and_activity_panel_never_auto_expands() {
+    use kestrel_core::activity::{AgentEvent, AgentEventPayload, AgentKind, AgentTaskId};
+    use kestrel_core::domain::{ProjectId, ProjectRecord};
+
+    let ctx = Context::default();
+    let info = launch_info();
+    let mut cache = MarkdownBlockCache::default();
+    let mut ime = false;
+    let viewport = Vec2::new(1440.0, 900.0);
+
+    let proj_id = ProjectId::new("proj-test");
+    let standalone_conv = ConversationId::new("conv-standalone");
+    let msg_id = MessageId::new("msg-standalone");
+
+    let mut state = UiViewState::default();
+    state.apply_control_event(ControlEvent::InitialStateLoaded {
+        settings: AppSettings::default(),
+        conversations: Vec::new(),
+        providers: Vec::new(),
+    });
+    state.apply_control_event(ControlEvent::ProjectsUpdated(vec![ProjectRecord {
+        id: proj_id.clone(),
+        name: "test".to_owned(),
+        goal: String::new(),
+        instructions: String::new(),
+        root_dir: Some("/tmp/test-project".to_owned()),
+        default_provider_id: None,
+        default_model_id: None,
+        archived: false,
+        created_at: 100,
+        updated_at: 100,
+    }]));
+    // Simulate previously visiting project `test`, then opening an unrelated standalone chat.
+    state.active_project_id = Some(proj_id.clone());
+    state.workspace_entries.insert(
+        (proj_id, ".".to_owned()),
+        Ok(vec!["main_app.py".to_owned(), "models.py".to_owned()]),
+    );
+    state.apply_control_event(ControlEvent::ConversationLoaded {
+        conversation: ConversationRecord {
+            id: standalone_conv.clone(),
+            title: "Standalone theme chat".to_owned(),
+            project_id: None,
+            provider_id: Some(ProviderId::new("lemonade")),
+            model_id: Some(ModelId::new("gemma-4")),
+            assistant_id: None,
+            active_leaf_message_id: Some(msg_id.clone()),
+            system_prompt: String::new(),
+            params: SamplingParams::default(),
+            archived: false,
+            created_at: 200,
+            updated_at: 200,
+        },
+        messages: vec![Message {
+            id: msg_id,
+            conversation_id: standalone_conv.clone(),
+            parent_id: None,
+            role: MessageRole::User,
+            content: "Hello".to_owned(),
+            reasoning: None,
+            status: MessageStatus::Completed,
+            provider_id: None,
+            model_id: None,
+            error_code: None,
+            error_message: None,
+            usage: None,
+            metadata: Default::default(),
+            created_at: 200,
+            completed_at: Some(200),
+        }],
+    });
+
+    // 1. Standalone chat MUST NOT inherit project `test` or see its files!
+    assert_eq!(state.effective_project_id(), None);
+    state.agent_panel_open = true;
+    state.agent_panel_tab = AgentPanelTab::Files;
+    let (out_files, _) = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime, viewport);
+    let files_text = extract_text(&out_files);
+    assert!(
+        files_text.contains("No project linked to this chat"),
+        "standalone chat should show isolated Files empty state"
+    );
+    assert!(
+        !files_text.contains("main_app.py"),
+        "other project's files must NEVER appear in an unrelated chat"
+    );
+
+    // 2. Populate 6 Activity tasks, switch to Activity tab, and verify panel NEVER auto-expands!
+    for i in 0..6 {
+        let tid = AgentTaskId::new(format!("task-panel-{i}"));
+        state.apply_control_event(ControlEvent::AgentEvent(AgentEvent::new(
+            tid.clone(),
+            Some(standalone_conv.clone()),
+            1,
+            AgentEventPayload::AgentStarted {
+                agent_kind: AgentKind::Coding,
+                title: format!("Completed task #{i} with long title"),
+                message_id: None,
+                goal_summary: None,
+            },
+        )));
+        state.apply_control_event(ControlEvent::AgentEvent(AgentEvent::new(
+            tid,
+            Some(standalone_conv.clone()),
+            2,
+            AgentEventPayload::AgentCompleted {
+                summary: "Completed (2 tool actions)".to_owned(),
+                duration_ms: Some(12_300),
+            },
+        )));
+    }
+    state.agent_panel_tab = AgentPanelTab::Activity;
+
+    let mut panel_widths = Vec::new();
+    for _ in 0..10 {
+        let (out, _) = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime, viewport);
+        if let Some(w) = out.shapes.iter().find_map(|c| {
+            let r = c.shape.visual_bounding_rect();
+            ((r.max.x - viewport.x).abs() <= 2.0
+                && r.height() >= viewport.y - 2.0
+                && r.min.x > 200.0)
+                .then(|| r.width())
+        }) {
+            panel_widths.push(w);
+        }
+    }
+    assert!(
+        panel_widths.len() >= 2,
+        "expected Agent Workspace panel state to be recorded"
+    );
+    let first_w = panel_widths[1];
+    let last_w = *panel_widths.last().unwrap();
+    assert!(
+        (last_w - first_w).abs() <= 1.5,
+        "Activity panel must NOT auto-expand across frames (frame 2={first_w:.1}px -> frame 10={last_w:.1}px)"
+    );
+    assert!(
+        last_w <= 420.0,
+        "Activity panel should stay compact by default (got {last_w:.1}px)"
+    );
+}
