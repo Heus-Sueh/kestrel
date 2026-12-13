@@ -317,16 +317,21 @@ fn m7c_ui_renders_tools_settings_approval_modal_and_tool_cards_with_zero_idle_re
     for expected in [
         "Read README.md",
         "Waiting for approval",
-        "Review this request",
-        "Filesystem wants to run",
+        "Allow file read?",
+        "Filesystem wants to read README.md",
         "Allow once",
-        "Deny request",
+        "Deny",
+        "Details",
     ] {
         assert!(
             approval_text.contains(&expected),
             "approval dialog should present {expected:?}; saw {approval_text:?}"
         );
     }
+    assert!(
+        !approval_text.contains(&"{\n  \"path\": \"README.md\"\n}"),
+        "raw JSON arguments should stay collapsed inside Details by default"
+    );
     assert!(!approval_text.contains(&"Read another chat's file"));
     let (_, esc_cmds) = run_frame(
         &ctx,

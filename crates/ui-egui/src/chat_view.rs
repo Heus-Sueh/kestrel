@@ -1311,109 +1311,270 @@ fn render_message_stream(
                                 &mut commit_edit,
                                 &mut cancel_edit,
                             );
-                        } else if !content.is_empty() {
-                            let _ = md_cache.render_message(
-                                ui, tokens, &msg_id, rev, &content, md_style,
-                            );
-                        } else if let Some(calls) = msg_metadata
-                            .get("tool_calls")
-                            .and_then(|v| v.as_array())
-                            .filter(|arr| !arr.is_empty())
-                        {
-                            Frame::NONE
-                                .fill(tokens.bg_elevated)
-                                .stroke(Stroke::new(1.0, tokens.border_subtle))
-                                .corner_radius(CornerRadius::same(8))
-                                .inner_margin(Margin::symmetric(10, 6))
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        RichText::new("Working…")
-                                            .small()
-                                            .color(tokens.text_secondary),
-                                    );
-                                    for call in calls {
-                                        let call_id = call.get("id").and_then(|v| v.as_str());
-                                        let Some(call_id) = call_id else {
-                                            continue;
-                                        };
-                                        let activity = conv_id.as_ref().and_then(|conv_id| {
-                                            state
-                                                .tool_activity
-                                                .get(&(conv_id.clone(), call_id.to_owned()))
-                                        });
-                                        if let Some(activity) = activity {
-                                            let status = match activity.phase {
-                                                ToolActivityPhase::Requested => "Queued",
-                                                ToolActivityPhase::AwaitingApproval => {
-                                                    "Waiting for approval"
-                                                }
-                                                ToolActivityPhase::Running => "Running",
-                                                ToolActivityPhase::Completed => "Completed",
-                                                ToolActivityPhase::Denied => "Denied",
-                                                ToolActivityPhase::Failed => "Failed",
-                                            };
-                                            ui.horizontal_wrapped(|ui| {
-                                                ui.label(
-                                                RichText::new(user_facing_tool_summary(
-                                                    &activity.action_summary,
-                                                ))
-                                                    .small()
-                                                    .color(tokens.text_primary),
-                                                );
-                                                ui.label(
-                                                    RichText::new(status)
-                                                        .small()
-                                                        .color(tokens.text_secondary),
-                                                );
-                                            });
-                                        } else {
-                                            ui.label(
-                                                RichText::new("Starting…")
-                                                    .small()
-                                                    .color(tokens.text_secondary),
-                                            );
-                                        }
-                                    }
+                        } else {
+                            if !content.is_empty() {
+                                let _ = md_cache.render_message(
+                                    ui, tokens, &msg_id, rev, &content, md_style,
+                                );
+                            }
+
+                            let mut rendered_call_ids: Vec<String> = Vec::new();
+                            if let Some(calls) = msg_metadata
+                                .get("tool_calls")
+                                .and_then(|v| v.as_array())
+                                .filter(|arr| !arr.is_empty())
+                            {
+                                if !content.is_empty() {
+                                    ui.add_space(8.0);
+                                }
+                                let any_call_active = calls.iter().any(|call| {
+                                    call.get("id")
+                                        .and_then(|v| v.as_str())
+                                        .and_then(|call_id| {
+                                            conv_id.as_ref().and_then(|cid| {
+                                                state
+                                                    .tool_activity
+                                                    .get(&(cid.clone(), call_id.to_owned()))
+                                            })
+                                        })
+                                        .is_some_and(|act| {
+                                            matches!(
+                                                act.phase,
+                                                ToolActivityPhase::Requested
+                                                    | ToolActivityPhase::AwaitingApproval
+                                                    | ToolActivityPhase::Running
+                                            )
+                                        })
                                 });
-                        } else if status == MessageStatus::Streaming {
-                            if let Some(loading_name) = state.active_loading_model_label() {
                                 Frame::NONE
                                     .fill(tokens.bg_elevated)
                                     .stroke(Stroke::new(1.0, tokens.border_subtle))
-                                    .corner_radius(CornerRadius::same(8))
-                                    .inner_margin(Margin::symmetric(10, 8))
+                                    .corner_radius(CornerRadius::same(10))
+                                    .inner_margin(Margin::symmetric(12, 8))
                                     .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.spinner();
-                                            let lbl_text = format!(
-                                                "Loading {loading_name} into memory…"
+                                        if any_call_active {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                ui.label(
+                                                    RichText::new("Working…")
+                                                        .small()
+                                                        .strong()
+                                                        .color(tokens.text_secondary),
+                                                );
+                                            });
+                                            ui.add_space(4.0);
+                                        }
+                                        for call in calls {
+                                            let call_id = call.get("id").and_then(|v| v.as_str());
+                                            let Some(call_id) = call_id else {
+                                                continue;
+                                            };
+                                            rendered_call_ids.push(call_id.to_owned());
+                                            let activity = conv_id.as_ref().and_then(|conv_id| {
+                                                state
+                                                    .tool_activity
+                                                    .get(&(conv_id.clone(), call_id.to_owned()))
+                                            });
+                                            if let Some(activity) = activity {
+                                                let (status_label, status_color, show_spinner) =
+                                                    match activity.phase {
+                                                        ToolActivityPhase::Requested => (
+                                                            "Preparing…",
+                                                            tokens.text_secondary,
+                                                            true,
+                                                        ),
+                                                        ToolActivityPhase::AwaitingApproval => (
+                                                            "Waiting for approval",
+                                                            tokens.status_warn,
+                                                            false,
+                                                        ),
+                                                        ToolActivityPhase::Running => (
+                                                            "Running…",
+                                                            tokens.accent_primary,
+                                                            true,
+                                                        ),
+                                                        ToolActivityPhase::Completed => {
+                                                            ("Done", tokens.status_ok, false)
+                                                        }
+                                                        ToolActivityPhase::Denied => {
+                                                            ("Denied", tokens.text_muted, false)
+                                                        }
+                                                        ToolActivityPhase::Failed => {
+                                                            ("Failed", tokens.status_error, false)
+                                                        }
+                                                    };
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                                    if show_spinner {
+                                                        ui.add(
+                                                            egui::Spinner::new()
+                                                                .size(12.0)
+                                                                .color(status_color),
+                                                        );
+                                                    } else if activity.phase
+                                                        == ToolActivityPhase::AwaitingApproval
+                                                    {
+                                                        let (dot_rect, _) = ui.allocate_exact_size(
+                                                            Vec2::splat(8.0),
+                                                            egui::Sense::hover(),
+                                                        );
+                                                        ui.painter().circle_filled(
+                                                            dot_rect.center(),
+                                                            3.5,
+                                                            tokens.status_warn,
+                                                        );
+                                                    }
+                                                    ui.label(
+                                                        RichText::new(user_facing_tool_summary(
+                                                            &activity.action_summary,
+                                                        ))
+                                                        .small()
+                                                        .color(tokens.text_primary),
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(status_label)
+                                                            .small()
+                                                            .color(status_color),
+                                                    );
+                                                });
+                                            } else {
+                                                ui.label(
+                                                    RichText::new("Starting…")
+                                                        .small()
+                                                        .color(tokens.text_secondary),
+                                                );
+                                            }
+                                        }
+                                    });
+                            }
+
+                            if status == MessageStatus::Streaming {
+                                if content.is_empty()
+                                    && let Some(loading_name) = state.active_loading_model_label()
+                                {
+                                    Frame::NONE
+                                        .fill(tokens.bg_elevated)
+                                        .stroke(Stroke::new(1.0, tokens.border_subtle))
+                                        .corner_radius(CornerRadius::same(8))
+                                        .inner_margin(Margin::symmetric(10, 8))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.spinner();
+                                                let lbl_text = format!(
+                                                    "Loading {loading_name} into memory…"
+                                                );
+                                                let lbl = ui.label(
+                                                    RichText::new(&lbl_text)
+                                                        .small()
+                                                        .strong()
+                                                        .color(tokens.text_primary),
+                                                );
+                                                lbl.widget_info(|| {
+                                                    WidgetInfo::labeled(
+                                                        Role::Label,
+                                                        true,
+                                                        lbl_text.clone(),
+                                                    )
+                                                });
+                                            });
+                                            ui.add_space(4.0);
+                                            ui.add(
+                                                egui::ProgressBar::new(0.35)
+                                                    .desired_width(220.0)
+                                                    .desired_height(6.0)
+                                                    .animate(true),
                                             );
-                                            let lbl = ui.label(
-                                                RichText::new(&lbl_text)
-                                                    .small()
-                                                    .strong()
-                                                    .color(tokens.text_primary),
-                                            );
-                                            lbl.widget_info(|| {
-                                                WidgetInfo::labeled(
-                                                    Role::Label,
-                                                    true,
-                                                    lbl_text.clone(),
+                                        });
+                                } else {
+                                    let live_activity = conv_id.as_ref().and_then(|cid| {
+                                        state
+                                            .tool_activity_order
+                                            .iter()
+                                            .rev()
+                                            .filter(|(c, call_id)| {
+                                                c == cid && !rendered_call_ids.contains(call_id)
+                                            })
+                                            .find_map(|key| state.tool_activity.get(key))
+                                            .filter(|act| {
+                                                matches!(
+                                                    act.phase,
+                                                    ToolActivityPhase::Requested
+                                                        | ToolActivityPhase::AwaitingApproval
+                                                        | ToolActivityPhase::Running
                                                 )
+                                            })
+                                    });
+
+                                    if !content.is_empty() || !rendered_call_ids.is_empty() {
+                                        ui.add_space(8.0);
+                                    }
+
+                                    let (status_text, status_color, animate) =
+                                        if let Some(act) = live_activity {
+                                            let summary =
+                                                user_facing_tool_summary(&act.action_summary);
+                                            match act.phase {
+                                                ToolActivityPhase::AwaitingApproval => (
+                                                    format!("Waiting for approval · {summary}"),
+                                                    tokens.status_warn,
+                                                    false,
+                                                ),
+                                                ToolActivityPhase::Requested
+                                                | ToolActivityPhase::Running => {
+                                                    (summary.to_owned(), tokens.text_secondary, true)
+                                                }
+                                                _ => (
+                                                    "Working…".to_owned(),
+                                                    tokens.text_secondary,
+                                                    true,
+                                                ),
+                                            }
+                                        } else if content.is_empty() {
+                                            ("Thinking…".to_owned(), tokens.text_muted, true)
+                                        } else {
+                                            ("Working…".to_owned(), tokens.text_muted, true)
+                                        };
+
+                                    Frame::NONE
+                                        .fill(tokens.bg_elevated)
+                                        .stroke(Stroke::new(1.0, tokens.border_subtle))
+                                        .corner_radius(CornerRadius::same(16))
+                                        .inner_margin(Margin::symmetric(10, 5))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 7.0;
+                                                if animate {
+                                                    ui.add(
+                                                        egui::Spinner::new()
+                                                            .size(12.0)
+                                                            .color(tokens.accent_primary),
+                                                    );
+                                                } else {
+                                                    let (dot_rect, _) = ui.allocate_exact_size(
+                                                        Vec2::splat(8.0),
+                                                        egui::Sense::hover(),
+                                                    );
+                                                    ui.painter().circle_filled(
+                                                        dot_rect.center(),
+                                                        3.5,
+                                                        status_color,
+                                                    );
+                                                }
+                                                let lbl = ui.label(
+                                                    RichText::new(&status_text)
+                                                        .small()
+                                                        .color(status_color),
+                                                );
+                                                lbl.widget_info(|| {
+                                                    WidgetInfo::labeled(
+                                                        Role::Label,
+                                                        true,
+                                                        status_text.clone(),
+                                                    )
+                                                });
                                             });
                                         });
-                                        ui.add_space(4.0);
-                                        ui.add(
-                                            egui::ProgressBar::new(0.35)
-                                                .desired_width(220.0)
-                                                .desired_height(6.0)
-                                                .animate(true),
-                                        );
-                                    });
-                            } else {
-                                ui.label(
-                                    RichText::new("Thinking…").small().color(tokens.text_muted),
-                                );
+                                }
                             }
                         }
 

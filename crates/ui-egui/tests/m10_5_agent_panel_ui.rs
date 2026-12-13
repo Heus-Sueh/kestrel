@@ -992,3 +992,159 @@ fn m10_5_sidebar_project_chat_recognizes_workspace_files_and_first_turn_binds_pr
         "clicking Attach project should persist AssignConversationProject: {attach_cmds:?}"
     );
 }
+
+#[test]
+fn m10_5_streaming_prose_shows_live_agent_working_feedback_and_simplified_approval_dialog() {
+    use kestrel_core::domain::{
+        ConversationRecord, McpServerId, Message, MessageId, MessageRole, MessageStatus, ModelId,
+        PendingToolApproval, ProviderId, SamplingParams,
+    };
+    use kestrel_core::events::ToolActivityPhase;
+
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let mut state = UiViewState::default();
+    let conv_id = ConversationId::new("conv-working-feedback");
+    let msg_id = MessageId::new("m-asst-streaming");
+
+    state.apply_control_event(ControlEvent::InitialStateLoaded {
+        settings: AppSettings::default(),
+        conversations: Vec::new(),
+        providers: Vec::new(),
+    });
+    state.apply_control_event(ControlEvent::ConversationLoaded {
+        conversation: ConversationRecord {
+            id: conv_id.clone(),
+            title: "Portfolio".into(),
+            project_id: None,
+            provider_id: Some(ProviderId::new("lemonade")),
+            model_id: Some(ModelId::new("gemma-4")),
+            assistant_id: None,
+            active_leaf_message_id: Some(msg_id.clone()),
+            system_prompt: String::new(),
+            params: SamplingParams::default(),
+            archived: false,
+            created_at: 1,
+            updated_at: 1,
+        },
+        messages: vec![Message {
+            id: msg_id.clone(),
+            conversation_id: conv_id.clone(),
+            parent_id: None,
+            role: MessageRole::Assistant,
+            content: "Vou prosseguir com a criação do arquivo.".into(),
+            reasoning: None,
+            status: MessageStatus::Streaming,
+            provider_id: Some(ProviderId::new("lemonade")),
+            model_id: Some(ModelId::new("gemma-4")),
+            error_code: None,
+            error_message: None,
+            usage: None,
+            metadata: Default::default(),
+            created_at: 1,
+            completed_at: None,
+        }],
+    });
+    state.apply_control_event(ControlEvent::ToolActivityUpdated {
+        conversation_id: conv_id.clone(),
+        tool_call_id: "call_1".into(),
+        server_name: "Agent".into(),
+        tool_name: "propose_edit".into(),
+        action_summary: "Preparing file edit…".into(),
+        phase: ToolActivityPhase::Requested,
+    });
+
+    let info = UiLaunchInfo {
+        data_dir: PathBuf::from("/tmp/kestrel-agent-panel-ui-test"),
+        config_path: PathBuf::from("/tmp/kestrel-agent-panel-ui-test/settings.toml"),
+        measure_startup_origin: None,
+        measure_frames: false,
+        lemonade_binary_detected: false,
+        on_open_folder: Box::new(|_| Ok(())),
+    };
+    let mut cache = MarkdownBlockCache::new();
+    let mut ime = false;
+    let viewport = Vec2::new(1200.0, 800.0);
+
+    // 1. Live working feedback renders below already-streamed prose while preparing a tool call.
+    let working_out = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime, viewport);
+    let working_text: Vec<&str> = working_out
+        .shapes
+        .iter()
+        .filter_map(|c| match &c.shape {
+            egui::Shape::Text(t) => Some(t.galley.job.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        working_text.contains(&"Preparing file edit…"),
+        "expected live working feedback pill beneath streamed prose: {working_text:?}"
+    );
+
+    // 2. Simplified approval dialog shows plain human intent & file summary without raw JSON wall.
+    state.apply_control_event(ControlEvent::ToolApprovalRequested(PendingToolApproval {
+        approval_id: "appr-html".into(),
+        conversation_id: conv_id.clone(),
+        tool_call_id: "call_1".into(),
+        server_id: McpServerId::new("native-coding"),
+        server_name: "Coding Agent".into(),
+        tool_name: "propose_edit".into(),
+        qualified_name: "native__coding__propose_edit".into(),
+        arguments_pretty: r#"{
+  "path": "portfolio.html",
+  "description": "Portfolio page in pastel beige",
+  "proposed_content": "<!DOCTYPE html>\n<html><body>Hi</body></html>"
+}"#
+        .into(),
+    }));
+    let dialog_out = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime, viewport);
+    let dialog_text: Vec<&str> = dialog_out
+        .shapes
+        .iter()
+        .filter_map(|c| match &c.shape {
+            egui::Shape::Text(t) => Some(t.galley.job.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    for expected in [
+        "Allow file edit?",
+        "Coding Agent wants to edit portfolio.html",
+        "portfolio.html",
+        "Portfolio page in pastel beige",
+        "Preview content (2 lines)",
+        "Details",
+        "Allow once",
+        "Deny",
+    ] {
+        assert!(
+            dialog_text.contains(&expected),
+            "simplified approval dialog missing {expected:?}; saw {dialog_text:?}"
+        );
+    }
+    assert!(
+        !dialog_text
+            .iter()
+            .any(|t| t.contains("Server: Coding Agent")),
+        "redundant Server line should be removed from approval dialog"
+    );
+
+    // 3. After completion & dismissal, UI settles back to zero idle repaints.
+    state.pending_tool_approvals.clear();
+    state.apply_control_event(ControlEvent::ToolActivityUpdated {
+        conversation_id: conv_id.clone(),
+        tool_call_id: "call_1".into(),
+        server_name: "Coding Agent".into(),
+        tool_name: "propose_edit".into(),
+        action_summary: "Proposed edit portfolio.html".into(),
+        phase: ToolActivityPhase::Completed,
+    });
+    state.active_chat.messages[0].message.status = MessageStatus::Completed;
+    for _ in 0..4 {
+        let _ = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime, viewport);
+    }
+    assert!(
+        !ctx.has_requested_repaint(),
+        "completed turn must settle with zero idle repaints: {:?}",
+        ctx.repaint_causes()
+    );
+}

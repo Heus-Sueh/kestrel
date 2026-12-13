@@ -4971,12 +4971,7 @@ async fn run_persisted_chat_turn(
                     "unknown".to_owned(),
                 ),
                 Some(tool_def) => {
-                    let parsed_args: serde_json::Value = if call.arguments_json.trim().is_empty() {
-                        serde_json::json!({})
-                    } else {
-                        serde_json::from_str(&call.arguments_json)
-                            .unwrap_or_else(|_| serde_json::json!({ "raw": call.arguments_json }))
-                    };
+                    let parsed_args = parse_tool_arguments_lenient(&call.arguments_json);
                     let arguments_pretty = serde_json::to_string_pretty(&parsed_args)
                         .unwrap_or_else(|_| call.arguments_json.clone());
                     let action_summary = tool_activity_summary(&tool_def.name, &parsed_args);
@@ -4989,19 +4984,6 @@ async fn run_persisted_chat_turn(
                             .tool_registry
                             .safety_class(&tool_ctx, &tool_def.qualified_name),
                     );
-                    emit_ignoring_closed(
-                        &ctx,
-                        ControlEvent::ToolActivityUpdated {
-                            conversation_id: conversation_id.clone(),
-                            tool_call_id: call.id.clone(),
-                            server_name: tool_def.server_name.clone(),
-                            tool_name: tool_def.name.clone(),
-                            action_summary: action_summary.clone(),
-                            phase: ToolActivityPhase::Requested,
-                        },
-                    )
-                    .await;
-
                     let decision = if auto_approved {
                         Some(ToolApprovalDecision::Approve)
                     } else {
@@ -5684,6 +5666,7 @@ async fn run_persisted_chat_turn_inner(
     let mut checkpoint_tracker =
         StreamCheckpointTracker::new(ctx.deps.checkpoint_policy, Instant::now());
     let mut tool_calls_by_index: BTreeMap<usize, ToolCall> = BTreeMap::new();
+    let mut announced_tool_indices: HashSet<usize> = HashSet::new();
 
     loop {
         let next_item = tokio::select! {
@@ -5785,6 +5768,26 @@ async fn run_persisted_chat_turn_inner(
                     entry.name.push_str(&name_val);
                 }
                 entry.arguments_json.push_str(&arguments_delta);
+
+                if !entry.name.is_empty() && announced_tool_indices.insert(index) {
+                    if entry.id.is_empty() {
+                        entry.id = format!("call_{}_{index}", new_ulid());
+                    }
+                    let tool_name = short_tool_name(&entry.name).to_owned();
+                    let action_summary = preparing_tool_activity_summary(&tool_name);
+                    emit_ignoring_closed(
+                        ctx,
+                        ControlEvent::ToolActivityUpdated {
+                            conversation_id: conversation.id.clone(),
+                            tool_call_id: entry.id.clone(),
+                            server_name: "Agent".to_owned(),
+                            tool_name,
+                            action_summary,
+                            phase: ToolActivityPhase::Requested,
+                        },
+                    )
+                    .await;
+                }
             }
             Some(Ok(ChatStreamEvent::Usage(usage))) => {
                 *sse_usage = Some(usage);
@@ -8028,6 +8031,84 @@ fn strip_workspace_line_numbers(body: &str) -> String {
     stripped.join("\n")
 }
 
+fn short_tool_name(qualified: &str) -> &str {
+    qualified
+        .rsplit_once("__")
+        .map_or(qualified, |(_, name)| name)
+}
+
+fn preparing_tool_activity_summary(tool_name: &str) -> String {
+    match tool_name {
+        "read_file" => "Reading a file…".to_owned(),
+        "list_dir" => "Checking project files…".to_owned(),
+        "search_code" => "Searching project files…".to_owned(),
+        "propose_edit" => "Preparing file edit…".to_owned(),
+        "run_command" => "Preparing command…".to_owned(),
+        "git_status" | "git_diff" | "git_log" => "Checking Git…".to_owned(),
+        "git_commit" => "Preparing Git commit…".to_owned(),
+        _ => format!("Use {tool_name}"),
+    }
+}
+
+fn escape_unescaped_control_chars_in_json_strings(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 16);
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in input.chars() {
+        if in_string {
+            if escaped {
+                out.push(ch);
+                escaped = false;
+            } else {
+                match ch {
+                    '\\' => {
+                        out.push(ch);
+                        escaped = true;
+                    }
+                    '"' => {
+                        out.push(ch);
+                        in_string = false;
+                    }
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    c if (c as u32) < 0x20 => {
+                        out.push_str(&format!("\\u{:04x}", c as u32));
+                    }
+                    _ => out.push(ch),
+                }
+            }
+        } else {
+            if ch == '"' {
+                in_string = true;
+            }
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn parse_tool_arguments_lenient(raw: &str) -> serde_json::Value {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return serde_json::json!({});
+    }
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if let serde_json::Value::String(inner) = &val
+            && let Ok(nested) = serde_json::from_str::<serde_json::Value>(inner.trim())
+            && (nested.is_object() || nested.is_array())
+        {
+            return nested;
+        }
+        return val;
+    }
+    let repaired = escape_unescaped_control_chars_in_json_strings(trimmed);
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&repaired) {
+        return val;
+    }
+    serde_json::json!({ "raw": raw })
+}
+
 fn tool_activity_summary(tool_name: &str, arguments: &serde_json::Value) -> String {
     let safe_value = |key: &str| {
         arguments
@@ -9010,5 +9091,28 @@ mod tests {
             "# Raw markdown\n\nParagraph"
         );
         assert_eq!(strip_workspace_line_numbers(""), "");
+    }
+
+    #[test]
+    fn parse_tool_arguments_lenient_handles_double_encoded_and_raw_newlines() {
+        let double_encoded = r#""{\"path\":\"portfolio.html\",\"description\":\"Hero section\"}""#;
+        let parsed = parse_tool_arguments_lenient(double_encoded);
+        assert_eq!(parsed["path"], "portfolio.html");
+        assert_eq!(parsed["description"], "Hero section");
+
+        let raw_newlines =
+            "{\"path\":\"portfolio.html\",\"proposed_content\":\"<h1>Hi</h1>\n<p>Body</p>\"}";
+        let repaired = parse_tool_arguments_lenient(raw_newlines);
+        assert_eq!(repaired["path"], "portfolio.html");
+        assert_eq!(repaired["proposed_content"], "<h1>Hi</h1>\n<p>Body</p>");
+
+        let truncated = "{\"path\":\"portfolio.html\",\"proposed_content\":\"<h1>unclosed";
+        let fallback = parse_tool_arguments_lenient(truncated);
+        assert_eq!(fallback["raw"], truncated);
+
+        assert_eq!(
+            preparing_tool_activity_summary(short_tool_name("native__coding__propose_edit")),
+            "Preparing file edit…"
+        );
     }
 }

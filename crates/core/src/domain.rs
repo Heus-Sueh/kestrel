@@ -1293,6 +1293,246 @@ pub struct PendingToolApproval {
     pub arguments_pretty: String,
 }
 
+/// Human-friendly presentation summary of a [`PendingToolApproval`], keeping raw JSON
+/// hidden behind an optional disclosure while surfacing key facts clearly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolApprovalSummary {
+    pub title: String,
+    pub subtitle: String,
+    pub facts: Vec<(String, String, bool)>,
+    pub preview_code: Option<(String, String)>,
+    pub incomplete_raw: bool,
+}
+
+impl PendingToolApproval {
+    /// Builds a concise, human-readable summary of this approval request.
+    #[must_use]
+    pub fn summary(&self) -> ToolApprovalSummary {
+        let parsed = serde_json::from_str::<serde_json::Value>(&self.arguments_pretty).ok();
+        let raw_str = parsed
+            .as_ref()
+            .and_then(|v| v.as_object())
+            .filter(|obj| obj.len() == 1 && obj.contains_key("raw"))
+            .and_then(|obj| obj.get("raw").and_then(serde_json::Value::as_str));
+        let incomplete_raw = raw_str.is_some();
+
+        let field = |key: &str| -> Option<String> {
+            if let Some(raw) = raw_str {
+                return extract_loose_raw_json_field(raw, key);
+            }
+            parsed
+                .as_ref()
+                .and_then(|v| v.get(key))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+
+        let mut facts: Vec<(String, String, bool)> = Vec::new();
+        let mut preview_code: Option<(String, String)> = None;
+
+        let (title, subtitle) = match self.tool_name.as_str() {
+            "propose_edit" => {
+                let path = field("path");
+                if let Some(ref p) = path {
+                    facts.push(("File".to_owned(), p.clone(), true));
+                }
+                if let Some(desc) = field("description") {
+                    facts.push((
+                        "Summary".to_owned(),
+                        truncate_single_line_str(&desc, 160),
+                        false,
+                    ));
+                }
+                if let Some(content) = parsed
+                    .as_ref()
+                    .and_then(|v| {
+                        v.get("proposed_content")
+                            .and_then(serde_json::Value::as_str)
+                    })
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    preview_code = Some((
+                        path.clone().unwrap_or_else(|| "content".to_owned()),
+                        content.to_owned(),
+                    ));
+                }
+                let sub = match path {
+                    Some(p) => format!("{} wants to edit {p}", self.server_name),
+                    None => format!("{} wants to edit a file", self.server_name),
+                };
+                ("Allow file edit?".to_owned(), sub)
+            }
+            "read_file" => {
+                let path = field("path");
+                if let Some(ref p) = path {
+                    facts.push(("File".to_owned(), p.clone(), true));
+                }
+                let sub = match path {
+                    Some(p) => format!("{} wants to read {p}", self.server_name),
+                    None => format!("{} wants to read a file", self.server_name),
+                };
+                ("Allow file read?".to_owned(), sub)
+            }
+            "list_dir" => {
+                let path = field("path").unwrap_or_else(|| ".".to_owned());
+                facts.push(("Folder".to_owned(), path.clone(), true));
+                (
+                    "Allow folder access?".to_owned(),
+                    format!("{} wants to list files in {path}", self.server_name),
+                )
+            }
+            "search_code" => {
+                let pattern = field("pattern").or_else(|| field("query"));
+                if let Some(ref pat) = pattern {
+                    facts.push(("Query".to_owned(), truncate_single_line_str(pat, 120), true));
+                }
+                if let Some(path) = field("path") {
+                    facts.push(("Folder".to_owned(), path, true));
+                }
+                let sub = match pattern {
+                    Some(pat) => format!(
+                        "{} wants to search for \"{}\"",
+                        self.server_name,
+                        truncate_single_line_str(&pat, 60)
+                    ),
+                    None => format!("{} wants to search project files", self.server_name),
+                };
+                ("Allow code search?".to_owned(), sub)
+            }
+            "run_command" => {
+                let program = field("program").unwrap_or_default();
+                let args: Vec<String> = parsed
+                    .as_ref()
+                    .and_then(|v| v.get("args").and_then(serde_json::Value::as_array))
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(serde_json::Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let cmd_line = if args.is_empty() {
+                    program.clone()
+                } else {
+                    format!("{program} {}", args.join(" "))
+                };
+                if !cmd_line.trim().is_empty() {
+                    facts.push(("Command".to_owned(), cmd_line.trim().to_owned(), true));
+                }
+                if let Some(cwd) = field("cwd") {
+                    facts.push(("Folder".to_owned(), cwd, true));
+                }
+                let sub = if program.is_empty() {
+                    format!("{} wants to run a command", self.server_name)
+                } else {
+                    format!("{} wants to run {program}", self.server_name)
+                };
+                ("Allow command?".to_owned(), sub)
+            }
+            "git_commit" => {
+                if let Some(msg) = field("message") {
+                    facts.push((
+                        "Message".to_owned(),
+                        truncate_single_line_str(&msg, 140),
+                        false,
+                    ));
+                }
+                (
+                    "Allow Git commit?".to_owned(),
+                    format!("{} wants to create a Git commit", self.server_name),
+                )
+            }
+            "git_status" | "git_diff" | "git_log" => {
+                if let Some(path) = field("path") {
+                    facts.push(("Path".to_owned(), path, true));
+                }
+                (
+                    "Allow Git check?".to_owned(),
+                    format!("{} wants to inspect Git repository state", self.server_name),
+                )
+            }
+            _ => {
+                if !incomplete_raw
+                    && let Some(obj) = parsed.as_ref().and_then(serde_json::Value::as_object)
+                {
+                    for (key, val) in obj.iter().take(4) {
+                        let rendered = match val {
+                            serde_json::Value::String(s) => truncate_single_line_str(s, 120),
+                            serde_json::Value::Number(n) => n.to_string(),
+                            serde_json::Value::Bool(b) => b.to_string(),
+                            _ => continue,
+                        };
+                        if !rendered.is_empty() {
+                            facts.push((key.clone(), rendered, key.contains("path")));
+                        }
+                    }
+                }
+                (
+                    "Allow action?".to_owned(),
+                    format!("{} wants to run {}", self.server_name, self.tool_name),
+                )
+            }
+        };
+
+        ToolApprovalSummary {
+            title,
+            subtitle,
+            facts,
+            preview_code,
+            incomplete_raw,
+        }
+    }
+}
+
+fn extract_loose_raw_json_field(raw: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let start = raw.find(&needle)?;
+    let rest = raw[start + needle.len()..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut escaped = false;
+    for ch in rest.chars() {
+        if escaped {
+            match ch {
+                'n' | 't' => out.push(' '),
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                other => out.push(other),
+            }
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            break;
+        } else {
+            out.push(ch);
+        }
+        if out.len() >= 140 {
+            break;
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn truncate_single_line_str(text: &str, max_chars: usize) -> String {
+    let compact: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = compact.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
 /// Live connection and tool-discovery state for a configured MCP server.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum McpServerStatus {

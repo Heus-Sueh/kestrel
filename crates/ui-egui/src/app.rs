@@ -12,11 +12,12 @@ use egui::{
     Modifiers, Panel, Popup, RichText, Role, ScrollArea, Stroke, TextEdit, Ui, WidgetInfo,
 };
 use fastframe_ui::{
-    Alert, Button as FfButton, ButtonRole, Column, ColumnSort, Dialog, DialogEntrance, Kbd,
-    Notification, NotificationId, NotificationPlacement, Notifications, Size, Slider as FfSlider,
-    Tab, TabBar, Table, TableState, alert_styles, tab_bar_styles,
+    Alert, Button as FfButton, ButtonRole, Column, ColumnSort, Dialog, DialogEntrance, Disclosure,
+    Kbd, Notification, NotificationId, NotificationPlacement, Notifications, Size,
+    Slider as FfSlider, Tab, TabBar, Table, TableState, alert_styles, tab_bar_styles,
 };
 use fastframe_ui_diff::{Diff, DiffDocument, DiffLayout};
+use fastframe_ui_editor::{CodeEditor, Language};
 use kestrel_core::domain::{
     ConversationId, MessageId, ModelId, PendingToolApproval, ProviderId, ThemePreference,
     ToolApprovalDecision,
@@ -28,6 +29,7 @@ use crate::agent_panel::render_agent_panel;
 use crate::assistants_view::render_assistants_view;
 use crate::chat_view::render_chat_view;
 use crate::hardware_view::render_hardware_settings;
+use crate::icons::Icon;
 use crate::markdown::MarkdownBlockCache;
 use crate::models_view::render_models_view;
 use crate::projects_view::render_projects_view;
@@ -37,7 +39,8 @@ use crate::sidebar::render_sidebar;
 use crate::skills_view::render_skills_view;
 use crate::state::{ActiveView, PendingConfirmation, SettingsTab, UiViewState};
 use crate::theme::{
-    MAX_FONT_SCALE, MIN_FONT_SCALE, ThemeTokens, apply_theme, clamp_font_scale, theme_label,
+    KestrelCodeEditorStyle, MAX_FONT_SCALE, MIN_FONT_SCALE, ThemeTokens, apply_theme,
+    clamp_font_scale, theme_label,
 };
 use crate::tools_view::render_settings_tools;
 
@@ -1459,59 +1462,63 @@ fn render_confirmation_modal(
 ) {
     let (heading, body, cancel_label, confirm_text, confirm_label) = match modal {
         PendingConfirmation::ResetSettings => (
-            "Reset settings to defaults?".to_owned(),
-            "This resets theme, font scale, sidebar state, and model load policy in settings.toml. Your conversations remain untouched.".to_owned(),
+            "Reset settings?".to_owned(),
+            "Restores default appearance and model preferences. Your chats stay untouched."
+                .to_owned(),
             "Cancel Reset Settings",
-            "Reset Settings",
+            "Reset",
             "Confirm Reset Settings",
         ),
         PendingConfirmation::DeleteConversation { title, .. } => (
-            format!("Delete conversation \"{title}\"?"),
-            "This permanently removes the conversation, all of its messages, and its search index entries.".to_owned(),
+            format!("Delete \"{title}\"?"),
+            "Permanently removes this conversation and its messages.".to_owned(),
             "Cancel Delete Conversation",
-            "Delete Conversation",
+            "Delete",
             "Confirm Delete Conversation",
         ),
         PendingConfirmation::DeleteMessage { .. } => (
-            "Delete message and replies?".to_owned(),
-            "This permanently deletes the selected message and its downstream replies from the active thread.".to_owned(),
+            "Delete message?".to_owned(),
+            "Removes this message and any replies after it.".to_owned(),
             "Cancel Delete Message",
-            "Delete Message",
+            "Delete",
             "Confirm Delete Message",
         ),
         PendingConfirmation::DeleteModel { model_id, .. } => (
             format!("Delete model \"{model_id}\"?"),
-            "This permanently deletes the local model files from disk via Lemonade Server and removes saved per-model settings. You can re-download it later.".to_owned(),
+            "Removes the local model files from disk. You can download it again anytime."
+                .to_owned(),
             "Cancel Delete Model",
-            "Delete Model",
+            "Delete",
             "Confirm Delete Model",
         ),
         PendingConfirmation::DeleteProvider { display_name, .. } => (
-            format!("Delete provider \"{display_name}\"?"),
-            "This removes the provider configuration, its per-model overrides, and any associated OS keyring or session secret. Existing conversation history is preserved.".to_owned(),
+            format!("Remove provider \"{display_name}\"?"),
+            "Removes this provider configuration and its saved API key. Your chats stay intact."
+                .to_owned(),
             "Cancel Delete Provider",
-            "Delete Provider",
+            "Remove",
             "Confirm Delete Provider",
         ),
         PendingConfirmation::DeleteAssistant { name, .. } => (
             format!("Delete assistant \"{name}\"?"),
-            "This removes the reusable assistant profile. Existing conversations that used it are preserved and detached.".to_owned(),
+            "Removes this assistant profile. Existing chats are kept.".to_owned(),
             "Cancel Delete Assistant",
-            "Delete Assistant",
+            "Delete",
             "Confirm Delete Assistant",
         ),
         PendingConfirmation::DeleteMcpServer { name, .. } => (
-            format!("Delete MCP server \"{name}\"?"),
-            "This disconnects the MCP server and removes its saved command configuration. Existing chat history is preserved.".to_owned(),
+            format!("Remove MCP server \"{name}\"?"),
+            "Disconnects this server and removes its configuration. Your chats stay intact."
+                .to_owned(),
             "Cancel Delete MCP Server",
-            "Delete MCP Server",
+            "Remove",
             "Confirm Delete MCP Server",
         ),
         PendingConfirmation::DeleteProject { name, .. } => (
             format!("Delete project \"{name}\"?"),
-            "This removes the project and its shared indexed files. Existing conversations are preserved and detached.".to_owned(),
+            "Removes this project and its indexed references. Chats are kept.".to_owned(),
             "Cancel Delete Project",
-            "Delete Project",
+            "Delete",
             "Confirm Delete Project",
         ),
     };
@@ -1584,11 +1591,14 @@ fn render_tool_approval_modal(
     } else {
         String::new()
     };
+    let summary = req.summary();
+    let dialog_width = (ctx.content_rect().width() - 32.0).clamp(320.0, 480.0);
+    let font_scale = state.settings.font_scale.clamp(0.85, 1.60);
 
     let _ = Dialog::new("kestrel_tool_approval_modal")
-        .title(format!("Review this request{queue_note}"))
-        .description("Choose whether Kestrel may run this tool call.")
-        .width(620.0)
+        .title(format!("{}{queue_note}", summary.title))
+        .description(summary.subtitle)
+        .width(dialog_width)
         .centered()
         .close_button(false)
         .overlay_closable(false)
@@ -1601,8 +1611,8 @@ fn render_tool_approval_modal(
                 decision_ref.set(Some(true));
             }
 
-            let deny_btn = ui.add(FfButton::new("Deny request").role(ButtonRole::Cancel));
-            deny_btn.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Deny request"));
+            let deny_btn = ui.add(FfButton::new("Deny").role(ButtonRole::Cancel));
+            deny_btn.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Deny"));
             if needs_initial_focus {
                 deny_btn.request_focus();
                 ui.ctx().data_mut(|d| d.insert_temp(focus_key, true));
@@ -1612,64 +1622,153 @@ fn render_tool_approval_modal(
             }
         })
         .show(ctx, &mut open, |ui| {
-            Frame::NONE
-                .fill(tokens.bg_sidebar)
-                .stroke(Stroke::new(1.0, tokens.border_subtle))
-                .corner_radius(CornerRadius::same(12))
-                .inner_margin(Margin::same(16))
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new(format!("{} wants to run", req.server_name))
-                            .strong()
-                            .color(tokens.text_primary),
-                    );
-                    ui.add_space(5.0);
-                    ui.label(
-                        RichText::new(&req.tool_name)
-                            .monospace()
-                            .color(tokens.accent_primary),
-                    );
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(format!("Server: {}", req.server_name))
-                            .small()
-                            .color(tokens.text_secondary),
-                    );
-                });
+            if !summary.facts.is_empty() {
+                Frame::NONE
+                    .fill(tokens.bg_sidebar)
+                    .stroke(Stroke::new(1.0, tokens.border_subtle))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        for (idx, (label, value, is_code)) in summary.facts.iter().enumerate() {
+                            if idx > 0 {
+                                ui.add_space(6.0);
+                            }
+                            ui.label(RichText::new(label).small().color(tokens.text_muted));
+                            let mut val_text = RichText::new(value).color(tokens.text_primary);
+                            if *is_code {
+                                val_text = val_text.monospace().small();
+                            }
+                            ui.add(Label::new(val_text).wrap().selectable(true));
+                        }
+                    });
+            }
 
-            ui.add_space(12.0);
-            ui.label(
-                RichText::new("Arguments")
-                    .strong()
-                    .color(tokens.text_primary),
-            );
-            ui.label(
-                RichText::new("Review the paths and values this tool will receive.")
+            if summary.incomplete_raw {
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(
+                        "The model sent incomplete arguments for this action. Denying lets it retry cleanly.",
+                    )
                     .small()
-                    .color(tokens.text_secondary),
-            );
-            ui.add_space(7.0);
-            Frame::NONE
-                .fill(tokens.bg_sidebar)
-                .stroke(Stroke::new(1.0, tokens.border_subtle))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::same(10))
-                .show(ui, |ui| {
-                    ScrollArea::vertical()
-                        .id_salt("kestrel_tool_approval_args_scroll")
-                        .max_height(260.0)
-                        .show(ui, |ui| {
-                            ui.add(
-                                Label::new(
-                                    RichText::new(&req.arguments_pretty)
+                    .color(tokens.status_warn),
+                );
+            }
+
+            if let Some((path_hint, code)) = summary.preview_code.as_ref() {
+                ui.add_space(8.0);
+                let line_count = code.lines().count();
+                let preview_mem_id = Id::unique(("kestrel_approval_preview_open", &req.approval_id));
+                let mut preview_open = ui
+                    .data(|d| d.get_temp::<bool>(preview_mem_id))
+                    .unwrap_or(false);
+                Disclosure::new(format!("Preview content ({line_count} lines)"))
+                    .id_salt(("kestrel_approval_preview_disc", &req.approval_id))
+                    .open(&mut preview_open)
+                    .gap(6.0)
+                    .show_with_header(
+                        ui,
+                        |ui, is_open| {
+                            let icon = if *is_open {
+                                Icon::ChevronDown
+                            } else {
+                                Icon::ChevronRight
+                            };
+                            let btn = ui.add(
+                                Button::new((
+                                    icon.image(tokens.text_secondary, 12.0),
+                                    RichText::new(format!("Preview content ({line_count} lines)"))
+                                        .small()
+                                        .color(tokens.text_secondary),
+                                ))
+                                .frame(false),
+                            );
+                            if btn.clicked() {
+                                *is_open = !*is_open;
+                            }
+                        },
+                        |ui| {
+                            let ext = path_hint.rsplit('.').next().unwrap_or_default();
+                            let mut buf = code.clone();
+                            let rows = line_count.clamp(3, 10);
+                            CodeEditor::new(&mut buf)
+                                .language(Language::from_extension(ext))
+                                .style(&KestrelCodeEditorStyle)
+                                .readonly(true)
+                                .line_numbers(true)
+                                .rows(rows)
+                                .max_height(190.0)
+                                .font(FontId::monospace(12.0 * font_scale))
+                                .id_salt(("kestrel_approval_code_preview", &req.approval_id))
+                                .show(ui);
+                        },
+                    );
+                ui.data_mut(|d| d.insert_temp(preview_mem_id, preview_open));
+            }
+
+            ui.add_space(6.0);
+            let details_mem_id = Id::unique(("kestrel_approval_details_open", &req.approval_id));
+            let mut details_open = ui
+                .data(|d| d.get_temp::<bool>(details_mem_id))
+                .unwrap_or(false);
+            Disclosure::new("Details")
+                .id_salt(("kestrel_approval_details_disc", &req.approval_id))
+                .open(&mut details_open)
+                .gap(6.0)
+                .show_with_header(
+                    ui,
+                    |ui, is_open| {
+                        let icon = if *is_open {
+                            Icon::ChevronDown
+                        } else {
+                            Icon::ChevronRight
+                        };
+                        let btn = ui.add(
+                            Button::new((
+                                icon.image(tokens.text_muted, 12.0),
+                                RichText::new("Details").small().color(tokens.text_muted),
+                            ))
+                            .frame(false),
+                        );
+                        btn.widget_info(|| {
+                            WidgetInfo::selected(Role::Button, true, *is_open, "Details")
+                        });
+                        if btn.clicked() {
+                            *is_open = !*is_open;
+                        }
+                    },
+                    |ui| {
+                        Frame::NONE
+                            .fill(tokens.bg_sidebar)
+                            .stroke(Stroke::new(1.0, tokens.border_subtle))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(format!("{} · {}", req.server_name, req.tool_name))
                                         .monospace()
                                         .small()
-                                        .color(tokens.text_primary),
-                                )
-                                .selectable(true),
-                            );
-                        });
-                });
+                                        .color(tokens.text_secondary),
+                                );
+                                ui.add_space(4.0);
+                                ScrollArea::vertical()
+                                    .id_salt("kestrel_tool_approval_args_scroll")
+                                    .max_height(180.0)
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            Label::new(
+                                                RichText::new(&req.arguments_pretty)
+                                                    .monospace()
+                                                    .small()
+                                                    .color(tokens.text_primary),
+                                            )
+                                            .selectable(true),
+                                        );
+                                    });
+                            });
+                    },
+                );
+            ui.data_mut(|d| d.insert_temp(details_mem_id, details_open));
         });
 
     match decision.get() {
@@ -2173,7 +2272,7 @@ fn render_staged_diffs_modal(
 
     let resp = Dialog::new("kestrel_staged_diffs_modal")
         .title("Staged Code Diffs")
-        .description("Review proposed file changes before touching disk. Accept & Apply writes atomically with SHA-256 verification.")
+        .description("Review proposed file changes before saving them to disk.")
         .width(dialog_width)
         .centered()
         .close_button(true)
@@ -2196,10 +2295,7 @@ fn render_staged_diffs_modal(
             ui.add_space(10.0);
 
             if edits_snapshot.is_empty() {
-                ui.label(
-                    RichText::new("No staged file changes.")
-                        .color(tokens.text_secondary),
-                );
+                ui.label(RichText::new("No staged file changes.").color(tokens.text_secondary));
             } else if compact {
                 ScrollArea::horizontal()
                     .id_salt("kestrel_staged_diff_file_tabs")
@@ -2261,8 +2357,8 @@ fn render_staged_diffs_modal(
                                         .max_height(content_height - 30.0)
                                         .show(ui, |ui| {
                                             for edit in &edits_snapshot {
-                                                let selected_file = selected
-                                                    .is_some_and(|item| item.id == edit.id);
+                                                let selected_file =
+                                                    selected.is_some_and(|item| item.id == edit.id);
                                                 let row = ui.selectable_label(
                                                     selected_file,
                                                     RichText::new(&edit.rel_path)
@@ -2283,7 +2379,9 @@ fn render_staged_diffs_modal(
                                                 ui.label(
                                                     RichText::new(edit.status.as_str())
                                                         .small()
-                                                        .color(staged_edit_status_color(edit, tokens)),
+                                                        .color(staged_edit_status_color(
+                                                            edit, tokens,
+                                                        )),
                                                 );
                                             }
                                         });
