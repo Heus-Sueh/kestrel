@@ -22,6 +22,8 @@ fastframe_icons::icons! {
         Providers => "providers",
         Settings => lucide "settings",
         Download => "download",
+        Share => "share",
+        MoreHorizontal => lucide "ellipsis",
         SidebarToggle => lucide "panel-left",
         Tabs => "tabs",
         Sliders => "sliders",

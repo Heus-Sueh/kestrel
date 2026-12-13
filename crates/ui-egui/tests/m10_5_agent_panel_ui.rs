@@ -994,7 +994,7 @@ fn m10_5_sidebar_project_chat_recognizes_workspace_files_and_first_turn_binds_pr
 }
 
 #[test]
-fn m10_5_streaming_prose_shows_live_agent_working_feedback_and_simplified_approval_dialog() {
+fn m10_5_simplified_approval_dialog_and_zero_idle_repaints() {
     use kestrel_core::domain::{
         ConversationRecord, McpServerId, Message, MessageId, MessageRole, MessageStatus, ModelId,
         PendingToolApproval, ProviderId, SamplingParams,
@@ -1045,14 +1045,6 @@ fn m10_5_streaming_prose_shows_live_agent_working_feedback_and_simplified_approv
             completed_at: None,
         }],
     });
-    state.apply_control_event(ControlEvent::ToolActivityUpdated {
-        conversation_id: conv_id.clone(),
-        tool_call_id: "call_1".into(),
-        server_name: "Agent".into(),
-        tool_name: "propose_edit".into(),
-        action_summary: "Preparing file edit…".into(),
-        phase: ToolActivityPhase::Requested,
-    });
 
     let info = UiLaunchInfo {
         data_dir: PathBuf::from("/tmp/kestrel-agent-panel-ui-test"),
@@ -1066,22 +1058,7 @@ fn m10_5_streaming_prose_shows_live_agent_working_feedback_and_simplified_approv
     let mut ime = false;
     let viewport = Vec2::new(1200.0, 800.0);
 
-    // 1. Live working feedback renders below already-streamed prose while preparing a tool call.
-    let working_out = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime, viewport);
-    let working_text: Vec<&str> = working_out
-        .shapes
-        .iter()
-        .filter_map(|c| match &c.shape {
-            egui::Shape::Text(t) => Some(t.galley.job.text.as_str()),
-            _ => None,
-        })
-        .collect();
-    assert!(
-        working_text.contains(&"Preparing file edit…"),
-        "expected live working feedback pill beneath streamed prose: {working_text:?}"
-    );
-
-    // 2. Simplified approval dialog shows plain human intent & file summary without raw JSON wall.
+    // 1. Simplified approval dialog shows plain human intent & file summary without raw JSON wall.
     state.apply_control_event(ControlEvent::ToolApprovalRequested(PendingToolApproval {
         approval_id: "appr-html".into(),
         conversation_id: conv_id.clone(),
@@ -1128,7 +1105,7 @@ fn m10_5_streaming_prose_shows_live_agent_working_feedback_and_simplified_approv
         "redundant Server line should be removed from approval dialog"
     );
 
-    // 3. After completion & dismissal, UI settles back to zero idle repaints.
+    // 2. After completion & dismissal, UI settles back to zero idle repaints.
     state.pending_tool_approvals.clear();
     state.apply_control_event(ControlEvent::ToolActivityUpdated {
         conversation_id: conv_id.clone(),

@@ -5204,6 +5204,18 @@ async fn run_persisted_chat_turn(
                         &tool_def.server_id,
                         safety_class,
                     );
+                    emit_ignoring_closed(
+                        &ctx,
+                        ControlEvent::ToolActivityUpdated {
+                            conversation_id: conversation_id.clone(),
+                            tool_call_id: call.id.clone(),
+                            server_name: tool_def.server_name.clone(),
+                            tool_name: tool_def.name.clone(),
+                            action_summary: action_summary.clone(),
+                            phase: ToolActivityPhase::Requested,
+                        },
+                    )
+                    .await;
                     let decision = match policy_decision {
                         PolicyDecision::Deny { reason, .. }
                         | PolicyDecision::RequirePlanApproval { reason } => {
@@ -5954,7 +5966,6 @@ async fn run_persisted_chat_turn_inner(
     let mut checkpoint_tracker =
         StreamCheckpointTracker::new(ctx.deps.checkpoint_policy, Instant::now());
     let mut tool_calls_by_index: BTreeMap<usize, ToolCall> = BTreeMap::new();
-    let mut announced_tool_indices: HashSet<usize> = HashSet::new();
 
     loop {
         let next_item = tokio::select! {
@@ -6056,26 +6067,6 @@ async fn run_persisted_chat_turn_inner(
                     entry.name.push_str(&name_val);
                 }
                 entry.arguments_json.push_str(&arguments_delta);
-
-                if !entry.name.is_empty() && announced_tool_indices.insert(index) {
-                    if entry.id.is_empty() {
-                        entry.id = format!("call_{}_{index}", new_ulid());
-                    }
-                    let tool_name = short_tool_name(&entry.name).to_owned();
-                    let action_summary = preparing_tool_activity_summary(&tool_name);
-                    emit_ignoring_closed(
-                        ctx,
-                        ControlEvent::ToolActivityUpdated {
-                            conversation_id: conversation.id.clone(),
-                            tool_call_id: entry.id.clone(),
-                            server_name: "Agent".to_owned(),
-                            tool_name,
-                            action_summary,
-                            phase: ToolActivityPhase::Requested,
-                        },
-                    )
-                    .await;
-                }
             }
             Some(Ok(ChatStreamEvent::Usage(usage))) => {
                 *sse_usage = Some(usage);
@@ -8326,25 +8317,6 @@ fn is_tool_call_json_parse_error(message: &str) -> bool {
         || (lower.contains("missing closing quote") && lower.contains("tool call"))
 }
 
-fn short_tool_name(qualified: &str) -> &str {
-    qualified
-        .rsplit_once("__")
-        .map_or(qualified, |(_, name)| name)
-}
-
-fn preparing_tool_activity_summary(tool_name: &str) -> String {
-    match tool_name {
-        "read_file" => "Reading a file…".to_owned(),
-        "list_dir" => "Checking project files…".to_owned(),
-        "search_code" => "Searching project files…".to_owned(),
-        "propose_edit" => "Preparing file edit…".to_owned(),
-        "run_command" => "Preparing command…".to_owned(),
-        "git_status" | "git_diff" | "git_log" => "Checking Git…".to_owned(),
-        "git_commit" => "Preparing Git commit…".to_owned(),
-        _ => format!("Use {tool_name}"),
-    }
-}
-
 fn escape_unescaped_control_chars_in_json_strings(input: &str) -> String {
     let mut out = String::with_capacity(input.len() + 16);
     let mut in_string = false;
@@ -9745,10 +9717,6 @@ mod tests {
         let fallback = parse_tool_arguments_lenient(truncated);
         assert_eq!(fallback["raw"], truncated);
 
-        assert_eq!(
-            preparing_tool_activity_summary(short_tool_name("native__coding__propose_edit")),
-            "Preparing file edit…"
-        );
         assert!(is_tool_call_json_parse_error(
             "invalid provider response (HTTP None): Failed to parse tool call arguments as JSON: [json.exception.parse_error.101] missing closing quote"
         ));

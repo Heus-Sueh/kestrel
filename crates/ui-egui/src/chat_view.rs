@@ -18,8 +18,8 @@ use fastframe_ui::{
 use fastframe_ui_editor::{CodeEditor, Language};
 use kestrel_core::chat_service::unix_timestamp_secs;
 use kestrel_core::domain::{
-    CapabilitySupport, ExportFormat, InferenceStats, MessageId, MessageRole, MessageStatus,
-    ModelId, ProviderId, TokenUsage,
+    CapabilitySupport, ConversationId, ExportFormat, InferenceStats, MessageId, MessageRole,
+    MessageStatus, ModelId, ProviderId, TokenUsage,
 };
 use kestrel_core::events::{AppCommand, ToolActivityPhase};
 use kestrel_core::export::suggested_export_filename;
@@ -275,10 +275,10 @@ fn render_active_chat_layout(
         return;
     }
 
-    // Calm borderless chat header with project context and conversation actions.
+    // Calm ChatGPT-style borderless chat header with conversation title and icon-only actions.
     let header_frame = Frame::NONE
         .fill(tokens.bg_canvas)
-        .inner_margin(Margin::symmetric(16, 10));
+        .inner_margin(Margin::symmetric(20, 10));
     Panel::top("kestrel_chat_header")
         .frame(header_frame)
         .show_separator_line(false)
@@ -462,17 +462,17 @@ fn render_active_conversation_header_contents(
     tokens: &ThemeTokens,
     on_command: &mut dyn FnMut(AppCommand),
 ) {
-    ui.horizontal_wrapped(|ui| {
+    let font_scale = state.settings.font_scale.clamp(0.85, 1.60);
+    let mut deferred_delete: Option<(ConversationId, String)> = None;
+    let mut deferred_rename: Option<(ConversationId, String)> = None;
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
         if state.settings.sidebar_collapsed {
             render_expand_sidebar_button(ui, state, tokens, on_command);
         }
 
-        if state.installed_models().len() > 1 || state.settings.advanced_mode {
-            render_model_picker_combo(ui, state, tokens, "kestrel_chat_model_picker", on_command);
-        }
-        render_active_project_chip(ui, state, tokens, on_command);
-
-        let mut persisted_conv_for_export = None;
+        let mut persisted_conv = None;
         if state.active_chat.ephemeral {
             let accent_fg = ui.visuals().hyperlink_color;
             ui.add(
@@ -500,131 +500,218 @@ fn render_active_conversation_header_contents(
                 }
             }
         } else if let Some(conv) = state.active_chat.conversation.clone() {
-            if let Some(assistant_name) = conv
-                .assistant_id
-                .as_deref()
-                .and_then(|aid| state.assistants.iter().find(|a| a.id.as_str() == aid))
-                .map(|a| a.name.clone())
-            {
-                ui.add(
-                    fastframe_ui::Tag::custom(
-                        assistant_name,
-                        tokens.bg_input,
-                        tokens.text_secondary,
-                        tokens.border_subtle,
-                    )
-                    .small()
-                    .rounded_full(),
-                );
-            }
-            persisted_conv_for_export = Some(conv);
+            let max_title_w = (ui.available_width() - 220.0).clamp(100.0, 480.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(max_title_w, 24.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let title_lbl = ui.add(
+                        Label::new(
+                            RichText::new(&conv.title)
+                                .font(fastframe_fonts::Weight::Medium.font_id(14.5 * font_scale))
+                                .color(tokens.text_primary),
+                        )
+                        .truncate(),
+                    );
+                    title_lbl.widget_info(|| {
+                        WidgetInfo::labeled(Role::Label, true, format!("Chat: {}", conv.title))
+                    });
+                    render_active_project_chip(ui, state, tokens, on_command);
+                    if let Some(assistant_name) = conv
+                        .assistant_id
+                        .as_deref()
+                        .and_then(|aid| state.assistants.iter().find(|a| a.id.as_str() == aid))
+                        .map(|a| a.name.clone())
+                    {
+                        ui.add(
+                            fastframe_ui::Tag::custom(
+                                assistant_name,
+                                tokens.bg_input,
+                                tokens.text_secondary,
+                                tokens.border_subtle,
+                            )
+                            .small()
+                            .rounded_full(),
+                        );
+                    }
+                },
+            );
+            persisted_conv = Some(conv);
+        } else {
+            render_active_project_chip(ui, state, tokens, on_command);
         }
 
+        if state.installed_models().len() > 1 || state.settings.advanced_mode {
+            render_model_picker_combo(ui, state, tokens, "kestrel_chat_model_picker", on_command);
+        }
+
+        // Right-aligned ChatGPT-style icon-only ghost controls: [... ] [Share] [Sliders] [Panel]
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
             render_agent_panel_toggle(ui, state, tokens);
-            if let Some(conv) = persisted_conv_for_export {
-                let export_btn = ui
-                    .menu_button(
-                        (
-                            icon_atom(Icon::Download, 13.0, tokens.text_muted),
-                            RichText::new("Export").small().color(tokens.text_muted),
-                        ),
-                        |ui| {
-                            let copy_md = ui.button("Copy Markdown");
-                            copy_md.widget_info(|| {
-                                WidgetInfo::labeled(
-                                    Role::Button,
-                                    true,
-                                    "Copy conversation as Markdown",
-                                )
-                            });
-                            if copy_md.clicked() {
-                                let mut cmds = Vec::new();
-                                state.request_export_conversation(
-                                    conv.id.clone(),
-                                    ExportFormat::Markdown,
-                                    None,
-                                    &mut cmds,
-                                );
-                                for cmd in cmds {
-                                    on_command(cmd);
-                                }
-                                ui.close();
-                            }
 
-                            let copy_json = ui.button("Copy JSON");
-                            copy_json.widget_info(|| {
-                                WidgetInfo::labeled(Role::Button, true, "Copy conversation as JSON")
-                            });
-                            if copy_json.clicked() {
-                                let mut cmds = Vec::new();
-                                state.request_export_conversation(
-                                    conv.id.clone(),
-                                    ExportFormat::Json,
-                                    None,
-                                    &mut cmds,
-                                );
-                                for cmd in cmds {
-                                    on_command(cmd);
-                                }
-                                ui.close();
-                            }
+            let params_open = state.active_chat.params_drawer_open;
+            let params_icon_color = if params_open {
+                tokens.text_primary
+            } else {
+                tokens.text_secondary
+            };
+            let params_btn = ui
+                .add(
+                    fastframe_ui::Button::icon_only(Icon::Sliders.image(params_icon_color, 15.0))
+                        .small()
+                        .selected(params_open)
+                        .accessibility_label("Toggle conversation parameters")
+                        .tooltip("Chat instructions & parameters"),
+                )
+                .on_hover_text("Chat instructions & parameters");
+            if params_btn.clicked() {
+                state.active_chat.params_drawer_open = !state.active_chat.params_drawer_open;
+            }
 
-                            ui.separator();
+            if let Some(conv) = persisted_conv {
+                let export_resp = egui::containers::menu::MenuButton::from_button(
+                    Button::new(icon_atom(Icon::Share, 15.0, tokens.text_secondary))
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(6))
+                        .min_size(Vec2::splat(26.0)),
+                )
+                .ui(ui, |ui| {
+                    let copy_md = ui.button("Copy Markdown");
+                    copy_md.widget_info(|| {
+                        WidgetInfo::labeled(Role::Button, true, "Copy conversation as Markdown")
+                    });
+                    if copy_md.clicked() {
+                        let mut cmds = Vec::new();
+                        state.request_export_conversation(
+                            conv.id.clone(),
+                            ExportFormat::Markdown,
+                            None,
+                            &mut cmds,
+                        );
+                        for cmd in cmds {
+                            on_command(cmd);
+                        }
+                        ui.close();
+                    }
 
-                            let save_md = ui.button("Save Markdown to Exports");
-                            save_md.widget_info(|| {
-                                WidgetInfo::labeled(Role::Button, true, "Save Markdown export file")
-                            });
-                            if save_md.clicked() {
-                                let file = suggested_export_filename(
-                                    &conv.title,
-                                    ExportFormat::Markdown,
-                                    unix_timestamp_secs(),
-                                );
-                                let mut cmds = Vec::new();
-                                state.request_export_conversation(
-                                    conv.id.clone(),
-                                    ExportFormat::Markdown,
-                                    Some(exports_dir.join(file)),
-                                    &mut cmds,
-                                );
-                                for cmd in cmds {
-                                    on_command(cmd);
-                                }
-                                ui.close();
-                            }
+                    let copy_json = ui.button("Copy JSON");
+                    copy_json.widget_info(|| {
+                        WidgetInfo::labeled(Role::Button, true, "Copy conversation as JSON")
+                    });
+                    if copy_json.clicked() {
+                        let mut cmds = Vec::new();
+                        state.request_export_conversation(
+                            conv.id.clone(),
+                            ExportFormat::Json,
+                            None,
+                            &mut cmds,
+                        );
+                        for cmd in cmds {
+                            on_command(cmd);
+                        }
+                        ui.close();
+                    }
 
-                            let save_json = ui.button("Save JSON to Exports");
-                            save_json.widget_info(|| {
-                                WidgetInfo::labeled(Role::Button, true, "Save JSON export file")
-                            });
-                            if save_json.clicked() {
-                                let file = suggested_export_filename(
-                                    &conv.title,
-                                    ExportFormat::Json,
-                                    unix_timestamp_secs(),
-                                );
-                                let mut cmds = Vec::new();
-                                state.request_export_conversation(
-                                    conv.id.clone(),
-                                    ExportFormat::Json,
-                                    Some(exports_dir.join(file)),
-                                    &mut cmds,
-                                );
-                                for cmd in cmds {
-                                    on_command(cmd);
-                                }
-                                ui.close();
-                            }
-                        },
-                    )
-                    .response;
-                export_btn
+                    ui.separator();
+
+                    let save_md = ui.button("Save Markdown to Exports");
+                    save_md.widget_info(|| {
+                        WidgetInfo::labeled(Role::Button, true, "Save Markdown export file")
+                    });
+                    if save_md.clicked() {
+                        let file = suggested_export_filename(
+                            &conv.title,
+                            ExportFormat::Markdown,
+                            unix_timestamp_secs(),
+                        );
+                        let mut cmds = Vec::new();
+                        state.request_export_conversation(
+                            conv.id.clone(),
+                            ExportFormat::Markdown,
+                            Some(exports_dir.join(file)),
+                            &mut cmds,
+                        );
+                        for cmd in cmds {
+                            on_command(cmd);
+                        }
+                        ui.close();
+                    }
+
+                    let save_json = ui.button("Save JSON to Exports");
+                    save_json.widget_info(|| {
+                        WidgetInfo::labeled(Role::Button, true, "Save JSON export file")
+                    });
+                    if save_json.clicked() {
+                        let file = suggested_export_filename(
+                            &conv.title,
+                            ExportFormat::Json,
+                            unix_timestamp_secs(),
+                        );
+                        let mut cmds = Vec::new();
+                        state.request_export_conversation(
+                            conv.id.clone(),
+                            ExportFormat::Json,
+                            Some(exports_dir.join(file)),
+                            &mut cmds,
+                        );
+                        for cmd in cmds {
+                            on_command(cmd);
+                        }
+                        ui.close();
+                    }
+                })
+                .0
+                .on_hover_text("Export conversation");
+                export_resp
                     .widget_info(|| WidgetInfo::labeled(Role::Button, true, "Export conversation"));
+
+                let more_resp = egui::containers::menu::MenuButton::from_button(
+                    Button::new(icon_atom(Icon::MoreHorizontal, 15.0, tokens.text_secondary))
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(6))
+                        .min_size(Vec2::splat(26.0)),
+                )
+                .ui(ui, |ui| {
+                    let rename_btn = ui.button("Rename chat");
+                    if rename_btn.clicked() {
+                        deferred_rename = Some((conv.id.clone(), conv.title.clone()));
+                        ui.close();
+                    }
+                    if state.settings.advanced_mode && !state.active_chat.context_history.is_empty()
+                    {
+                        let inspect_btn = ui.button("Context Inspector");
+                        if inspect_btn.clicked() {
+                            state.context_inspector_open = true;
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    let del_btn =
+                        ui.button(RichText::new("Delete chat").color(tokens.status_error));
+                    if del_btn.clicked() {
+                        deferred_delete = Some((conv.id.clone(), conv.title.clone()));
+                        ui.close();
+                    }
+                })
+                .0
+                .on_hover_text("More chat options");
+                more_resp
+                    .widget_info(|| WidgetInfo::labeled(Role::Button, true, "More chat options"));
             }
         });
     });
+
+    if let Some((cid, title)) = deferred_rename {
+        state.sidebar_renaming = Some((cid, title));
+        state.focus_sidebar_rename_requested = true;
+    }
+    if let Some((cid, title)) = deferred_delete {
+        state.request_delete_conversation(cid, title);
+    }
 }
 
 fn render_active_project_chip(
@@ -1311,270 +1398,109 @@ fn render_message_stream(
                                 &mut commit_edit,
                                 &mut cancel_edit,
                             );
-                        } else {
-                            if !content.is_empty() {
-                                let _ = md_cache.render_message(
-                                    ui, tokens, &msg_id, rev, &content, md_style,
-                                );
-                            }
-
-                            let mut rendered_call_ids: Vec<String> = Vec::new();
-                            if let Some(calls) = msg_metadata
-                                .get("tool_calls")
-                                .and_then(|v| v.as_array())
-                                .filter(|arr| !arr.is_empty())
-                            {
-                                if !content.is_empty() {
-                                    ui.add_space(8.0);
-                                }
-                                let any_call_active = calls.iter().any(|call| {
-                                    call.get("id")
-                                        .and_then(|v| v.as_str())
-                                        .and_then(|call_id| {
-                                            conv_id.as_ref().and_then(|cid| {
-                                                state
-                                                    .tool_activity
-                                                    .get(&(cid.clone(), call_id.to_owned()))
-                                            })
-                                        })
-                                        .is_some_and(|act| {
-                                            matches!(
-                                                act.phase,
-                                                ToolActivityPhase::Requested
-                                                    | ToolActivityPhase::AwaitingApproval
-                                                    | ToolActivityPhase::Running
-                                            )
-                                        })
+                        } else if !content.is_empty() {
+                            let _ = md_cache.render_message(
+                                ui, tokens, &msg_id, rev, &content, md_style,
+                            );
+                        } else if let Some(calls) = msg_metadata
+                            .get("tool_calls")
+                            .and_then(|v| v.as_array())
+                            .filter(|arr| !arr.is_empty())
+                        {
+                            Frame::NONE
+                                .fill(tokens.bg_elevated)
+                                .stroke(Stroke::new(1.0, tokens.border_subtle))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(10, 6))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new("Working…")
+                                            .small()
+                                            .color(tokens.text_secondary),
+                                    );
+                                    for call in calls {
+                                        let call_id = call.get("id").and_then(|v| v.as_str());
+                                        let Some(call_id) = call_id else {
+                                            continue;
+                                        };
+                                        let activity = conv_id.as_ref().and_then(|conv_id| {
+                                            state
+                                                .tool_activity
+                                                .get(&(conv_id.clone(), call_id.to_owned()))
+                                        });
+                                        if let Some(activity) = activity {
+                                            let status = match activity.phase {
+                                                ToolActivityPhase::Requested => "Queued",
+                                                ToolActivityPhase::AwaitingApproval => {
+                                                    "Waiting for approval"
+                                                }
+                                                ToolActivityPhase::Running => "Running",
+                                                ToolActivityPhase::Completed => "Completed",
+                                                ToolActivityPhase::Denied => "Denied",
+                                                ToolActivityPhase::Failed => "Failed",
+                                            };
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.label(
+                                                    RichText::new(user_facing_tool_summary(
+                                                        &activity.action_summary,
+                                                    ))
+                                                    .small()
+                                                    .color(tokens.text_primary),
+                                                );
+                                                ui.label(
+                                                    RichText::new(status)
+                                                        .small()
+                                                        .color(tokens.text_secondary),
+                                                );
+                                            });
+                                        } else {
+                                            ui.label(
+                                                RichText::new("Starting…")
+                                                    .small()
+                                                    .color(tokens.text_secondary),
+                                            );
+                                        }
+                                    }
                                 });
+                        } else if status == MessageStatus::Streaming {
+                            if let Some(loading_name) = state.active_loading_model_label() {
                                 Frame::NONE
                                     .fill(tokens.bg_elevated)
                                     .stroke(Stroke::new(1.0, tokens.border_subtle))
-                                    .corner_radius(CornerRadius::same(10))
-                                    .inner_margin(Margin::symmetric(12, 8))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(Margin::symmetric(10, 8))
                                     .show(ui, |ui| {
-                                        if any_call_active {
-                                            ui.horizontal(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 6.0;
-                                                ui.label(
-                                                    RichText::new("Working…")
-                                                        .small()
-                                                        .strong()
-                                                        .color(tokens.text_secondary),
-                                                );
-                                            });
-                                            ui.add_space(4.0);
-                                        }
-                                        for call in calls {
-                                            let call_id = call.get("id").and_then(|v| v.as_str());
-                                            let Some(call_id) = call_id else {
-                                                continue;
-                                            };
-                                            rendered_call_ids.push(call_id.to_owned());
-                                            let activity = conv_id.as_ref().and_then(|conv_id| {
-                                                state
-                                                    .tool_activity
-                                                    .get(&(conv_id.clone(), call_id.to_owned()))
-                                            });
-                                            if let Some(activity) = activity {
-                                                let (status_label, status_color, show_spinner) =
-                                                    match activity.phase {
-                                                        ToolActivityPhase::Requested => (
-                                                            "Preparing…",
-                                                            tokens.text_secondary,
-                                                            true,
-                                                        ),
-                                                        ToolActivityPhase::AwaitingApproval => (
-                                                            "Waiting for approval",
-                                                            tokens.status_warn,
-                                                            false,
-                                                        ),
-                                                        ToolActivityPhase::Running => (
-                                                            "Running…",
-                                                            tokens.accent_primary,
-                                                            true,
-                                                        ),
-                                                        ToolActivityPhase::Completed => {
-                                                            ("Done", tokens.status_ok, false)
-                                                        }
-                                                        ToolActivityPhase::Denied => {
-                                                            ("Denied", tokens.text_muted, false)
-                                                        }
-                                                        ToolActivityPhase::Failed => {
-                                                            ("Failed", tokens.status_error, false)
-                                                        }
-                                                    };
-                                                ui.horizontal_wrapped(|ui| {
-                                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                                    if show_spinner {
-                                                        ui.add(
-                                                            egui::Spinner::new()
-                                                                .size(12.0)
-                                                                .color(status_color),
-                                                        );
-                                                    } else if activity.phase
-                                                        == ToolActivityPhase::AwaitingApproval
-                                                    {
-                                                        let (dot_rect, _) = ui.allocate_exact_size(
-                                                            Vec2::splat(8.0),
-                                                            egui::Sense::hover(),
-                                                        );
-                                                        ui.painter().circle_filled(
-                                                            dot_rect.center(),
-                                                            3.5,
-                                                            tokens.status_warn,
-                                                        );
-                                                    }
-                                                    ui.label(
-                                                        RichText::new(user_facing_tool_summary(
-                                                            &activity.action_summary,
-                                                        ))
-                                                        .small()
-                                                        .color(tokens.text_primary),
-                                                    );
-                                                    ui.label(
-                                                        RichText::new(status_label)
-                                                            .small()
-                                                            .color(status_color),
-                                                    );
-                                                });
-                                            } else {
-                                                ui.label(
-                                                    RichText::new("Starting…")
-                                                        .small()
-                                                        .color(tokens.text_secondary),
-                                                );
-                                            }
-                                        }
-                                    });
-                            }
-
-                            if status == MessageStatus::Streaming {
-                                if content.is_empty()
-                                    && let Some(loading_name) = state.active_loading_model_label()
-                                {
-                                    Frame::NONE
-                                        .fill(tokens.bg_elevated)
-                                        .stroke(Stroke::new(1.0, tokens.border_subtle))
-                                        .corner_radius(CornerRadius::same(8))
-                                        .inner_margin(Margin::symmetric(10, 8))
-                                        .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.spinner();
-                                                let lbl_text = format!(
-                                                    "Loading {loading_name} into memory…"
-                                                );
-                                                let lbl = ui.label(
-                                                    RichText::new(&lbl_text)
-                                                        .small()
-                                                        .strong()
-                                                        .color(tokens.text_primary),
-                                                );
-                                                lbl.widget_info(|| {
-                                                    WidgetInfo::labeled(
-                                                        Role::Label,
-                                                        true,
-                                                        lbl_text.clone(),
-                                                    )
-                                                });
-                                            });
-                                            ui.add_space(4.0);
-                                            ui.add(
-                                                egui::ProgressBar::new(0.35)
-                                                    .desired_width(220.0)
-                                                    .desired_height(6.0)
-                                                    .animate(true),
+                                        ui.horizontal(|ui| {
+                                            ui.spinner();
+                                            let lbl_text = format!(
+                                                "Loading {loading_name} into memory…"
                                             );
-                                        });
-                                } else {
-                                    let live_activity = conv_id.as_ref().and_then(|cid| {
-                                        state
-                                            .tool_activity_order
-                                            .iter()
-                                            .rev()
-                                            .filter(|(c, call_id)| {
-                                                c == cid && !rendered_call_ids.contains(call_id)
-                                            })
-                                            .find_map(|key| state.tool_activity.get(key))
-                                            .filter(|act| {
-                                                matches!(
-                                                    act.phase,
-                                                    ToolActivityPhase::Requested
-                                                        | ToolActivityPhase::AwaitingApproval
-                                                        | ToolActivityPhase::Running
-                                                )
-                                            })
-                                    });
-
-                                    if !content.is_empty() || !rendered_call_ids.is_empty() {
-                                        ui.add_space(8.0);
-                                    }
-
-                                    let (status_text, status_color, animate) =
-                                        if let Some(act) = live_activity {
-                                            let summary =
-                                                user_facing_tool_summary(&act.action_summary);
-                                            match act.phase {
-                                                ToolActivityPhase::AwaitingApproval => (
-                                                    format!("Waiting for approval · {summary}"),
-                                                    tokens.status_warn,
-                                                    false,
-                                                ),
-                                                ToolActivityPhase::Requested
-                                                | ToolActivityPhase::Running => {
-                                                    (summary.to_owned(), tokens.text_secondary, true)
-                                                }
-                                                _ => (
-                                                    "Working…".to_owned(),
-                                                    tokens.text_secondary,
+                                            let lbl = ui.label(
+                                                RichText::new(&lbl_text)
+                                                    .small()
+                                                    .strong()
+                                                    .color(tokens.text_primary),
+                                            );
+                                            lbl.widget_info(|| {
+                                                WidgetInfo::labeled(
+                                                    Role::Label,
                                                     true,
-                                                ),
-                                            }
-                                        } else if content.is_empty() {
-                                            ("Thinking…".to_owned(), tokens.text_muted, true)
-                                        } else {
-                                            ("Working…".to_owned(), tokens.text_muted, true)
-                                        };
-
-                                    Frame::NONE
-                                        .fill(tokens.bg_elevated)
-                                        .stroke(Stroke::new(1.0, tokens.border_subtle))
-                                        .corner_radius(CornerRadius::same(16))
-                                        .inner_margin(Margin::symmetric(10, 5))
-                                        .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 7.0;
-                                                if animate {
-                                                    ui.add(
-                                                        egui::Spinner::new()
-                                                            .size(12.0)
-                                                            .color(tokens.accent_primary),
-                                                    );
-                                                } else {
-                                                    let (dot_rect, _) = ui.allocate_exact_size(
-                                                        Vec2::splat(8.0),
-                                                        egui::Sense::hover(),
-                                                    );
-                                                    ui.painter().circle_filled(
-                                                        dot_rect.center(),
-                                                        3.5,
-                                                        status_color,
-                                                    );
-                                                }
-                                                let lbl = ui.label(
-                                                    RichText::new(&status_text)
-                                                        .small()
-                                                        .color(status_color),
-                                                );
-                                                lbl.widget_info(|| {
-                                                    WidgetInfo::labeled(
-                                                        Role::Label,
-                                                        true,
-                                                        status_text.clone(),
-                                                    )
-                                                });
+                                                    lbl_text.clone(),
+                                                )
                                             });
                                         });
-                                }
+                                        ui.add_space(4.0);
+                                        ui.add(
+                                            egui::ProgressBar::new(0.35)
+                                                .desired_width(220.0)
+                                                .desired_height(6.0)
+                                                .animate(true),
+                                        );
+                                    });
+                            } else {
+                                ui.label(
+                                    RichText::new("Thinking…").small().color(tokens.text_muted),
+                                );
                             }
                         }
 
