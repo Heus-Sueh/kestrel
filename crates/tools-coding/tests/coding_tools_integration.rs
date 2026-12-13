@@ -42,7 +42,50 @@ async fn registered_propose_edit_creates_file_in_plain_folder_without_git_metada
 
     let tools = registry.list_native_tools(&ctx);
     assert!(tools.iter().any(|tool| tool.name == "propose_edit"));
+    assert!(
+        !tools.iter().any(|tool| tool.name.starts_with("git_")),
+        "plain non-Git folder must not expose git_* tools to the model: {:?}",
+        tools.iter().map(|t| &t.name).collect::<Vec<_>>()
+    );
     assert!(!workspace.path().join(".git").exists());
+
+    // ToolRegistry refuses git_commit in a non-Git folder, and calling the provider directly
+    // explains that Git is not needed to save files.
+    let via_registry = registry
+        .call_native(
+            &ctx,
+            "bad-git-reg".into(),
+            "coding__git_commit",
+            json!({ "message": "save file" }),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(
+        via_registry.is_none(),
+        "ToolRegistry must not expose coding__git_commit in a plain non-Git folder"
+    );
+    let git_call = kestrel_core::tools::NativeToolProvider::call_tool(
+        &CodingToolProvider::new(),
+        &ctx,
+        "bad-git".into(),
+        "coding__git_commit",
+        json!({ "message": "save file" }),
+        CancellationToken::new(),
+    )
+    .await
+    .expect("returns structured tool error");
+    assert!(git_call.result.is_error);
+    assert!(
+        git_call.result.content.contains("Git is NOT required"),
+        "non-Git error should guide model away from Git: {}",
+        git_call.result.content
+    );
+    assert!(
+        !git_call
+            .result
+            .content
+            .contains("fatal: not a git repository")
+    );
 
     let outcome = registry
         .call_native(
@@ -61,6 +104,14 @@ async fn registered_propose_edit_creates_file_in_plain_folder_without_git_metada
         .expect("proposal should be staged");
 
     assert!(!outcome.result.is_error, "{}", outcome.result.content);
+    assert!(
+        outcome
+            .result
+            .content
+            .contains("no Git repository or git_commit is needed"),
+        "propose_edit result should clarify no Git commit is required: {}",
+        outcome.result.content
+    );
     let edit = outcome.staged_edit.expect("new file should be reviewable");
     let file = workspace.path().join("notes/hello.md");
     assert!(
@@ -321,6 +372,20 @@ async fn real_git_repo_status_diff_commit_log_and_bounded_command() {
 
     let policy = WorkspacePolicy::new(dir.path()).unwrap();
     let cancel = CancellationToken::new();
+
+    let mut registry = ToolRegistry::new();
+    registry.register(std::sync::Arc::new(CodingToolProvider::new()));
+    let git_tools = registry.list_native_tools(&ToolExecutionContext {
+        project_id: None,
+        project_root: Some(dir.path().to_path_buf()),
+        conversation_id: None,
+    });
+    for expected in ["git_status", "git_diff", "git_log", "git_commit"] {
+        assert!(
+            git_tools.iter().any(|t| t.name == expected),
+            "Git repository should expose {expected}"
+        );
+    }
 
     fs::write(dir.path().join("README.md"), "hello world\n").unwrap();
     let st = git_status(&policy, cancel.clone()).await.unwrap();

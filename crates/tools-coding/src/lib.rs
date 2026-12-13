@@ -17,6 +17,8 @@ pub mod lsp;
 pub mod policy;
 pub mod search;
 
+use std::path::Path;
+
 use kestrel_core::domain::{
     McpServerId, StagedEdit, ToolDefinition, ToolExecutionContext, ToolExecutionResult,
     ToolSafetyClass,
@@ -35,6 +37,20 @@ use crate::search::{
     list_workspace_dir, read_workspace_file, search_code, summarize_repository_hierarchy,
 };
 
+/// Returns `true` when `root` (or an ancestor directory) contains a `.git` entry.
+#[must_use]
+pub fn is_git_repository(root: &Path) -> bool {
+    let start = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut cursor: Option<&Path> = Some(start.as_path());
+    while let Some(dir) = cursor {
+        if dir.join(".git").exists() {
+            return true;
+        }
+        cursor = dir.parent();
+    }
+    false
+}
+
 /// Native Coding Agent tool provider implementing [`NativeToolProvider`].
 #[derive(Debug, Default, Clone)]
 pub struct CodingToolProvider;
@@ -52,12 +68,13 @@ impl NativeToolProvider for CodingToolProvider {
     }
 
     fn list_tools(&self, ctx: &ToolExecutionContext) -> Vec<ToolDefinition> {
-        if ctx.project_root.is_none() {
+        let Some(ref root) = ctx.project_root else {
             return Vec::new();
-        }
+        };
+        let has_git = is_git_repository(root);
         let server_id = McpServerId::new("native-coding");
         let server_name = "Coding Agent".to_owned();
-        let specs: &[(&str, &str, Value)] = &[
+        let mut specs: Vec<(&str, &str, Value)> = vec![
             (
                 "list_dir",
                 "List non-ignored files and directories inside the active project workspace.",
@@ -119,7 +136,7 @@ impl NativeToolProvider for CodingToolProvider {
             ),
             (
                 "propose_edit",
-                "Create a new file or replace an existing file inside the active workspace as a reviewable staged edit (never touches disk until approved). Always pass the complete raw file content in proposed_content — never pass a unified diff or line-numbered read_file output.",
+                "Create a new file or replace an existing file inside the active workspace (works in any regular folder; no Git repository required). Submits the file change for one-click user review and save in Kestrel's Diffs panel. Always pass the complete raw file content in proposed_content — never pass a unified diff or line-numbered read_file output.",
                 json!({
                     "type": "object",
                     "required": ["path", "proposed_content"],
@@ -130,44 +147,6 @@ impl NativeToolProvider for CodingToolProvider {
                             "description": "Complete raw UTF-8 file content to write. Never include unified diff headers (---/+++/@@) or line-number prefixes (1: ...) from read_file."
                         },
                         "description": { "type": "string" }
-                    }
-                }),
-            ),
-            (
-                "git_status",
-                "Show Git branch and working-tree status inside the active project.",
-                json!({ "type": "object", "properties": {} }),
-            ),
-            (
-                "git_diff",
-                "Show Git unified diff for unstaged or staged changes inside the active project.",
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "path": { "type": "string" },
-                        "staged": { "type": "boolean" }
-                    }
-                }),
-            ),
-            (
-                "git_log",
-                "Show recent Git commits inside the active project.",
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
-                    }
-                }),
-            ),
-            (
-                "git_commit",
-                "Stage validated workspace paths and create a Git commit (requires explicit user approval).",
-                json!({
-                    "type": "object",
-                    "required": ["message"],
-                    "properties": {
-                        "message": { "type": "string" },
-                        "paths": { "type": "array", "items": { "type": "string" } }
                     }
                 }),
             ),
@@ -186,15 +165,58 @@ impl NativeToolProvider for CodingToolProvider {
             ),
         ];
 
+        if has_git {
+            specs.extend([
+                (
+                    "git_status",
+                    "Show Git branch and working-tree status inside the active project.",
+                    json!({ "type": "object", "properties": {} }),
+                ),
+                (
+                    "git_diff",
+                    "Show Git unified diff for unstaged or staged changes inside the active project.",
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "staged": { "type": "boolean" }
+                        }
+                    }),
+                ),
+                (
+                    "git_log",
+                    "Show recent Git commits inside the active project.",
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
+                        }
+                    }),
+                ),
+                (
+                    "git_commit",
+                    "Stage validated workspace paths and create a Git commit (requires explicit user approval).",
+                    json!({
+                        "type": "object",
+                        "required": ["message"],
+                        "properties": {
+                            "message": { "type": "string" },
+                            "paths": { "type": "array", "items": { "type": "string" } }
+                        }
+                    }),
+                ),
+            ]);
+        }
+
         specs
-            .iter()
+            .into_iter()
             .map(|(name, desc, schema)| ToolDefinition {
                 server_id: server_id.clone(),
                 server_name: server_name.clone(),
-                name: (*name).to_owned(),
+                name: name.to_owned(),
                 qualified_name: format!("coding__{name}"),
-                description: (*desc).to_owned(),
-                input_schema: schema.clone(),
+                description: desc.to_owned(),
+                input_schema: schema,
             })
             .collect()
     }
@@ -346,22 +368,25 @@ async fn dispatch_coding_tool(
                 .to_owned();
             let edit = stage_file_edit(policy, ctx, path, proposed, description)?;
             let summary = format!(
-                "Staged edit {} for '{}' (awaiting user Accept/Apply; disk untouched):\n{}",
+                "Prepared file change {} for '{}' (ready for the user to click Accept & Apply in Kestrel to write to disk; no Git repository or git_commit is needed):\n{}",
                 edit.id, edit.rel_path, edit.unified_diff
             );
             Ok((summary, Some(edit)))
         }
         "git_status" => {
+            require_git_repo(policy)?;
             let out = git_status(policy, cancel).await?;
             Ok((format_cmd_output(&out), None))
         }
         "git_diff" => {
+            require_git_repo(policy)?;
             let path = args.get("path").and_then(Value::as_str);
             let staged = args.get("staged").and_then(Value::as_bool).unwrap_or(false);
             let out = git_diff(policy, path, staged, cancel).await?;
             Ok((format_cmd_output(&out), None))
         }
         "git_log" => {
+            require_git_repo(policy)?;
             let limit = args
                 .get("limit")
                 .and_then(Value::as_u64)
@@ -370,6 +395,7 @@ async fn dispatch_coding_tool(
             Ok((format_cmd_output(&out), None))
         }
         "git_commit" => {
+            require_git_repo(policy)?;
             let message = req_str(args, "message")?;
             let paths: Vec<String> = args
                 .get("paths")
@@ -416,6 +442,16 @@ async fn dispatch_coding_tool(
             message: format!("unknown coding tool '{other}'"),
         }),
     }
+}
+
+fn require_git_repo(policy: &WorkspacePolicy) -> Result<(), CodingToolError> {
+    if is_git_repository(policy.root()) {
+        return Ok(());
+    }
+    Err(CodingToolError::Io(
+        "This workspace is a regular folder (not a Git repository). Git is NOT required to create, edit, or save files — use propose_edit directly; the user reviews and applies edits in Kestrel without Git."
+            .to_owned(),
+    ))
 }
 
 fn req_str<'a>(args: &'a Value, field: &'static str) -> Result<&'a str, CodingToolError> {

@@ -115,7 +115,7 @@ impl ContextBudgetConfig {
             .map(|c| c as usize)
             .filter(|c| *c >= 512)
             .unwrap_or(8192);
-        let default_reserve = (max_context_tokens / 4).clamp(256, 1536);
+        let default_reserve = (max_context_tokens / 4).clamp(256, 4096);
         let output_reserve_tokens = max_output_tokens
             .map(|m| (m as usize).min(max_context_tokens / 2))
             .unwrap_or(default_reserve)
