@@ -216,43 +216,91 @@ fn render_files(
         .map(|(_, path)| path);
 
     if let Some(path) = selected_file {
-        let avail_h = ui.available_height().max(260.0);
-        let default_list_h = (avail_h * 0.34).clamp(96.0, 220.0);
-        let max_list_h = (avail_h - 140.0).max(96.0);
+        let avail_w = ui.available_width().max(260.0);
+        let avail_h = ui.available_height().max(220.0);
 
         ui.allocate_ui_with_layout(
-            egui::vec2(ui.available_width(), avail_h),
+            egui::vec2(avail_w, avail_h),
             Layout::top_down(Align::Min),
             |ui| {
-                ResizablePanelGroup::vertical("kestrel_agent_files_split")
-                    .panel(
-                        ResizablePanel::new()
-                            .size(default_list_h)
-                            .size_range(80.0..=max_list_h),
-                    )
-                    .panel(ResizablePanel::new().size_range(120.0..=f32::INFINITY))
-                    .show(ui, |ui, index| {
-                        if index == 0 {
-                            render_file_tree(
-                                ui,
-                                state,
-                                tokens,
-                                &project_id,
-                                &current_path,
-                                on_command,
-                            );
-                        } else {
-                            ui.add_space(6.0);
-                            render_selected_file_preview(
-                                ui,
-                                state,
-                                tokens,
-                                &project_id,
-                                &path,
-                                on_command,
-                            );
-                        }
-                    });
+                if avail_w >= 300.0 {
+                    let default_tree_w = (avail_w * 0.34).clamp(140.0, 230.0);
+                    let max_tree_w = (avail_w - 160.0).max(120.0);
+                    ResizablePanelGroup::horizontal("kestrel_agent_files_split")
+                        .panel(
+                            ResizablePanel::new()
+                                .size(default_tree_w)
+                                .size_range(120.0..=max_tree_w),
+                        )
+                        .panel(ResizablePanel::new().size_range(150.0..=f32::INFINITY))
+                        .show(ui, |ui, index| {
+                            if index == 0 {
+                                egui::Frame::NONE
+                                    .inner_margin(egui::Margin {
+                                        right: 6,
+                                        ..egui::Margin::ZERO
+                                    })
+                                    .show(ui, |ui| {
+                                        render_file_tree(
+                                            ui,
+                                            state,
+                                            tokens,
+                                            &project_id,
+                                            &current_path,
+                                            on_command,
+                                        );
+                                    });
+                            } else {
+                                egui::Frame::NONE
+                                    .inner_margin(egui::Margin {
+                                        left: 10,
+                                        ..egui::Margin::ZERO
+                                    })
+                                    .show(ui, |ui| {
+                                        render_selected_file_preview(
+                                            ui,
+                                            state,
+                                            tokens,
+                                            &project_id,
+                                            &path,
+                                            on_command,
+                                        );
+                                    });
+                            }
+                        });
+                } else {
+                    let default_list_h = (avail_h * 0.34).clamp(96.0, 220.0);
+                    let max_list_h = (avail_h - 140.0).max(96.0);
+                    ResizablePanelGroup::vertical("kestrel_agent_files_split_compact")
+                        .panel(
+                            ResizablePanel::new()
+                                .size(default_list_h)
+                                .size_range(80.0..=max_list_h),
+                        )
+                        .panel(ResizablePanel::new().size_range(120.0..=f32::INFINITY))
+                        .show(ui, |ui, index| {
+                            if index == 0 {
+                                render_file_tree(
+                                    ui,
+                                    state,
+                                    tokens,
+                                    &project_id,
+                                    &current_path,
+                                    on_command,
+                                );
+                            } else {
+                                ui.add_space(6.0);
+                                render_selected_file_preview(
+                                    ui,
+                                    state,
+                                    tokens,
+                                    &project_id,
+                                    &path,
+                                    on_command,
+                                );
+                            }
+                        });
+                }
             },
         );
     } else {

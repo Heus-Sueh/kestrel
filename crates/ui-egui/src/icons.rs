@@ -23,6 +23,7 @@ fastframe_icons::icons! {
         Settings => lucide "settings",
         Download => "download",
         SidebarToggle => lucide "panel-left",
+        Tabs => "tabs",
         Sliders => "sliders",
         SendArrow => "arrow-up",
         ArrowDown => "arrow-down",

@@ -75,6 +75,40 @@ fn click_text(ctx: &Context, out: &egui::FullOutput, text: &str) -> Vec<Event> {
     ]
 }
 
+fn click_accesskit_label(out: &egui::FullOutput, label: &str) -> Vec<Event> {
+    let bounds = out
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .and_then(|update| {
+            update
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(label))
+                .and_then(|(_, node)| node.bounds())
+        })
+        .unwrap_or_else(|| panic!("AccessKit node {label:?} is present with bounds"));
+    let pointer = egui::pos2(
+        ((bounds.x0 + bounds.x1) * 0.5) as f32,
+        ((bounds.y0 + bounds.y1) * 0.5) as f32,
+    );
+    vec![
+        Event::PointerMoved(pointer),
+        Event::PointerButton {
+            pos: pointer,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        },
+        Event::PointerButton {
+            pos: pointer,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]
+}
+
 fn labels(out: &egui::FullOutput) -> Vec<String> {
     out.platform_output
         .accesskit_update
@@ -124,6 +158,30 @@ fn m10_5_chat_offers_on_demand_agent_panel_button_in_simple_mode() {
         "Simple Mode should expose the on-demand activity/files panel: {:?}",
         labels(&out)
     );
+    // Button must be icon-only (no "Agent" text) and anchored on the top right.
+    assert!(
+        !out.shapes.iter().any(|clipped| matches!(
+            &clipped.shape,
+            egui::Shape::Text(shape) if shape.galley.job.text == "Agent"
+        )),
+        "Agent workspace toggle should be icon-only with no 'Agent' label"
+    );
+    let toggle_bounds = out
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .and_then(|update| {
+            update
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some("Open agent actions and files"))
+                .and_then(|(_, node)| node.bounds())
+        })
+        .expect("workspace toggle has AccessKit bounds");
+    assert!(
+        toggle_bounds.x0 > 900.0 && toggle_bounds.y0 < 80.0,
+        "workspace icon toggle should sit on the top right of the chat header: {toggle_bounds:?}"
+    );
     let _ = run_frame_with_events(
         &ctx,
         &mut state,
@@ -131,7 +189,7 @@ fn m10_5_chat_offers_on_demand_agent_panel_button_in_simple_mode() {
         &mut cache,
         &mut ime,
         Vec2::new(1200.0, 800.0),
-        click_text(&ctx, &out, "Agent"),
+        click_accesskit_label(&out, "Open agent actions and files"),
     );
     assert!(state.agent_panel_open, "the chat control opens the panel");
 }
@@ -332,7 +390,7 @@ fn m10_5_files_tab_browses_project_and_renders_read_only_markdown_preview() {
         &mut cache,
         &mut ime,
         Vec2::new(1200.0, 800.0),
-        click_text(&ctx, &closed_view, "Agent"),
+        click_accesskit_label(&closed_view, "Open agent actions and files"),
     );
     assert!(state.agent_panel_open);
     assert_eq!(
@@ -511,20 +569,27 @@ fn m10_5_agent_panel_does_not_clip_and_renders_code_editor_with_zero_idle_repain
         "Read only tag clipped on right: rect={readonly_rect:?}, clip={readonly_clip:?}"
     );
 
-    // File code content is rendered via CodeEditor (with line numbers and source text).
+    // File code content is rendered via CodeEditor (with line numbers and source text)
+    // side-by-side to the right of the file explorer (not below it).
+    let (_, tree_item_rect, _) = text_bounds
+        .iter()
+        .find(|(text, _, _)| text == "test.md")
+        .expect("file tree item 'test.md' is painted");
+    let (_, preview_code_rect, _) = text_bounds
+        .iter()
+        .find(|(text, _, _)| text.contains("def connect"))
+        .expect("Python preview should render source code inside CodeEditor");
     assert!(
-        text_bounds
-            .iter()
-            .any(|(text, _, _)| text.contains("def connect")),
-        "Python preview should render source code inside CodeEditor"
+        preview_code_rect.left() > tree_item_rect.right(),
+        "file preview should open to the right of the file tree, not below it: tree={tree_item_rect:?}, preview={preview_code_rect:?}"
     );
 
-    // Button copy stays clean ("Agent", not awkward "Agent panel open").
+    // Button copy stays icon-only (no "Agent" or "Agent panel open" text).
     assert!(
         !text_bounds
             .iter()
-            .any(|(text, _, _)| text == "Agent panel open"),
-        "Header toggle should not show awkward 'Agent panel open' copy"
+            .any(|(text, _, _)| text == "Agent" || text == "Agent panel open"),
+        "Header toggle should be icon-only without 'Agent' text"
     );
 
     // Settled CodeEditor + Agent Panel must emit zero idle repaints.

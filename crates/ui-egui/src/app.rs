@@ -715,11 +715,14 @@ fn render_central_workspace(
     match state.active_view {
         ActiveView::Home => {
             if state.agent_panel_open && ui.available_width() >= 860.0 {
+                let avail_w = ui.available_width();
+                let default_w = 540.0_f32.min((avail_w * 0.50).max(340.0));
+                let max_w = (avail_w * 0.65).max(380.0);
                 Panel::right("kestrel_agent_workspace_panel")
                     .resizable(true)
-                    .default_size(400.0)
-                    .min_size(300.0)
-                    .max_size(620.0)
+                    .default_size(default_w)
+                    .min_size(320.0)
+                    .max_size(max_w)
                     .frame(
                         Frame::NONE
                             .fill(tokens.bg_sidebar)

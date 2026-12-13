@@ -422,7 +422,7 @@ fn render_expand_sidebar_button(
     }
 }
 
-fn render_agent_panel_toggle(ui: &mut Ui, state: &mut UiViewState) {
+fn render_agent_panel_toggle(ui: &mut Ui, state: &mut UiViewState, tokens: &ThemeTokens) {
     let tooltip = if state.agent_panel_open {
         "Hide agent activity and workspace files"
     } else {
@@ -433,15 +433,20 @@ fn render_agent_panel_toggle(ui: &mut Ui, state: &mut UiViewState) {
     } else {
         "Open agent actions and files"
     };
+    let icon_color = if state.agent_panel_open {
+        tokens.text_primary
+    } else {
+        tokens.text_secondary
+    };
     let response = ui
         .add(
-            fastframe_ui::Button::new("Agent")
+            fastframe_ui::Button::icon_only(Icon::Tabs.image(icon_color, 15.0))
                 .small()
                 .selected(state.agent_panel_open)
+                .accessibility_label(access_label)
                 .tooltip(tooltip),
         )
         .on_hover_text(tooltip);
-    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, access_label));
     if response.clicked() {
         state.agent_panel_open = !state.agent_panel_open;
         if state.agent_panel_open && state.agent_panel_tab == AgentPanelTab::Files {
@@ -465,9 +470,9 @@ fn render_active_conversation_header_contents(
         if state.installed_models().len() > 1 || state.settings.advanced_mode {
             render_model_picker_combo(ui, state, tokens, "kestrel_chat_model_picker", on_command);
         }
-        render_agent_panel_toggle(ui, state);
         render_active_project_chip(ui, state, tokens, on_command);
 
+        let mut persisted_conv_for_export = None;
         if state.active_chat.ephemeral {
             let accent_fg = ui.visuals().hyperlink_color;
             ui.add(
@@ -512,8 +517,12 @@ fn render_active_conversation_header_contents(
                     .rounded_full(),
                 );
             }
+            persisted_conv_for_export = Some(conv);
+        }
 
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            render_agent_panel_toggle(ui, state, tokens);
+            if let Some(conv) = persisted_conv_for_export {
                 let export_btn = ui
                     .menu_button(
                         (
@@ -613,8 +622,8 @@ fn render_active_conversation_header_contents(
                     .response;
                 export_btn
                     .widget_info(|| WidgetInfo::labeled(Role::Button, true, "Export conversation"));
-            });
-        }
+            }
+        });
     });
 }
 
@@ -2485,11 +2494,11 @@ fn render_empty_chat_view(
                             on_command,
                         );
                     }
-                    render_agent_panel_toggle(ui, state);
                     render_active_project_chip(ui, state, tokens, on_command);
-                    if state.active_chat.ephemeral {
-                        let accent_fg = ui.visuals().hyperlink_color;
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        render_agent_panel_toggle(ui, state, tokens);
+                        if state.active_chat.ephemeral {
+                            let accent_fg = ui.visuals().hyperlink_color;
                             let badge = ui.label(
                                 RichText::new("Temporary Chat · Not saved to disk")
                                     .small()
@@ -2503,8 +2512,8 @@ fn render_empty_chat_view(
                                     "Temporary chat memory-only indicator",
                                 )
                             });
-                        });
-                    }
+                        }
+                    });
                 });
 
                 // Generous vertical centering on desktop viewports, compact on small screens.
