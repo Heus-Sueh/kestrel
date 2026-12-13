@@ -208,7 +208,7 @@ Architectural invariants preserved across every milestone below:
 
 ---
 
-## M10.5 — Zero-Configuration Managed Runtime, First-Run Onboarding & Progressive Disclosure *(High Priority)*
+## M10.5 — Zero-Configuration Managed Runtime, First-Run Onboarding & Progressive Disclosure *(Completed)*
 
 - **Goal:** Deliver the **Simplicity-First UX Principle** (*"Powerful by default, simple by design"*) so non-technical users go directly from **Download Kestrel → Open → Download a model → Start chatting** with zero manual server setup and an uncluttered default interface.
 - **Deliverables:**
