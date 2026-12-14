@@ -176,6 +176,62 @@ pub fn build_chat_messages_with_images(
     build_chat_messages_with_attachments(system_prompt, branch, images_by_message, &HashMap::new())
 }
 
+/// Consolidates all `system` messages into a single `MessageRole::System` message at index `0`,
+/// preserving their original relative order and content verbatim while keeping all non-system
+/// messages (`user`, `assistant`, `tool`), tool calls, tool call IDs, and attachments in exact
+/// relative order.
+///
+/// Guarantees compatibility with strict chat templates such as Qwen3 (`System message must be at
+/// the beginning.`) across all providers without rewriting or truncating any prompt content.
+#[must_use]
+pub fn normalize_system_messages(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
+    let mut system_count = 0usize;
+    let mut first_system_idx: Option<usize> = None;
+    for (idx, msg) in messages.iter().enumerate() {
+        if msg.role == MessageRole::System {
+            system_count += 1;
+            if first_system_idx.is_none() {
+                first_system_idx = Some(idx);
+            }
+        }
+    }
+
+    // Fast path: already normalized (no system messages, or exactly one already at index 0).
+    if system_count == 0 || (system_count == 1 && first_system_idx == Some(0)) {
+        return messages;
+    }
+
+    let mut system_parts: Vec<String> = Vec::with_capacity(system_count);
+    let mut system_images: Vec<ImagePart> = Vec::new();
+    let mut non_system: Vec<ChatMessage> = Vec::with_capacity(messages.len() - system_count);
+
+    for msg in messages {
+        if msg.role == MessageRole::System {
+            if !msg.content.is_empty() {
+                system_parts.push(msg.content);
+            }
+            if !msg.images.is_empty() {
+                system_images.extend(msg.images);
+            }
+        } else {
+            non_system.push(msg);
+        }
+    }
+
+    let mut normalized = Vec::with_capacity(non_system.len() + 1);
+    if !system_parts.is_empty() || !system_images.is_empty() {
+        normalized.push(ChatMessage {
+            role: MessageRole::System,
+            content: system_parts.join("\n\n"),
+            images: system_images,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        });
+    }
+    normalized.extend(non_system);
+    normalized
+}
+
 /// Builds the verbatim outgoing provider `ChatMessage` sequence, hydrating both raster
 /// [`ImagePart`]s and extracted [`DocumentPart`] text blocks onto their messages.
 #[must_use]
@@ -269,7 +325,7 @@ pub fn build_chat_messages_with_attachments(
         });
     }
 
-    messages
+    normalize_system_messages(messages)
 }
 
 /// Configurable cadence policy for SQLite partial-stream checkpoints.

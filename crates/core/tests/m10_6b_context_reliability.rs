@@ -130,19 +130,30 @@ fn prompt_cache_prefix_stays_stable_when_rag_changes_and_tools_sort_deterministi
         &cfg,
     );
 
-    // Crucial KV-cache invariant: system_messages[0] is untouched by per-turn RAG, and both turns
-    // produce the EXACT same `prefix_fingerprint`!
-    assert_eq!(msgs_1[0].content, system_prompt);
-    assert_eq!(msgs_2[0].content, system_prompt);
+    // Crucial KV-cache + Qwen3 template invariant:
+    // - Exactly ONE system message at index 0 (Qwen3 rejects system messages at index >= 1).
+    // - Both turns begin with the exact unmodified `system_prompt` prefix (preserving KV-cache
+    //   token prefix reuse) and produce the exact same `prefix_fingerprint`.
+    assert_eq!(msgs_1[0].role, MessageRole::System);
+    assert_eq!(msgs_2[0].role, MessageRole::System);
+    assert!(
+        msgs_1[1..].iter().all(|m| m.role != MessageRole::System)
+            && msgs_2[1..].iter().all(|m| m.role != MessageRole::System),
+        "all system instructions must be consolidated at index 0"
+    );
+    assert!(msgs_1[0].content.starts_with(system_prompt));
+    assert!(msgs_2[0].content.starts_with(system_prompt));
     assert!(rep_1.quality.prefix_cache_stable);
     assert!(rep_2.quality.prefix_cache_stable);
     assert_eq!(
         rep_1.quality.prefix_fingerprint,
         rep_2.quality.prefix_fingerprint
     );
-    // Volatile RAG is delivered in a separate trailing system message after the stable prefix.
-    assert!(msgs_1[1].content.contains("auth.rs"));
-    assert!(msgs_2[1].content.contains("db.rs"));
+    // Volatile RAG is appended after the stable prefix inside the single system message.
+    assert!(msgs_1[0].content.contains("auth.rs"));
+    assert!(msgs_2[0].content.contains("db.rs"));
+    assert_eq!(msgs_1[1].role, MessageRole::User);
+    assert_eq!(msgs_2[1].role, MessageRole::User);
 }
 
 #[test]

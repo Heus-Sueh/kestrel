@@ -1132,3 +1132,54 @@ async fn lemonade_infers_tool_calling_for_gemma4_even_without_tools_label() {
         "unknown custom models must keep conservative Unknown default"
     );
 }
+
+#[tokio::test]
+async fn lemonade_chat_stream_normalizes_multiple_or_late_system_messages_to_index_zero() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                ),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let provider = LemonadeProvider::new(make_config(&server.uri(), "/v1"), None).unwrap();
+    let req = ChatRequest {
+        model: ModelId::new("user.Jan-v3.5-4B-Q4_K_M"),
+        messages: vec![
+            ChatMessage::text(MessageRole::System, "Primary system."),
+            ChatMessage::text(MessageRole::User, "Hello Qwen3"),
+            ChatMessage::text(MessageRole::System, "Late system guidance."),
+        ],
+        params: SamplingParams::default(),
+        assistant_prefill: None,
+        tools: Vec::new(),
+        tool_choice: None,
+        response_format: None,
+    };
+
+    let mut stream = provider
+        .chat_stream(req, CancellationToken::new())
+        .await
+        .expect("stream opens");
+    while stream.next().await.is_some() {}
+
+    let received = server.received_requests().await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&received[0].body).unwrap();
+    let msgs = body["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs[0]["role"], "system");
+    assert_eq!(
+        msgs[0]["content"],
+        "Primary system.\n\nLate system guidance."
+    );
+    assert_eq!(msgs[1]["role"], "user");
+    assert_eq!(msgs[1]["content"], "Hello Qwen3");
+}

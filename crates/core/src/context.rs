@@ -793,7 +793,7 @@ pub fn assemble_context_adaptive(
     let mut system_messages: Vec<ChatMessage> = Vec::new();
     let mut turns: Vec<ChatMessage> = Vec::new();
     for msg in messages {
-        if msg.role == MessageRole::System && turns.is_empty() {
+        if msg.role == MessageRole::System {
             system_messages.push(msg);
         } else {
             turns.push(msg);
@@ -1011,6 +1011,7 @@ pub fn assemble_context_adaptive(
             out.push(rag_msg);
         }
         out.extend(turns);
+        let out = crate::chat_service::normalize_system_messages(out);
         let msg_tokens: usize = out
             .iter()
             .map(|m| estimate_message_tokens_for_model(m, tok_profile))
@@ -1131,6 +1132,7 @@ pub fn assemble_context_adaptive(
         out.push(msg);
     }
     out.extend(recent.iter().cloned());
+    let out = crate::chat_service::normalize_system_messages(out);
 
     let msg_tokens: usize = out
         .iter()

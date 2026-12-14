@@ -1786,3 +1786,166 @@ async fn refresh_models_hydrates_per_model_capability_and_context_overrides() {
     handle.send_command(AppCommand::Shutdown).unwrap();
     join.await.unwrap();
 }
+
+#[test]
+fn normalize_system_messages_consolidates_all_system_messages_at_index_zero_for_qwen3() {
+    use kestrel_core::chat_service::{
+        build_chat_messages_with_attachments, normalize_system_messages,
+    };
+    use kestrel_core::context::{ContextBudgetConfig, assemble_context_adaptive};
+    use kestrel_core::domain::{ProjectChunkHit, ProjectFileId, ToolCall};
+
+    // 1. Single system message already at index 0 stays untouched.
+    let already_ok = vec![
+        ChatMessage::text(MessageRole::System, "Primary rules."),
+        ChatMessage::text(MessageRole::User, "Hi"),
+        ChatMessage::text(MessageRole::Assistant, "Hello!"),
+    ];
+    assert_eq!(normalize_system_messages(already_ok.clone()), already_ok);
+
+    // 2. System message appearing after user/assistant moves to index 0 while preserving order.
+    let trailing_sys = vec![
+        ChatMessage::text(MessageRole::User, "First user"),
+        ChatMessage::text(MessageRole::Assistant, "First reply"),
+        ChatMessage::text(MessageRole::System, "Mid-turn guidance"),
+        ChatMessage::text(MessageRole::User, "Second user"),
+    ];
+    let norm_trailing = normalize_system_messages(trailing_sys);
+    assert_eq!(norm_trailing.len(), 4);
+    assert_eq!(norm_trailing[0].role, MessageRole::System);
+    assert_eq!(norm_trailing[0].content, "Mid-turn guidance");
+    assert_eq!(norm_trailing[1].role, MessageRole::User);
+    assert_eq!(norm_trailing[1].content, "First user");
+    assert_eq!(norm_trailing[2].role, MessageRole::Assistant);
+    assert_eq!(norm_trailing[2].content, "First reply");
+    assert_eq!(norm_trailing[3].role, MessageRole::User);
+    assert_eq!(norm_trailing[3].content, "Second user");
+
+    // 3. Multiple system messages in different positions consolidate into ONE at index 0 in
+    //    exact relative order while preserving tool_calls and tool_call_id relationships!
+    let tool_call = ToolCall {
+        id: "call_abc123".into(),
+        name: "coding__read_file".into(),
+        arguments_json: r#"{"path":"src/lib.rs"}"#.into(),
+    };
+    let multi_with_tools = vec![
+        ChatMessage::text(MessageRole::System, "Rule 1: Be concise."),
+        ChatMessage::text(MessageRole::User, "Inspect lib.rs"),
+        ChatMessage {
+            role: MessageRole::Assistant,
+            content: String::new(),
+            images: Vec::new(),
+            tool_calls: vec![tool_call.clone()],
+            tool_call_id: None,
+        },
+        ChatMessage::text(MessageRole::System, "Rule 2: Keep JSON valid."),
+        ChatMessage {
+            role: MessageRole::Tool,
+            content: "pub fn ok() {}".into(),
+            images: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: Some("call_abc123".into()),
+        },
+        ChatMessage::text(MessageRole::System, "Rule 3: Cite line numbers."),
+    ];
+    let norm_multi = normalize_system_messages(multi_with_tools);
+    assert_eq!(norm_multi.len(), 4);
+    assert_eq!(norm_multi[0].role, MessageRole::System);
+    assert_eq!(
+        norm_multi[0].content,
+        "Rule 1: Be concise.\n\nRule 2: Keep JSON valid.\n\nRule 3: Cite line numbers."
+    );
+    assert!(
+        norm_multi[1..]
+            .iter()
+            .all(|m| m.role != MessageRole::System)
+    );
+    assert_eq!(norm_multi[1].role, MessageRole::User);
+    assert_eq!(norm_multi[2].role, MessageRole::Assistant);
+    assert_eq!(norm_multi[2].tool_calls, vec![tool_call]);
+    assert_eq!(norm_multi[3].role, MessageRole::Tool);
+    assert_eq!(norm_multi[3].tool_call_id.as_deref(), Some("call_abc123"));
+    assert_eq!(norm_multi[3].content, "pub fn ok() {}");
+
+    // 4. Prompt builder (`build_chat_messages_with_attachments`) + `assemble_context_adaptive`
+    //    with mid-branch system repair guidance AND RAG excerpts ALWAYS emit at most one
+    //    `system` message at index 0 (Qwen3-compatible).
+    let conv_id = ConversationId::new("conv-qwen3");
+    let branch = vec![
+        Message {
+            id: MessageId::new("m1"),
+            conversation_id: conv_id.clone(),
+            parent_id: None,
+            role: MessageRole::User,
+            content: "Read Cargo.toml".into(),
+            reasoning: None,
+            status: MessageStatus::Completed,
+            provider_id: None,
+            model_id: None,
+            error_code: None,
+            error_message: None,
+            usage: None,
+            metadata: serde_json::json!({}),
+            created_at: 1,
+            completed_at: Some(1),
+        },
+        Message {
+            id: MessageId::new("m2"),
+            conversation_id: conv_id,
+            parent_id: Some(MessageId::new("m1")),
+            role: MessageRole::System,
+            content: "Retry with valid JSON.".into(),
+            reasoning: None,
+            status: MessageStatus::Completed,
+            provider_id: None,
+            model_id: None,
+            error_code: None,
+            error_message: None,
+            usage: None,
+            metadata: serde_json::json!({}),
+            created_at: 2,
+            completed_at: Some(2),
+        },
+    ];
+    let built = build_chat_messages_with_attachments(
+        "Base system prompt",
+        &branch,
+        &HashMap::new(),
+        &HashMap::new(),
+    );
+    assert_eq!(built.len(), 2);
+    assert_eq!(built[0].role, MessageRole::System);
+    assert_eq!(
+        built[0].content,
+        "Base system prompt\n\nRetry with valid JSON."
+    );
+    assert_eq!(built[1].role, MessageRole::User);
+
+    let rag = vec![ProjectChunkHit {
+        file_id: ProjectFileId::new("f1"),
+        filename: "Cargo.toml".into(),
+        chunk_index: 0,
+        sha256: "sha1".into(),
+        content: "[package]\nname = \"kestrel\"".into(),
+    }];
+    let (assembled, _) = assemble_context_adaptive(
+        built,
+        &rag,
+        &[],
+        "Read Cargo.toml",
+        &ContextBudgetConfig::for_context_length(Some(8192), Some(512)),
+    );
+    let system_indices: Vec<usize> = assembled
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| (m.role == MessageRole::System).then_some(i))
+        .collect();
+    assert_eq!(
+        system_indices,
+        vec![0],
+        "Qwen3 requires at most one system message strictly at index 0"
+    );
+    assert!(assembled[0].content.contains("Base system prompt"));
+    assert!(assembled[0].content.contains("Retry with valid JSON."));
+    assert!(assembled[0].content.contains("Cargo.toml"));
+}

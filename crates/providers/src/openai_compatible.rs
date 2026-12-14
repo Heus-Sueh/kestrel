@@ -261,11 +261,13 @@ impl AiProvider for OpenAiCompatibleProvider {
 
     fn chat_stream(
         &self,
-        request: ChatRequest,
+        mut request: ChatRequest,
         cancel: CancellationToken,
     ) -> BoxFuture<'_, Result<ChatEventStream, ProviderError>> {
         Box::pin(async move {
             let url = self.http.build_url("chat/completions");
+            request.messages =
+                kestrel_core::chat_service::normalize_system_messages(request.messages);
             let caps = self.tool_calling_capabilities(&request.model);
             let body = build_chat_request_dto_with_caps(&request, caps);
             self.http
