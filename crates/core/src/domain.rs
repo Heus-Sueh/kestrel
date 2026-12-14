@@ -1698,6 +1698,152 @@ pub struct PullRequest {
     pub recipe: Option<RecipeId>,
 }
 
+/// Parses a Hugging Face URL or `owner/repo[:quant]` reference into a Lemonade-compatible
+/// custom [`PullRequest`] using the required `user.*` namespace and `llamacpp` recipe.
+///
+/// Accepts formats such as:
+/// - `https://huggingface.co/janhq/Jan-v3.5-4B-gguf`
+/// - `https://huggingface.co/janhq/Jan-v3.5-4B-gguf/blob/main/Jan-v3.5-4B-Q4_K_M.gguf`
+/// - `janhq/Jan-v3.5-4B-gguf`
+/// - `janhq/Jan-v3.5-4B-gguf:Q4_K_M`
+pub fn parse_huggingface_gguf_pull_request(
+    raw_repo_or_url: &str,
+    variant_override: &str,
+    custom_name: &str,
+) -> Result<PullRequest, String> {
+    let mut s = raw_repo_or_url.trim();
+    if s.is_empty() {
+        return Err("Enter a Hugging Face URL or owner/repo (e.g. janhq/Jan-v3.5-4B-gguf).".into());
+    }
+    if let Some((before_q, _)) = s.split_once('?') {
+        s = before_q;
+    }
+    if let Some((before_h, _)) = s.split_once('#') {
+        s = before_h;
+    }
+    for prefix in [
+        "https://huggingface.co/",
+        "http://huggingface.co/",
+        "https://hf.co/",
+        "http://hf.co/",
+        "huggingface.co/",
+        "hf.co/",
+    ] {
+        if let Some(rest) = s
+            .get(..prefix.len())
+            .filter(|p| p.eq_ignore_ascii_case(prefix))
+            .map(|_| &s[prefix.len()..])
+        {
+            s = rest;
+            break;
+        }
+    }
+    s = s.trim_matches('/');
+
+    // Support direct file URLs (`owner/repo/blob/main/Model-Q4_K_M.gguf` or `/resolve/main/...`)
+    // as well as plain `owner/repo` and `owner/repo:Q4_K_M`.
+    let mut inline_variant: Option<String> = None;
+    let parts: Vec<&str> = s.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.len() < 2 {
+        return Err(
+            "Expected a Hugging Face repository like 'janhq/Jan-v3.5-4B-gguf' or its full URL."
+                .into(),
+        );
+    }
+    let owner = parts[0].trim();
+    let (repo_name, colon_variant) = match parts[1].split_once(':') {
+        Some((r, v)) => (r.trim(), Some(v.trim())),
+        None => (parts[1].trim(), None),
+    };
+    if owner.is_empty() || repo_name.is_empty() {
+        return Err("Repository owner and name must both be non-empty.".into());
+    }
+    if let Some(v) = colon_variant.filter(|v| !v.is_empty()) {
+        inline_variant = Some(v.to_owned());
+    } else if parts.len() >= 5
+        && matches!(parts[2], "blob" | "resolve")
+        && let Some(filename) = parts.last()
+        && filename.to_ascii_lowercase().ends_with(".gguf")
+    {
+        inline_variant = Some(extract_gguf_variant_or_stem(filename));
+    }
+
+    let variant = {
+        let ov = variant_override.trim();
+        if !ov.is_empty() {
+            ov.to_owned()
+        } else if let Some(v) = inline_variant {
+            v
+        } else {
+            "Q4_K_M".to_owned()
+        }
+    };
+
+    let checkpoint = format!("{owner}/{repo_name}:{variant}");
+    let raw_model_name = if !custom_name.trim().is_empty() {
+        custom_name.trim().to_owned()
+    } else {
+        let base = strip_gguf_suffix(repo_name);
+        format!("{base}-{variant}")
+    };
+    let sanitized_name = sanitize_user_model_name(&raw_model_name);
+    let model_name = if sanitized_name.starts_with("user.") {
+        sanitized_name
+    } else {
+        format!("user.{sanitized_name}")
+    };
+
+    Ok(PullRequest {
+        model_id: ModelId::new(model_name),
+        checkpoint: Some(checkpoint),
+        recipe: Some(RecipeId::new("llamacpp")),
+    })
+}
+
+fn strip_gguf_suffix(name: &str) -> &str {
+    for suffix in ["-gguf", "-GGUF", "_gguf", "_GGUF", ".gguf", ".GGUF"] {
+        if let Some(stripped) = name.strip_suffix(suffix)
+            && !stripped.is_empty()
+        {
+            return stripped;
+        }
+    }
+    name
+}
+
+fn extract_gguf_variant_or_stem(filename: &str) -> String {
+    let stem = strip_gguf_suffix(filename);
+    if let Some((_, tail)) = stem.rsplit_once('-') {
+        let up = tail.to_ascii_uppercase();
+        if up.starts_with('Q')
+            || up.starts_with("IQ")
+            || up.starts_with("BF16")
+            || up.starts_with("F16")
+            || up.starts_with("F32")
+        {
+            return tail.to_owned();
+        }
+    }
+    filename.to_owned()
+}
+
+fn sanitize_user_model_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
+            out.push(ch);
+        } else if ch.is_whitespace() || ch == '/' {
+            out.push('-');
+        }
+    }
+    let trimmed = out.trim_matches(|c| c == '.' || c == '-');
+    if trimmed.is_empty() {
+        "custom-model".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 /// Incremental download progress frame emitted by `ModelCatalog::pull_model`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PullProgressEvent {

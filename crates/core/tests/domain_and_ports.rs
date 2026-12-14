@@ -898,3 +898,46 @@ fn sensitive_custom_header_guard_and_redacted_debug() {
         provider_id: cfg.id,
     };
 }
+
+#[test]
+fn parse_huggingface_gguf_pull_request_handles_urls_direct_files_and_user_namespace() {
+    use kestrel_core::domain::parse_huggingface_gguf_pull_request;
+
+    let req_url = parse_huggingface_gguf_pull_request(
+        "https://huggingface.co/janhq/Jan-v3.5-4B-gguf",
+        "Q4_K_M",
+        "",
+    )
+    .expect("HF repo URL parses");
+    assert_eq!(req_url.model_id.as_str(), "user.Jan-v3.5-4B-Q4_K_M");
+    assert_eq!(
+        req_url.checkpoint.as_deref(),
+        Some("janhq/Jan-v3.5-4B-gguf:Q4_K_M")
+    );
+    assert_eq!(
+        req_url.recipe.as_ref().map(|r| r.as_str()),
+        Some("llamacpp")
+    );
+
+    let req_blob = parse_huggingface_gguf_pull_request(
+        "https://huggingface.co/janhq/Jan-v3.5-4B-gguf/blob/main/Jan-v3.5-4B-Q4_K_XL.gguf",
+        "",
+        "",
+    )
+    .expect("HF blob URL extracts quantization");
+    assert_eq!(req_blob.model_id.as_str(), "user.Jan-v3.5-4B-Q4_K_XL");
+    assert_eq!(
+        req_blob.checkpoint.as_deref(),
+        Some("janhq/Jan-v3.5-4B-gguf:Q4_K_XL")
+    );
+
+    let req_inline = parse_huggingface_gguf_pull_request("janhq/Jan-v3.5-4B-gguf:Q8_0", "", "")
+        .expect("owner/repo:quant parses");
+    assert_eq!(req_inline.model_id.as_str(), "user.Jan-v3.5-4B-Q8_0");
+    assert_eq!(
+        req_inline.checkpoint.as_deref(),
+        Some("janhq/Jan-v3.5-4B-gguf:Q8_0")
+    );
+
+    assert!(parse_huggingface_gguf_pull_request("not-a-repo", "Q4_K_M", "").is_err());
+}

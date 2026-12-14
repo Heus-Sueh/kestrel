@@ -275,13 +275,33 @@ pub fn render_message_resource_blocks(
         });
     }
 
-    if !card_refs.is_empty() {
+    // Deduplicate card references by canonical file path/name (keeping the latest edit/version)
+    // so multiple edits to the same file in one turn never spam duplicate artifact cards.
+    let mut deduped_cards: Vec<(&Resource, FilePresentation)> = Vec::new();
+    for (res, presentation) in card_refs {
+        let key = res.rel_path.as_deref().unwrap_or(res.name.as_str());
+        if let Some(pos) = deduped_cards.iter().position(|(existing, _)| {
+            existing
+                .rel_path
+                .as_deref()
+                .unwrap_or(existing.name.as_str())
+                == key
+        }) {
+            deduped_cards[pos] = (res, presentation);
+        } else {
+            deduped_cards.push((res, presentation));
+        }
+    }
+
+    if !deduped_cards.is_empty() {
         if !inline_refs.is_empty() || !missing_inline_ids.is_empty() {
             ui.add_space(6.0);
         }
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-            for (res, presentation) in card_refs {
+        // Vertical stack of uniform compact cards prevents egui horizontal_wrapped staircase
+        // drift and horizontal viewport overflow.
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            for (res, presentation) in deduped_cards {
                 render_resource_card(
                     ui,
                     res,
@@ -322,83 +342,84 @@ pub fn render_resource_card(
         FilePresentation::InlineChip => resource.lifecycle.label(),
     };
 
-    let card_width = ui.available_width().clamp(210.0, 320.0);
+    let card_width = ui.available_width().clamp(200.0, 560.0);
+    let mut meta_parts: Vec<String> = Vec::new();
+    if let Some(ref rel) = resource.rel_path {
+        meta_parts.push(rel.clone());
+    } else {
+        meta_parts.push(resource.resource_type.label().to_owned());
+    }
+    if let Some(size) = resource.size_bytes {
+        meta_parts.push(format_resource_size(size));
+    }
+    if resource.origin == ResourceOrigin::AgentGenerated {
+        meta_parts.push(format!("v{}", resource.version));
+    }
+    let meta_line = meta_parts.join(" · ");
+
     Frame::NONE
         .fill(tokens.bg_elevated)
         .stroke(Stroke::new(1.0, tokens.border_subtle))
         .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(12, 9))
+        .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
             ui.set_width((card_width - 24.0).max(160.0));
             ui.horizontal(|ui| {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(&resource.name)
-                            .font(FontId::new(12.5 * font_scale, FontFamily::Monospace))
-                            .strong()
-                            .color(tokens.text_primary),
-                    )
-                    .truncate(),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&resource.name)
+                                    .font(FontId::new(12.5 * font_scale, FontFamily::Monospace))
+                                    .strong()
+                                    .color(tokens.text_primary),
+                            )
+                            .truncate(),
+                        );
+                        ui.add(
+                            Tag::custom(badge_text, badge_bg, badge_fg, tokens.border_subtle)
+                                .small()
+                                .rounded_full(),
+                        );
+                    });
                     ui.add(
-                        Tag::custom(badge_text, badge_bg, badge_fg, tokens.border_subtle)
-                            .small()
-                            .rounded_full(),
+                        egui::Label::new(
+                            RichText::new(&meta_line).small().color(tokens.text_muted),
+                        )
+                        .truncate(),
                     );
                 });
-            });
 
-            let mut meta_parts: Vec<String> = Vec::new();
-            if let Some(ref rel) = resource.rel_path {
-                meta_parts.push(rel.clone());
-            } else {
-                meta_parts.push(resource.resource_type.label().to_owned());
-            }
-            if let Some(size) = resource.size_bytes {
-                meta_parts.push(format_resource_size(size));
-            }
-            if resource.origin == ResourceOrigin::AgentGenerated {
-                meta_parts.push(format!("v{}", resource.version));
-            }
-            ui.add(
-                egui::Label::new(
-                    RichText::new(meta_parts.join(" · "))
-                        .small()
-                        .color(tokens.text_muted),
-                )
-                .truncate(),
-            );
-
-            ui.add_space(5.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let can_preview = resource.lifecycle != ResourceLifecycleState::Planned;
-                let preview_btn = ui.add_enabled(
-                    can_preview,
-                    fastframe_ui::Button::new("Preview")
-                        .small()
-                        .accessibility_label(format!("Preview {}", resource.name)),
-                );
-                if preview_btn.clicked() {
-                    on_command(AppCommand::OpenResourcePreview {
-                        resource_id: resource.id.clone(),
-                        source_message_id: source_message_id.clone(),
-                    });
-                }
-
-                if let Some(ref edit_id) = resource.staged_edit_id
-                    && staged_edits.iter().any(|e| &e.id == edit_id)
-                {
-                    let diff_btn = ui.add(
-                        fastframe_ui::Button::primary("View diff")
-                            .small()
-                            .accessibility_label(format!("View diff for {}", resource.name)),
-                    );
-                    if diff_btn.clicked() {
-                        on_open_diff(edit_id.clone());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if let Some(ref edit_id) = resource.staged_edit_id
+                        && staged_edits.iter().any(|e| &e.id == edit_id)
+                    {
+                        let diff_btn = ui.add(
+                            fastframe_ui::Button::primary("View diff")
+                                .small()
+                                .accessibility_label(format!("View diff for {}", resource.name)),
+                        );
+                        if diff_btn.clicked() {
+                            on_open_diff(edit_id.clone());
+                        }
                     }
-                }
+
+                    let can_preview = resource.lifecycle != ResourceLifecycleState::Planned;
+                    let preview_btn = ui.add_enabled(
+                        can_preview,
+                        fastframe_ui::Button::new("Preview")
+                            .small()
+                            .accessibility_label(format!("Preview {}", resource.name)),
+                    );
+                    if preview_btn.clicked() {
+                        on_command(AppCommand::OpenResourcePreview {
+                            resource_id: resource.id.clone(),
+                            source_message_id: source_message_id.clone(),
+                        });
+                    }
+                });
             });
         });
 }

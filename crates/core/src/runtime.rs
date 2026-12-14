@@ -5350,7 +5350,7 @@ async fn run_persisted_chat_turn(
         .map(|m| m.content.trim().chars().take(72).collect())
         .unwrap_or_else(|| "Working on your request".to_owned());
 
-    let mut turn_resource_refs: Vec<(ResourceId, FilePresentation)> = Vec::new();
+    let mut turn_resource_refs: Vec<(ResourceId, FilePresentation, Option<String>)> = Vec::new();
     for round in 0..MAX_TOOL_ROUNDS {
         let now = unix_timestamp_secs();
         let (mut assistant_msg, assistant_prefill) = match pending_reopen.take() {
@@ -5964,7 +5964,7 @@ async fn run_persisted_chat_turn(
                     content: accumulated_content.clone(),
                 });
             }
-            for (rid, presentation) in &turn_resource_refs {
+            for (rid, presentation, _) in &turn_resource_refs {
                 blocks.push(MessageBlock::FileReference {
                     resource_id: rid.clone(),
                     presentation: *presentation,
@@ -6444,13 +6444,30 @@ async fn run_persisted_chat_turn(
                                                             } else {
                                                                 FilePresentation::ModifiedFileCard
                                                             };
-                                                            if !turn_resource_refs
-                                                                .iter()
-                                                                .any(|(id, _)| id == &res.id)
+                                                            let key = res
+                                                                .rel_path
+                                                                .clone()
+                                                                .or_else(|| Some(res.name.clone()));
+                                                            if let Some(existing) = turn_resource_refs
+                                                                .iter_mut()
+                                                                .find(|(id, pres, k)| {
+                                                                    id == &res.id
+                                                                        || (*pres
+                                                                            != FilePresentation::InlineChip
+                                                                            && k.is_some()
+                                                                            && *k == key)
+                                                                })
                                                             {
+                                                                *existing = (
+                                                                    res.id.clone(),
+                                                                    presentation,
+                                                                    key,
+                                                                );
+                                                            } else {
                                                                 turn_resource_refs.push((
                                                                     res.id.clone(),
                                                                     presentation,
+                                                                    key,
                                                                 ));
                                                             }
                                                             emit_ignoring_closed(
@@ -6490,13 +6507,23 @@ async fn run_persisted_chat_turn(
                                                         .await
                                                         .is_ok()
                                                 {
-                                                    if !turn_resource_refs
-                                                        .iter()
-                                                        .any(|(id, _)| id == &res.id)
-                                                    {
+                                                    let key = res
+                                                        .rel_path
+                                                        .clone()
+                                                        .or_else(|| Some(res.name.clone()));
+                                                    if !turn_resource_refs.iter().any(
+                                                        |(id, pres, k)| {
+                                                            id == &res.id
+                                                                || (*pres
+                                                                    == FilePresentation::InlineChip
+                                                                    && k.is_some()
+                                                                    && *k == key)
+                                                        },
+                                                    ) {
                                                         turn_resource_refs.push((
                                                             res.id.clone(),
                                                             FilePresentation::InlineChip,
+                                                            key,
                                                         ));
                                                     }
                                                     emit_ignoring_closed(

@@ -8,7 +8,7 @@ use egui::{
 };
 use kestrel_core::domain::{
     CapabilitySupport, DownloadAction, LoadOptions, ModelInfo, ModelListFilter, ModelLoadState,
-    ProviderId, ProviderKind, PullRequest,
+    ProviderId, ProviderKind, PullRequest, parse_huggingface_gguf_pull_request,
 };
 use kestrel_core::events::AppCommand;
 
@@ -58,6 +58,36 @@ pub fn render_models_view(
                     on_command(AppCommand::FetchSystemInfo {
                         provider_id: provider_id.clone(),
                     });
+                }
+            }
+            if is_lemonade {
+                ui.add_space(6.0);
+                let hf_btn = ui.add(
+                    Button::new(RichText::new("Install from Hugging Face").color(
+                        if state.hf_install_open {
+                            tokens.accent_text
+                        } else {
+                            tokens.text_primary
+                        },
+                    ))
+                    .fill(if state.hf_install_open {
+                        tokens.accent_primary
+                    } else {
+                        tokens.bg_elevated
+                    })
+                    .stroke(Stroke::new(1.0, tokens.border_subtle))
+                    .corner_radius(CornerRadius::same(8)),
+                );
+                hf_btn.widget_info(|| {
+                    WidgetInfo::labeled(
+                        Role::Button,
+                        true,
+                        "Install custom GGUF model from Hugging Face",
+                    )
+                });
+                if hf_btn.clicked() {
+                    state.hf_install_open = !state.hf_install_open;
+                    state.hf_install_error = None;
                 }
             }
         });
@@ -183,6 +213,32 @@ pub fn render_models_view(
 
     ui.add_space(12.0);
 
+    // Optional Install from Hugging Face card for custom GGUF models (`user.*` namespace).
+    if is_lemonade && state.hf_install_open {
+        render_huggingface_install_card(ui, state, tokens, &provider_id, on_command);
+        ui.add_space(12.0);
+    }
+
+    // Active pulls for custom models not yet listed in provider.models (e.g. fresh Hugging Face downloads).
+    if is_lemonade {
+        let orphan_pulls: Vec<(kestrel_core::domain::ModelId, ModelPullUiState)> = state
+            .active_pulls
+            .iter()
+            .filter(|((pid, mid), _)| {
+                pid == &provider_id
+                    && !state
+                        .providers
+                        .get(&provider_id)
+                        .is_some_and(|p| p.models.iter().any(|m| &m.id == mid))
+            })
+            .map(|((_, mid), st)| (mid.clone(), st.clone()))
+            .collect();
+        for (mid, pull) in orphan_pulls {
+            render_custom_pull_progress_card(ui, tokens, &provider_id, &mid, &pull, on_command);
+            ui.add_space(8.0);
+        }
+    }
+
     // Optional per-model Options Drawer above the catalog list when opened.
     if state.model_options_drawer.is_some() {
         render_model_options_drawer(ui, state, tokens, on_command);
@@ -304,6 +360,207 @@ pub fn render_models_view(
         render_catalog_row(ui, state, tokens, &row, on_command);
         ui.add_space(8.0);
     }
+}
+
+fn render_huggingface_install_card(
+    ui: &mut Ui,
+    state: &mut UiViewState,
+    tokens: &ThemeTokens,
+    provider_id: &ProviderId,
+    on_command: &mut dyn FnMut(AppCommand),
+) {
+    let dark_mode = ui.visuals().dark_mode;
+    Frame::NONE
+        .fill(tokens.bg_elevated)
+        .stroke(Stroke::new(1.0, tokens.border_subtle))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::same(16))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Install GGUF from Hugging Face")
+                        .strong()
+                        .color(tokens.text_primary),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.small_button("Close").clicked() {
+                        state.hf_install_open = false;
+                        state.hf_install_error = None;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "Paste a Hugging Face GGUF repository URL (e.g. https://huggingface.co/janhq/Jan-v3.5-4B-gguf) or owner/repo.",
+                )
+                .small()
+                .color(tokens.text_secondary),
+            );
+            ui.add_space(8.0);
+
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Repository / URL:").small().color(tokens.text_secondary));
+                let repo_edit = ui.add(
+                    TextEdit::singleline(&mut state.hf_repo_input)
+                        .id_salt("kestrel_hf_repo_input")
+                        .desired_width(ui.available_width().clamp(220.0, 460.0))
+                        .hint_text("https://huggingface.co/janhq/Jan-v3.5-4B-gguf"),
+                );
+                repo_edit.widget_info(|| {
+                    WidgetInfo::labeled(Role::TextInput, true, "Hugging Face repository or URL")
+                });
+            });
+            ui.add_space(6.0);
+
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Quantization:").small().color(tokens.text_secondary));
+                let quant_edit = ui.add(
+                    TextEdit::singleline(&mut state.hf_quant_input)
+                        .id_salt("kestrel_hf_quant_input")
+                        .desired_width(110.0)
+                        .hint_text("Q4_K_M"),
+                );
+                quant_edit.widget_info(|| {
+                    WidgetInfo::labeled(Role::TextInput, true, "GGUF quantization variant")
+                });
+                for preset in ["Q4_K_M", "Q4_K_XL", "Q5_K_M", "Q6_K", "Q8_0"] {
+                    let active = state.hf_quant_input.trim().eq_ignore_ascii_case(preset);
+                    let chip = ui.add(
+                        Button::new(RichText::new(preset).small().color(if active {
+                            tokens.text_primary
+                        } else {
+                            tokens.text_secondary
+                        }))
+                        .fill(if active {
+                            ThemeTokens::surface_selected(dark_mode)
+                        } else {
+                            Color32::TRANSPARENT
+                        })
+                        .stroke(Stroke::new(1.0, tokens.border_subtle))
+                        .corner_radius(CornerRadius::same(6)),
+                    );
+                    if chip.clicked() {
+                        state.hf_quant_input = preset.to_owned();
+                    }
+                }
+            });
+            ui.add_space(6.0);
+
+            let preview = parse_huggingface_gguf_pull_request(
+                &state.hf_repo_input,
+                &state.hf_quant_input,
+                &state.hf_custom_name_input,
+            );
+            if let Ok(ref req) = preview {
+                ui.label(
+                    RichText::new(format!(
+                        "Will register as {} · checkpoint {}",
+                        req.model_id,
+                        req.checkpoint.as_deref().unwrap_or("")
+                    ))
+                    .small()
+                    .color(tokens.text_muted),
+                );
+                ui.add_space(6.0);
+            }
+            if let Some(ref err) = state.hf_install_error {
+                ui.label(RichText::new(err).small().color(tokens.status_error));
+                ui.add_space(6.0);
+            }
+
+            ui.horizontal(|ui| {
+                let dl_btn = ui.add(
+                    Button::new(
+                        RichText::new("Download from Hugging Face")
+                            .small()
+                            .strong()
+                            .color(tokens.accent_text),
+                    )
+                    .fill(tokens.accent_primary)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(8)),
+                );
+                dl_btn.widget_info(|| {
+                    WidgetInfo::labeled(Role::Button, true, "Download Hugging Face model")
+                });
+                if dl_btn.clicked() {
+                    match preview {
+                        Ok(req) => {
+                            let model_id = req.model_id.clone();
+                            state.hf_install_error = None;
+                            state.hf_install_open = false;
+                            state.active_pulls.insert(
+                                (provider_id.clone(), model_id),
+                                ModelPullUiState {
+                                    status: "starting".to_owned(),
+                                    download_id: None,
+                                    file: req.checkpoint.clone(),
+                                    downloaded_bytes: None,
+                                    total_bytes: None,
+                                    percent: None,
+                                    paused: false,
+                                },
+                            );
+                            on_command(AppCommand::PullModel {
+                                provider_id: provider_id.clone(),
+                                request: req,
+                            });
+                        }
+                        Err(msg) => {
+                            state.hf_install_error = Some(msg);
+                        }
+                    }
+                }
+            });
+        });
+}
+
+fn render_custom_pull_progress_card(
+    ui: &mut Ui,
+    tokens: &ThemeTokens,
+    provider_id: &ProviderId,
+    model_id: &kestrel_core::domain::ModelId,
+    pull: &ModelPullUiState,
+    on_command: &mut dyn FnMut(AppCommand),
+) {
+    Frame::NONE
+        .fill(tokens.bg_elevated)
+        .stroke(Stroke::new(1.0, tokens.border_subtle))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::same(14))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("Downloading {model_id}"))
+                        .strong()
+                        .color(tokens.text_primary),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let cancel_btn = ui.small_button("Cancel");
+                    if cancel_btn.clicked() {
+                        on_command(AppCommand::CancelPull {
+                            provider_id: provider_id.clone(),
+                            model_id: model_id.clone(),
+                        });
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            let frac = pull
+                .percent
+                .map(|p| (p / 100.0).clamp(0.0, 1.0))
+                .unwrap_or(0.0);
+            let label = match (pull.percent, pull.file.as_deref()) {
+                (Some(pct), Some(file)) => format!("{pct:.1}% · {file}"),
+                (Some(pct), None) => format!("{pct:.1}%"),
+                (None, Some(file)) => format!("{} · {file}", pull.status),
+                (None, None) => pull.status.clone(),
+            };
+            ui.add(ProgressBar::new(frac).text(label).desired_height(16.0));
+        });
 }
 
 struct CatalogRow {
