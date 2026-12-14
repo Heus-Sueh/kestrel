@@ -11,9 +11,9 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::chat_service::unix_timestamp_secs;
-use crate::domain::{ModelId, ProjectChunkHit};
+use crate::domain::{ModelId, ModelInfo, ProjectChunkHit};
 use crate::error::StorageError;
-use crate::ports::provider::EmbeddingProvider;
+use crate::ports::provider::{EmbeddingProvider, RerankProvider};
 use crate::ports::storage::VectorStore;
 
 /// Default Reciprocal Rank Fusion constant (`k = 60.0`, standard Cormack et al.).
@@ -247,7 +247,10 @@ impl IncrementalVectorIndexer {
             return Ok(report);
         }
 
-        let inputs: Vec<String> = pending_embed.iter().map(|d| d.content.clone()).collect();
+        let inputs: Vec<String> = pending_embed
+            .iter()
+            .map(|d| format_embedding_document(model_id.as_str(), &d.content))
+            .collect();
         let embeddings = match embedder.embed(model_id, &inputs, cancel).await {
             Ok(vecs) if vecs.len() == pending_embed.len() => vecs,
             Ok(_) | Err(_) => {
@@ -307,49 +310,277 @@ impl HybridRetriever {
         top_k: usize,
         cancel: CancellationToken,
     ) -> Vec<ProjectChunkHit> {
-        let (Some(embedder), Some(model_id)) = (embedder, model_id) else {
-            return truncate_hits(lexical_hits, top_k);
-        };
+        self.retrieve_project_chunks_with_rerank(
+            scope_key,
+            query,
+            lexical_hits,
+            embedder,
+            model_id,
+            None,
+            None,
+            top_k,
+            cancel,
+        )
+        .await
+    }
+
+    /// Hybrid FTS5 + dense vector RRF retrieval with optional cross-encoder reranking
+    /// (e.g. `bge-reranker-v2-m3-GGUF` or `Qwen3-Reranker-0.6B-GGUF`). Degrades seamlessly
+    /// at every stage so missing or busy auxiliary models never fail retrieval.
+    #[expect(clippy::too_many_arguments)]
+    pub async fn retrieve_project_chunks_with_rerank(
+        &self,
+        scope_key: &str,
+        query: &str,
+        lexical_hits: Vec<ProjectChunkHit>,
+        embedder: Option<&dyn EmbeddingProvider>,
+        model_id: Option<&ModelId>,
+        reranker: Option<&dyn RerankProvider>,
+        rerank_model_id: Option<&ModelId>,
+        top_k: usize,
+        cancel: CancellationToken,
+    ) -> Vec<ProjectChunkHit> {
         if query.trim().is_empty() {
             return truncate_hits(lexical_hits, top_k);
         }
 
-        let query_vec = match embedder.embed(model_id, &[query.to_owned()], cancel).await {
-            Ok(mut vecs) if !vecs.is_empty() && !vecs[0].is_empty() => vecs.remove(0),
-            _ => return truncate_hits(lexical_hits, top_k),
+        let candidate_limit = if reranker.is_some() && rerank_model_id.is_some() {
+            top_k.max(8)
+        } else {
+            top_k
         };
 
-        let vector_hits = match self
-            .store
-            .search_similar(scope_key, model_id.as_str(), &query_vec, top_k.max(8))
-            .await
-        {
-            Ok(hits) if !hits.is_empty() => hits,
-            _ => return truncate_hits(lexical_hits, top_k),
-        };
-
-        let mut by_id: HashMap<String, ProjectChunkHit> = HashMap::new();
-        let mut lexical_ids = Vec::with_capacity(lexical_hits.len());
-        for hit in lexical_hits {
-            let key = format!("{}:{}", hit.file_id.as_str(), hit.chunk_index);
-            lexical_ids.push(key.clone());
-            by_id.insert(key, hit);
-        }
-
-        for vhit in &vector_hits {
-            if !by_id.contains_key(&vhit.id)
-                && let Ok(parsed) = serde_json::from_str::<ProjectChunkHit>(&vhit.metadata_json)
+        let fused_candidates = if let (Some(embedder), Some(model_id)) = (embedder, model_id) {
+            let formatted_query = format_embedding_query(model_id.as_str(), query);
+            match embedder
+                .embed(model_id, &[formatted_query], cancel.clone())
+                .await
             {
-                by_id.insert(vhit.id.clone(), parsed);
+                Ok(mut vecs) if !vecs.is_empty() && !vecs[0].is_empty() => {
+                    let query_vec = vecs.remove(0);
+                    match self
+                        .store
+                        .search_similar(scope_key, model_id.as_str(), &query_vec, top_k.max(8))
+                        .await
+                    {
+                        Ok(vector_hits) if !vector_hits.is_empty() => {
+                            let mut by_id: HashMap<String, ProjectChunkHit> = HashMap::new();
+                            let mut lexical_ids = Vec::with_capacity(lexical_hits.len());
+                            for hit in lexical_hits {
+                                let key = format!("{}:{}", hit.file_id.as_str(), hit.chunk_index);
+                                lexical_ids.push(key.clone());
+                                by_id.insert(key, hit);
+                            }
+
+                            for vhit in &vector_hits {
+                                if !by_id.contains_key(&vhit.id)
+                                    && let Ok(parsed) =
+                                        serde_json::from_str::<ProjectChunkHit>(&vhit.metadata_json)
+                                {
+                                    by_id.insert(vhit.id.clone(), parsed);
+                                }
+                            }
+
+                            let fused = rrf_fuse(
+                                &lexical_ids,
+                                &vector_hits,
+                                DEFAULT_RRF_K,
+                                candidate_limit,
+                            );
+                            fused
+                                .into_iter()
+                                .filter_map(|item| by_id.remove(&item.id))
+                                .collect()
+                        }
+                        _ => truncate_hits(lexical_hits, candidate_limit),
+                    }
+                }
+                _ => truncate_hits(lexical_hits, candidate_limit),
+            }
+        } else {
+            truncate_hits(lexical_hits, candidate_limit)
+        };
+
+        if let (Some(reranker), Some(rerank_model)) = (reranker, rerank_model_id)
+            && fused_candidates.len() > 1
+        {
+            let docs: Vec<String> = fused_candidates
+                .iter()
+                .map(|h| format!("{}:\n{}", h.filename, h.content))
+                .collect();
+            if let Ok(mut scores) = reranker
+                .rerank(rerank_model, query, &docs, Some(top_k.max(1)), cancel)
+                .await
+                && !scores.is_empty()
+            {
+                scores.sort_by(|a, b| {
+                    b.relevance_score
+                        .partial_cmp(&a.relevance_score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                let mut reranked = Vec::with_capacity(top_k.min(fused_candidates.len()));
+                let mut used = vec![false; fused_candidates.len()];
+                for s in scores {
+                    if let Some(hit) = fused_candidates.get(s.index)
+                        && !used[s.index]
+                    {
+                        used[s.index] = true;
+                        reranked.push(hit.clone());
+                        if top_k > 0 && reranked.len() >= top_k {
+                            break;
+                        }
+                    }
+                }
+                if !reranked.is_empty() {
+                    return reranked;
+                }
             }
         }
 
-        let fused = rrf_fuse(&lexical_ids, &vector_hits, DEFAULT_RRF_K, top_k);
-        fused
-            .into_iter()
-            .filter_map(|item| by_id.remove(&item.id))
-            .collect()
+        truncate_hits(fused_candidates, top_k)
     }
+}
+
+/// Applies model-specific document indexing prefixes (e.g. `search_document: ` for `nomic-embed*`).
+#[must_use]
+pub fn format_embedding_document(model_id: &str, text: &str) -> String {
+    let lower = model_id.to_ascii_lowercase();
+    if lower.contains("nomic-embed") {
+        let trimmed = text.trim_start();
+        if trimmed.starts_with("search_document:") {
+            return text.to_owned();
+        }
+        return format!("search_document: {text}");
+    }
+    text.to_owned()
+}
+
+/// Applies model-specific query prefixes (`search_query: ` for `nomic-embed*`, instruction format
+/// for `qwen3-embedding*`).
+#[must_use]
+pub fn format_embedding_query(model_id: &str, query: &str) -> String {
+    let lower = model_id.to_ascii_lowercase();
+    if lower.contains("nomic-embed") {
+        let trimmed = query.trim_start();
+        if trimmed.starts_with("search_query:") {
+            return query.to_owned();
+        }
+        return format!("search_query: {query}");
+    }
+    if lower.contains("qwen3-embedding") {
+        if query.trim_start().starts_with("Instruct:") {
+            return query.to_owned();
+        }
+        return format!(
+            "Instruct: Given a search query, retrieve relevant passages that answer the query\nQuery: {query}"
+        );
+    }
+    query.to_owned()
+}
+
+/// Returns `true` if `model` is a downloaded/installed embedding model.
+#[must_use]
+pub fn is_embedding_model(model: &ModelInfo) -> bool {
+    if !model.downloaded {
+        return false;
+    }
+    if model
+        .labels
+        .iter()
+        .any(|l| l.eq_ignore_ascii_case("embeddings") || l.eq_ignore_ascii_case("embedding"))
+    {
+        return true;
+    }
+    let lower = model.id.as_str().to_ascii_lowercase();
+    lower.contains("embed") || lower.contains("minilm")
+}
+
+/// Returns `true` if `model` is a downloaded/installed cross-encoder reranking model.
+#[must_use]
+pub fn is_reranking_model(model: &ModelInfo) -> bool {
+    if !model.downloaded {
+        return false;
+    }
+    if model
+        .labels
+        .iter()
+        .any(|l| l.eq_ignore_ascii_case("reranking") || l.eq_ignore_ascii_case("rerank"))
+    {
+        return true;
+    }
+    model.id.as_str().to_ascii_lowercase().contains("rerank")
+}
+
+/// Deterministically picks the best installed embedding model on a provider, preferring:
+/// already-loaded models -> multilingual compact (`nomic-embed-text-v2-moe`, `qwen3-embedding-0.6b`)
+/// -> `nomic-embed-text-v1` -> smallest installed embedding model.
+#[must_use]
+pub fn select_best_installed_embedding_model(models: &[ModelInfo]) -> Option<ModelId> {
+    let mut candidates: Vec<&ModelInfo> = models.iter().filter(|m| is_embedding_model(m)).collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    candidates.sort_by(|a, b| {
+        fn rank(m: &ModelInfo) -> (u8, u8, u64, &str) {
+            let loaded_rank = if m.loaded { 0 } else { 1 };
+            let lower = m.id.as_str().to_ascii_lowercase();
+            let family_rank = if lower.contains("nomic-embed-text-v2") {
+                0
+            } else if lower.contains("qwen3-embedding-0.6b") {
+                1
+            } else if lower.contains("nomic-embed") {
+                2
+            } else if lower.contains("bge-") {
+                3
+            } else if lower.contains("minilm") {
+                4
+            } else {
+                5
+            };
+            (
+                loaded_rank,
+                family_rank,
+                m.size_bytes.unwrap_or(u64::MAX),
+                m.id.as_str(),
+            )
+        }
+        rank(a).cmp(&rank(b))
+    });
+    candidates.first().map(|m| m.id.clone())
+}
+
+/// Deterministically picks the best installed reranking model on a provider, preferring:
+/// already-loaded models -> multilingual (`bge-reranker-v2-m3`, `qwen3-reranker-0.6b`)
+/// -> `jina-reranker` -> other installed rerankers.
+#[must_use]
+pub fn select_best_installed_rerank_model(models: &[ModelInfo]) -> Option<ModelId> {
+    let mut candidates: Vec<&ModelInfo> = models.iter().filter(|m| is_reranking_model(m)).collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    candidates.sort_by(|a, b| {
+        fn rank(m: &ModelInfo) -> (u8, u8, u64, &str) {
+            let loaded_rank = if m.loaded { 0 } else { 1 };
+            let lower = m.id.as_str().to_ascii_lowercase();
+            let family_rank = if lower.contains("bge-reranker-v2-m3") {
+                0
+            } else if lower.contains("qwen3-reranker-0.6b") {
+                1
+            } else if lower.contains("jina-reranker") {
+                2
+            } else {
+                3
+            };
+            (
+                loaded_rank,
+                family_rank,
+                m.size_bytes.unwrap_or(u64::MAX),
+                m.id.as_str(),
+            )
+        }
+        rank(a).cmp(&rank(b))
+    });
+    candidates.first().map(|m| m.id.clone())
 }
 
 fn truncate_hits(mut hits: Vec<ProjectChunkHit>, top_k: usize) -> Vec<ProjectChunkHit> {

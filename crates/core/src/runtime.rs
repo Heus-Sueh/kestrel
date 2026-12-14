@@ -28,7 +28,10 @@ use crate::context::{
     evaluate_context_quality, ingest_document_adaptively, is_context_overflow_error,
     sort_tools_deterministically,
 };
-use crate::decision::{DecisionContextBuilder, HybridDecisionCoordinator};
+use crate::decision::{
+    DecisionContextBuilder, DecisionResourceScheduler, HybridDecisionConfig,
+    HybridDecisionCoordinator, build_reranker_decision_model_for_provider,
+};
 use crate::domain::{
     AppSettings, AssistantId, AssistantProfile, AttachmentId, AttachmentKind, BackgroundJobId,
     BackgroundJobRecord, BackgroundJobStatus, CapabilitySupport, ChatMessage, ChatRequest,
@@ -85,7 +88,10 @@ use crate::resources::{
     ResourceType, attach_message_blocks, extract_resource_links, parse_tabular_preview,
     select_preview_kind, validate_resource_access,
 };
-use crate::retrieval::{HybridRetriever, VectorEntry, VectorSearchHit};
+use crate::retrieval::{
+    HybridRetriever, IncrementalVectorIndexer, IndexableDocument, VectorEntry, VectorSearchHit,
+    select_best_installed_embedding_model, select_best_installed_rerank_model,
+};
 use crate::skills::extract_template_variables;
 use crate::small_model::{
     AdaptivePromptInput, ExecutionPatternRecord, ExecutionPhase, FailurePatternRecord,
@@ -5313,7 +5319,25 @@ async fn run_persisted_chat_turn(
     let mut prior_tool_names: Vec<String> = Vec::new();
     let mut pending_tool_choice: Option<ToolChoiceMode> = None;
     let mut turn_reliability_traces: Vec<ContextTraceEntry> = Vec::new();
-    let mut decision_coordinator = HybridDecisionCoordinator::deterministic_only();
+    let mut decision_coordinator = if let Some(ref prov) = provider
+        && let Some((rerank_model_id, est_mem_mib)) =
+            resolve_installed_rerank_model(&ctx, &provider_id)
+        && let Some(model) = build_reranker_decision_model_for_provider(
+            Arc::clone(prov),
+            rerank_model_id,
+            est_mem_mib,
+        ) {
+        HybridDecisionCoordinator::with_model(
+            model,
+            HybridDecisionConfig {
+                model_timeout: Duration::from_millis(1_500),
+                ..HybridDecisionConfig::default()
+            },
+            DecisionResourceScheduler::default(),
+        )
+    } else {
+        HybridDecisionCoordinator::deterministic_only()
+    };
     let agent_kind = if plan.conversation.project_id.is_some() {
         AgentKind::Coding
     } else {
@@ -7271,18 +7295,27 @@ async fn run_persisted_chat_turn_inner(
             .search_project_chunks(&project.id, latest_user_query, 8)
             .await
             .unwrap_or_default();
+        let installed_embed = resolve_installed_embedding_model(ctx, Some(provider_id))
+            .filter(|(pid, _)| pid == provider_id)
+            .map(|(_, mid)| mid);
+        let installed_rerank = resolve_installed_rerank_model(ctx, provider_id).map(|(mid, _)| mid);
+        let scope_key = format!("project:{}", project.id);
         let retriever = HybridRetriever::new(Arc::clone(&ctx.deps.vector_store));
-        retriever
-            .retrieve_project_chunks(
-                &format!("project:{}", project.id),
-                latest_user_query,
-                lexical,
-                provider.as_embedding_provider(),
-                None,
-                4,
-                cancel.clone(),
-            )
-            .await
+        let retrieval_fut = retriever.retrieve_project_chunks_with_rerank(
+            &scope_key,
+            latest_user_query,
+            lexical.clone(),
+            provider.as_embedding_provider(),
+            installed_embed.as_ref(),
+            provider.as_rerank_provider(),
+            installed_rerank.as_ref(),
+            4,
+            cancel.clone(),
+        );
+        match tokio::time::timeout(Duration::from_secs(3), retrieval_fut).await {
+            Ok(hits) => hits,
+            Err(_) => lexical.into_iter().take(4).collect(),
+        }
     } else {
         Vec::new()
     };
@@ -10031,9 +10064,57 @@ async fn handle_add_project_file_cmd(
             ctx_clone
                 .deps
                 .projects
-                .add_project_file(record.clone(), chunks)
+                .add_project_file(record.clone(), chunks.clone())
                 .await
                 .map_err(|e| e.to_string())?;
+
+            // Best-effort incremental vector indexing whenever an embedding model is installed
+            // locally (degrades silently to FTS5 if none is installed or the provider is busy).
+            if !chunks.is_empty()
+                && let Some((embed_pid, embed_mid)) =
+                    resolve_installed_embedding_model(&ctx_clone, None)
+            {
+                let embed_provider = ctx_clone.registry.read().await.get(&embed_pid).cloned();
+                if let Some(embed_provider) = embed_provider
+                    && embed_provider.as_embedding_provider().is_some()
+                {
+                    let docs: Vec<IndexableDocument> = chunks
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, text)| {
+                            let chunk_idx = u32::try_from(idx).unwrap_or(u32::MAX);
+                            let chunk_sha = format!("{}:{chunk_idx}:{}", record.sha256, text.len());
+                            let hit = ProjectChunkHit {
+                                file_id: record.id.clone(),
+                                filename: record.filename.clone(),
+                                chunk_index: chunk_idx,
+                                sha256: chunk_sha.clone(),
+                                content: text.clone(),
+                            };
+                            IndexableDocument {
+                                id: format!("{}:{chunk_idx}", record.id.as_str()),
+                                content: text.clone(),
+                                content_sha256: chunk_sha,
+                                metadata_json: serde_json::to_string(&hit).unwrap_or_default(),
+                            }
+                        })
+                        .collect();
+                    let scope_key = format!("project:{}", project_id);
+                    let indexer =
+                        IncrementalVectorIndexer::new(Arc::clone(&ctx_clone.deps.vector_store));
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(15),
+                        indexer.index_documents(
+                            &scope_key,
+                            &docs,
+                            embed_provider.as_embedding_provider(),
+                            Some(&embed_mid),
+                            cancel.clone(),
+                        ),
+                    )
+                    .await;
+                }
+            }
             Ok((record, chunk_count))
         }
         .await;
@@ -11706,6 +11787,61 @@ async fn handle_install_starter_model_cmd(
             }
         }
     });
+}
+
+/// Resolves the best installed embedding model from `ctx.model_cache`, prioritizing
+/// `preferred_provider` (e.g. active chat provider) and otherwise falling back to any provider
+/// with an installed embedding model. Never triggers a network probe.
+fn resolve_installed_embedding_model(
+    ctx: &RuntimeCtx,
+    preferred_provider: Option<&ProviderId>,
+) -> Option<(ProviderId, ModelId)> {
+    let cache = ctx
+        .model_cache
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some(pid) = preferred_provider {
+        let models: Vec<ModelInfo> = cache
+            .iter()
+            .filter(|((p, _), _)| p == pid)
+            .map(|(_, info)| info.clone())
+            .collect();
+        if let Some(mid) = select_best_installed_embedding_model(&models) {
+            return Some((pid.clone(), mid));
+        }
+    }
+    let all_models: Vec<ModelInfo> = cache.values().cloned().collect();
+    let best_id = select_best_installed_embedding_model(&all_models)?;
+    let best_pid = all_models
+        .into_iter()
+        .find(|m| m.id == best_id)
+        .map(|m| m.provider_id)?;
+    Some((best_pid, best_id))
+}
+
+/// Resolves the best installed cross-encoder reranking model on `provider_id` from `ctx.model_cache`
+/// along with its estimated footprint in MiB (for `DecisionResourceScheduler`).
+fn resolve_installed_rerank_model(
+    ctx: &RuntimeCtx,
+    provider_id: &ProviderId,
+) -> Option<(ModelId, u32)> {
+    let cache = ctx
+        .model_cache
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let models: Vec<ModelInfo> = cache
+        .iter()
+        .filter(|((p, _), _)| p == provider_id)
+        .map(|(_, info)| info.clone())
+        .collect();
+    let best_id = select_best_installed_rerank_model(&models)?;
+    let est_mib = models
+        .iter()
+        .find(|m| m.id == best_id)
+        .and_then(|m| m.size_bytes)
+        .map(|b| u32::try_from((b / (1024 * 1024)).max(64)).unwrap_or(1024))
+        .unwrap_or(600);
+    Some((best_id, est_mib))
 }
 
 /// Detects when a small local model ended a mid-workflow turn by announcing an immediate

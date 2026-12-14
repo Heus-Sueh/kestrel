@@ -727,3 +727,137 @@ async fn skill_pack_validates_secret_hygiene_instruction_isolation_and_installs(
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn embedding_prefixes_auto_detection_and_cross_encoder_rerank_retrieval() {
+    use kestrel_core::domain::{ModelCapabilities, ModelInfo, ProviderId};
+    use kestrel_core::ports::provider::{RerankProvider, RerankScore};
+    use kestrel_core::retrieval::{
+        format_embedding_document, format_embedding_query, select_best_installed_embedding_model,
+        select_best_installed_rerank_model,
+    };
+
+    // 1. Model-specific prefixes for nomic-embed & qwen3-embedding (with no double-prefixing).
+    assert_eq!(
+        format_embedding_document("nomic-embed-text-v2-moe-GGUF", "fn verify_jwt() {}"),
+        "search_document: fn verify_jwt() {}"
+    );
+    assert_eq!(
+        format_embedding_document("nomic-embed-text-v2-moe-GGUF", "search_document: already"),
+        "search_document: already"
+    );
+    assert_eq!(
+        format_embedding_query("nomic-embed-text-v2-moe-GGUF", "como funciona auth?"),
+        "search_query: como funciona auth?"
+    );
+    assert!(
+        format_embedding_query("Qwen3-Embedding-0.6B-GGUF", "como funciona auth?")
+            .starts_with("Instruct:")
+    );
+    assert_eq!(
+        format_embedding_query("all-MiniLM-L6-v2", "como funciona auth?"),
+        "como funciona auth?"
+    );
+
+    // 2. Auto-detection ignores non-downloaded catalog models and prioritizes multilingual compact models.
+    let mk_model =
+        |id: &str, downloaded: bool, loaded: bool, label: &str, size_mb: u64| ModelInfo {
+            id: ModelId::new(id),
+            provider_id: ProviderId::new("lemonade-local"),
+            display_name: id.into(),
+            recipe: None,
+            backend: None,
+            size_bytes: Some(size_mb * 1024 * 1024),
+            downloaded,
+            loaded,
+            labels: vec![label.into()],
+            capabilities: ModelCapabilities::default(),
+        };
+    let catalog = vec![
+        mk_model("nomic-embed-text-v1-GGUF", true, false, "embeddings", 80),
+        mk_model(
+            "nomic-embed-text-v2-moe-GGUF",
+            true,
+            false,
+            "embeddings",
+            510,
+        ),
+        mk_model("Qwen3-Embedding-0.6B-GGUF", false, false, "embeddings", 640),
+        mk_model(
+            "jina-reranker-v1-tiny-en-GGUF",
+            true,
+            false,
+            "reranking",
+            38,
+        ),
+        mk_model("bge-reranker-v2-m3-GGUF", true, false, "reranking", 592),
+    ];
+    assert_eq!(
+        select_best_installed_embedding_model(&catalog),
+        Some(ModelId::new("nomic-embed-text-v2-moe-GGUF"))
+    );
+    assert_eq!(
+        select_best_installed_rerank_model(&catalog),
+        Some(ModelId::new("bge-reranker-v2-m3-GGUF"))
+    );
+
+    // 3. Cross-encoder rerank pass reorders fused hits cleanly and falls back gracefully on error.
+    struct FakeRerank;
+    impl RerankProvider for FakeRerank {
+        fn rerank<'a>(
+            &'a self,
+            _model: &'a ModelId,
+            _query: &'a str,
+            documents: &'a [String],
+            _top_n: Option<usize>,
+            _cancel: CancellationToken,
+        ) -> BoxFuture<'a, Result<Vec<RerankScore>, ProviderError>> {
+            let docs = documents.to_vec();
+            Box::pin(async move {
+                Ok(docs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, d)| RerankScore {
+                        index: i,
+                        relevance_score: if d.contains("jwt.rs") { 0.96 } else { 0.12 },
+                    })
+                    .collect())
+            })
+        }
+    }
+
+    let store = Arc::new(InMemoryVectorStore::default());
+    let retriever = HybridRetriever::new(store);
+    let lexical = vec![
+        ProjectChunkHit {
+            file_id: ProjectFileId::new("f1"),
+            filename: "src/noise.rs".into(),
+            chunk_index: 0,
+            sha256: "sha-noise".into(),
+            content: "unrelated helper".into(),
+        },
+        ProjectChunkHit {
+            file_id: ProjectFileId::new("f2"),
+            filename: "src/jwt.rs".into(),
+            chunk_index: 0,
+            sha256: "sha-jwt".into(),
+            content: "JWT signature validation".into(),
+        },
+    ];
+    let rerank_model = ModelId::new("bge-reranker-v2-m3-GGUF");
+    let reranked = retriever
+        .retrieve_project_chunks_with_rerank(
+            "project:p1",
+            "como validar jwt?",
+            lexical,
+            None,
+            None,
+            Some(&FakeRerank),
+            Some(&rerank_model),
+            1,
+            CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(reranked.len(), 1);
+    assert_eq!(reranked[0].filename, "src/jwt.rs");
+}

@@ -43,8 +43,9 @@ pub use contracts::{
 pub use deterministic_and_hybrid::{
     AdaptiveDecisionPolicies, DeterministicDecisionEngine, DeterministicEvaluation,
     GenerativeDecisionModel, HybridDecisionConfig, HybridDecisionCoordinator,
-    HybridDecisionOutcome, RerankerDecisionModel, SupervisedClassifierBackend,
-    SupervisedClassifierDecisionModel,
+    HybridDecisionOutcome, ProviderRerankAdapter, RerankerDecisionModel,
+    SupervisedClassifierBackend, SupervisedClassifierDecisionModel,
+    build_reranker_decision_model_for_provider,
 };
 pub use scheduling_learning_eval::{
     CandidateModelCatalogEntry, CandidatePromotionVerdict, ClassMetrics, DatasetSplit,

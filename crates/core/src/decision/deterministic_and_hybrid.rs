@@ -31,7 +31,7 @@ use crate::domain::{
 };
 use crate::goal_integrity::GoalContract;
 use crate::ports::BoxFuture;
-use crate::ports::provider::{AiProvider, RerankProvider};
+use crate::ports::provider::{AiProvider, RerankProvider, RerankScore};
 use crate::small_model::FailureCategory;
 use crate::structured::{StructuredOutputSpec, ValidationIssue, execute_structured_with_repair};
 use crate::tool_reliability::{ToolIntentCategory, ToolResponseClassification};
@@ -431,6 +431,69 @@ impl AdaptiveDecisionPolicies {
 // ============================================================================
 // Section 5.2 — Provider-Independent Decision Model Adapters
 // ============================================================================
+
+/// Thin adapter bridging an `Arc<dyn AiProvider>` with [`RerankProvider`] so the runtime
+/// can wire installed rerankers (e.g. `bge-reranker-v2-m3-GGUF`) into [`RerankerDecisionModel`].
+pub struct ProviderRerankAdapter {
+    provider: Arc<dyn AiProvider>,
+}
+
+impl ProviderRerankAdapter {
+    #[must_use]
+    pub fn new(provider: Arc<dyn AiProvider>) -> Option<Self> {
+        provider.as_rerank_provider()?;
+        Some(Self { provider })
+    }
+}
+
+impl RerankProvider for ProviderRerankAdapter {
+    fn rerank<'a>(
+        &'a self,
+        model: &'a ModelId,
+        query: &'a str,
+        documents: &'a [String],
+        top_n: Option<usize>,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<Vec<RerankScore>, crate::error::ProviderError>> {
+        match self.provider.as_rerank_provider() {
+            Some(reranker) => reranker.rerank(model, query, documents, top_n, cancel),
+            None => Box::pin(async {
+                Err(crate::error::ProviderError::Unsupported {
+                    capability: "rerank",
+                })
+            }),
+        }
+    }
+}
+
+/// Builds a [`RerankerDecisionModel`] for an installed reranking model exposed by `provider`.
+#[must_use]
+pub fn build_reranker_decision_model_for_provider(
+    provider: Arc<dyn AiProvider>,
+    model_id: ModelId,
+    estimated_memory_mib: u32,
+) -> Option<Arc<dyn DecisionModel>> {
+    let adapter = Arc::new(ProviderRerankAdapter::new(provider)?);
+    let lower = model_id.as_str().to_ascii_lowercase();
+    let multilingual = lower.contains("bge-reranker-v2-m3") || lower.contains("qwen3-reranker");
+    let caps = DecisionModelCapabilities {
+        model_id,
+        revision: None,
+        architecture: DecisionModelArchitecture::CrossEncoderReranker,
+        supports_multilingual_pt_en: multilingual,
+        supports_cpu_inference: true,
+        supports_gpu_inference: true,
+        estimated_memory_mib: estimated_memory_mib.max(64),
+        max_context_tokens: 512,
+        supports_structured_schema: false,
+        scores_are_calibrated_probabilities: false,
+    };
+    Some(Arc::new(RerankerDecisionModel::new(
+        adapter,
+        caps,
+        ConfidenceThresholdPolicy::default_for(DecisionModelArchitecture::CrossEncoderReranker),
+    )))
+}
 
 /// Adapter A: Cross-Encoder / Reranker Decision Model reusing `RerankProvider`
 /// (e.g. `Qwen3-Reranker-0.6B`, `BGE-reranker-v2-m3` via Lemonade `/v1/rerank`).
