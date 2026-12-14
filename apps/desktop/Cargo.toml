@@ -15,6 +15,7 @@ kestrel-core = { path = "../../crates/core" }
 kestrel-providers = { path = "../../crates/providers" }
 kestrel-storage = { path = "../../crates/storage" }
 kestrel-tools-coding = { path = "../../crates/tools-coding" }
+kestrel-tools-work = { path = "../../crates/tools-work" }
 kestrel-ui = { path = "../../crates/ui-egui" }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }

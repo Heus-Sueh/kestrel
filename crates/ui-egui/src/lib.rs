@@ -28,11 +28,12 @@ pub use markdown::{
 };
 pub use repaint::EguiRepaintSignal;
 pub use state::{
-    ActiveConversationState, ActiveView, AgentPanelTab, AssistantDraft, HardwareUiState,
-    McpServerDraft, MessageUiEntry, ModelOptionsDrawerState, ModelPullUiState, ModelsFilterTab,
-    PendingConfirmation, ProjectDraft, PromptTemplateDraft, ProviderHealthState, ProviderPreset,
-    ProviderSecretMode, ProviderUiState, QuickSearchState, QuickStreamState, QuickStreamStatus,
-    SettingsTab, SkillDraft, SkillsViewTab, TemplateApplyModalState, UiViewState,
+    ActiveConversationState, ActiveView, AgentPanelTab, ArtifactDiffViewState, AssistantDraft,
+    HardwareUiState, McpServerDraft, MessageUiEntry, ModelOptionsDrawerState, ModelPullUiState,
+    ModelsFilterTab, PendingConfirmation, ProjectDraft, ProjectWorkbenchTab, PromptTemplateDraft,
+    ProviderHealthState, ProviderPreset, ProviderSecretMode, ProviderUiState, QuickSearchState,
+    QuickStreamState, QuickStreamStatus, SettingsTab, SkillDraft, SkillsViewTab,
+    TemplateApplyModalState, UiViewState,
 };
 pub use theme::{ThemeTokens, apply_theme, dark_visuals, light_visuals};
 pub use virtual_list::VirtualMessageListCache;

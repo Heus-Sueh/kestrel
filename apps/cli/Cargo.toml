@@ -17,6 +17,7 @@ kestrel-core = { path = "../../crates/core" }
 kestrel-providers = { path = "../../crates/providers" }
 kestrel-storage = { path = "../../crates/storage" }
 kestrel-tools-coding = { path = "../../crates/tools-coding" }
+kestrel-tools-work = { path = "../../crates/tools-work" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

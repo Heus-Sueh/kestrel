@@ -18,7 +18,10 @@ use crate::error::StorageError;
 use crate::goal_integrity::{GoalContract, GoalContractId};
 use crate::plan_mode::{ExecutionPlan, PlanId};
 use crate::ports::BoxFuture;
-use crate::resources::{MessageResourceLink, Resource, ResourceId};
+use crate::resources::{
+    ArtifactAcceptanceStatus, ArtifactLifecycleStage, ArtifactValidationStatus, ArtifactVersionId,
+    ArtifactVersionRecord, MessageResourceLink, Resource, ResourceId,
+};
 use crate::retrieval::{VectorEntry, VectorSearchHit};
 use crate::small_model::{
     ExecutionPatternRecord, FailurePatternRecord, SkillHistoricalStats, SkillMetadataManifest,
@@ -601,6 +604,43 @@ pub trait WorkingMemoryRepository: Send + Sync {
         now_secs: i64,
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<FailurePatternRecord>, StorageError>>;
+}
+
+/// Repository port for persistent Artifact Library & Version History (`project_file_versions`,
+/// SQLite `v10`, M11 Work Agent). Linked to the unified [`Resource`] registry.
+pub trait ArtifactVersionRepository: Send + Sync {
+    fn upsert_artifact_version(
+        &self,
+        record: ArtifactVersionRecord,
+    ) -> BoxFuture<'_, Result<(), StorageError>>;
+
+    fn get_artifact_version<'a>(
+        &'a self,
+        version_id: &'a ArtifactVersionId,
+    ) -> BoxFuture<'a, Result<Option<ArtifactVersionRecord>, StorageError>>;
+
+    fn list_project_artifact_versions<'a>(
+        &'a self,
+        project_id: &'a ProjectId,
+    ) -> BoxFuture<'a, Result<Vec<ArtifactVersionRecord>, StorageError>>;
+
+    fn list_resource_artifact_versions<'a>(
+        &'a self,
+        resource_id: &'a ResourceId,
+    ) -> BoxFuture<'a, Result<Vec<ArtifactVersionRecord>, StorageError>>;
+
+    fn list_session_artifact_versions<'a>(
+        &'a self,
+        session_id: &'a ConversationId,
+    ) -> BoxFuture<'a, Result<Vec<ArtifactVersionRecord>, StorageError>>;
+
+    fn update_artifact_version_status<'a>(
+        &'a self,
+        version_id: &'a ArtifactVersionId,
+        validation_status: Option<ArtifactValidationStatus>,
+        acceptance_status: Option<ArtifactAcceptanceStatus>,
+        lifecycle_stage: Option<ArtifactLifecycleStage>,
+    ) -> BoxFuture<'a, Result<Option<ArtifactVersionRecord>, StorageError>>;
 }
 
 /// Port for atomic UTF-8 export writes and size-bounded import reads outside `kestrel-core`.

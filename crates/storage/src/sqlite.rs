@@ -24,12 +24,16 @@ use kestrel_core::goal_integrity::{GoalContract, GoalContractId};
 use kestrel_core::plan_mode::{ExecutionPlan, PlanId};
 use kestrel_core::ports::BoxFuture;
 use kestrel_core::ports::storage::{
-    AgentEventRepository, AssistantRepository, BackgroundJobRepository, ConversationRepository,
-    GoalContractRepository, McpServerRepository, ModelSettingsRepository, PlanRepository,
-    ProjectRepository, ProviderRepository, ResourceRepository, SkillAndTemplateRepository,
-    VectorStore, WorkingMemoryRepository,
+    AgentEventRepository, ArtifactVersionRepository, AssistantRepository, BackgroundJobRepository,
+    ConversationRepository, GoalContractRepository, McpServerRepository, ModelSettingsRepository,
+    PlanRepository, ProjectRepository, ProviderRepository, ResourceRepository,
+    SkillAndTemplateRepository, VectorStore, WorkingMemoryRepository,
 };
-use kestrel_core::resources::{FilePresentation, MessageResourceLink, Resource, ResourceId};
+use kestrel_core::resources::{
+    ArtifactAcceptanceStatus, ArtifactCategory, ArtifactLifecycleStage, ArtifactValidationStatus,
+    ArtifactVersionId, ArtifactVersionRecord, FilePresentation, MessageResourceLink, Resource,
+    ResourceId,
+};
 use kestrel_core::retrieval::{
     VectorEntry, VectorSearchHit, cosine_similarity, pack_f32_le, unpack_f32_le,
 };
@@ -372,6 +376,33 @@ enum DbRequest {
         now_secs: i64,
         limit: usize,
         reply: oneshot::Sender<Result<Vec<FailurePatternRecord>, StorageError>>,
+    },
+    UpsertArtifactVersion {
+        record: ArtifactVersionRecord,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    GetArtifactVersion {
+        version_id: ArtifactVersionId,
+        reply: oneshot::Sender<Result<Option<ArtifactVersionRecord>, StorageError>>,
+    },
+    ListProjectArtifactVersions {
+        project_id: ProjectId,
+        reply: oneshot::Sender<Result<Vec<ArtifactVersionRecord>, StorageError>>,
+    },
+    ListResourceArtifactVersions {
+        resource_id: ResourceId,
+        reply: oneshot::Sender<Result<Vec<ArtifactVersionRecord>, StorageError>>,
+    },
+    ListSessionArtifactVersions {
+        session_id: ConversationId,
+        reply: oneshot::Sender<Result<Vec<ArtifactVersionRecord>, StorageError>>,
+    },
+    UpdateArtifactVersionStatus {
+        version_id: ArtifactVersionId,
+        validation_status: Option<ArtifactValidationStatus>,
+        acceptance_status: Option<ArtifactAcceptanceStatus>,
+        lifecycle_stage: Option<ArtifactLifecycleStage>,
+        reply: oneshot::Sender<Result<Option<ArtifactVersionRecord>, StorageError>>,
     },
     ListProviders {
         reply: oneshot::Sender<Result<Vec<ProviderConfig>, StorageError>>,
@@ -1467,6 +1498,82 @@ impl WorkingMemoryRepository for SqliteStore {
     }
 }
 
+impl ArtifactVersionRepository for SqliteStore {
+    fn upsert_artifact_version(
+        &self,
+        record: ArtifactVersionRecord,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async move {
+            self.call(|reply| DbRequest::UpsertArtifactVersion { record, reply })
+                .await
+        })
+    }
+
+    fn get_artifact_version<'a>(
+        &'a self,
+        version_id: &'a ArtifactVersionId,
+    ) -> BoxFuture<'a, Result<Option<ArtifactVersionRecord>, StorageError>> {
+        let version_id = version_id.clone();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::GetArtifactVersion { version_id, reply })
+                .await
+        })
+    }
+
+    fn list_project_artifact_versions<'a>(
+        &'a self,
+        project_id: &'a ProjectId,
+    ) -> BoxFuture<'a, Result<Vec<ArtifactVersionRecord>, StorageError>> {
+        let project_id = project_id.clone();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::ListProjectArtifactVersions { project_id, reply })
+                .await
+        })
+    }
+
+    fn list_resource_artifact_versions<'a>(
+        &'a self,
+        resource_id: &'a ResourceId,
+    ) -> BoxFuture<'a, Result<Vec<ArtifactVersionRecord>, StorageError>> {
+        let resource_id = resource_id.clone();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::ListResourceArtifactVersions { resource_id, reply })
+                .await
+        })
+    }
+
+    fn list_session_artifact_versions<'a>(
+        &'a self,
+        session_id: &'a ConversationId,
+    ) -> BoxFuture<'a, Result<Vec<ArtifactVersionRecord>, StorageError>> {
+        let session_id = session_id.clone();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::ListSessionArtifactVersions { session_id, reply })
+                .await
+        })
+    }
+
+    fn update_artifact_version_status<'a>(
+        &'a self,
+        version_id: &'a ArtifactVersionId,
+        validation_status: Option<ArtifactValidationStatus>,
+        acceptance_status: Option<ArtifactAcceptanceStatus>,
+        lifecycle_stage: Option<ArtifactLifecycleStage>,
+    ) -> BoxFuture<'a, Result<Option<ArtifactVersionRecord>, StorageError>> {
+        let version_id = version_id.clone();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::UpdateArtifactVersionStatus {
+                version_id,
+                validation_status,
+                acceptance_status,
+                lifecycle_stage,
+                reply,
+            })
+            .await
+        })
+    }
+}
+
 impl ProviderRepository for SqliteStore {
     fn list_providers(&self) -> BoxFuture<'_, Result<Vec<ProviderConfig>, StorageError>> {
         Box::pin(async move { self.call(|reply| DbRequest::ListProviders { reply }).await })
@@ -1971,6 +2078,36 @@ fn worker_main(
                     project_id.as_ref(),
                     now_secs,
                     limit,
+                ));
+            }
+            DbRequest::UpsertArtifactVersion { record, reply } => {
+                let _ = reply.send(handle_upsert_artifact_version(&conn, record));
+            }
+            DbRequest::GetArtifactVersion { version_id, reply } => {
+                let _ = reply.send(handle_get_artifact_version(&conn, &version_id));
+            }
+            DbRequest::ListProjectArtifactVersions { project_id, reply } => {
+                let _ = reply.send(handle_list_project_artifact_versions(&conn, &project_id));
+            }
+            DbRequest::ListResourceArtifactVersions { resource_id, reply } => {
+                let _ = reply.send(handle_list_resource_artifact_versions(&conn, &resource_id));
+            }
+            DbRequest::ListSessionArtifactVersions { session_id, reply } => {
+                let _ = reply.send(handle_list_session_artifact_versions(&conn, &session_id));
+            }
+            DbRequest::UpdateArtifactVersionStatus {
+                version_id,
+                validation_status,
+                acceptance_status,
+                lifecycle_stage,
+                reply,
+            } => {
+                let _ = reply.send(handle_update_artifact_version_status(
+                    &conn,
+                    &version_id,
+                    validation_status,
+                    acceptance_status,
+                    lifecycle_stage,
                 ));
             }
             DbRequest::ListProviders { reply } => {
@@ -5204,4 +5341,191 @@ fn handle_list_failure_patterns(
         }
     }
     Ok(out)
+}
+
+fn artifact_version_from_row(
+    row: &rusqlite::Row<'_>,
+) -> Result<ArtifactVersionRecord, rusqlite::Error> {
+    let version_id: String = row.get(0)?;
+    let resource_id: String = row.get(1)?;
+    let project_id: String = row.get(2)?;
+    let session_id: Option<String> = row.get(3)?;
+    let original_filename: String = row.get(4)?;
+    let stored_path: String = row.get(5)?;
+    let mime_type: Option<String> = row.get(6)?;
+    let category_raw: String = row.get(7)?;
+    let version_number: i64 = row.get(8)?;
+    let originating_task_id: Option<String> = row.get(9)?;
+    let parent_version_id: Option<String> = row.get(10)?;
+    let change_description: String = row.get(11)?;
+    let validation_raw: String = row.get(12)?;
+    let acceptance_raw: String = row.get(13)?;
+    let lifecycle_raw: String = row.get(14)?;
+    let content_sha256: String = row.get(15)?;
+    let provenance_json: String = row.get(16)?;
+    let created_at: i64 = row.get(17)?;
+    let provenance =
+        serde_json::from_str(&provenance_json).unwrap_or_else(|_| serde_json::json!({}));
+
+    Ok(ArtifactVersionRecord {
+        version_id: ArtifactVersionId::new(version_id),
+        resource_id: ResourceId::new(resource_id),
+        project_id: ProjectId::new(project_id),
+        session_id: session_id.map(ConversationId::new),
+        original_filename,
+        stored_path,
+        mime_type,
+        category: ArtifactCategory::from_db_str(&category_raw),
+        version_number: u32::try_from(version_number.max(1)).unwrap_or(1),
+        originating_task_id: originating_task_id.map(AgentTaskId::new),
+        parent_version_id: parent_version_id.map(ArtifactVersionId::new),
+        change_description,
+        validation_status: ArtifactValidationStatus::from_db_str(&validation_raw),
+        acceptance_status: ArtifactAcceptanceStatus::from_db_str(&acceptance_raw),
+        lifecycle_stage: ArtifactLifecycleStage::from_db_str(&lifecycle_raw),
+        content_sha256,
+        provenance,
+        created_at,
+    })
+}
+
+const ARTIFACT_VERSION_SELECT_COLS: &str = "version_id, resource_id, project_id, session_id, \
+    original_filename, stored_path, mime_type, category, version_number, originating_task_id, \
+    parent_version_id, change_description, validation_status, acceptance_status, lifecycle_stage, \
+    content_sha256, provenance_json, created_at";
+
+fn handle_upsert_artifact_version(
+    conn: &Connection,
+    record: ArtifactVersionRecord,
+) -> Result<(), StorageError> {
+    let provenance_json = serialize_json(&record.provenance)?;
+    conn.execute(
+        "INSERT INTO project_file_versions (
+            version_id, resource_id, project_id, session_id, original_filename, stored_path,
+            mime_type, category, version_number, originating_task_id, parent_version_id,
+            change_description, validation_status, acceptance_status, lifecycle_stage,
+            content_sha256, provenance_json, created_at
+         ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6,
+            ?7, ?8, ?9, ?10, ?11,
+            ?12, ?13, ?14, ?15,
+            ?16, ?17, ?18
+         )
+         ON CONFLICT(version_id) DO UPDATE SET
+            stored_path = excluded.stored_path,
+            mime_type = excluded.mime_type,
+            category = excluded.category,
+            version_number = excluded.version_number,
+            change_description = excluded.change_description,
+            validation_status = excluded.validation_status,
+            acceptance_status = excluded.acceptance_status,
+            lifecycle_stage = excluded.lifecycle_stage,
+            content_sha256 = excluded.content_sha256,
+            provenance_json = excluded.provenance_json",
+        params![
+            record.version_id.as_str(),
+            record.resource_id.as_str(),
+            record.project_id.as_str(),
+            record.session_id.as_ref().map(ConversationId::as_str),
+            record.original_filename,
+            record.stored_path,
+            record.mime_type,
+            record.category.as_str(),
+            i64::from(record.version_number),
+            record.originating_task_id.as_ref().map(AgentTaskId::as_str),
+            record
+                .parent_version_id
+                .as_ref()
+                .map(ArtifactVersionId::as_str),
+            record.change_description,
+            record.validation_status.as_str(),
+            record.acceptance_status.as_str(),
+            record.lifecycle_stage.as_str(),
+            record.content_sha256,
+            provenance_json,
+            record.created_at,
+        ],
+    )
+    .map_err(map_db_err)?;
+    Ok(())
+}
+
+fn handle_get_artifact_version(
+    conn: &Connection,
+    version_id: &ArtifactVersionId,
+) -> Result<Option<ArtifactVersionRecord>, StorageError> {
+    let sql = format!(
+        "SELECT {ARTIFACT_VERSION_SELECT_COLS} FROM project_file_versions WHERE version_id = ?1"
+    );
+    conn.query_row(&sql, [version_id.as_str()], artifact_version_from_row)
+        .optional()
+        .map_err(map_db_err)
+}
+
+fn handle_list_project_artifact_versions(
+    conn: &Connection,
+    project_id: &ProjectId,
+) -> Result<Vec<ArtifactVersionRecord>, StorageError> {
+    let sql = format!(
+        "SELECT {ARTIFACT_VERSION_SELECT_COLS} FROM project_file_versions \
+         WHERE project_id = ?1 ORDER BY created_at DESC, version_number DESC"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(map_db_err)?;
+    let rows = stmt
+        .query_map([project_id.as_str()], artifact_version_from_row)
+        .map_err(map_db_err)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(map_db_err)
+}
+
+fn handle_list_resource_artifact_versions(
+    conn: &Connection,
+    resource_id: &ResourceId,
+) -> Result<Vec<ArtifactVersionRecord>, StorageError> {
+    let sql = format!(
+        "SELECT {ARTIFACT_VERSION_SELECT_COLS} FROM project_file_versions \
+         WHERE resource_id = ?1 ORDER BY version_number DESC, created_at DESC"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(map_db_err)?;
+    let rows = stmt
+        .query_map([resource_id.as_str()], artifact_version_from_row)
+        .map_err(map_db_err)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(map_db_err)
+}
+
+fn handle_list_session_artifact_versions(
+    conn: &Connection,
+    session_id: &ConversationId,
+) -> Result<Vec<ArtifactVersionRecord>, StorageError> {
+    let sql = format!(
+        "SELECT {ARTIFACT_VERSION_SELECT_COLS} FROM project_file_versions \
+         WHERE session_id = ?1 ORDER BY created_at DESC, version_number DESC"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(map_db_err)?;
+    let rows = stmt
+        .query_map([session_id.as_str()], artifact_version_from_row)
+        .map_err(map_db_err)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(map_db_err)
+}
+
+fn handle_update_artifact_version_status(
+    conn: &Connection,
+    version_id: &ArtifactVersionId,
+    validation_status: Option<ArtifactValidationStatus>,
+    acceptance_status: Option<ArtifactAcceptanceStatus>,
+    lifecycle_stage: Option<ArtifactLifecycleStage>,
+) -> Result<Option<ArtifactVersionRecord>, StorageError> {
+    let Some(mut existing) = handle_get_artifact_version(conn, version_id)? else {
+        return Ok(None);
+    };
+    if let Some(v) = validation_status {
+        existing.validation_status = v;
+    }
+    if let Some(a) = acceptance_status {
+        existing.acceptance_status = a;
+    }
+    if let Some(l) = lifecycle_stage {
+        existing.lifecycle_stage = l;
+    }
+    handle_upsert_artifact_version(conn, existing.clone())?;
+    Ok(Some(existing))
 }

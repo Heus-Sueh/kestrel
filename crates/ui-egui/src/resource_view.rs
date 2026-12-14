@@ -792,40 +792,310 @@ pub fn render_resource_preview_pane(
                 );
             }
         }
-        PreviewKind::Pdf | PreviewKind::DocumentSummary => {
-            ScrollArea::vertical()
-                .id_salt(("kestrel_res_doc_preview", &payload.resource.id))
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    Frame::NONE
-                        .fill(tokens.bg_elevated)
-                        .stroke(Stroke::new(1.0, tokens.border_subtle))
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(Margin::same(12))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(
-                                    "Read-only extracted document text (untrusted content)",
-                                )
-                                .small()
-                                .color(tokens.text_muted),
-                            );
-                            ui.add_space(6.0);
-                            let body = payload
-                                .text_content
-                                .as_deref()
-                                .unwrap_or("No extracted text available for this document.");
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(body)
-                                        .size(13.5 * font_scale)
-                                        .color(tokens.text_primary),
-                                )
-                                .wrap()
-                                .selectable(true),
-                            );
-                        });
+        PreviewKind::Pdf | PreviewKind::Presentation | PreviewKind::DocumentSummary => {
+            let is_slides = matches!(payload.preview_kind, PreviewKind::Presentation);
+            let is_pdf = matches!(payload.preview_kind, PreviewKind::Pdf);
+            let unit_label = if is_slides {
+                "Slide"
+            } else if is_pdf {
+                "Page"
+            } else {
+                "Section"
+            };
+            let sections_arr = payload
+                .structured_preview
+                .as_ref()
+                .and_then(|v| v.get("sections"))
+                .and_then(|v| v.as_array());
+            if let Some(secs) = sections_arr
+                && !secs.is_empty()
+            {
+                let total = secs.len();
+                let idx = state.preview_section_index.min(total - 1);
+                ui.horizontal(|ui| {
+                    let prev_btn =
+                        ui.add_enabled(idx > 0, Button::new(format!("Prev {unit_label}")));
+                    prev_btn.widget_info(|| {
+                        WidgetInfo::labeled(Role::Button, idx > 0, format!("Previous {unit_label}"))
+                    });
+                    if prev_btn.clicked() {
+                        state.preview_section_index = idx.saturating_sub(1);
+                    }
+                    ui.label(
+                        RichText::new(format!("{unit_label} {} / {total}", idx + 1))
+                            .small()
+                            .strong()
+                            .color(tokens.text_primary),
+                    );
+                    let next_btn =
+                        ui.add_enabled(idx + 1 < total, Button::new(format!("Next {unit_label}")));
+                    next_btn.widget_info(|| {
+                        WidgetInfo::labeled(
+                            Role::Button,
+                            idx + 1 < total,
+                            format!("Next {unit_label}"),
+                        )
+                    });
+                    if next_btn.clicked() {
+                        state.preview_section_index = (idx + 1).min(total - 1);
+                    }
                 });
+                ui.add_space(6.0);
+                let active = &secs[state.preview_section_index.min(total - 1)];
+                let sec_title = active
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(unit_label);
+                let sec_body = active.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                ScrollArea::vertical()
+                    .id_salt(("kestrel_res_doc_sec_preview", &payload.resource.id, idx))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        Frame::NONE
+                            .fill(tokens.bg_elevated)
+                            .stroke(Stroke::new(1.0, tokens.border_subtle))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::same(12))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(sec_title)
+                                        .strong()
+                                        .size(14.5 * font_scale)
+                                        .color(tokens.text_primary),
+                                );
+                                ui.add_space(6.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(sec_body)
+                                            .size(13.5 * font_scale)
+                                            .color(tokens.text_primary),
+                                    )
+                                    .wrap()
+                                    .selectable(true),
+                                );
+                            });
+                    });
+            } else {
+                ScrollArea::vertical()
+                    .id_salt(("kestrel_res_doc_preview", &payload.resource.id))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        Frame::NONE
+                            .fill(tokens.bg_elevated)
+                            .stroke(Stroke::new(1.0, tokens.border_subtle))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::same(12))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(
+                                        "Read-only extracted document text (untrusted content)",
+                                    )
+                                    .small()
+                                    .color(tokens.text_muted),
+                                );
+                                ui.add_space(6.0);
+                                let body = payload
+                                    .text_content
+                                    .as_deref()
+                                    .unwrap_or("No extracted text available for this document.");
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(body)
+                                            .size(13.5 * font_scale)
+                                            .color(tokens.text_primary),
+                                    )
+                                    .wrap()
+                                    .selectable(true),
+                                );
+                            });
+                    });
+            }
+        }
+        PreviewKind::Spreadsheet => {
+            let sheets = payload
+                .structured_preview
+                .as_ref()
+                .and_then(|v| v.get("sheets"))
+                .and_then(|v| v.as_array());
+            if let Some(sheet_list) = sheets
+                && !sheet_list.is_empty()
+            {
+                let active_idx = state.preview_sheet_index.min(sheet_list.len() - 1);
+                ui.horizontal_wrapped(|ui| {
+                    for (idx, sh) in sheet_list.iter().enumerate() {
+                        let name = sh.get("name").and_then(|v| v.as_str()).unwrap_or("Sheet");
+                        let selected = idx == active_idx;
+                        let tab_btn = ui.selectable_label(selected, name);
+                        tab_btn.widget_info(|| {
+                            WidgetInfo::labeled(Role::Tab, true, format!("Worksheet {name}"))
+                        });
+                        if tab_btn.clicked() {
+                            state.preview_sheet_index = idx;
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                let active_sheet = &sheet_list[state.preview_sheet_index.min(sheet_list.len() - 1)];
+                let headers: Vec<&str> = active_sheet
+                    .get("headers")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+                    .unwrap_or_default();
+                let rows = active_sheet
+                    .get("rows")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                ScrollArea::both()
+                    .id_salt(("kestrel_res_xlsx_grid", &payload.resource.id, active_idx))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        Grid::new(("kestrel_res_xlsx_tbl", &payload.resource.id, active_idx))
+                            .striped(true)
+                            .spacing(Vec2::new(14.0, 6.0))
+                            .show(ui, |ui| {
+                                for h in &headers {
+                                    ui.label(
+                                        RichText::new(*h)
+                                            .small()
+                                            .strong()
+                                            .color(tokens.text_primary),
+                                    );
+                                }
+                                ui.end_row();
+                                for row in &rows {
+                                    if let Some(cells) = row.as_array() {
+                                        for cell in cells {
+                                            ui.label(
+                                                RichText::new(cell.as_str().unwrap_or(""))
+                                                    .font(FontId::new(
+                                                        12.2 * font_scale,
+                                                        FontFamily::Monospace,
+                                                    ))
+                                                    .color(tokens.text_secondary),
+                                            );
+                                        }
+                                        ui.end_row();
+                                    }
+                                }
+                            });
+                    });
+            } else {
+                ui.label(
+                    RichText::new(
+                        payload
+                            .text_content
+                            .as_deref()
+                            .unwrap_or("No worksheet preview available."),
+                    )
+                    .small()
+                    .color(tokens.text_secondary),
+                );
+            }
+        }
+        PreviewKind::HtmlSandboxed | PreviewKind::SvgSandboxed => {
+            let is_svg = matches!(payload.preview_kind, PreviewKind::SvgSandboxed);
+            let stripped_count = payload
+                .structured_preview
+                .as_ref()
+                .and_then(|v| v.get("stripped_items"))
+                .and_then(|v| v.as_array())
+                .map_or(0, Vec::len);
+            Frame::NONE
+                .fill(tokens.bg_elevated)
+                .stroke(Stroke::new(1.0, tokens.border_subtle))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::same(12))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(
+                            Tag::custom(
+                                if is_svg {
+                                    "Sanitized SVG · Read-only"
+                                } else {
+                                    "Sandboxed HTML · Scripts & Network Blocked"
+                                },
+                                tokens.bg_sidebar,
+                                tokens.accent_primary,
+                                tokens.border_subtle,
+                            )
+                            .small(),
+                        );
+                        if stripped_count > 0 {
+                            ui.add(
+                                Tag::custom(
+                                    format!("Stripped {stripped_count} unsafe item(s)"),
+                                    tokens.bg_sidebar,
+                                    tokens.status_warn,
+                                    tokens.status_warn,
+                                )
+                                .small(),
+                            );
+                        }
+                    });
+                    ui.add_space(8.0);
+                    let body = payload
+                        .text_content
+                        .as_deref()
+                        .unwrap_or("Static preview unavailable.");
+                    if is_svg || state.settings.advanced_mode {
+                        let mut editable = body.to_owned();
+                        let avail_h = ui.available_height().max(180.0);
+                        CodeEditor::new(&mut editable)
+                            .language(Language::from_extension(if is_svg {
+                                "xml"
+                            } else {
+                                "html"
+                            }))
+                            .style(&KestrelCodeEditorStyle)
+                            .readonly(true)
+                            .line_numbers(true)
+                            .max_height(avail_h)
+                            .font(FontId::new(12.5 * font_scale, FontFamily::Monospace))
+                            .id_salt(("kestrel_res_sandbox_src", &payload.resource.id))
+                            .show(ui);
+                    } else {
+                        ScrollArea::vertical()
+                            .id_salt(("kestrel_res_html_fallback", &payload.resource.id))
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(body)
+                                            .size(13.5 * font_scale)
+                                            .color(tokens.text_primary),
+                                    )
+                                    .wrap()
+                                    .selectable(true),
+                                );
+                            });
+                    }
+                });
+        }
+        PreviewKind::MermaidDiagram | PreviewKind::LatexSource => {
+            let is_mermaid = matches!(payload.preview_kind, PreviewKind::MermaidDiagram);
+            let content = payload.text_content.as_deref().unwrap_or_default();
+            ui.label(
+                RichText::new(if is_mermaid {
+                    "Mermaid diagram source (controlled read-only preview)"
+                } else {
+                    "LaTeX source (.tex — shell execution disabled)"
+                })
+                .small()
+                .color(tokens.text_muted),
+            );
+            ui.add_space(6.0);
+            let mut editable = content.to_owned();
+            let avail_h = ui.available_height().max(180.0);
+            CodeEditor::new(&mut editable)
+                .language(Language::from_extension("txt"))
+                .style(&KestrelCodeEditorStyle)
+                .readonly(true)
+                .line_numbers(true)
+                .max_height(avail_h)
+                .font(FontId::new(12.8 * font_scale, FontFamily::Monospace))
+                .id_salt(("kestrel_res_structured_src", &payload.resource.id))
+                .show(ui);
         }
         PreviewKind::Image => {
             Frame::NONE

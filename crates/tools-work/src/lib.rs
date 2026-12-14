@@ -1,0 +1,952 @@
+//! Built-in local Work Agent & Unified Artifact Generation System (`kestrel-tools-work`).
+//!
+//! Enforces `unsafe_code = "forbid"` via workspace lints, keeps all domain/rendering/security
+//! logic strictly UI-independent, and registers focused Work Agent tools into Kestrel's
+//! unified [`kestrel_core::tools::ToolRegistry`] under namespace `"work"`.
+
+pub mod artifacts;
+pub mod design;
+pub mod diagrams;
+pub mod document;
+pub mod error;
+pub mod export;
+pub mod latex;
+pub mod ocr;
+pub mod rendering;
+pub mod retrieval;
+pub mod spreadsheet;
+pub mod sql;
+pub mod templates;
+pub mod validation;
+pub mod visualization;
+pub mod web_artifacts;
+pub mod workflow;
+
+use std::path::Path;
+use std::sync::Arc;
+
+use kestrel_core::activity::ToolProgressReporter;
+use kestrel_core::domain::{
+    McpServerId, ToolDefinition, ToolExecutionContext, ToolExecutionResult, ToolSafetyClass,
+};
+use kestrel_core::error::ProviderError;
+use kestrel_core::ports::BoxFuture;
+use kestrel_core::resources::{ArtifactValidationStatus, ResourceId};
+use kestrel_core::tools::{NativeToolCallResult, NativeToolProvider};
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+
+use crate::artifacts::{
+    ArtifactEditOp, StructuredArtifactSpec, apply_artifact_edits, validate_artifact_spec_json,
+};
+use crate::design::ArtifactThemeMode;
+use crate::diagrams::{DiagramSpec, render_mermaid_to_svg, render_structured_diagram};
+use crate::document::{DocumentFormat, parse_document_file};
+use crate::error::WorkToolError;
+use crate::export::export_artifact_file;
+use crate::rendering::render_artifact;
+use crate::retrieval::recursive_retrieve;
+use crate::spreadsheet::TabularDataset;
+use crate::sql::{SqlExecutionLimits, TempSqlWorkspace};
+use crate::templates::{ArtifactOutputFormat, TemplateRegistry};
+use crate::validation::{
+    compare_artifact_bytes, resolve_workspace_path, validate_artifact_scope,
+    validate_rendered_artifact,
+};
+use crate::visualization::{ChartSpec, InfographicSpec, render_chart, render_infographic};
+use crate::web_artifacts::{
+    DashboardSpec, render_dashboard, sanitize_html_for_preview, sanitize_svg,
+};
+use crate::workflow::{BatchWorkflowCheckpoint, run_document_batch};
+
+/// Native Work Agent tool provider implementing [`NativeToolProvider`] under namespace `"work"`.
+#[derive(Debug, Default, Clone)]
+pub struct WorkToolProvider {
+    templates: TemplateRegistry,
+}
+
+impl WorkToolProvider {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            templates: TemplateRegistry::with_builtins(),
+        }
+    }
+
+    #[must_use]
+    pub fn template_registry(&self) -> &TemplateRegistry {
+        &self.templates
+    }
+}
+
+impl NativeToolProvider for WorkToolProvider {
+    fn namespace(&self) -> &str {
+        "work"
+    }
+
+    fn list_tools(&self, ctx: &ToolExecutionContext) -> Vec<ToolDefinition> {
+        if ctx.project_root.is_none() {
+            return Vec::new();
+        }
+        let server_id = McpServerId::new("native-work");
+        let server_name = "Work Agent".to_owned();
+        let specs: Vec<(&str, &str, Value)> = vec![
+            (
+                "inspect_document",
+                "Inspect a project document (PDF, DOCX, XLSX, CSV, PPTX, MD, TXT, HTML, SVG, Mermaid, LaTeX, Image) returning format, metadata, section outline, and table schemas without dumping raw file bytes.",
+                json!({
+                    "type": "object",
+                    "required": ["path"],
+                    "properties": { "path": { "type": "string" } }
+                }),
+            ),
+            (
+                "extract_document_content",
+                "Extract bounded structured content and source references from a project document.",
+                json!({
+                    "type": "object",
+                    "required": ["path"],
+                    "properties": {
+                        "path": { "type": "string" },
+                        "max_chars": { "type": "integer", "minimum": 500, "maximum": 32768 }
+                    }
+                }),
+            ),
+            (
+                "search_document",
+                "Run summary-first recursive contextual retrieval across one or more project documents with page/sheet/slide provenance.",
+                json!({
+                    "type": "object",
+                    "required": ["query", "paths"],
+                    "properties": {
+                        "query": { "type": "string" },
+                        "paths": { "type": "array", "items": { "type": "string" } },
+                        "budget_tokens": { "type": "integer", "minimum": 256, "maximum": 16384 },
+                        "max_chunks": { "type": "integer", "minimum": 1, "maximum": 24 }
+                    }
+                }),
+            ),
+            (
+                "compare_documents",
+                "Compare two project documents or artifact versions structurally (text, DOCX, PPTX, XLSX, CSV, HTML, SVG).",
+                json!({
+                    "type": "object",
+                    "required": ["base_path", "target_path"],
+                    "properties": {
+                        "base_path": { "type": "string" },
+                        "target_path": { "type": "string" }
+                    }
+                }),
+            ),
+            (
+                "inspect_spreadsheet",
+                "Inspect an XLSX or CSV dataset returning normalized table/column schemas, inferred types, formulas, and bounded sample rows.",
+                json!({
+                    "type": "object",
+                    "required": ["path"],
+                    "properties": {
+                        "path": { "type": "string" },
+                        "sample_rows": { "type": "integer", "minimum": 1, "maximum": 50 }
+                    }
+                }),
+            ),
+            (
+                "execute_readonly_sql",
+                "Validate and run a safe read-only SELECT SQL query over a project CSV or XLSX dataset inside an isolated temporary SQLite database.",
+                json!({
+                    "type": "object",
+                    "required": ["path", "sql"],
+                    "properties": {
+                        "path": { "type": "string" },
+                        "sql": { "type": "string" },
+                        "max_rows": { "type": "integer", "minimum": 1, "maximum": 500 }
+                    }
+                }),
+            ),
+            (
+                "create_chart",
+                "Validate dataset columns and deterministically render an accessible SVG chart (bar, horizontal_bar, line, area, pie, donut, scatter, histogram, stacked_bar, comparison) without fabricating data.",
+                json!({
+                    "type": "object",
+                    "required": ["dataset_path", "output_path", "chart"],
+                    "properties": {
+                        "dataset_path": { "type": "string" },
+                        "output_path": { "type": "string" },
+                        "chart": { "type": "object" },
+                        "allow_overwrite": { "type": "boolean" }
+                    }
+                }),
+            ),
+            (
+                "create_infographic",
+                "Deterministically render a structured infographic (stat cards, narrative sections, sources) into sanitized SVG (and optional PNG).",
+                json!({
+                    "type": "object",
+                    "required": ["output_path", "infographic"],
+                    "properties": {
+                        "output_path": { "type": "string" },
+                        "infographic": { "type": "object" },
+                        "allow_overwrite": { "type": "boolean" }
+                    }
+                }),
+            ),
+            (
+                "create_diagram",
+                "Validate and render a structured diagram or safe Mermaid source into deterministic sanitized SVG (and optional .mmd source).",
+                json!({
+                    "type": "object",
+                    "required": ["output_path"],
+                    "properties": {
+                        "output_path": { "type": "string" },
+                        "diagram": { "type": "object" },
+                        "mermaid_source": { "type": "string" },
+                        "title": { "type": "string" },
+                        "allow_overwrite": { "type": "boolean" }
+                    }
+                }),
+            ),
+            (
+                "create_web_artifact",
+                "Generate a validated, CSP-sandboxed HTML/CSS web page or interactive dashboard with static fallback from a structured specification.",
+                json!({
+                    "type": "object",
+                    "required": ["output_path"],
+                    "properties": {
+                        "output_path": { "type": "string" },
+                        "dashboard": { "type": "object" },
+                        "spec": { "type": "object" },
+                        "allow_overwrite": { "type": "boolean" }
+                    }
+                }),
+            ),
+            (
+                "create_artifact",
+                "Validate a structured JSON artifact spec and deterministically render & read-back verify it into Markdown, CSV, XLSX, DOCX, PPTX, PDF, HTML, SVG, or LaTeX.",
+                json!({
+                    "type": "object",
+                    "required": ["output_path", "spec"],
+                    "properties": {
+                        "output_path": { "type": "string" },
+                        "spec": { "type": "object" },
+                        "allow_overwrite": { "type": "boolean" }
+                    }
+                }),
+            ),
+            (
+                "edit_artifact",
+                "Apply non-destructive structured edits to an existing artifact spec JSON, preserving unrelated sections and rendering a validated new version.",
+                json!({
+                    "type": "object",
+                    "required": ["output_path", "base_spec", "edits"],
+                    "properties": {
+                        "output_path": { "type": "string" },
+                        "base_spec": { "type": "object" },
+                        "edits": { "type": "array" },
+                        "allow_overwrite": { "type": "boolean" }
+                    }
+                }),
+            ),
+            (
+                "validate_artifact",
+                "Run format integrity, read-back parsing, and security validation on an existing workspace artifact.",
+                json!({
+                    "type": "object",
+                    "required": ["path"],
+                    "properties": { "path": { "type": "string" } }
+                }),
+            ),
+            (
+                "compare_artifact_versions",
+                "Compare two artifact version files inside the project and produce a structural/textual diff summary.",
+                json!({
+                    "type": "object",
+                    "required": ["base_path", "target_path"],
+                    "properties": {
+                        "base_path": { "type": "string" },
+                        "target_path": { "type": "string" },
+                        "base_version_id": { "type": "string" },
+                        "target_version_id": { "type": "string" }
+                    }
+                }),
+            ),
+            (
+                "export_artifact",
+                "Export and read-back validate a workspace artifact into a supported target format (pdf, docx, xlsx, csv, pptx, markdown, html, svg, png, latex).",
+                json!({
+                    "type": "object",
+                    "required": ["source_path", "target_path", "format"],
+                    "properties": {
+                        "source_path": { "type": "string" },
+                        "target_path": { "type": "string" },
+                        "format": { "type": "string" },
+                        "allow_overwrite": { "type": "boolean" }
+                    }
+                }),
+            ),
+            (
+                "process_document_batch",
+                "Process multiple project documents asynchronously with bounded concurrency, per-file progress, partial failure isolation, and checkpoint recovery.",
+                json!({
+                    "type": "object",
+                    "required": ["paths"],
+                    "properties": {
+                        "paths": { "type": "array", "items": { "type": "string" } },
+                        "max_concurrency": { "type": "integer", "minimum": 1, "maximum": 8 },
+                        "checkpoint": { "type": "object" }
+                    }
+                }),
+            ),
+        ];
+
+        specs
+            .into_iter()
+            .map(|(name, description, input_schema)| ToolDefinition {
+                qualified_name: format!("work__{name}"),
+                name: name.to_owned(),
+                server_id: server_id.clone(),
+                server_name: server_name.clone(),
+                description: description.to_owned(),
+                input_schema,
+            })
+            .collect()
+    }
+
+    fn safety_class(&self, tool_name: &str) -> ToolSafetyClass {
+        let short = tool_name.strip_prefix("work__").unwrap_or(tool_name);
+        match short {
+            "inspect_document"
+            | "extract_document_content"
+            | "search_document"
+            | "compare_documents"
+            | "inspect_spreadsheet"
+            | "execute_readonly_sql"
+            | "validate_artifact"
+            | "compare_artifact_versions"
+            | "preview_document"
+            | "process_document_batch" => ToolSafetyClass::ReadOnly,
+            "create_chart"
+            | "create_infographic"
+            | "create_diagram"
+            | "create_web_artifact"
+            | "create_artifact"
+            | "edit_artifact"
+            | "export_artifact" => ToolSafetyClass::ProposeEdit,
+            _ => ToolSafetyClass::MutateWorkspace,
+        }
+    }
+
+    fn call_tool<'a>(
+        &'a self,
+        ctx: &'a ToolExecutionContext,
+        tool_call_id: String,
+        tool_name: &'a str,
+        arguments: Value,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<NativeToolCallResult, ProviderError>> {
+        self.call_tool_with_progress(ctx, tool_call_id, tool_name, arguments, None, cancel)
+    }
+
+    fn call_tool_with_progress<'a>(
+        &'a self,
+        ctx: &'a ToolExecutionContext,
+        tool_call_id: String,
+        tool_name: &'a str,
+        arguments: Value,
+        progress: Option<Arc<dyn ToolProgressReporter>>,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<NativeToolCallResult, ProviderError>> {
+        let templates = self.templates.clone();
+        let short = tool_name
+            .strip_prefix("work__")
+            .unwrap_or(tool_name)
+            .to_owned();
+        Box::pin(async move {
+            let Some(ref root) = ctx.project_root else {
+                return Ok(NativeToolCallResult {
+                    result: ToolExecutionResult {
+                        tool_call_id,
+                        content: "Work Agent requires an active project workspace folder."
+                            .to_owned(),
+                        is_error: true,
+                    },
+                    staged_edit: None,
+                });
+            };
+            let outcome =
+                dispatch_work_tool(root, &templates, &short, arguments, progress, cancel).await;
+
+            let (content, is_error) = match outcome {
+                Ok(val) => (
+                    serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string()),
+                    false,
+                ),
+                Err(err) => (err.to_string(), true),
+            };
+
+            Ok(NativeToolCallResult {
+                result: ToolExecutionResult {
+                    tool_call_id,
+                    content,
+                    is_error,
+                },
+                staged_edit: None,
+            })
+        })
+    }
+}
+
+async fn dispatch_work_tool(
+    root: &Path,
+    templates: &TemplateRegistry,
+    short: &str,
+    args: Value,
+    progress: Option<Arc<dyn ToolProgressReporter>>,
+    cancel: CancellationToken,
+) -> Result<Value, WorkToolError> {
+    if cancel.is_cancelled() {
+        return Err(WorkToolError::Cancelled);
+    }
+    match short {
+        "inspect_document" => {
+            let path = req_str(&args, "path")?;
+            let (norm, abs) = resolve_workspace_path(root, &path)?;
+            let doc = parse_document_file(&abs)?;
+            let sections_outline: Vec<Value> = doc
+                .sections
+                .iter()
+                .map(|s| {
+                    json!({
+                        "title": s.title,
+                        "level": s.level,
+                        "chars": s.content.len(),
+                        "location": s.location,
+                    })
+                })
+                .collect();
+            let tables_outline: Vec<Value> = doc
+                .tables
+                .iter()
+                .map(|t| {
+                    json!({
+                        "name": t.name,
+                        "headers": t.headers,
+                        "rows": t.rows.len(),
+                        "location": t.location,
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "path": norm,
+                "format": doc.format.as_str(),
+                "title": doc.title,
+                "metadata": doc.metadata,
+                "sections": sections_outline,
+                "tables": tables_outline,
+                "links_count": doc.links.len(),
+                "equations_count": doc.equations.len(),
+                "needs_ocr": doc.needs_ocr,
+                "total_chars": doc.total_chars,
+                "warnings": doc.warnings,
+            }))
+        }
+        "preview_document" => {
+            let path = req_str(&args, "path")?;
+            let (norm, abs) = resolve_workspace_path(root, &path)?;
+            let bytes = std::fs::read(&abs)
+                .map_err(|e| WorkToolError::Io(format!("failed reading '{norm}': {e}")))?;
+            let filename = abs
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("document");
+            let fmt = crate::document::detect_document_format(filename, &bytes);
+            if fmt == DocumentFormat::Html {
+                let raw = String::from_utf8_lossy(&bytes);
+                let sanitized = sanitize_html_for_preview(&raw)?;
+                return Ok(json!({
+                    "path": norm,
+                    "format": "html",
+                    "preview_text": sanitized.plain_text_fallback,
+                    "sanitized_html": sanitized.sanitized_html,
+                    "sandbox_policy": sanitized.policy,
+                    "stripped_items": sanitized.stripped_items,
+                }));
+            }
+            if fmt == DocumentFormat::Svg {
+                let raw = String::from_utf8_lossy(&bytes);
+                let sanitized = sanitize_svg(&raw)?;
+                return Ok(json!({
+                    "path": norm,
+                    "format": "svg",
+                    "preview_text": sanitized.sanitized_svg,
+                    "stripped_items": sanitized.stripped_items,
+                }));
+            }
+            let doc = crate::document::parse_document_bytes(filename, &bytes)?;
+            let pages_or_slides: Vec<Value> = doc
+                .sections
+                .iter()
+                .map(|s| {
+                    json!({
+                        "title": s.title,
+                        "content": s.content,
+                        "location": s.location,
+                    })
+                })
+                .collect();
+            let sheets: Vec<Value> = doc
+                .tables
+                .iter()
+                .map(|t| {
+                    json!({
+                        "name": t.name,
+                        "headers": t.headers,
+                        "rows": t.rows.iter().take(100).cloned().collect::<Vec<_>>(),
+                        "total_rows": t.rows.len(),
+                        "warnings": t.warnings,
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "path": norm,
+                "format": doc.format.as_str(),
+                "title": doc.title,
+                "metadata": doc.metadata,
+                "preview_text": doc.combined_text(64 * 1024),
+                "sections": pages_or_slides,
+                "sheets": sheets,
+                "needs_ocr": doc.needs_ocr,
+                "warnings": doc.warnings,
+            }))
+        }
+        "extract_document_content" => {
+            let path = req_str(&args, "path")?;
+            let max_chars = args
+                .get("max_chars")
+                .and_then(Value::as_u64)
+                .map_or(12_000, |v| (v as usize).clamp(500, 32_768));
+            let (norm, abs) = resolve_workspace_path(root, &path)?;
+            let doc = parse_document_file(&abs)?;
+            Ok(json!({
+                "path": norm,
+                "format": doc.format.as_str(),
+                "title": doc.title,
+                "content": doc.combined_text(max_chars),
+                "tables": doc.tables.iter().map(|t| json!({
+                    "name": t.name,
+                    "headers": t.headers,
+                    "sample_rows": t.rows.iter().take(20).collect::<Vec<_>>(),
+                    "total_rows": t.rows.len(),
+                })).collect::<Vec<_>>(),
+                "needs_ocr": doc.needs_ocr,
+                "warnings": doc.warnings,
+            }))
+        }
+        "search_document" => {
+            let query = req_str(&args, "query")?;
+            let paths = req_str_array(&args, "paths")?;
+            let budget_tokens = args
+                .get("budget_tokens")
+                .and_then(Value::as_u64)
+                .map_or(3_000, |v| (v as usize).clamp(256, 16_384));
+            let max_chunks = args
+                .get("max_chunks")
+                .and_then(Value::as_u64)
+                .map_or(8, |v| (v as usize).clamp(1, 24));
+            let mut docs = Vec::new();
+            for p in &paths {
+                let (norm, abs) = resolve_workspace_path(root, p)?;
+                let doc = parse_document_file(&abs)?;
+                docs.push((ResourceId::new(norm), doc));
+            }
+            let res = recursive_retrieve(&query, &docs, budget_tokens, max_chunks, None).await;
+            serde_json::to_value(res).map_err(|e| WorkToolError::DocumentParse(e.to_string()))
+        }
+        "compare_documents" | "compare_artifact_versions" => {
+            let base_path = req_str(&args, "base_path")?;
+            let target_path = req_str(&args, "target_path")?;
+            let (b_norm, b_abs) = resolve_workspace_path(root, &base_path)?;
+            let (t_norm, t_abs) = resolve_workspace_path(root, &target_path)?;
+            let b_bytes = std::fs::read(&b_abs)
+                .map_err(|e| WorkToolError::Io(format!("failed reading '{b_norm}': {e}")))?;
+            let t_bytes = std::fs::read(&t_abs)
+                .map_err(|e| WorkToolError::Io(format!("failed reading '{t_norm}': {e}")))?;
+            let b_label = args
+                .get("base_version_id")
+                .and_then(Value::as_str)
+                .unwrap_or(&b_norm);
+            let t_label = args
+                .get("target_version_id")
+                .and_then(Value::as_str)
+                .unwrap_or(&t_norm);
+            let report =
+                compare_artifact_bytes(b_label, &b_norm, &b_bytes, t_label, &t_norm, &t_bytes);
+            serde_json::to_value(report).map_err(|e| WorkToolError::DocumentParse(e.to_string()))
+        }
+        "inspect_spreadsheet" => {
+            let path = req_str(&args, "path")?;
+            let sample = args
+                .get("sample_rows")
+                .and_then(Value::as_u64)
+                .map_or(10, |v| (v as usize).clamp(1, 50));
+            let (_norm, abs) = resolve_workspace_path(root, &path)?;
+            let doc = parse_document_file(&abs)?;
+            let ds = TabularDataset::from_parsed_document(&doc)?;
+            serde_json::to_value(ds.schema_summary(sample))
+                .map_err(|e| WorkToolError::DocumentParse(e.to_string()))
+        }
+        "execute_readonly_sql" => {
+            let path = req_str(&args, "path")?;
+            let sql = req_str(&args, "sql")?;
+            let max_rows = args
+                .get("max_rows")
+                .and_then(Value::as_u64)
+                .map_or(200, |v| (v as usize).clamp(1, 500));
+            let (_norm, abs) = resolve_workspace_path(root, &path)?;
+            let doc = parse_document_file(&abs)?;
+            let ds = TabularDataset::from_parsed_document(&doc)?;
+            let mut ws = TempSqlWorkspace::from_dataset(&ds, false)?;
+            let limits = SqlExecutionLimits {
+                max_rows,
+                ..SqlExecutionLimits::default()
+            };
+            let res = ws.execute_readonly(&sql, limits, &cancel)?;
+            serde_json::to_value(res).map_err(|e| WorkToolError::SqlExecution(e.to_string()))
+        }
+        "create_chart" => {
+            let ds_path = req_str(&args, "dataset_path")?;
+            let out_path = req_str(&args, "output_path")?;
+            let allow_overwrite = args
+                .get("allow_overwrite")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let chart_val = args.get("chart").ok_or_else(|| {
+                WorkToolError::InvalidArgument("missing 'chart' object".to_owned())
+            })?;
+            let spec: ChartSpec = serde_json::from_value(chart_val.clone())
+                .map_err(|e| WorkToolError::SchemaValidation(e.to_string()))?;
+            let (_n, ds_abs) = resolve_workspace_path(root, &ds_path)?;
+            let doc = parse_document_file(&ds_abs)?;
+            let ds = TabularDataset::from_parsed_document(&doc)?;
+            let chart = render_chart(&spec, &ds)?;
+            let written = write_validated_output(
+                root,
+                &out_path,
+                chart.svg.as_bytes(),
+                ArtifactOutputFormat::Svg,
+                allow_overwrite,
+            )?;
+            Ok(json!({
+                "output_path": written.0,
+                "sha256": written.1,
+                "data_origin": chart.data_origin,
+                "alt_description": chart.alt_description,
+                "warnings": chart.warnings,
+            }))
+        }
+        "create_infographic" => {
+            let out_path = req_str(&args, "output_path")?;
+            let allow_overwrite = args
+                .get("allow_overwrite")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let spec_val = args.get("infographic").ok_or_else(|| {
+                WorkToolError::InvalidArgument("missing 'infographic' object".to_owned())
+            })?;
+            let spec: InfographicSpec = serde_json::from_value(spec_val.clone())
+                .map_err(|e| WorkToolError::SchemaValidation(e.to_string()))?;
+            let is_png = out_path.to_ascii_lowercase().ends_with(".png");
+            let rendered = render_infographic(&spec, is_png)?;
+            let (bytes, fmt) = if is_png {
+                (
+                    rendered.png_bytes.unwrap_or_default(),
+                    ArtifactOutputFormat::Png,
+                )
+            } else {
+                (rendered.svg.into_bytes(), ArtifactOutputFormat::Svg)
+            };
+            let written = write_validated_output(root, &out_path, &bytes, fmt, allow_overwrite)?;
+            Ok(json!({
+                "output_path": written.0,
+                "sha256": written.1,
+                "warnings": rendered.warnings,
+            }))
+        }
+        "create_diagram" => {
+            let out_path = req_str(&args, "output_path")?;
+            let allow_overwrite = args
+                .get("allow_overwrite")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let rendered = if let Some(diag_val) = args.get("diagram") {
+                let spec: DiagramSpec = serde_json::from_value(diag_val.clone())
+                    .map_err(|e| WorkToolError::SchemaValidation(e.to_string()))?;
+                render_structured_diagram(&spec)?
+            } else {
+                let src = req_str(&args, "mermaid_source")?;
+                let title = args
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Diagram");
+                render_mermaid_to_svg(title, &src, ArtifactThemeMode::Light)?
+            };
+            let is_mmd = out_path.to_ascii_lowercase().ends_with(".mmd");
+            let (bytes, fmt) = if is_mmd {
+                (
+                    rendered.mermaid_source.as_bytes().to_vec(),
+                    ArtifactOutputFormat::Mermaid,
+                )
+            } else {
+                (rendered.svg.as_bytes().to_vec(), ArtifactOutputFormat::Svg)
+            };
+            let written = write_validated_output(root, &out_path, &bytes, fmt, allow_overwrite)?;
+            Ok(json!({
+                "output_path": written.0,
+                "sha256": written.1,
+                "mermaid_source": rendered.mermaid_source,
+                "node_count": rendered.node_count,
+                "edge_count": rendered.edge_count,
+            }))
+        }
+        "create_web_artifact" => {
+            let out_path = req_str(&args, "output_path")?;
+            let allow_overwrite = args
+                .get("allow_overwrite")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if let Some(dash_val) = args.get("dashboard") {
+                let dash_spec: DashboardSpec = serde_json::from_value(dash_val.clone())
+                    .map_err(|e| WorkToolError::SchemaValidation(e.to_string()))?;
+                let rendered = render_dashboard(&dash_spec)?;
+                let written = write_validated_output(
+                    root,
+                    &out_path,
+                    rendered.html.as_bytes(),
+                    ArtifactOutputFormat::Html,
+                    allow_overwrite,
+                )?;
+                return Ok(json!({
+                    "output_path": written.0,
+                    "sha256": written.1,
+                    "sandbox_policy": rendered.policy,
+                    "has_static_fallback": !rendered.static_fallback_html.is_empty(),
+                }));
+            }
+            let spec_val = args.get("spec").ok_or_else(|| {
+                WorkToolError::InvalidArgument(
+                    "provide either 'dashboard' or 'spec' for create_web_artifact".to_owned(),
+                )
+            })?;
+            let mut spec = validate_artifact_spec_json(spec_val)?;
+            spec.target_format = ArtifactOutputFormat::Html;
+            let rendered = render_artifact(&spec, templates)?;
+            let validation = validate_rendered_artifact(&rendered, Some(&spec));
+            if validation.status == ArtifactValidationStatus::Failed {
+                return Err(WorkToolError::ArtifactValidation(
+                    validation.errors.join("; "),
+                ));
+            }
+            let written = write_validated_output(
+                root,
+                &out_path,
+                &rendered.bytes,
+                ArtifactOutputFormat::Html,
+                allow_overwrite,
+            )?;
+            Ok(json!({
+                "output_path": written.0,
+                "sha256": written.1,
+                "validation": validation,
+            }))
+        }
+        "create_artifact" => {
+            let out_path = req_str(&args, "output_path")?;
+            let allow_overwrite = args
+                .get("allow_overwrite")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let spec_val = args.get("spec").ok_or_else(|| {
+                WorkToolError::InvalidArgument("missing 'spec' object".to_owned())
+            })?;
+            let spec = validate_artifact_spec_json(spec_val)?;
+            let rendered = render_artifact(&spec, templates)?;
+            let validation = validate_rendered_artifact(&rendered, Some(&spec));
+            if validation.status == ArtifactValidationStatus::Failed {
+                return Err(WorkToolError::ArtifactValidation(
+                    validation.errors.join("; "),
+                ));
+            }
+            let written = write_validated_output(
+                root,
+                &out_path,
+                &rendered.bytes,
+                spec.target_format,
+                allow_overwrite,
+            )?;
+            Ok(json!({
+                "output_path": written.0,
+                "format": spec.target_format.as_str(),
+                "template_id": rendered.template_id,
+                "sha256": written.1,
+                "validation": validation,
+            }))
+        }
+        "edit_artifact" => {
+            let out_path = req_str(&args, "output_path")?;
+            let allow_overwrite = args
+                .get("allow_overwrite")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let base_val = args.get("base_spec").ok_or_else(|| {
+                WorkToolError::InvalidArgument("missing 'base_spec' object".to_owned())
+            })?;
+            let base: StructuredArtifactSpec = validate_artifact_spec_json(base_val)?;
+            let edits_val = args.get("edits").ok_or_else(|| {
+                WorkToolError::InvalidArgument("missing 'edits' array".to_owned())
+            })?;
+            let edits: Vec<ArtifactEditOp> = serde_json::from_value(edits_val.clone())
+                .map_err(|e| WorkToolError::SchemaValidation(e.to_string()))?;
+            let (updated, notes) = apply_artifact_edits(&base, &edits)?;
+            let rendered = render_artifact(&updated, templates)?;
+            let validation = validate_rendered_artifact(&rendered, Some(&updated));
+            if validation.status == ArtifactValidationStatus::Failed {
+                return Err(WorkToolError::ArtifactValidation(
+                    validation.errors.join("; "),
+                ));
+            }
+            let written = write_validated_output(
+                root,
+                &out_path,
+                &rendered.bytes,
+                updated.target_format,
+                allow_overwrite,
+            )?;
+            Ok(json!({
+                "output_path": written.0,
+                "sha256": written.1,
+                "change_notes": notes,
+                "validation": validation,
+            }))
+        }
+        "validate_artifact" => {
+            let path = req_str(&args, "path")?;
+            let (norm, abs) = resolve_workspace_path(root, &path)?;
+            let bytes = std::fs::read(&abs)
+                .map_err(|e| WorkToolError::Io(format!("failed reading '{norm}': {e}")))?;
+            let fmt_doc = crate::document::detect_document_format(&norm, &bytes);
+            let out_fmt = match fmt_doc {
+                DocumentFormat::Pdf => ArtifactOutputFormat::Pdf,
+                DocumentFormat::Docx => ArtifactOutputFormat::Docx,
+                DocumentFormat::Xlsx => ArtifactOutputFormat::Xlsx,
+                DocumentFormat::Csv => ArtifactOutputFormat::Csv,
+                DocumentFormat::Pptx => ArtifactOutputFormat::Pptx,
+                DocumentFormat::Markdown => ArtifactOutputFormat::Markdown,
+                DocumentFormat::Html => ArtifactOutputFormat::Html,
+                DocumentFormat::Css => ArtifactOutputFormat::Css,
+                DocumentFormat::Svg => ArtifactOutputFormat::Svg,
+                DocumentFormat::Mermaid => ArtifactOutputFormat::Mermaid,
+                DocumentFormat::Latex => ArtifactOutputFormat::Latex,
+                DocumentFormat::Image => ArtifactOutputFormat::Png,
+                _ => ArtifactOutputFormat::Markdown,
+            };
+            let rendered = crate::rendering::RenderedArtifact {
+                format: out_fmt,
+                mime_type: out_fmt.mime_type().to_owned(),
+                suggested_extension: out_fmt.extension().to_owned(),
+                template_id: "existing-file".to_owned(),
+                template_version: "1.0.0".to_owned(),
+                sha256: crate::rendering::sha256_hex(&bytes),
+                bytes,
+                lifecycle_stage: kestrel_core::resources::ArtifactLifecycleStage::Rendered,
+                warnings: Vec::new(),
+            };
+            let report = validate_rendered_artifact(&rendered, None);
+            serde_json::to_value(report)
+                .map_err(|e| WorkToolError::ArtifactValidation(e.to_string()))
+        }
+        "export_artifact" => {
+            let src = req_str(&args, "source_path")?;
+            let dst = req_str(&args, "target_path")?;
+            let fmt_str = req_str(&args, "format")?;
+            let allow_overwrite = args
+                .get("allow_overwrite")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let fmt = ArtifactOutputFormat::parse(&fmt_str)?;
+            let res = export_artifact_file(root, &src, &dst, fmt, None, allow_overwrite)?;
+            serde_json::to_value(res).map_err(|e| WorkToolError::Rendering(e.to_string()))
+        }
+        "process_document_batch" => {
+            let paths = req_str_array(&args, "paths")?;
+            let max_conc = args
+                .get("max_concurrency")
+                .and_then(Value::as_u64)
+                .map_or(4, |v| (v as usize).clamp(1, 8));
+            let prior: Option<BatchWorkflowCheckpoint> = args
+                .get("checkpoint")
+                .and_then(|v| serde_json::from_value(v.clone()).ok());
+            let (result, _docs) =
+                run_document_batch(root, &paths, max_conc, prior.as_ref(), progress, cancel)
+                    .await?;
+            serde_json::to_value(result).map_err(|e| WorkToolError::DocumentParse(e.to_string()))
+        }
+        other => Err(WorkToolError::InvalidArgument(format!(
+            "unknown Work Agent tool '{other}'"
+        ))),
+    }
+}
+
+fn write_validated_output(
+    workspace_root: &Path,
+    raw_rel_path: &str,
+    bytes: &[u8],
+    format: ArtifactOutputFormat,
+    allow_overwrite: bool,
+) -> Result<(String, String), WorkToolError> {
+    let scope = validate_artifact_scope(workspace_root, raw_rel_path, None, allow_overwrite)?;
+    if scope.requires_explicit_approval {
+        return Err(WorkToolError::ScopeViolation(format!(
+            "destination '{}' already exists; non-destructive policy requires a new version filename or explicit overwrite approval",
+            scope.normalized_rel_path
+        )));
+    }
+    let abs = workspace_root.join(&scope.normalized_rel_path);
+    if let Some(parent) = abs.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| WorkToolError::Io(format!("failed creating output directory: {e}")))?;
+    }
+    std::fs::write(&abs, bytes).map_err(|e| {
+        WorkToolError::Io(format!("failed writing {} artifact: {e}", format.as_str()))
+    })?;
+    Ok((
+        scope.normalized_rel_path,
+        crate::rendering::sha256_hex(bytes),
+    ))
+}
+
+fn req_str(args: &Value, key: &str) -> Result<String, WorkToolError> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| WorkToolError::InvalidArgument(format!("missing required string '{key}'")))
+}
+
+fn req_str_array(args: &Value, key: &str) -> Result<Vec<String>, WorkToolError> {
+    let arr = args
+        .get(key)
+        .and_then(Value::as_array)
+        .ok_or_else(|| WorkToolError::InvalidArgument(format!("missing required array '{key}'")))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let s = item
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                WorkToolError::InvalidArgument(format!("'{key}' must contain non-empty strings"))
+            })?;
+        out.push(s.to_owned());
+    }
+    Ok(out)
+}

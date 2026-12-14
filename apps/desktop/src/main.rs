@@ -30,6 +30,7 @@ use kestrel_storage::{
     TomlSettingsStore,
 };
 use kestrel_tools_coding::CodingToolProvider;
+use kestrel_tools_work::WorkToolProvider;
 use kestrel_ui::{EguiRepaintSignal, KestrelApp, UiLaunchInfo};
 use paths::AppPaths;
 use thiserror::Error;
@@ -289,6 +290,7 @@ async fn bootstrap(paths: &AppPaths) -> Result<BootstrapContext, BootstrapError>
         .with_plans(sqlite.clone())
         .with_vector_store(sqlite.clone())
         .with_working_memory(sqlite.clone())
+        .with_artifact_versions(sqlite.clone())
         .with_jobs(sqlite.clone())
         .with_skill_store(Arc::new(LocalSkillStore::for_user(
             paths.skills_dir.clone(),
@@ -297,6 +299,7 @@ async fn bootstrap(paths: &AppPaths) -> Result<BootstrapContext, BootstrapError>
         .with_mcp_servers(sqlite.clone())
         .with_mcp_client(Arc::new(StdioMcpClient::new()))
         .with_native_tool_provider(Arc::new(CodingToolProvider::new()))
+        .with_native_tool_provider(Arc::new(WorkToolProvider::new()))
         .with_default_workspaces_dir(paths.workspaces_dir.clone())
         .with_managed_runtime(Arc::new(ManagedLemonadeRuntime::new(
             ManagedRuntimeConfig::default_for_runtime_dir(paths.runtime_dir.clone()),
@@ -1018,7 +1021,7 @@ mod tests {
             // Stalled Core task must have been aborted (dropping its CoreDependencies Arc clones)
             // and SqliteStore must already be shut down and WAL-checkpointed without manual cleanup.
             // Remaining 15 refs: ctx.sqlite + ctx.deps.{conversations, providers, model_settings, assistants, projects, goal_contracts, agent_events, resources, plans, vector_store, working_memory, jobs, skills_repo, mcp_servers}.
-            assert_eq!(Arc::strong_count(&ctx.sqlite), 15);
+            assert_eq!(Arc::strong_count(&ctx.sqlite), 16);
             assert!(matches!(
                 ctx.sqlite.list_conversations().await,
                 Err(StorageError::WorkerUnavailable)

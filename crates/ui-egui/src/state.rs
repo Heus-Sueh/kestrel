@@ -28,7 +28,10 @@ use kestrel_core::events::{
 use kestrel_core::goal_integrity::{DriftReport, GoalContract, OmissionReport};
 use kestrel_core::onboarding::{friendly_runtime_error, recommend_starter_models};
 use kestrel_core::plan_mode::{ExecutionPlan, PlanId};
-use kestrel_core::resources::{Resource, ResourceId, ResourcePreviewPayload};
+use kestrel_core::resources::{
+    ArtifactCategory, ArtifactVersionId, ArtifactVersionRecord, Resource, ResourceId,
+    ResourcePreviewPayload,
+};
 use kestrel_core::skills::{
     extract_template_variables, normalize_skill_slug, render_prompt_template,
 };
@@ -173,6 +176,26 @@ pub enum ProviderPreset {
     OpenRouter,
     Groq,
     OllamaLocal,
+}
+
+/// Workbench tab inside a selected Project (`M11 §28`: Chat, Artifacts, History, Sources).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum ProjectWorkbenchTab {
+    #[default]
+    Artifacts,
+    History,
+    Sources,
+    Chat,
+}
+
+/// Cached structural/textual diff between two artifact versions rendered inside the Project Workbench.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactDiffViewState {
+    pub project_id: ProjectId,
+    pub base_version_id: ArtifactVersionId,
+    pub target_version_id: ArtifactVersionId,
+    pub summary: String,
+    pub diff_text: String,
 }
 
 /// Passive UI draft state for the per-model Options Drawer.
@@ -1356,6 +1379,16 @@ pub struct UiViewState {
     pub session_resources: BTreeMap<ResourceId, Resource>,
     pub open_resource_previews: Vec<ResourcePreviewPayload>,
     pub active_preview_resource_id: Option<ResourceId>,
+    pub preview_section_index: usize,
+    pub preview_sheet_index: usize,
+    pub project_workbench_tab: ProjectWorkbenchTab,
+    pub workbench_project_id: Option<ProjectId>,
+    pub artifact_versions_by_project: BTreeMap<ProjectId, Vec<ArtifactVersionRecord>>,
+    pub artifact_category_filter: Option<ArtifactCategory>,
+    pub artifact_session_only: bool,
+    pub artifact_diff_view: Option<ArtifactDiffViewState>,
+    pub artifact_export_format_draft: String,
+    pub artifact_export_notice: Option<String>,
     pub execution_plans: BTreeMap<ConversationId, ExecutionPlan>,
     pub expanded_plan_steps: HashSet<String>,
     pub editing_plan_step: Option<(PlanId, String, String, String)>,
@@ -1478,6 +1511,16 @@ impl Default for UiViewState {
             session_resources: BTreeMap::new(),
             open_resource_previews: Vec::new(),
             active_preview_resource_id: None,
+            preview_section_index: 0,
+            preview_sheet_index: 0,
+            project_workbench_tab: ProjectWorkbenchTab::Artifacts,
+            workbench_project_id: None,
+            artifact_versions_by_project: BTreeMap::new(),
+            artifact_category_filter: None,
+            artifact_session_only: false,
+            artifact_diff_view: None,
+            artifact_export_format_draft: "pdf".to_owned(),
+            artifact_export_notice: None,
             execution_plans: BTreeMap::new(),
             expanded_plan_steps: HashSet::new(),
             editing_plan_step: None,
@@ -2751,6 +2794,8 @@ impl UiViewState {
                     }
                 }
                 self.active_preview_resource_id = Some(res_id);
+                self.preview_section_index = 0;
+                self.preview_sheet_index = 0;
                 self.agent_panel_open = true;
                 self.agent_panel_tab = AgentPanelTab::Files;
             }
@@ -2765,6 +2810,49 @@ impl UiViewState {
                     self.execution_plans.remove(&conversation_id);
                 }
             },
+            ControlEvent::ProjectArtifactVersionsLoaded {
+                project_id,
+                versions,
+            } => {
+                self.artifact_versions_by_project
+                    .insert(project_id, versions);
+            }
+            ControlEvent::ArtifactVersionUpdated(record) => {
+                let list = self
+                    .artifact_versions_by_project
+                    .entry(record.project_id.clone())
+                    .or_default();
+                if let Some(slot) = list.iter_mut().find(|v| v.version_id == record.version_id) {
+                    *slot = record;
+                } else {
+                    list.insert(0, record);
+                }
+            }
+            ControlEvent::ArtifactDiffComputed {
+                project_id,
+                base_version_id,
+                target_version_id,
+                summary,
+                diff_text,
+            } => {
+                self.artifact_diff_view = Some(ArtifactDiffViewState {
+                    project_id,
+                    base_version_id,
+                    target_version_id,
+                    summary,
+                    diff_text,
+                });
+            }
+            ControlEvent::ArtifactExported {
+                version_id,
+                exported_path,
+                format,
+            } => {
+                self.artifact_export_notice = Some(format!(
+                    "Exported version {} to {} ({})",
+                    version_id, exported_path, format
+                ));
+            }
             ControlEvent::ErrorBanner(message) => {
                 if let Some(provider) = self.active_provider_mut() {
                     provider.probing = false;
@@ -4128,7 +4216,10 @@ impl UiViewState {
         }
         self.active_project_id = project_id.clone();
         if let Some(pid) = project_id.clone() {
-            commands.push(AppCommand::LoadProjectFiles { project_id: pid });
+            commands.push(AppCommand::LoadProjectFiles {
+                project_id: pid.clone(),
+            });
+            commands.push(AppCommand::ListProjectArtifactVersions { project_id: pid });
         }
         commands.push(AppCommand::ReloadSkills { project_id });
     }

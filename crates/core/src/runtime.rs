@@ -76,17 +76,19 @@ use crate::ports::provider::{
     UnsupportedProviderFactory,
 };
 use crate::ports::storage::{
-    AgentEventRepository, AssistantRepository, BackgroundJobRepository, BlobStore,
-    ConversationRepository, ExportFileStore, FilePicker, GoalContractRepository,
+    AgentEventRepository, ArtifactVersionRepository, AssistantRepository, BackgroundJobRepository,
+    BlobStore, ConversationRepository, ExportFileStore, FilePicker, GoalContractRepository,
     McpServerRepository, ModelSettingsRepository, PlanRepository, ProjectRepository,
     ProviderRepository, ResourceRepository, SecretStore, SettingsStore, SkillAndTemplateRepository,
     SkillStore, VectorStore, WorkingMemoryRepository,
 };
 use crate::resources::{
-    FilePresentation, MAX_RESOURCE_PREVIEW_BYTES, MessageBlock, MessageResourceLink, PreviewKind,
-    Resource, ResourceId, ResourceLifecycleState, ResourceOrigin, ResourcePreviewPayload,
-    ResourceType, attach_message_blocks, extract_resource_links, parse_tabular_preview,
-    select_preview_kind, validate_resource_access,
+    ArtifactAcceptanceStatus, ArtifactLifecycleStage, ArtifactValidationStatus, ArtifactVersionId,
+    ArtifactVersionRecord, FilePresentation, MAX_RESOURCE_PREVIEW_BYTES, MessageBlock,
+    MessageResourceLink, PreviewKind, Resource, ResourceId, ResourceLifecycleState, ResourceOrigin,
+    ResourcePreviewPayload, ResourceType, attach_message_blocks, extract_resource_links,
+    parse_tabular_preview, select_preview_kind, validate_resource_access,
+    validate_safe_relative_path,
 };
 use crate::retrieval::{
     HybridRetriever, IncrementalVectorIndexer, IndexableDocument, VectorEntry, VectorSearchHit,
@@ -732,6 +734,55 @@ impl WorkingMemoryRepository for NoopWorkingMemoryRepository {
     }
 }
 
+struct NoopArtifactVersionRepository;
+
+impl ArtifactVersionRepository for NoopArtifactVersionRepository {
+    fn upsert_artifact_version(
+        &self,
+        _record: ArtifactVersionRecord,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn get_artifact_version<'a>(
+        &'a self,
+        _version_id: &'a ArtifactVersionId,
+    ) -> BoxFuture<'a, Result<Option<ArtifactVersionRecord>, StorageError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn list_project_artifact_versions<'a>(
+        &'a self,
+        _project_id: &'a ProjectId,
+    ) -> BoxFuture<'a, Result<Vec<ArtifactVersionRecord>, StorageError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn list_resource_artifact_versions<'a>(
+        &'a self,
+        _resource_id: &'a ResourceId,
+    ) -> BoxFuture<'a, Result<Vec<ArtifactVersionRecord>, StorageError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn list_session_artifact_versions<'a>(
+        &'a self,
+        _session_id: &'a ConversationId,
+    ) -> BoxFuture<'a, Result<Vec<ArtifactVersionRecord>, StorageError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn update_artifact_version_status<'a>(
+        &'a self,
+        _version_id: &'a ArtifactVersionId,
+        _validation_status: Option<ArtifactValidationStatus>,
+        _acceptance_status: Option<ArtifactAcceptanceStatus>,
+        _lifecycle_stage: Option<ArtifactLifecycleStage>,
+    ) -> BoxFuture<'a, Result<Option<ArtifactVersionRecord>, StorageError>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
 /// Port dependencies injected into [`AppCore::spawn`] by the composition root.
 #[derive(Clone)]
 pub struct CoreDependencies {
@@ -747,6 +798,7 @@ pub struct CoreDependencies {
     pub plans: Arc<dyn PlanRepository>,
     pub vector_store: Arc<dyn VectorStore>,
     pub working_memory: Arc<dyn WorkingMemoryRepository>,
+    pub artifact_versions: Arc<dyn ArtifactVersionRepository>,
     pub jobs: Arc<dyn BackgroundJobRepository>,
     pub skill_store: Arc<dyn SkillStore>,
     pub skills_repo: Arc<dyn SkillAndTemplateRepository>,
@@ -786,6 +838,7 @@ impl CoreDependencies {
             plans: Arc::new(NoopPlanRepository),
             vector_store: Arc::new(NoopVectorStore),
             working_memory: Arc::new(NoopWorkingMemoryRepository),
+            artifact_versions: Arc::new(NoopArtifactVersionRepository),
             jobs: Arc::new(NoopBackgroundJobRepository),
             skill_store: Arc::new(NoopSkillStore),
             skills_repo: Arc::new(NoopSkillAndTemplateRepository),
@@ -889,6 +942,16 @@ impl CoreDependencies {
     #[must_use]
     pub fn with_working_memory(mut self, working_memory: Arc<dyn WorkingMemoryRepository>) -> Self {
         self.working_memory = working_memory;
+        self
+    }
+
+    /// Replaces the [`ArtifactVersionRepository`] used for M11 Artifact Library & Version History.
+    #[must_use]
+    pub fn with_artifact_versions(
+        mut self,
+        artifact_versions: Arc<dyn ArtifactVersionRepository>,
+    ) -> Self {
+        self.artifact_versions = artifact_versions;
         self
     }
 
@@ -2159,6 +2222,48 @@ async fn dispatch_command(
         }
         AppCommand::ResumeExecutionPlan { plan_id } => {
             handle_resume_execution_plan_cmd(ctx, plan_id).await;
+        }
+        AppCommand::ListProjectArtifactVersions { project_id } => {
+            handle_list_project_artifact_versions_cmd(ctx, project_id).await;
+        }
+        AppCommand::AcceptArtifactVersion { version_id } => {
+            handle_update_artifact_acceptance_cmd(
+                ctx,
+                version_id,
+                ArtifactAcceptanceStatus::Accepted,
+                ArtifactLifecycleStage::Accepted,
+            )
+            .await;
+        }
+        AppCommand::RejectArtifactVersion { version_id } => {
+            handle_update_artifact_acceptance_cmd(
+                ctx,
+                version_id,
+                ArtifactAcceptanceStatus::Rejected,
+                ArtifactLifecycleStage::Rejected,
+            )
+            .await;
+        }
+        AppCommand::CompareArtifactVersions {
+            project_id,
+            base_version_id,
+            target_version_id,
+        } => {
+            handle_compare_artifact_versions_cmd(
+                ctx,
+                project_id,
+                base_version_id,
+                target_version_id,
+            )
+            .await;
+        }
+        AppCommand::ExportArtifactVersion {
+            version_id,
+            target_rel_path,
+            target_format,
+        } => {
+            handle_export_artifact_version_cmd(ctx, version_id, target_rel_path, target_format)
+                .await;
         }
         AppCommand::Shutdown => {}
     }
@@ -11087,6 +11192,7 @@ async fn handle_open_resource_preview_cmd(
                     source_message_id,
                     truncated: false,
                     error: Some(reason),
+                    structured_preview: None,
                 }),
             )
             .await;
@@ -11116,6 +11222,7 @@ async fn handle_open_resource_preview_cmd(
                 source_message_id,
                 truncated: false,
                 error: Some(reason),
+                structured_preview: None,
             }),
         )
         .await;
@@ -11139,6 +11246,7 @@ async fn handle_open_resource_preview_cmd(
                 source_message_id,
                 truncated: false,
                 error: Some(reason),
+                structured_preview: None,
             }),
         )
         .await;
@@ -11155,6 +11263,7 @@ async fn handle_open_resource_preview_cmd(
     });
 
     let staged_diff = linked_staged_edit.as_ref().map(|e| e.unified_diff.clone());
+    let mut structured_preview: Option<serde_json::Value> = None;
 
     let raw_text_result: Result<Option<String>, String> = if let Some(ref edit) = linked_staged_edit
     {
@@ -11193,31 +11302,75 @@ async fn handle_open_resource_preview_cmd(
                 project_root: Some(root),
                 conversation_id: resource.session_id.clone(),
             };
-            match ctx
-                .deps
-                .tool_registry
-                .call_native(
-                    &tool_ctx,
-                    new_ulid(),
-                    "coding__read_file",
-                    serde_json::json!({ "path": rel_path }),
-                    CancellationToken::new(),
-                )
-                .await
-            {
-                Some(Ok(out)) if !out.result.is_error => {
-                    let prefix = format!("File: {rel_path}\n");
-                    let body = out
-                        .result
-                        .content
-                        .strip_prefix(&prefix)
-                        .map(strip_workspace_line_numbers)
-                        .unwrap_or(out.result.content);
-                    Ok(Some(body))
+            let is_work_structured_format = matches!(
+                preview_kind,
+                PreviewKind::Pdf
+                    | PreviewKind::Spreadsheet
+                    | PreviewKind::Presentation
+                    | PreviewKind::DocumentSummary
+                    | PreviewKind::HtmlSandboxed
+                    | PreviewKind::SvgSandboxed
+                    | PreviewKind::MermaidDiagram
+                    | PreviewKind::LatexSource
+            );
+            let work_attempt = if is_work_structured_format {
+                ctx.deps
+                    .tool_registry
+                    .call_native(
+                        &tool_ctx,
+                        new_ulid(),
+                        "work__preview_document",
+                        serde_json::json!({ "path": rel_path }),
+                        CancellationToken::new(),
+                    )
+                    .await
+            } else {
+                None
+            };
+            if let Some(Ok(out)) = work_attempt {
+                if !out.result.is_error {
+                    if let Ok(parsed) =
+                        serde_json::from_str::<serde_json::Value>(&out.result.content)
+                    {
+                        let text = parsed
+                            .get("preview_text")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_owned);
+                        structured_preview = Some(parsed);
+                        Ok(text)
+                    } else {
+                        Ok(Some(out.result.content))
+                    }
+                } else {
+                    Err(out.result.content)
                 }
-                Some(Ok(out)) => Err(out.result.content),
-                Some(Err(err)) => Err(err.to_string()),
-                None => Err("Workspace file reader is unavailable.".to_owned()),
+            } else {
+                match ctx
+                    .deps
+                    .tool_registry
+                    .call_native(
+                        &tool_ctx,
+                        new_ulid(),
+                        "coding__read_file",
+                        serde_json::json!({ "path": rel_path }),
+                        CancellationToken::new(),
+                    )
+                    .await
+                {
+                    Some(Ok(out)) if !out.result.is_error => {
+                        let prefix = format!("File: {rel_path}\n");
+                        let body = out
+                            .result
+                            .content
+                            .strip_prefix(&prefix)
+                            .map(strip_workspace_line_numbers)
+                            .unwrap_or(out.result.content);
+                        Ok(Some(body))
+                    }
+                    Some(Ok(out)) => Err(out.result.content),
+                    Some(Err(err)) => Err(err.to_string()),
+                    None => Err("Workspace file reader is unavailable.".to_owned()),
+                }
             }
         } else {
             Err("No authorized workspace folder is attached to this resource.".to_owned())
@@ -11256,6 +11409,7 @@ async fn handle_open_resource_preview_cmd(
                 source_message_id,
                 truncated,
                 error: None,
+                structured_preview,
             }
         }
         Ok(None) => ResourcePreviewPayload {
@@ -11267,6 +11421,7 @@ async fn handle_open_resource_preview_cmd(
             source_message_id,
             truncated: false,
             error: None,
+            structured_preview,
         },
         Err(reason) => ResourcePreviewPayload {
             resource,
@@ -11279,10 +11434,312 @@ async fn handle_open_resource_preview_cmd(
             source_message_id,
             truncated: false,
             error: Some(reason),
+            structured_preview: None,
         },
     };
 
     emit_ignoring_closed(ctx, ControlEvent::ResourcePreviewLoaded(payload)).await;
+}
+
+async fn handle_list_project_artifact_versions_cmd(ctx: &RuntimeCtx, project_id: ProjectId) {
+    match ctx
+        .deps
+        .artifact_versions
+        .list_project_artifact_versions(&project_id)
+        .await
+    {
+        Ok(versions) => {
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::ProjectArtifactVersionsLoaded {
+                    project_id,
+                    versions,
+                },
+            )
+            .await;
+        }
+        Err(err) => {
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        }
+    }
+}
+
+async fn handle_update_artifact_acceptance_cmd(
+    ctx: &RuntimeCtx,
+    version_id: ArtifactVersionId,
+    acceptance_status: ArtifactAcceptanceStatus,
+    lifecycle_stage: ArtifactLifecycleStage,
+) {
+    match ctx
+        .deps
+        .artifact_versions
+        .update_artifact_version_status(
+            &version_id,
+            None,
+            Some(acceptance_status),
+            Some(lifecycle_stage),
+        )
+        .await
+    {
+        Ok(Some(updated)) => {
+            emit_ignoring_closed(ctx, ControlEvent::ArtifactVersionUpdated(updated)).await;
+        }
+        Ok(None) => {
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::ErrorBanner(format!("Artifact version '{version_id}' was not found")),
+            )
+            .await;
+        }
+        Err(err) => {
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        }
+    }
+}
+
+async fn handle_compare_artifact_versions_cmd(
+    ctx: &RuntimeCtx,
+    project_id: ProjectId,
+    base_version_id: ArtifactVersionId,
+    target_version_id: ArtifactVersionId,
+) {
+    let base = match ctx
+        .deps
+        .artifact_versions
+        .get_artifact_version(&base_version_id)
+        .await
+    {
+        Ok(Some(v)) => v,
+        Ok(None) => {
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::ErrorBanner(format!(
+                    "Base artifact version '{base_version_id}' was not found"
+                )),
+            )
+            .await;
+            return;
+        }
+        Err(err) => {
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+            return;
+        }
+    };
+    let target = match ctx
+        .deps
+        .artifact_versions
+        .get_artifact_version(&target_version_id)
+        .await
+    {
+        Ok(Some(v)) => v,
+        Ok(None) => {
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::ErrorBanner(format!(
+                    "Target artifact version '{target_version_id}' was not found"
+                )),
+            )
+            .await;
+            return;
+        }
+        Err(err) => {
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+            return;
+        }
+    };
+    if base.project_id != project_id || target.project_id != project_id {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner(
+                "Cannot compare artifact versions from different projects.".to_owned(),
+            ),
+        )
+        .await;
+        return;
+    }
+
+    let root = resolve_project_root_dir(ctx, &project_id).await;
+    if let Some(root_dir) = root {
+        let tool_ctx = ToolExecutionContext {
+            project_id: Some(project_id.clone()),
+            project_root: Some(root_dir),
+            conversation_id: target.session_id.clone(),
+        };
+        if let Some(Ok(out)) = ctx
+            .deps
+            .tool_registry
+            .call_native(
+                &tool_ctx,
+                new_ulid(),
+                "work__compare_artifact_versions",
+                serde_json::json!({
+                    "base_path": base.stored_path,
+                    "target_path": target.stored_path,
+                    "base_version_id": base_version_id.as_str(),
+                    "target_version_id": target_version_id.as_str(),
+                }),
+                CancellationToken::new(),
+            )
+            .await
+            && !out.result.is_error
+            && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&out.result.content)
+        {
+            let summary = parsed
+                .get("summary")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Comparison completed")
+                .to_owned();
+            let diff_text = parsed
+                .get("unified_diff")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&out.result.content)
+                .to_owned();
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::ArtifactDiffComputed {
+                    project_id,
+                    base_version_id,
+                    target_version_id,
+                    summary,
+                    diff_text,
+                },
+            )
+            .await;
+            return;
+        }
+    }
+
+    let summary = format!(
+        "Metadata comparison: v{} ({}) -> v{} ({})",
+        base.version_number, base.stored_path, target.version_number, target.stored_path
+    );
+    let diff_text = format!(
+        "--- v{} ({})\n+++ v{} ({})\n@@ -1,2 +1,2 @@\n-sha256: {}\n-change: {}\n+sha256: {}\n+change: {}\n",
+        base.version_number,
+        base.stored_path,
+        target.version_number,
+        target.stored_path,
+        base.content_sha256,
+        base.change_description,
+        target.content_sha256,
+        target.change_description,
+    );
+    emit_ignoring_closed(
+        ctx,
+        ControlEvent::ArtifactDiffComputed {
+            project_id,
+            base_version_id,
+            target_version_id,
+            summary,
+            diff_text,
+        },
+    )
+    .await;
+}
+
+async fn handle_export_artifact_version_cmd(
+    ctx: &RuntimeCtx,
+    version_id: ArtifactVersionId,
+    target_rel_path: String,
+    target_format: String,
+) {
+    let safe_target = match validate_safe_relative_path(&target_rel_path) {
+        Ok(p) => p,
+        Err(reason) => {
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(reason)).await;
+            return;
+        }
+    };
+    let version = match ctx
+        .deps
+        .artifact_versions
+        .get_artifact_version(&version_id)
+        .await
+    {
+        Ok(Some(v)) => v,
+        Ok(None) => {
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::ErrorBanner(format!("Artifact version '{version_id}' was not found")),
+            )
+            .await;
+            return;
+        }
+        Err(err) => {
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+            return;
+        }
+    };
+
+    let Some(root_dir) = resolve_project_root_dir(ctx, &version.project_id).await else {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner(
+                "Project workspace folder is unavailable for export.".to_owned(),
+            ),
+        )
+        .await;
+        return;
+    };
+
+    let tool_ctx = ToolExecutionContext {
+        project_id: Some(version.project_id.clone()),
+        project_root: Some(root_dir),
+        conversation_id: version.session_id.clone(),
+    };
+    match ctx
+        .deps
+        .tool_registry
+        .call_native(
+            &tool_ctx,
+            new_ulid(),
+            "work__export_artifact",
+            serde_json::json!({
+                "source_path": version.stored_path,
+                "target_path": safe_target,
+                "format": target_format,
+            }),
+            CancellationToken::new(),
+        )
+        .await
+    {
+        Some(Ok(out)) if !out.result.is_error => {
+            let _ = ctx
+                .deps
+                .artifact_versions
+                .update_artifact_version_status(
+                    &version_id,
+                    None,
+                    None,
+                    Some(ArtifactLifecycleStage::Exported),
+                )
+                .await;
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::ArtifactExported {
+                    version_id,
+                    exported_path: safe_target,
+                    format: target_format,
+                },
+            )
+            .await;
+        }
+        Some(Ok(out)) => {
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(out.result.content)).await;
+        }
+        Some(Err(err)) => {
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        }
+        None => {
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::ErrorBanner(
+                    "Work Agent export provider is not registered.".to_owned(),
+                ),
+            )
+            .await;
+        }
+    }
 }
 
 async fn persist_and_emit_plan(ctx: &RuntimeCtx, plan: ExecutionPlan) {

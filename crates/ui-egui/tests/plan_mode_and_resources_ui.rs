@@ -345,6 +345,7 @@ fn resource_preview_opens_workspace_panel_automatically_and_skill_picker_scrolls
             source_message_id: Some(msg_id.clone()),
             truncated: false,
             error: None,
+            structured_preview: None,
         },
     ));
     assert!(state.agent_panel_open);
@@ -364,6 +365,7 @@ fn resource_preview_opens_workspace_panel_automatically_and_skill_picker_scrolls
             source_message_id: Some(msg_id),
             truncated: false,
             error: None,
+            structured_preview: None,
         },
     ));
     assert_eq!(state.open_resource_previews.len(), 1);

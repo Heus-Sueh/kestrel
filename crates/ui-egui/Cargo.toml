@@ -23,3 +23,6 @@ kestrel-core = { path = "../core" }
 pulldown-cmark = { workspace = true }
 syntect = { workspace = true }
 tracing = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

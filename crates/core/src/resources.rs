@@ -254,6 +254,330 @@ pub struct MessageResourceLink {
     pub block_index: usize,
 }
 
+/// Canonical M11 Work Agent artifact category for Artifact Library filtering and provenance.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactCategory {
+    Document,
+    Spreadsheet,
+    Presentation,
+    Report,
+    Chart,
+    Dashboard,
+    Diagram,
+    WebArtifact,
+    VectorGraphic,
+    #[default]
+    Other,
+}
+
+impl ArtifactCategory {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Document => "Documents",
+            Self::Spreadsheet => "Spreadsheets",
+            Self::Presentation => "Presentations",
+            Self::Report => "Reports",
+            Self::Chart => "Charts",
+            Self::Dashboard => "Dashboards",
+            Self::Diagram => "Diagrams",
+            Self::WebArtifact => "Web artifacts",
+            Self::VectorGraphic => "Vector graphics",
+            Self::Other => "Other",
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Document => "document",
+            Self::Spreadsheet => "spreadsheet",
+            Self::Presentation => "presentation",
+            Self::Report => "report",
+            Self::Chart => "chart",
+            Self::Dashboard => "dashboard",
+            Self::Diagram => "diagram",
+            Self::WebArtifact => "web_artifact",
+            Self::VectorGraphic => "vector_graphic",
+            Self::Other => "other",
+        }
+    }
+
+    #[must_use]
+    pub fn from_db_str(raw: &str) -> Self {
+        match raw {
+            "document" => Self::Document,
+            "spreadsheet" => Self::Spreadsheet,
+            "presentation" => Self::Presentation,
+            "report" => Self::Report,
+            "chart" => Self::Chart,
+            "dashboard" => Self::Dashboard,
+            "diagram" => Self::Diagram,
+            "web_artifact" => Self::WebArtifact,
+            "vector_graphic" => Self::VectorGraphic,
+            _ => Self::Other,
+        }
+    }
+
+    #[must_use]
+    pub const fn all() -> &'static [Self] {
+        &[
+            Self::Document,
+            Self::Spreadsheet,
+            Self::Presentation,
+            Self::Report,
+            Self::Chart,
+            Self::Dashboard,
+            Self::Diagram,
+            Self::WebArtifact,
+            Self::VectorGraphic,
+            Self::Other,
+        ]
+    }
+}
+
+/// Explicit, non-conflated artifact generation lifecycle stage (`M11 §18`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactLifecycleStage {
+    #[default]
+    Generated,
+    Rendered,
+    Validated,
+    Previewable,
+    Exported,
+    Accepted,
+    Rejected,
+}
+
+impl ArtifactLifecycleStage {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Generated => "generated",
+            Self::Rendered => "rendered",
+            Self::Validated => "validated",
+            Self::Previewable => "previewable",
+            Self::Exported => "exported",
+            Self::Accepted => "accepted",
+            Self::Rejected => "rejected",
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Generated => "Generated",
+            Self::Rendered => "Rendered",
+            Self::Validated => "Validated",
+            Self::Previewable => "Previewable",
+            Self::Exported => "Exported",
+            Self::Accepted => "Accepted",
+            Self::Rejected => "Rejected",
+        }
+    }
+
+    #[must_use]
+    pub fn from_db_str(raw: &str) -> Self {
+        match raw {
+            "rendered" => Self::Rendered,
+            "validated" => Self::Validated,
+            "previewable" => Self::Previewable,
+            "exported" => Self::Exported,
+            "accepted" => Self::Accepted,
+            "rejected" => Self::Rejected,
+            _ => Self::Generated,
+        }
+    }
+}
+
+/// Validation outcome recorded for an [`ArtifactVersionRecord`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactValidationStatus {
+    #[default]
+    Pending,
+    Passed,
+    PassedWithWarnings,
+    Failed,
+}
+
+impl ArtifactValidationStatus {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Passed => "passed",
+            Self::PassedWithWarnings => "passed_with_warnings",
+            Self::Failed => "failed",
+        }
+    }
+
+    #[must_use]
+    pub fn from_db_str(raw: &str) -> Self {
+        match raw {
+            "passed" => Self::Passed,
+            "passed_with_warnings" => Self::PassedWithWarnings,
+            "failed" => Self::Failed,
+            _ => Self::Pending,
+        }
+    }
+}
+
+/// User acceptance state for generated or modified artifacts (`M11 §20`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactAcceptanceStatus {
+    #[default]
+    Pending,
+    Accepted,
+    Rejected,
+}
+
+impl ArtifactAcceptanceStatus {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Accepted => "accepted",
+            Self::Rejected => "rejected",
+        }
+    }
+
+    #[must_use]
+    pub fn from_db_str(raw: &str) -> Self {
+        match raw {
+            "accepted" => Self::Accepted,
+            "rejected" => Self::Rejected,
+            _ => Self::Pending,
+        }
+    }
+}
+
+/// Unique identifier for a versioned artifact record in `project_file_versions` (ULID).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ArtifactVersionId(pub String);
+
+impl ArtifactVersionId {
+    #[must_use]
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
+    #[must_use]
+    pub fn new_ulid() -> Self {
+        Self(new_ulid())
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for ArtifactVersionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Durable version history record persisted in SQLite `project_file_versions` (`v10`),
+/// linked to the unified [`Resource`] registry without introducing a second artifact registry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactVersionRecord {
+    pub version_id: ArtifactVersionId,
+    pub resource_id: ResourceId,
+    pub project_id: ProjectId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<ConversationId>,
+    pub original_filename: String,
+    /// Project-relative stored artifact location (never an arbitrary host path).
+    pub stored_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    pub category: ArtifactCategory,
+    pub version_number: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub originating_task_id: Option<AgentTaskId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_version_id: Option<ArtifactVersionId>,
+    #[serde(default)]
+    pub change_description: String,
+    #[serde(default)]
+    pub validation_status: ArtifactValidationStatus,
+    #[serde(default)]
+    pub acceptance_status: ArtifactAcceptanceStatus,
+    #[serde(default)]
+    pub lifecycle_stage: ArtifactLifecycleStage,
+    #[serde(default)]
+    pub content_sha256: String,
+    #[serde(default)]
+    pub provenance: Value,
+    pub created_at: i64,
+}
+
+/// Infers an [`ArtifactCategory`] from filename and optional MIME type.
+#[must_use]
+pub fn infer_artifact_category(filename: &str, mime_type: Option<&str>) -> ArtifactCategory {
+    let lower = filename.to_ascii_lowercase();
+    if lower.contains("dashboard") && (lower.ends_with(".html") || lower.ends_with(".htm")) {
+        return ArtifactCategory::Dashboard;
+    }
+    if lower.contains("chart") && (lower.ends_with(".svg") || lower.ends_with(".html")) {
+        return ArtifactCategory::Chart;
+    }
+    if lower.contains("diagram") && (lower.ends_with(".svg") || lower.ends_with(".mmd")) {
+        return ArtifactCategory::Diagram;
+    }
+    if lower.contains("report")
+        && (lower.ends_with(".pdf")
+            || lower.ends_with(".docx")
+            || lower.ends_with(".md")
+            || lower.ends_with(".html"))
+    {
+        return ArtifactCategory::Report;
+    }
+
+    if let Some(mime) = mime_type {
+        let m = mime.to_ascii_lowercase();
+        if m == "image/svg+xml" {
+            return ArtifactCategory::VectorGraphic;
+        }
+        if m == "text/html" || m == "text/css" || m == "application/javascript" {
+            return ArtifactCategory::WebArtifact;
+        }
+        if m == "text/csv"
+            || m == "text/tab-separated-values"
+            || m.contains("spreadsheetml")
+            || m == "application/vnd.ms-excel"
+        {
+            return ArtifactCategory::Spreadsheet;
+        }
+        if m.contains("presentationml") {
+            return ArtifactCategory::Presentation;
+        }
+        if m == "application/pdf" || m.contains("wordprocessingml") || m == "text/markdown" {
+            return ArtifactCategory::Document;
+        }
+    }
+
+    let ext = Path::new(&lower)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default();
+    match ext {
+        "xlsx" | "xls" | "csv" | "tsv" => ArtifactCategory::Spreadsheet,
+        "pptx" => ArtifactCategory::Presentation,
+        "pdf" | "docx" | "md" | "markdown" | "txt" | "tex" => ArtifactCategory::Document,
+        "mmd" | "mermaid" => ArtifactCategory::Diagram,
+        "svg" => ArtifactCategory::VectorGraphic,
+        "html" | "htm" | "css" | "js" => ArtifactCategory::WebArtifact,
+        _ => ArtifactCategory::Other,
+    }
+}
+
 /// Preview renderer selection returned by the unified Preview Controller.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -264,6 +588,12 @@ pub enum PreviewKind {
     Pdf,
     Image,
     Tabular,
+    Spreadsheet,
+    Presentation,
+    HtmlSandboxed,
+    SvgSandboxed,
+    MermaidDiagram,
+    LatexSource,
     DocumentSummary,
     Unavailable { reason: String },
 }
@@ -285,6 +615,10 @@ pub struct ResourcePreviewPayload {
     pub truncated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Optional format-specific structured preview metadata (PDF pages, XLSX worksheets,
+    /// PPTX slides, sanitized HTML/SVG security summary, chart/diagram provenance).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured_preview: Option<Value>,
 }
 
 /// Extracts typed [`MessageBlock`]s from `Message::metadata["blocks"]` with full backward
@@ -490,6 +824,9 @@ pub fn select_preview_kind(resource: &Resource) -> PreviewKind {
 
     if let Some(ref mime) = resource.mime_type {
         let m = mime.to_ascii_lowercase();
+        if m == "image/svg+xml" {
+            return PreviewKind::SvgSandboxed;
+        }
         if m.starts_with("image/") {
             return PreviewKind::Image;
         }
@@ -499,8 +836,17 @@ pub fn select_preview_kind(resource: &Resource) -> PreviewKind {
         if m == "text/csv" || m == "text/tab-separated-values" {
             return PreviewKind::Tabular;
         }
+        if m == "text/html" {
+            return PreviewKind::HtmlSandboxed;
+        }
         if m == "text/markdown" {
             return PreviewKind::Markdown;
+        }
+        if m.contains("spreadsheetml") || m == "application/vnd.ms-excel" {
+            return PreviewKind::Spreadsheet;
+        }
+        if m.contains("presentationml") {
+            return PreviewKind::Presentation;
         }
     }
 
@@ -512,10 +858,16 @@ pub fn select_preview_kind(resource: &Resource) -> PreviewKind {
 
     match ext.as_str() {
         "md" | "markdown" | "mdx" => PreviewKind::Markdown,
-        "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" => PreviewKind::Image,
+        "svg" => PreviewKind::SvgSandboxed,
+        "png" | "jpg" | "jpeg" | "webp" | "gif" => PreviewKind::Image,
         "pdf" => PreviewKind::Pdf,
         "csv" | "tsv" => PreviewKind::Tabular,
-        "docx" | "xlsx" | "pptx" => PreviewKind::DocumentSummary,
+        "xlsx" | "xls" => PreviewKind::Spreadsheet,
+        "pptx" => PreviewKind::Presentation,
+        "docx" => PreviewKind::DocumentSummary,
+        "mmd" | "mermaid" => PreviewKind::MermaidDiagram,
+        "tex" | "latex" => PreviewKind::LatexSource,
+        "html" | "htm" => PreviewKind::HtmlSandboxed,
         "rs" => PreviewKind::Code {
             language: "rust".to_owned(),
         },
@@ -527,9 +879,6 @@ pub fn select_preview_kind(resource: &Resource) -> PreviewKind {
         },
         "js" | "jsx" | "mjs" => PreviewKind::Code {
             language: "javascript".to_owned(),
-        },
-        "html" | "htm" => PreviewKind::Code {
-            language: "html".to_owned(),
         },
         "css" | "scss" => PreviewKind::Code {
             language: "css".to_owned(),
@@ -589,6 +938,11 @@ fn infer_mime_from_filename(name: &str) -> Option<String> {
         "html" | "htm" => "text/html",
         "css" => "text/css",
         "pdf" => "application/pdf",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "tex" | "latex" => "application/x-tex",
+        "mmd" | "mermaid" => "text/vnd.mermaid",
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "webp" => "image/webp",

@@ -25,7 +25,9 @@ use crate::domain::{
 use crate::error::CoreError;
 use crate::goal_integrity::{DriftReport, ExecutionPlanProposal, GoalContract, OmissionReport};
 use crate::plan_mode::{ExecutionPlan, PlanId, PlanOperationClass, PlanStepItem};
-use crate::resources::{Resource, ResourceId, ResourcePreviewPayload};
+use crate::resources::{
+    ArtifactVersionId, ArtifactVersionRecord, Resource, ResourceId, ResourcePreviewPayload,
+};
 
 /// Bounded capacity for UI-to-core [`AppCommand`] messages.
 pub const COMMAND_CHANNEL_CAPACITY: usize = 64;
@@ -492,6 +494,24 @@ pub enum AppCommand {
     PauseExecutionPlan { plan_id: PlanId },
     /// Safely resumes a paused or recovered [`ExecutionPlan`] from its last valid checkpoint.
     ResumeExecutionPlan { plan_id: PlanId },
+    /// Lists persisted artifact version history records for `project_id` (`M11`).
+    ListProjectArtifactVersions { project_id: ProjectId },
+    /// Marks a generated/modified artifact version as explicitly accepted by the user (`M11`).
+    AcceptArtifactVersion { version_id: ArtifactVersionId },
+    /// Marks a generated/modified artifact version as rejected by the user (`M11`).
+    RejectArtifactVersion { version_id: ArtifactVersionId },
+    /// Computes a structural or textual comparison between two artifact versions (`M11`).
+    CompareArtifactVersions {
+        project_id: ProjectId,
+        base_version_id: ArtifactVersionId,
+        target_version_id: ArtifactVersionId,
+    },
+    /// Exports a validated artifact version to `target_path` inside the authorized project scope (`M11`).
+    ExportArtifactVersion {
+        version_id: ArtifactVersionId,
+        target_rel_path: String,
+        target_format: String,
+    },
     /// Cancels active background work and cleanly shuts down the core runtime.
     Shutdown,
 }
@@ -773,6 +793,27 @@ pub enum ControlEvent {
     ExecutionPlanUpdated {
         conversation_id: ConversationId,
         plan: Option<ExecutionPlan>,
+    },
+    /// Artifact Library & Version History loaded for `project_id` (`M11`).
+    ProjectArtifactVersionsLoaded {
+        project_id: ProjectId,
+        versions: Vec<ArtifactVersionRecord>,
+    },
+    /// One artifact version record was created or updated (`M11`).
+    ArtifactVersionUpdated(ArtifactVersionRecord),
+    /// Structural or textual version comparison computed inside the project (`M11`).
+    ArtifactDiffComputed {
+        project_id: ProjectId,
+        base_version_id: ArtifactVersionId,
+        target_version_id: ArtifactVersionId,
+        summary: String,
+        diff_text: String,
+    },
+    /// Artifact export finished cleanly and registered the exported path (`M11`).
+    ArtifactExported {
+        version_id: ArtifactVersionId,
+        exported_path: String,
+        format: String,
     },
     /// Non-fatal operational or validation error banner surfaced to the UI.
     ErrorBanner(String),

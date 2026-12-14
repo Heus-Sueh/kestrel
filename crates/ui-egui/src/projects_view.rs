@@ -9,9 +9,10 @@ use egui::{
 use fastframe_ui::{Button as FfButton, Tag};
 use kestrel_core::domain::{ModelId, ProjectRecord, ProviderId};
 use kestrel_core::events::AppCommand;
+use kestrel_core::resources::{ArtifactAcceptanceStatus, ArtifactCategory, ArtifactVersionRecord};
 
 use crate::icons::{Icon, icon_atom};
-use crate::state::UiViewState;
+use crate::state::{ProjectWorkbenchTab, UiViewState};
 use crate::theme::ThemeTokens;
 
 /// Renders the Projects management view.
@@ -125,9 +126,393 @@ pub fn render_projects_view(
         }
     }
 
+    if let Some(wb_project_id) = state
+        .workbench_project_id
+        .clone()
+        .or_else(|| state.active_project_id.clone())
+        && let Some(project) = state
+            .projects
+            .iter()
+            .find(|p| p.id == wb_project_id)
+            .cloned()
+    {
+        ui.add_space(12.0);
+        render_project_workbench(ui, state, &project, tokens, on_command);
+    }
+
     if state.project_draft.is_some() {
         render_project_draft_modal(ui, state, &model_choices, tokens, on_command);
     }
+}
+
+/// Renders the M11 Project Workbench (`Chat` / `Artifacts` / `History` / `Sources`)
+/// with progressive disclosure (Simple Mode concise; Advanced Mode exposes validation/metadata).
+fn render_project_workbench(
+    ui: &mut Ui,
+    state: &mut UiViewState,
+    project: &ProjectRecord,
+    tokens: &ThemeTokens,
+    on_command: &mut dyn FnMut(AppCommand),
+) {
+    let versions: Vec<ArtifactVersionRecord> = state
+        .artifact_versions_by_project
+        .get(&project.id)
+        .cloned()
+        .unwrap_or_default();
+    let files = state
+        .project_files
+        .get(&project.id)
+        .cloned()
+        .unwrap_or_default();
+    let project_chats: Vec<_> = state
+        .conversations
+        .iter()
+        .filter(|c| c.project_id.as_ref() == Some(&project.id) && !c.archived)
+        .cloned()
+        .collect();
+
+    Frame::NONE
+        .fill(tokens.bg_elevated)
+        .stroke(Stroke::new(1.0, tokens.border_subtle))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::same(16))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format!("{} · Workbench", project.name))
+                        .strong()
+                        .size(15.0)
+                        .color(tokens.text_primary),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let refresh_btn = ui.add(FfButton::new("Refresh Artifacts").small());
+                    refresh_btn.widget_info(|| {
+                        WidgetInfo::labeled(Role::Button, true, "Refresh project artifacts")
+                    });
+                    if refresh_btn.clicked() {
+                        on_command(AppCommand::ListProjectArtifactVersions {
+                            project_id: project.id.clone(),
+                        });
+                    }
+                });
+            });
+
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                for (tab, label) in [
+                    (
+                        ProjectWorkbenchTab::Artifacts,
+                        format!("Artifacts ({})", versions.len()),
+                    ),
+                    (
+                        ProjectWorkbenchTab::History,
+                        format!("History ({})", versions.len()),
+                    ),
+                    (
+                        ProjectWorkbenchTab::Sources,
+                        format!("Sources ({})", files.len()),
+                    ),
+                    (
+                        ProjectWorkbenchTab::Chat,
+                        format!("Chat ({})", project_chats.len()),
+                    ),
+                ] {
+                    let selected = state.project_workbench_tab == tab;
+                    let tab_resp = ui.selectable_label(selected, label);
+                    tab_resp.widget_info(|| {
+                        WidgetInfo::labeled(Role::Tab, true, format!("Workbench tab {tab:?}"))
+                    });
+                    if tab_resp.clicked() {
+                        state.project_workbench_tab = tab;
+                    }
+                }
+            });
+
+            if let Some(ref notice) = state.artifact_export_notice {
+                ui.add_space(6.0);
+                ui.label(RichText::new(notice).small().color(tokens.status_ok));
+            }
+
+            ui.add_space(10.0);
+            match state.project_workbench_tab {
+                ProjectWorkbenchTab::Artifacts => {
+                    ui.horizontal_wrapped(|ui| {
+                        let all_btn =
+                            ui.selectable_label(state.artifact_category_filter.is_none(), "All");
+                        if all_btn.clicked() {
+                            state.artifact_category_filter = None;
+                        }
+                        for &cat in ArtifactCategory::all() {
+                            let selected = state.artifact_category_filter == Some(cat);
+                            let cat_btn = ui.selectable_label(selected, cat.label());
+                            cat_btn.widget_info(|| {
+                                WidgetInfo::labeled(
+                                    Role::Button,
+                                    true,
+                                    format!("Filter artifacts by {}", cat.label()),
+                                )
+                            });
+                            if cat_btn.clicked() {
+                                state.artifact_category_filter = Some(cat);
+                            }
+                        }
+                        ui.checkbox(&mut state.artifact_session_only, "Active session only");
+                    });
+                    ui.add_space(8.0);
+
+                    let active_sess = state.active_chat.conversation.as_ref().map(|c| &c.id);
+                    let filtered: Vec<&ArtifactVersionRecord> = versions
+                        .iter()
+                        .filter(|v| {
+                            state
+                                .artifact_category_filter
+                                .is_none_or(|c| v.category == c)
+                        })
+                        .filter(|v| {
+                            !state.artifact_session_only
+                                || v.session_id.as_ref() == active_sess
+                        })
+                        .collect();
+
+                    if filtered.is_empty() {
+                        ui.label(
+                            RichText::new(
+                                "No generated artifacts match the current filter. Ask Kestrel in Chat to create reports, spreadsheets, charts, diagrams, presentations, or dashboards.",
+                            )
+                            .small()
+                            .color(tokens.text_secondary),
+                        );
+                    } else {
+                        for item in filtered {
+                            Frame::NONE
+                                .fill(tokens.bg_sidebar)
+                                .stroke(Stroke::new(1.0, tokens.border_subtle))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::same(10))
+                                .show(ui, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} (v{})",
+                                                item.original_filename, item.version_number
+                                            ))
+                                            .strong()
+                                            .color(tokens.text_primary),
+                                        );
+                                        ui.add(
+                                            Tag::custom(
+                                                item.category.label(),
+                                                tokens.bg_elevated,
+                                                tokens.text_secondary,
+                                                tokens.border_subtle,
+                                            )
+                                            .small(),
+                                        );
+                                        ui.add(
+                                            Tag::custom(
+                                                item.lifecycle_stage.label(),
+                                                tokens.bg_elevated,
+                                                tokens.accent_primary,
+                                                tokens.border_subtle,
+                                            )
+                                            .small(),
+                                        );
+                                        if state.settings.advanced_mode {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "validation: {} · {}",
+                                                    item.validation_status.as_str(),
+                                                    item.stored_path
+                                                ))
+                                                .monospace()
+                                                .small()
+                                                .color(tokens.text_muted),
+                                            );
+                                        }
+                                    });
+                                    if !item.change_description.trim().is_empty() {
+                                        ui.label(
+                                            RichText::new(&item.change_description)
+                                                .small()
+                                                .color(tokens.text_secondary),
+                                        );
+                                    }
+                                    ui.add_space(4.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        let preview_btn = ui.small_button("Preview");
+                                        preview_btn.widget_info(|| {
+                                            WidgetInfo::labeled(
+                                                Role::Button,
+                                                true,
+                                                format!("Preview artifact {}", item.original_filename),
+                                            )
+                                        });
+                                        if preview_btn.clicked() {
+                                            on_command(AppCommand::OpenResourcePreview {
+                                                resource_id: item.resource_id.clone(),
+                                                source_message_id: None,
+                                            });
+                                        }
+                                        if item.acceptance_status
+                                            != ArtifactAcceptanceStatus::Accepted
+                                        {
+                                            let accept_btn = ui.small_button("Accept");
+                                            if accept_btn.clicked() {
+                                                on_command(AppCommand::AcceptArtifactVersion {
+                                                    version_id: item.version_id.clone(),
+                                                });
+                                            }
+                                        }
+                                        if item.acceptance_status
+                                            != ArtifactAcceptanceStatus::Rejected
+                                        {
+                                            let reject_btn = ui.small_button("Reject");
+                                            if reject_btn.clicked() {
+                                                on_command(AppCommand::RejectArtifactVersion {
+                                                    version_id: item.version_id.clone(),
+                                                });
+                                            }
+                                        }
+                                        if let Some(ref parent_id) = item.parent_version_id {
+                                            let diff_btn = ui.small_button("Compare with previous");
+                                            if diff_btn.clicked() {
+                                                on_command(AppCommand::CompareArtifactVersions {
+                                                    project_id: project.id.clone(),
+                                                    base_version_id: parent_id.clone(),
+                                                    target_version_id: item.version_id.clone(),
+                                                });
+                                            }
+                                        }
+                                        let export_btn = ui.small_button("Export PDF");
+                                        if export_btn.clicked() {
+                                            let stem = item
+                                                .original_filename
+                                                .rsplit_once('.')
+                                                .map_or(item.original_filename.as_str(), |(s, _)| s);
+                                            on_command(AppCommand::ExportArtifactVersion {
+                                                version_id: item.version_id.clone(),
+                                                target_rel_path: format!(
+                                                    "exports/{stem}_v{}.pdf",
+                                                    item.version_number
+                                                ),
+                                                target_format: "pdf".to_owned(),
+                                            });
+                                        }
+                                    });
+                                });
+                            ui.add_space(6.0);
+                        }
+                    }
+                }
+                ProjectWorkbenchTab::History => {
+                    if versions.is_empty() {
+                        ui.label(
+                            RichText::new("No version history recorded yet for this project.")
+                                .small()
+                                .color(tokens.text_secondary),
+                        );
+                    } else {
+                        for item in &versions {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "v{} · {} ({})",
+                                        item.version_number,
+                                        item.original_filename,
+                                        item.lifecycle_stage.label()
+                                    ))
+                                    .small()
+                                    .color(tokens.text_primary),
+                                );
+                                if let Some(ref parent_id) = item.parent_version_id {
+                                    let cmp = ui.small_button("Diff vs parent");
+                                    if cmp.clicked() {
+                                        on_command(AppCommand::CompareArtifactVersions {
+                                            project_id: project.id.clone(),
+                                            base_version_id: parent_id.clone(),
+                                            target_version_id: item.version_id.clone(),
+                                        });
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    if let Some(ref diff_state) = state.artifact_diff_view
+                        && diff_state.project_id == project.id
+                    {
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(format!("Diff: {}", diff_state.summary))
+                                .strong()
+                                .small()
+                                .color(tokens.accent_primary),
+                        );
+                        egui::ScrollArea::vertical()
+                            .id_salt(("kestrel_artifact_diff", project.id.as_str()))
+                            .max_height(220.0)
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&diff_state.diff_text)
+                                            .monospace()
+                                            .small()
+                                            .color(tokens.text_secondary),
+                                    )
+                                    .selectable(true),
+                                );
+                            });
+                    }
+                }
+                ProjectWorkbenchTab::Sources => {
+                    if files.is_empty() {
+                        ui.label(
+                            RichText::new(
+                                "No source reference files indexed yet. Index project files to enable contextual retrieval.",
+                            )
+                            .small()
+                            .color(tokens.text_secondary),
+                        );
+                    } else {
+                        for f in &files {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(&f.filename)
+                                        .monospace()
+                                        .small()
+                                        .color(tokens.text_primary),
+                                );
+                                ui.label(
+                                    RichText::new(format!("{} B", f.size_bytes))
+                                        .small()
+                                        .color(tokens.text_muted),
+                                );
+                            });
+                        }
+                    }
+                }
+                ProjectWorkbenchTab::Chat => {
+                    if project_chats.is_empty() {
+                        ui.label(
+                            RichText::new("No chats in this project yet.")
+                                .small()
+                                .color(tokens.text_secondary),
+                        );
+                    } else {
+                        for chat in &project_chats {
+                            let btn = ui.small_button(&chat.title);
+                            if btn.clicked() {
+                                let mut cmds = Vec::new();
+                                state.select_conversation(chat.id.clone(), &mut cmds);
+                                for cmd in cmds {
+                                    on_command(cmd);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
 }
 
 fn render_project_draft_modal(
@@ -698,6 +1083,21 @@ fn render_project_card(
                     for cmd in cmds {
                         on_command(cmd);
                     }
+                }
+
+                let wb_btn = ui.add(FfButton::new("Workbench").small());
+                wb_btn.widget_info(|| {
+                    WidgetInfo::labeled(
+                        Role::Button,
+                        true,
+                        format!("Open artifact workbench for {}", project.name),
+                    )
+                });
+                if wb_btn.clicked() {
+                    state.workbench_project_id = Some(project.id.clone());
+                    on_command(AppCommand::ListProjectArtifactVersions {
+                        project_id: project.id.clone(),
+                    });
                 }
 
                 let edit_btn = ui.add(FfButton::new("Edit").small());
