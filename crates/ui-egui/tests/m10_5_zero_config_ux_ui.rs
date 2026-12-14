@@ -84,10 +84,13 @@ fn m10_5_simple_chat_exposes_assistant_choice_and_skill_autocomplete_without_aut
         "typing @rust should suggest enabled skills: {labels:?}"
     );
     assert!(
-        !labels
-            .iter()
-            .any(|label| label == "Skills" || label == "Assistants"),
-        "Simple Mode keeps skill and assistant authoring out of navigation: {labels:?}"
+        labels.iter().any(|label| label == "Skills")
+            && labels.iter().any(|label| label == "Assistants"),
+        "Simple Mode keeps Skills and Assistants accessible in navigation: {labels:?}"
+    );
+    assert!(
+        !labels.iter().any(|label| label == "Providers"),
+        "Simple Mode still keeps technical Providers out of navigation: {labels:?}"
     );
 }
 
@@ -211,6 +214,14 @@ fn m10_5_simple_mode_first_run_onboarding_and_progressive_disclosure_zero_idle_r
             .iter()
             .any(|l| l == "Download starter model Balanced"),
         "Simple Mode empty Home must expose 1-click starter model CTA: {simple_labels:?}"
+    );
+    assert!(
+        simple_labels.iter().any(|l| l == "Assistants"),
+        "Simple Mode sidebar must keep Assistants accessible"
+    );
+    assert!(
+        simple_labels.iter().any(|l| l == "Skills"),
+        "Simple Mode sidebar must keep Skills accessible"
     );
     assert!(
         !simple_labels.iter().any(|l| l == "Providers"),

@@ -572,3 +572,69 @@ async fn lemonade_pull_truncated_eof_errors_options_clears_null_and_gpu_omitted_
     assert_eq!(info.gpus.len(), 1);
     assert_eq!(info.gpus[0].name, "AMD RX 7600 (omitted available)");
 }
+
+#[tokio::test]
+async fn lemonade_pull_omits_recipe_for_builtin_catalog_models_and_keeps_it_for_user_models() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/pull"))
+        .and(body_json(json!({
+            "model_name": "jina-reranker-v1-tiny-en-GGUF",
+            "stream": true
+        })))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string("event: complete\ndata: {\"percent\":100}\n\n"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/pull"))
+        .and(body_json(json!({
+            "model_name": "user.Custom-Reranker-GGUF",
+            "stream": true,
+            "checkpoint": "org/repo:Q4_K_M",
+            "recipe": "llamacpp"
+        })))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string("event: complete\ndata: {\"percent\":100}\n\n"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let provider = make_provider(&server);
+    let catalog = provider.as_model_catalog().unwrap();
+
+    let mut s1 = catalog
+        .pull_model(
+            PullRequest {
+                model_id: ModelId::new("jina-reranker-v1-tiny-en-GGUF"),
+                checkpoint: None,
+                recipe: Some(RecipeId::new("llamacpp")),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("builtin catalog pull succeeds");
+    assert!(s1.next().await.unwrap().unwrap().done);
+
+    let mut s2 = catalog
+        .pull_model(
+            PullRequest {
+                model_id: ModelId::new("user.Custom-Reranker-GGUF"),
+                checkpoint: Some("org/repo:Q4_K_M".into()),
+                recipe: Some(RecipeId::new("llamacpp")),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("custom user.* pull succeeds");
+    assert!(s2.next().await.unwrap().unwrap().done);
+}

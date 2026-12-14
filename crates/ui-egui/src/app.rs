@@ -1081,7 +1081,7 @@ fn render_settings_general(
         );
         ui.label(
             RichText::new(
-                "Simple Mode keeps Kestrel uncluttered while context optimization, skills, and local runtime management run automatically. Enable Advanced Mode for Providers, MCP tools, Skills authoring, Context Inspector, and sampling controls.",
+                "Simple Mode keeps Kestrel uncluttered while context optimization, skills, and local runtime management run automatically. Enable Advanced Mode for Providers, MCP tools, Context Inspector, and sampling controls.",
             )
             .small()
             .color(tokens.text_secondary),

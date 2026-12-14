@@ -359,20 +359,31 @@ impl ModelCatalog for LemonadeProvider {
     ) -> BoxFuture<'_, Result<PullProgressStream, ProviderError>> {
         Box::pin(async move {
             let url = self.http.build_url("pull");
-            let body = PullRequestDto {
-                model_name: request.model_id.as_str(),
-                stream: true,
-                checkpoint: request
-                    .checkpoint
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty()),
-                recipe: request
+            let model_name = request.model_id.as_str().trim();
+            let checkpoint = request
+                .checkpoint
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            // Lemonade treats any `/v1/pull` payload containing `checkpoint` or `recipe` as
+            // registering a new custom model definition, which requires a `user.*` prefix.
+            // Built-in catalog models must omit `recipe` and `checkpoint` when pulling.
+            let is_custom_registration = model_name.starts_with("user.") || checkpoint.is_some();
+            let recipe = if is_custom_registration {
+                request
                     .recipe
                     .as_ref()
                     .map(RecipeId::as_str)
                     .map(str::trim)
-                    .filter(|s| !s.is_empty()),
+                    .filter(|s| !s.is_empty())
+            } else {
+                None
+            };
+            let body = PullRequestDto {
+                model_name,
+                stream: true,
+                checkpoint,
+                recipe,
             };
             let raw_stream = self
                 .http

@@ -491,7 +491,7 @@ fn render_catalog_row(
                             request: PullRequest {
                                 model_id: model_id.clone(),
                                 checkpoint: None,
-                                recipe: row.model.recipe.clone(),
+                                recipe: None,
                             },
                         });
                     }

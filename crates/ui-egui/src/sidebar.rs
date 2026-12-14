@@ -183,42 +183,40 @@ fn render_sidebar_contents(
         || state.open_projects(),
     );
     ui.add_space(2.0);
-    if state.settings.advanced_mode {
-        render_nav_item(
-            ui,
-            Icon::Assistants,
-            icon_sz,
-            "Assistants",
-            None,
-            btn_h,
-            matches!(state.active_view, ActiveView::Assistants),
-            selected_fill,
-            tokens,
-            Some("Manage reusable assistant profiles and system prompts"),
-            || state.open_assistants(),
-        );
-        ui.add_space(2.0);
-        render_nav_item(
-            ui,
-            Icon::FileText,
-            icon_sz,
-            "Skills",
-            None,
-            btn_h,
-            matches!(state.active_view, ActiveView::Skills),
-            selected_fill,
-            tokens,
-            Some("Manage Agent Skills (SKILL.md) and reusable Prompt Templates"),
-            || {
-                let mut cmds = Vec::new();
-                state.open_skills(&mut cmds);
-                for cmd in cmds {
-                    on_command(cmd);
-                }
-            },
-        );
-        ui.add_space(2.0);
-    }
+    render_nav_item(
+        ui,
+        Icon::Assistants,
+        icon_sz,
+        "Assistants",
+        None,
+        btn_h,
+        matches!(state.active_view, ActiveView::Assistants),
+        selected_fill,
+        tokens,
+        Some("Manage reusable assistant profiles and system prompts"),
+        || state.open_assistants(),
+    );
+    ui.add_space(2.0);
+    render_nav_item(
+        ui,
+        Icon::FileText,
+        icon_sz,
+        "Skills",
+        None,
+        btn_h,
+        matches!(state.active_view, ActiveView::Skills),
+        selected_fill,
+        tokens,
+        Some("Manage Agent Skills (SKILL.md) and reusable Prompt Templates"),
+        || {
+            let mut cmds = Vec::new();
+            state.open_skills(&mut cmds);
+            for cmd in cmds {
+                on_command(cmd);
+            }
+        },
+    );
+    ui.add_space(2.0);
     render_nav_item(
         ui,
         Icon::Models,
