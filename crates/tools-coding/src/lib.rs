@@ -30,7 +30,10 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::ast::parse_source_symbols;
-use crate::diff::{apply_staged_edit_to_disk, stage_file_edit};
+use crate::diff::{
+    apply_or_reject_staged_hunk, apply_staged_edit_to_disk, rollback_staged_edit_on_disk,
+    stage_file_edit,
+};
 use crate::exec::{git_commit, git_diff, git_log, git_status, run_command_bounded};
 use crate::policy::{CodingToolError, WorkspacePolicy};
 use crate::search::{
@@ -136,7 +139,7 @@ impl NativeToolProvider for CodingToolProvider {
             ),
             (
                 "propose_edit",
-                "Create a new file or replace an existing file inside the active workspace (works in any regular folder; no Git repository required). Submits the file change for one-click user review and save in Kestrel's Diffs panel. Always pass the complete raw file content in proposed_content — never pass a unified diff or line-numbered read_file output.",
+                "Create a new UTF-8 source/text file or replace an existing UTF-8 text file inside the active workspace (works in any regular folder; no Git repository required). Submits the file change for review and save. NEVER use this tool for binary office/document files (.docx, .xlsx, .pptx, .pdf) — use work__create_artifact instead. Always pass the complete raw file content in proposed_content — never pass a unified diff or line-numbered read_file output.",
                 json!({
                     "type": "object",
                     "required": ["path", "proposed_content"],
@@ -283,6 +286,37 @@ impl NativeToolProvider for CodingToolProvider {
             })?;
             let policy = WorkspacePolicy::new(root).map_err(|e| StorageError::Io(e.to_string()))?;
             apply_staged_edit_to_disk(&policy, edit).map_err(|e| StorageError::Io(e.to_string()))
+        })
+    }
+
+    fn apply_staged_hunk<'a>(
+        &'a self,
+        ctx: &'a ToolExecutionContext,
+        edit: &'a StagedEdit,
+        hunk_index: usize,
+        accept: bool,
+    ) -> BoxFuture<'a, Result<StagedEdit, StorageError>> {
+        Box::pin(async move {
+            let root = ctx.project_root.as_deref().ok_or_else(|| {
+                StorageError::Io("project root directory required to apply diff hunk".to_owned())
+            })?;
+            let policy = WorkspacePolicy::new(root).map_err(|e| StorageError::Io(e.to_string()))?;
+            apply_or_reject_staged_hunk(&policy, edit, hunk_index, accept)
+                .map_err(|e| StorageError::Io(e.to_string()))
+        })
+    }
+
+    fn rollback_staged_edit<'a>(
+        &'a self,
+        ctx: &'a ToolExecutionContext,
+        edit: &'a StagedEdit,
+    ) -> BoxFuture<'a, Result<String, StorageError>> {
+        Box::pin(async move {
+            let root = ctx.project_root.as_deref().ok_or_else(|| {
+                StorageError::Io("project root directory required to rollback edit".to_owned())
+            })?;
+            let policy = WorkspacePolicy::new(root).map_err(|e| StorageError::Io(e.to_string()))?;
+            rollback_staged_edit_on_disk(&policy, edit).map_err(|e| StorageError::Io(e.to_string()))
         })
     }
 }

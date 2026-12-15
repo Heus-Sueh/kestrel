@@ -323,3 +323,37 @@ async fn ocr_gracefully_handles_missing_binary_and_non_vision_model() {
     );
     let _ = ModelId::new("text-only-4b");
 }
+
+#[tokio::test]
+async fn work_create_artifact_accepts_simple_markdown_content_for_docx() {
+    use kestrel_core::domain::ToolExecutionContext;
+    use kestrel_core::tools::NativeToolProvider;
+    use kestrel_tools_work::WorkToolProvider;
+
+    let dir = tempfile::tempdir().unwrap();
+    let provider = WorkToolProvider::new();
+    let ctx = ToolExecutionContext {
+        project_id: None,
+        project_root: Some(dir.path().to_path_buf()),
+        conversation_id: None,
+    };
+    let out = provider
+        .call_tool(
+            &ctx,
+            "tc-docx".to_owned(),
+            "work__create_artifact",
+            serde_json::json!({
+                "output_path": "Documento_v2.docx",
+                "title": "Guia de Estudo",
+                "markdown_content": "# Arquitetura Mobile\n\nResumo organizado.\n\n- MVVM\n- Clean Architecture\n"
+            }),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(!out.result.is_error, "error: {}", out.result.content);
+    let bytes = std::fs::read(dir.path().join("Documento_v2.docx")).unwrap();
+    let parsed = parse_document_bytes("Documento_v2.docx", &bytes).unwrap();
+    assert_eq!(parsed.format, DocumentFormat::Docx);
+    assert!(parsed.combined_text(4096).contains("Clean Architecture"));
+}

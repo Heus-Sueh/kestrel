@@ -6,7 +6,7 @@ use kestrel_core::error::StorageError;
 use rusqlite::Connection;
 
 /// Current SQLite schema version supported by this build.
-pub const CURRENT_DB_SCHEMA_VERSION: u32 = 10;
+pub const CURRENT_DB_SCHEMA_VERSION: u32 = 11;
 
 const MIGRATION_V1_SQL: &str = r#"
 CREATE TABLE providers (
@@ -398,6 +398,46 @@ CREATE INDEX IF NOT EXISTS idx_project_file_versions_session
     ON project_file_versions(session_id, created_at DESC);
 "#;
 
+const MIGRATION_V11_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS permission_audit_log (
+    id TEXT PRIMARY KEY,
+    timestamp INTEGER NOT NULL,
+    project_id TEXT,
+    conversation_id TEXT,
+    approval_mode TEXT NOT NULL,
+    category TEXT NOT NULL,
+    tool_name TEXT NOT NULL,
+    target_resource TEXT,
+    outcome TEXT NOT NULL,
+    source TEXT NOT NULL,
+    risk_level TEXT NOT NULL,
+    binding_hash TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    event_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_permission_audit_project
+    ON permission_audit_log(project_id, timestamp DESC);
+CREATE INDEX IF NOT EXISTS idx_permission_audit_session
+    ON permission_audit_log(conversation_id, timestamp DESC);
+CREATE INDEX IF NOT EXISTS idx_permission_audit_time
+    ON permission_audit_log(timestamp DESC);
+
+CREATE TABLE IF NOT EXISTS staged_edits (
+    id TEXT PRIMARY KEY,
+    project_id TEXT,
+    conversation_id TEXT,
+    rel_path TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    edit_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_staged_edits_project
+    ON staged_edits(project_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_staged_edits_status
+    ON staged_edits(status, created_at DESC);
+"#;
+
 pub(crate) fn map_db_err(err: rusqlite::Error) -> StorageError {
     StorageError::Database(err.to_string())
 }
@@ -567,6 +607,15 @@ fn run_migrations(conn: &mut Connection) -> Result<(), StorageError> {
         tx.execute_batch(MIGRATION_V10_SQL).map_err(map_db_err)?;
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (10, ?1)",
+            [applied_at],
+        )
+        .map_err(map_db_err)?;
+    }
+
+    if current_version < 11 {
+        tx.execute_batch(MIGRATION_V11_SQL).map_err(map_db_err)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (11, ?1)",
             [applied_at],
         )
         .map_err(map_db_err)?;

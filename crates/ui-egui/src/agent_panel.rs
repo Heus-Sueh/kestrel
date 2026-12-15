@@ -10,11 +10,12 @@ use fastframe_ui::{
 };
 use fastframe_ui_editor::{CodeEditor, Language};
 use kestrel_core::activity::AgentKind;
-use kestrel_core::domain::{BackgroundJobId, ProjectId};
+use kestrel_core::domain::{BackgroundJobId, ProjectId, StagedEdit, StagedEditStatus};
 use kestrel_core::events::{AppCommand, ToolActivityPhase};
 use kestrel_core::goal_integrity::GoalState;
 
 use crate::activity_view::{ActivityCardActions, render_activity_card};
+use crate::diff_editor::{render_workspace_diff_editor, status_badge_colors};
 use crate::icons::Icon;
 use crate::resource_view::render_resource_preview_pane;
 use crate::state::{AgentPanelTab, UiViewState};
@@ -273,6 +274,9 @@ fn render_activity(
                 .description("Agent actions will appear here as the conversation works.")
                 .min_height(140.0),
         );
+        if state.settings.advanced_mode {
+            render_advanced_permission_audit(ui, state, tokens, on_command);
+        }
         return;
     }
 
@@ -345,7 +349,110 @@ fn render_activity(
         }
     }
     if actions.open_staged_diffs {
-        state.staged_diffs_modal_open = true;
+        state.open_workspace_diff(None);
+    }
+
+    if state.settings.advanced_mode {
+        ui.add_space(10.0);
+        render_advanced_permission_audit(ui, state, tokens, on_command);
+    }
+}
+
+fn render_advanced_permission_audit(
+    ui: &mut Ui,
+    state: &UiViewState,
+    tokens: &ThemeTokens,
+    on_command: &mut dyn FnMut(AppCommand),
+) {
+    ui.separator();
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Permission audit")
+                .small()
+                .strong()
+                .color(tokens.text_primary),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let refresh = ui.add(
+                egui::Button::new(
+                    RichText::new("Refresh")
+                        .small()
+                        .color(tokens.text_secondary),
+                )
+                .frame(false),
+            );
+            refresh.widget_info(|| {
+                WidgetInfo::labeled(Role::Button, true, "Refresh permission audit log")
+            });
+            if refresh.clicked() {
+                on_command(AppCommand::LoadPermissionAudit {
+                    project_id: state.active_approval_project_id(),
+                    limit: 50,
+                });
+            }
+        });
+    });
+    if state.permission_audit_events.is_empty() {
+        ui.label(
+            RichText::new("No recorded permission decisions yet.")
+                .small()
+                .color(tokens.text_muted),
+        );
+        return;
+    }
+    for evt in state.permission_audit_events.iter().take(12) {
+        Frame::NONE
+            .fill(tokens.bg_elevated)
+            .stroke(Stroke::new(1.0, tokens.border_subtle))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(
+                        RichText::new(evt.category.label())
+                            .small()
+                            .strong()
+                            .color(tokens.text_primary),
+                    );
+                    ui.label(
+                        RichText::new(&evt.tool_name)
+                            .monospace()
+                            .small()
+                            .color(tokens.text_secondary),
+                    );
+                    let outcome_color = match evt.outcome.as_str() {
+                        "allow" | "applied" | "hunk_applied" => tokens.status_ok,
+                        "deny" | "rejected" | "hunk_rejected" => tokens.status_error,
+                        _ => tokens.status_warn,
+                    };
+                    ui.add(
+                        Tag::custom(
+                            &evt.outcome,
+                            tokens.bg_sidebar,
+                            outcome_color,
+                            tokens.border_subtle,
+                        )
+                        .small(),
+                    );
+                });
+                ui.label(
+                    RichText::new(format!(
+                        "{} · {}{}",
+                        evt.source.label(),
+                        evt.approval_mode.label(),
+                        evt.target_resource
+                            .as_deref()
+                            .map(|t| format!(" · {t}"))
+                            .unwrap_or_default()
+                    ))
+                    .small()
+                    .color(tokens.text_muted),
+                );
+            });
+        ui.add_space(4.0);
     }
 }
 
@@ -361,8 +468,31 @@ fn render_files(
 ) {
     let has_resource_preview =
         !state.open_resource_previews.is_empty() && state.active_preview_resource_id.is_some();
+    let project_opt = active_workspace_project(state);
+    let visible_staged: Vec<StagedEdit> = state
+        .staged_edits
+        .iter()
+        .filter(|e| project_opt.is_none() || e.project_id.is_none() || e.project_id == project_opt)
+        .cloned()
+        .collect();
+    let selected_diff = state
+        .staged_diff_selected_edit
+        .as_ref()
+        .and_then(|id| visible_staged.iter().find(|e| &e.id == id))
+        .cloned();
 
-    let Some(project_id) = active_workspace_project(state) else {
+    let Some(project_id) = project_opt else {
+        if !visible_staged.is_empty() {
+            render_staged_only_workspace(
+                ui,
+                state,
+                tokens,
+                &visible_staged,
+                selected_diff,
+                on_command,
+            );
+            return;
+        }
         if has_resource_preview {
             render_resource_preview_pane(ui, state, tokens, on_command);
             return;
@@ -384,6 +514,17 @@ fn render_files(
         .find(|project| project.id == project_id)
         .cloned();
     if project.as_ref().and_then(|p| p.root_dir.as_ref()).is_none() {
+        if !visible_staged.is_empty() {
+            render_staged_only_workspace(
+                ui,
+                state,
+                tokens,
+                &visible_staged,
+                selected_diff,
+                on_command,
+            );
+            return;
+        }
         if has_resource_preview {
             render_resource_preview_pane(ui, state, tokens, on_command);
             return;
@@ -437,7 +578,7 @@ fn render_files(
         .filter(|(selected_project, _)| selected_project == &project_id)
         .map(|(_, path)| path);
 
-    if selected_file.is_some() || has_resource_preview {
+    if selected_diff.is_some() || selected_file.is_some() || has_resource_preview {
         let avail_w = ui.available_width().max(260.0);
         let avail_h = ui.available_height().max(220.0);
 
@@ -463,6 +604,19 @@ fn render_files(
                                         ..egui::Margin::ZERO
                                     })
                                     .show(ui, |ui| {
+                                        if !visible_staged.is_empty() {
+                                            render_pending_changes_section(
+                                                ui,
+                                                state,
+                                                tokens,
+                                                Some(&project_id),
+                                                &visible_staged,
+                                                on_command,
+                                            );
+                                            ui.add_space(6.0);
+                                            ui.separator();
+                                            ui.add_space(4.0);
+                                        }
                                         render_file_tree(
                                             ui,
                                             state,
@@ -479,7 +633,11 @@ fn render_files(
                                         ..egui::Margin::ZERO
                                     })
                                     .show(ui, |ui| {
-                                        if has_resource_preview {
+                                        if let Some(ref edit) = selected_diff {
+                                            render_workspace_diff_editor(
+                                                ui, state, tokens, edit, on_command,
+                                            );
+                                        } else if has_resource_preview {
                                             render_resource_preview_pane(
                                                 ui, state, tokens, on_command,
                                             );
@@ -508,6 +666,17 @@ fn render_files(
                         .panel(ResizablePanel::new().size_range(120.0..=f32::INFINITY))
                         .show(ui, |ui, index| {
                             if index == 0 {
+                                if !visible_staged.is_empty() {
+                                    render_pending_changes_section(
+                                        ui,
+                                        state,
+                                        tokens,
+                                        Some(&project_id),
+                                        &visible_staged,
+                                        on_command,
+                                    );
+                                    ui.add_space(4.0);
+                                }
                                 render_file_tree(
                                     ui,
                                     state,
@@ -518,7 +687,11 @@ fn render_files(
                                 );
                             } else {
                                 ui.add_space(6.0);
-                                if has_resource_preview {
+                                if let Some(ref edit) = selected_diff {
+                                    render_workspace_diff_editor(
+                                        ui, state, tokens, edit, on_command,
+                                    );
+                                } else if has_resource_preview {
                                     render_resource_preview_pane(ui, state, tokens, on_command);
                                 } else if let Some(ref path) = selected_file {
                                     render_selected_file_preview(
@@ -536,7 +709,188 @@ fn render_files(
             },
         );
     } else {
+        if !visible_staged.is_empty() {
+            render_pending_changes_section(
+                ui,
+                state,
+                tokens,
+                Some(&project_id),
+                &visible_staged,
+                on_command,
+            );
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(4.0);
+        }
         render_file_tree(ui, state, tokens, &project_id, &current_path, on_command);
+    }
+}
+
+fn render_staged_only_workspace(
+    ui: &mut Ui,
+    state: &mut UiViewState,
+    tokens: &ThemeTokens,
+    staged: &[StagedEdit],
+    selected_diff: Option<StagedEdit>,
+    on_command: &mut dyn FnMut(AppCommand),
+) {
+    let active_edit = selected_diff.or_else(|| staged.first().cloned());
+    let avail_w = ui.available_width().max(260.0);
+    let avail_h = ui.available_height().max(220.0);
+    ui.allocate_ui_with_layout(
+        egui::vec2(avail_w, avail_h),
+        Layout::top_down(Align::Min),
+        |ui| {
+            if avail_w >= 320.0 {
+                let default_w = (avail_w * 0.34).clamp(150.0, 230.0);
+                ResizablePanelGroup::horizontal("kestrel_agent_staged_only_split")
+                    .panel(
+                        ResizablePanel::new()
+                            .size(default_w)
+                            .size_range(130.0..=(avail_w - 160.0).max(130.0)),
+                    )
+                    .panel(ResizablePanel::new().size_range(150.0..=f32::INFINITY))
+                    .show(ui, |ui, index| {
+                        if index == 0 {
+                            render_pending_changes_section(
+                                ui, state, tokens, None, staged, on_command,
+                            );
+                        } else if let Some(ref edit) = active_edit {
+                            render_workspace_diff_editor(ui, state, tokens, edit, on_command);
+                        }
+                    });
+            } else {
+                render_pending_changes_section(ui, state, tokens, None, staged, on_command);
+                if let Some(ref edit) = active_edit {
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    render_workspace_diff_editor(ui, state, tokens, edit, on_command);
+                }
+            }
+        },
+    );
+}
+
+fn render_pending_changes_section(
+    ui: &mut Ui,
+    state: &mut UiViewState,
+    tokens: &ThemeTokens,
+    project_id: Option<&ProjectId>,
+    staged: &[StagedEdit],
+    on_command: &mut dyn FnMut(AppCommand),
+) {
+    let dark_mode = ui.visuals().dark_mode;
+    let pending_count = staged
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.status,
+                StagedEditStatus::Pending | StagedEditStatus::Accepted
+            )
+        })
+        .count();
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let title = if pending_count > 0 {
+            format!("Pending changes ({pending_count})")
+        } else {
+            format!("Changes ({})", staged.len())
+        };
+        ui.label(
+            RichText::new(title)
+                .small()
+                .strong()
+                .color(tokens.text_primary),
+        );
+    });
+
+    if pending_count > 0 {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let accept_all = ui.add(fastframe_ui::Button::primary("Accept All").small());
+            accept_all.widget_info(|| {
+                WidgetInfo::labeled(Role::Button, true, "Accept and apply all pending changes")
+            });
+            if accept_all.clicked() {
+                on_command(AppCommand::AcceptAllStagedEdits {
+                    project_id: project_id.cloned(),
+                });
+            }
+            let reject_all = ui.add(fastframe_ui::Button::new("Reject All").small());
+            reject_all.widget_info(|| {
+                WidgetInfo::labeled(Role::Button, true, "Reject all pending changes")
+            });
+            if reject_all.clicked() {
+                on_command(AppCommand::RejectAllStagedEdits {
+                    project_id: project_id.cloned(),
+                });
+            }
+        });
+    }
+
+    ui.add_space(4.0);
+    for edit in staged {
+        let selected = state.staged_diff_selected_edit.as_ref() == Some(&edit.id);
+        let file_name = edit.rel_path.rsplit('/').next().unwrap_or(&edit.rel_path);
+        let (badge_bg, badge_fg) = status_badge_colors(edit.status, tokens, dark_mode);
+        let fill = if selected {
+            ThemeTokens::surface_selected(dark_mode)
+        } else {
+            tokens.bg_elevated
+        };
+        let stroke = if selected {
+            tokens.accent_primary
+        } else {
+            tokens.border_subtle
+        };
+        Frame::NONE
+            .fill(fill)
+            .stroke(Stroke::new(1.0, stroke))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(8, 5))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let row_btn = ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(file_name)
+                                    .monospace()
+                                    .small()
+                                    .color(tokens.text_primary),
+                            )
+                            .frame(false),
+                        )
+                        .on_hover_text(&edit.rel_path);
+                    row_btn.widget_info(|| {
+                        WidgetInfo::selected(
+                            Role::Button,
+                            true,
+                            selected,
+                            format!("Review diff for {}", edit.rel_path),
+                        )
+                    });
+                    if row_btn.clicked() {
+                        state.staged_diff_selected_edit = Some(edit.id.clone());
+                        state.active_preview_resource_id = None;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add(
+                            Tag::custom(
+                                edit.status.label(),
+                                badge_bg,
+                                badge_fg,
+                                tokens.border_subtle,
+                            )
+                            .small(),
+                        );
+                    });
+                });
+            });
+        ui.add_space(3.0);
     }
 }
 
@@ -660,6 +1014,7 @@ fn render_file_tree(
     if let Some(chosen_id) = resp.activated.or(resp.clicked)
         && !chosen_id.ends_with('/')
     {
+        state.staged_diff_selected_edit = None;
         state.active_preview_resource_id = None;
         state.workspace_selected_file = Some((project_id.clone(), chosen_id.clone()));
         request_file(state, project_id, chosen_id, on_command);

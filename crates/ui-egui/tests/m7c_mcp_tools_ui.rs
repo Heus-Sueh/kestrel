@@ -263,6 +263,13 @@ fn m7c_ui_renders_tools_settings_approval_modal_and_tool_cards_with_zero_idle_re
         tool_name: "read_file".into(),
         qualified_name: "mcp__fs-srv__read_file".into(),
         arguments_pretty: "{\n  \"path\": \"README.md\"\n}".into(),
+        operation_category: None,
+        target_resource: None,
+        project_label: None,
+        risk_level: None,
+        reversible: None,
+        binding_hash: None,
+        preview_excerpt: None,
     }));
     let active_conversation_id = state.active_chat.conversation.as_ref().unwrap().id.clone();
     state.apply_control_event(ControlEvent::ToolActivityUpdated {

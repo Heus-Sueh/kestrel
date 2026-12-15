@@ -69,6 +69,37 @@ pub trait NativeToolProvider: Send + Sync {
             ))
         })
     }
+
+    /// Applies (`accept = true`) or rejects (`accept = false`) a single diff hunk by 0-based index,
+    /// immediately updating disk on acceptance (after SHA-256 verification) and returning the
+    /// refreshed [`StagedEdit`] representing any remaining pending hunks.
+    fn apply_staged_hunk<'a>(
+        &'a self,
+        _ctx: &'a ToolExecutionContext,
+        _edit: &'a StagedEdit,
+        _hunk_index: usize,
+        _accept: bool,
+    ) -> BoxFuture<'a, Result<StagedEdit, StorageError>> {
+        Box::pin(async {
+            Err(StorageError::Io(
+                "this native tool provider does not support hunk-level staged edits".to_owned(),
+            ))
+        })
+    }
+
+    /// Rolls back a previously applied [`StagedEdit`] to its `original_content` (or removes a
+    /// newly created file if `original_sha256` was `None`).
+    fn rollback_staged_edit<'a>(
+        &'a self,
+        _ctx: &'a ToolExecutionContext,
+        _edit: &'a StagedEdit,
+    ) -> BoxFuture<'a, Result<String, StorageError>> {
+        Box::pin(async {
+            Err(StorageError::Io(
+                "this native tool provider does not support staged edit rollback".to_owned(),
+            ))
+        })
+    }
 }
 
 /// Unified registry merging built-in native tool providers with external MCP tools.
@@ -213,6 +244,46 @@ impl ToolRegistry {
         }
         Err(StorageError::Io(
             "no native coding tool provider registered to apply staged edit".to_owned(),
+        ))
+    }
+
+    /// Applies or rejects a single diff hunk on a staged edit using the coding provider.
+    pub async fn apply_staged_hunk(
+        &self,
+        ctx: &ToolExecutionContext,
+        edit: &StagedEdit,
+        hunk_index: usize,
+        accept: bool,
+    ) -> Result<StagedEdit, StorageError> {
+        for p in &self.native_providers {
+            if p.namespace() == "coding" {
+                return p.apply_staged_hunk(ctx, edit, hunk_index, accept).await;
+            }
+        }
+        if let Some(first) = self.native_providers.first() {
+            return first.apply_staged_hunk(ctx, edit, hunk_index, accept).await;
+        }
+        Err(StorageError::Io(
+            "no native coding tool provider registered for hunk diff apply".to_owned(),
+        ))
+    }
+
+    /// Rolls back a previously applied staged edit to its pre-apply backup content.
+    pub async fn rollback_staged_edit(
+        &self,
+        ctx: &ToolExecutionContext,
+        edit: &StagedEdit,
+    ) -> Result<String, StorageError> {
+        for p in &self.native_providers {
+            if p.namespace() == "coding" {
+                return p.rollback_staged_edit(ctx, edit).await;
+            }
+        }
+        if let Some(first) = self.native_providers.first() {
+            return first.rollback_staged_edit(ctx, edit).await;
+        }
+        Err(StorageError::Io(
+            "no native coding tool provider registered to rollback staged edit".to_owned(),
         ))
     }
 }

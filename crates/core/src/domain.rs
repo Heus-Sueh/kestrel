@@ -263,8 +263,50 @@ pub enum ToolApprovalMode {
     /// Ask before every tool invocation (the safe default).
     #[default]
     AskEveryAction,
-    /// Automatically allow only read-only built-in Coding Agent tools in a project workspace.
+    /// Automatically allow safe reads, searches, validations, and new staged artifacts ("Approve for Me").
     AutoApproveSafeReads,
+    /// Reduce routine prompts inside authorized project scope while keeping destructive/external/sandbox guards.
+    FullAccess,
+}
+
+impl ToolApprovalMode {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::AskEveryAction => "Ask for Approval",
+            Self::AutoApproveSafeReads => "Approve for Me",
+            Self::FullAccess => "Full Access",
+        }
+    }
+
+    #[must_use]
+    pub const fn short_description(self) -> &'static str {
+        match self {
+            Self::AskEveryAction => {
+                "Always ask before editing files, running tools, or accessing external resources."
+            }
+            Self::AutoApproveSafeReads => {
+                "Auto-approve safe reads, project searches, validations, and new staged files."
+            }
+            Self::FullAccess => {
+                "Reduce routine prompts inside the active project; destructive & external ops still confirm."
+            }
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AskEveryAction => "ask_every_action",
+            Self::AutoApproveSafeReads => "auto_approve_safe_reads",
+            Self::FullAccess => "full_access",
+        }
+    }
+
+    #[must_use]
+    pub const fn is_full_access(self) -> bool {
+        matches!(self, Self::FullAccess)
+    }
 }
 
 /// Versioned application settings persisted in `settings.toml`.
@@ -293,6 +335,9 @@ pub struct AppSettings {
     /// Approval preference for agent tool calls. Missing legacy settings default to asking each time.
     #[serde(default)]
     pub tool_approval_mode: ToolApprovalMode,
+    /// Optional per-project approval mode overrides (`project_id -> ToolApprovalMode`).
+    #[serde(default)]
+    pub project_approval_modes: BTreeMap<String, ToolApprovalMode>,
     /// When `true`, exposes native `web__search` and `web__fetch_page` tools in chat turns (`M10.6c`).
     #[serde(default)]
     pub web_search_enabled: bool,
@@ -332,6 +377,14 @@ impl AppSettings {
 
         Ok(())
     }
+
+    /// Resolves the effective [`ToolApprovalMode`] for `project_id`, falling back to `tool_approval_mode`.
+    #[must_use]
+    pub fn effective_approval_mode(&self, project_id: Option<&ProjectId>) -> ToolApprovalMode {
+        project_id
+            .and_then(|pid| self.project_approval_modes.get(pid.as_str()).copied())
+            .unwrap_or(self.tool_approval_mode)
+    }
 }
 
 impl Default for AppSettings {
@@ -348,6 +401,7 @@ impl Default for AppSettings {
             default_system_prompt: String::new(),
             advanced_mode: false,
             tool_approval_mode: ToolApprovalMode::AskEveryAction,
+            project_approval_modes: BTreeMap::new(),
             web_search_enabled: false,
             pinned_skills: Vec::new(),
         }
@@ -1299,6 +1353,27 @@ pub struct PendingToolApproval {
     pub tool_name: String,
     pub qualified_name: String,
     pub arguments_pretty: String,
+    /// Canonical operation category label (`read`, `create`, `modify`, `execute`, `delete`, `external`, `permission`).
+    #[serde(default)]
+    pub operation_category: Option<String>,
+    /// Target workspace file, directory, or external resource impacted by this request.
+    #[serde(default)]
+    pub target_resource: Option<String>,
+    /// Human-readable active project/directory label for scope clarity.
+    #[serde(default)]
+    pub project_label: Option<String>,
+    /// Risk classification (`low`, `medium`, `high`, `critical`).
+    #[serde(default)]
+    pub risk_level: Option<String>,
+    /// Whether the operation is reversible via diff rollback / version backup.
+    #[serde(default)]
+    pub reversible: Option<bool>,
+    /// Deterministic SHA-256 hash binding this approval to exact operation parameters.
+    #[serde(default)]
+    pub binding_hash: Option<String>,
+    /// Optional short explanation or diff/preview excerpt for user review.
+    #[serde(default)]
+    pub preview_excerpt: Option<String>,
 }
 
 /// Human-friendly presentation summary of a [`PendingToolApproval`], keeping raw JSON
@@ -2579,7 +2654,7 @@ impl ToolSafetyClass {
     }
 }
 
-/// Review lifecycle state for a Coding Agent [`StagedEdit`].
+/// Review lifecycle state for a Coding Agent / Work Agent [`StagedEdit`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StagedEditStatus {
@@ -2587,6 +2662,8 @@ pub enum StagedEditStatus {
     Accepted,
     Applied,
     Rejected,
+    Conflict,
+    RolledBack,
 }
 
 impl StagedEditStatus {
@@ -2597,11 +2674,25 @@ impl StagedEditStatus {
             Self::Accepted => "accepted",
             Self::Applied => "applied",
             Self::Rejected => "rejected",
+            Self::Conflict => "conflict",
+            Self::RolledBack => "rolled_back",
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Pending => "Pending",
+            Self::Accepted => "Accepted",
+            Self::Applied => "Applied",
+            Self::Rejected => "Rejected",
+            Self::Conflict => "Conflict",
+            Self::RolledBack => "Rolled back",
         }
     }
 }
 
-/// Proposed file modification staged for user diff review (**Accept / Reject / Apply**)
+/// Proposed file modification staged for user diff review (**Accept / Reject / Apply / Rollback**)
 /// prior to touching disk.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StagedEdit {
@@ -2623,6 +2714,12 @@ pub struct StagedEdit {
     pub unified_diff: String,
     pub status: StagedEditStatus,
     pub created_at: i64,
+    /// Optional artifact version ID recorded as a backup before applying to disk.
+    #[serde(default)]
+    pub backup_version_id: Option<String>,
+    /// Optional format-aware structural diff summary (e.g. DOCX/XLSX/PPTX changes) instead of raw binary diff.
+    #[serde(default)]
+    pub structural_diff_summary: Option<String>,
 }
 
 /// Workspace context passed to native tool providers during tool listing and execution.

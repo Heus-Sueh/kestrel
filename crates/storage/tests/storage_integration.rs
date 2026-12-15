@@ -625,6 +625,7 @@ async fn toml_settings_atomic_roundtrip_reset_and_rejects_corrupt_or_future_sche
         default_system_prompt: "Default concise prompt.".into(),
         advanced_mode: true,
         tool_approval_mode: kestrel_core::domain::ToolApprovalMode::AskEveryAction,
+        project_approval_modes: std::collections::BTreeMap::new(),
         web_search_enabled: true,
         pinned_skills: vec!["rust-audit".into()],
     };

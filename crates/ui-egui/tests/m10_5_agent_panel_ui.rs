@@ -437,9 +437,7 @@ fn m10_5_general_settings_expose_safe_read_approval_mode() {
         Vec::new(),
     );
     assert!(
-        labels(&out)
-            .iter()
-            .any(|label| label == "Auto-approve safe project reads"),
+        labels(&out).iter().any(|label| label == "Approve for Me"),
         "approval mode should be discoverable in General settings: {:?}",
         labels(&out)
     );
@@ -450,13 +448,21 @@ fn m10_5_general_settings_expose_safe_read_approval_mode() {
         &mut cache,
         &mut ime,
         Vec2::new(1200.0, 800.0),
-        click_text(&ctx, &out, "Auto-approve safe project reads"),
+        click_text(
+            &ctx,
+            &out,
+            "Approve for Me (auto-approve safe reads, validations & new staged files)",
+        ),
     );
     assert!(commands.iter().any(|command| matches!(
         command,
-        AppCommand::UpdateSettings(settings)
-            if settings.tool_approval_mode == ToolApprovalMode::AutoApproveSafeReads
+        AppCommand::SetApprovalMode {
+            project_id: None,
+            mode: ToolApprovalMode::AutoApproveSafeReads,
+            confirmed_full_access: false,
+        }
     )));
+    state.settings.tool_approval_mode = ToolApprovalMode::AutoApproveSafeReads;
     let safe_mode_out = run_frame(
         &ctx,
         &mut state,
@@ -472,12 +478,15 @@ fn m10_5_general_settings_expose_safe_read_approval_mode() {
         &mut cache,
         &mut ime,
         Vec2::new(1200.0, 800.0),
-        click_text(&ctx, &safe_mode_out, "Ask for every action"),
+        click_text(&ctx, &safe_mode_out, "Ask for Approval (default)"),
     );
     assert!(commands.iter().any(|command| matches!(
         command,
-        AppCommand::UpdateSettings(settings)
-            if settings.tool_approval_mode == ToolApprovalMode::AskEveryAction
+        AppCommand::SetApprovalMode {
+            project_id: None,
+            mode: ToolApprovalMode::AskEveryAction,
+            confirmed_full_access: false,
+        }
     )));
 }
 
@@ -1075,6 +1084,13 @@ fn m10_5_simplified_approval_dialog_and_zero_idle_repaints() {
   "proposed_content": "<!DOCTYPE html>\n<html><body>Hi</body></html>"
 }"#
         .into(),
+        operation_category: None,
+        target_resource: None,
+        project_label: None,
+        risk_level: None,
+        reversible: None,
+        binding_hash: None,
+        preview_excerpt: None,
     }));
     let dialog_out = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime, viewport);
     let dialog_text: Vec<&str> = dialog_out

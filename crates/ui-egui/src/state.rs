@@ -27,6 +27,7 @@ use kestrel_core::events::{
 };
 use kestrel_core::goal_integrity::{DriftReport, GoalContract, OmissionReport};
 use kestrel_core::onboarding::{friendly_runtime_error, recommend_starter_models};
+use kestrel_core::permissions::PermissionAuditEvent;
 use kestrel_core::plan_mode::{ExecutionPlan, PlanId};
 use kestrel_core::resources::{
     ArtifactCategory, ArtifactVersionId, ArtifactVersionRecord, Resource, ResourceId,
@@ -120,6 +121,28 @@ pub struct TemplateApplyModalState {
     pub template_id: PromptTemplateId,
     pub values: BTreeMap<String, String>,
     pub error: Option<String>,
+}
+
+/// View mode for the integrated Agent Workspace Diff Editor.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum DiffViewMode {
+    #[default]
+    SideBySide,
+    Inline,
+    Original,
+    Proposed,
+}
+
+impl DiffViewMode {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::SideBySide => "Side-by-side",
+            Self::Inline => "Inline",
+            Self::Original => "Original",
+            Self::Proposed => "Proposed",
+        }
+    }
 }
 
 /// Filter tabs for the M4 Models catalog view.
@@ -1370,6 +1393,10 @@ pub struct UiViewState {
     pub staged_edits: Vec<StagedEdit>,
     pub staged_diff_selected_edit: Option<StagedEditId>,
     pub staged_diffs_modal_open: bool,
+    pub diff_view_mode: DiffViewMode,
+    pub permission_audit_events: Vec<PermissionAuditEvent>,
+    /// When `Some(project_id)`, displays the explicit Full Access confirmation modal for that scope.
+    pub pending_full_access_confirm: Option<Option<ProjectId>>,
     pub goal_contracts: BTreeMap<ConversationId, GoalContract>,
     pub goal_drift: BTreeMap<ConversationId, DriftReport>,
     pub goal_omissions: BTreeMap<ConversationId, OmissionReport>,
@@ -1502,6 +1529,9 @@ impl Default for UiViewState {
             staged_edits: Vec::new(),
             staged_diff_selected_edit: None,
             staged_diffs_modal_open: false,
+            diff_view_mode: DiffViewMode::SideBySide,
+            permission_audit_events: Vec::new(),
+            pending_full_access_confirm: None,
             goal_contracts: BTreeMap::new(),
             goal_drift: BTreeMap::new(),
             goal_omissions: BTreeMap::new(),
@@ -2682,6 +2712,15 @@ impl UiViewState {
                         .map(|edit| edit.id.clone());
                 }
                 self.staged_edits = edits;
+            }
+            ControlEvent::PermissionAuditLoaded { events, .. } => {
+                self.permission_audit_events = events;
+            }
+            ControlEvent::PermissionAuditRecorded(event) => {
+                self.permission_audit_events.insert(0, event);
+                if self.permission_audit_events.len() > 200 {
+                    self.permission_audit_events.truncate(200);
+                }
             }
             ControlEvent::ManagedRuntimeStatusUpdated(status) => {
                 if status.state.is_ready()
@@ -4578,6 +4617,40 @@ impl UiViewState {
     pub fn set_advanced_mode(&mut self, enabled: bool) -> AppCommand {
         self.settings.advanced_mode = enabled;
         AppCommand::UpdateSettings(self.settings.clone())
+    }
+
+    /// Opens the Agent Workspace `Files` tab focused directly on a staged diff without mutating disk.
+    pub fn open_workspace_diff(&mut self, edit_id: Option<StagedEditId>) {
+        let resolved_id = edit_id.or_else(|| {
+            self.staged_edits
+                .iter()
+                .find(|e| {
+                    matches!(
+                        e.status,
+                        StagedEditStatus::Pending | StagedEditStatus::Accepted
+                    )
+                })
+                .or_else(|| self.staged_edits.first())
+                .map(|e| e.id.clone())
+        });
+        self.staged_diff_selected_edit = resolved_id;
+        self.active_preview_resource_id = None;
+        self.staged_diffs_modal_open = false;
+        self.agent_panel_open = true;
+        self.agent_panel_tab = AgentPanelTab::Files;
+    }
+
+    /// Returns the effective [`ToolApprovalMode`] for the currently active project or app default.
+    #[must_use]
+    pub fn effective_approval_mode(&self) -> ToolApprovalMode {
+        self.settings
+            .effective_approval_mode(self.effective_project_id())
+    }
+
+    /// Active project ID (if the current chat is bound to a project) for scoped approval mode overrides.
+    #[must_use]
+    pub fn active_approval_project_id(&self) -> Option<ProjectId> {
+        self.effective_project_id().cloned()
     }
 
     /// Sets the tool approval preference and persists it through the settings command.

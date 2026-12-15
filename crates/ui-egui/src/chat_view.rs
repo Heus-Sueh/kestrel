@@ -1507,8 +1507,34 @@ fn render_message_stream(
                                 .corner_radius(CornerRadius::same(8))
                                 .inner_margin(Margin::symmetric(10, 6))
                                 .show(ui, |ui| {
+                                    let any_active = calls.iter().any(|call| {
+                                        let Some(call_id) = call.get("id").and_then(|v| v.as_str())
+                                        else {
+                                            return false;
+                                        };
+                                        conv_id
+                                            .as_ref()
+                                            .and_then(|cid| {
+                                                state
+                                                    .tool_activity
+                                                    .get(&(cid.clone(), call_id.to_owned()))
+                                            })
+                                            .is_some_and(|act| {
+                                                matches!(
+                                                    act.phase,
+                                                    ToolActivityPhase::Requested
+                                                        | ToolActivityPhase::AwaitingApproval
+                                                        | ToolActivityPhase::Running
+                                                )
+                                            })
+                                    });
+                                    let header_text = if any_active || status == MessageStatus::Streaming {
+                                        "Working…"
+                                    } else {
+                                        "Tool activity"
+                                    };
                                     ui.label(
-                                        RichText::new("Working…")
+                                        RichText::new(header_text)
                                             .small()
                                             .color(tokens.text_secondary),
                                     );
@@ -1902,11 +1928,10 @@ fn render_message_stream(
         }
     }
     if activity_actions.open_staged_diffs {
-        state.staged_diffs_modal_open = true;
+        state.open_workspace_diff(None);
     }
     if let Some(edit_id) = open_diff_edit_id {
-        state.staged_diff_selected_edit = Some(edit_id);
-        state.staged_diffs_modal_open = true;
+        state.open_workspace_diff(Some(edit_id));
     }
     for cmd in pending_cmds {
         on_command(cmd);
@@ -2138,6 +2163,56 @@ fn render_floating_composer(
         .stroke(composer_stroke)
         .corner_radius(CornerRadius::same(18))
         .inner_margin(Margin::symmetric(16, 12));
+
+    let pending_diff_count = state.pending_staged_edit_count();
+    if pending_diff_count > 0 && !is_empty_home {
+        Frame::NONE
+            .fill(tokens.bg_elevated)
+            .stroke(Stroke::new(1.0, tokens.border_subtle))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(12, 7))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.add(Icon::FileText.image(tokens.status_warn, 14.0));
+                    let summary_txt = if pending_diff_count == 1 {
+                        "1 staged change ready for review".to_owned()
+                    } else {
+                        format!("{pending_diff_count} staged changes ready for review")
+                    };
+                    ui.label(
+                        RichText::new(summary_txt)
+                            .small()
+                            .color(tokens.text_primary),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let review_btn = ui.add(
+                            Button::new(
+                                RichText::new("Review in Workspace")
+                                    .small()
+                                    .strong()
+                                    .color(tokens.accent_primary),
+                            )
+                            .fill(ThemeTokens::surface_selected(dark_mode))
+                            .stroke(Stroke::new(1.0, tokens.accent_primary))
+                            .corner_radius(CornerRadius::same(8)),
+                        );
+                        review_btn.widget_info(|| {
+                            WidgetInfo::labeled(
+                                Role::Button,
+                                true,
+                                "Review staged changes in Agent Workspace",
+                            )
+                        });
+                        if review_btn.clicked() {
+                            state.open_workspace_diff(None);
+                        }
+                    });
+                });
+            });
+        ui.add_space(6.0);
+    }
 
     composer_frame.show(ui, |ui| {
         if !state.active_chat.staged_images.is_empty() {
@@ -2571,6 +2646,199 @@ fn render_floating_composer(
                 }
             }
 
+            // Unified Approval Mode selector pill + popover (A1: bottom composer toolbar).
+            {
+                let effective_mode = state.effective_approval_mode();
+                let active_project_id = state.active_approval_project_id();
+                let scope_label = active_project_id
+                    .as_ref()
+                    .and_then(|pid| {
+                        state
+                            .projects
+                            .iter()
+                            .find(|p| &p.id == pid)
+                            .map(|p| format!("Project: {}", p.name))
+                    })
+                    .unwrap_or_else(|| "App default".to_owned());
+                let (mode_icon, mode_fg, mode_fill, mode_stroke) = match effective_mode {
+                    kestrel_core::domain::ToolApprovalMode::AskEveryAction => (
+                        Icon::Sliders,
+                        tokens.text_secondary,
+                        Color32::TRANSPARENT,
+                        Stroke::NONE,
+                    ),
+                    kestrel_core::domain::ToolApprovalMode::AutoApproveSafeReads => (
+                        Icon::CircleCheck,
+                        tokens.accent_primary,
+                        active_tint,
+                        Stroke::new(1.0, active_border),
+                    ),
+                    kestrel_core::domain::ToolApprovalMode::FullAccess => (
+                        Icon::CircleAlert,
+                        tokens.status_warn,
+                        Color32::from_rgba_unmultiplied(245, 158, 11, if dark_mode { 36 } else { 26 }),
+                        Stroke::new(1.0, tokens.status_warn),
+                    ),
+                };
+                let mode_btn = ui
+                    .add(
+                        Button::new((
+                            icon_atom(mode_icon, 14.0, mode_fg),
+                            RichText::new(effective_mode.label()).small().color(mode_fg),
+                            icon_atom(Icon::ChevronDown, 12.0, mode_fg),
+                        ))
+                        .fill(mode_fill)
+                        .stroke(mode_stroke)
+                        .corner_radius(CornerRadius::same(14))
+                        .min_size(Vec2::new(0.0, 28.0)),
+                    )
+                    .on_hover_text(format!(
+                        "{} ({scope_label}) — {}",
+                        effective_mode.label(),
+                        effective_mode.short_description()
+                    ));
+                if mode_btn.has_focus() {
+                    ui.painter().rect_stroke(
+                        mode_btn.rect,
+                        CornerRadius::same(14),
+                        Stroke::new(2.0, tokens.focus_ring),
+                        egui::StrokeKind::Outside,
+                    );
+                }
+                mode_btn.widget_info(|| {
+                    WidgetInfo::labeled(
+                        Role::ComboBox,
+                        true,
+                        format!("Approval mode: {}", effective_mode.label()),
+                    )
+                });
+                let mut chosen_mode: Option<kestrel_core::domain::ToolApprovalMode> = None;
+                egui::Popup::menu(&mode_btn).show(|ui| {
+                    ui.set_min_width(290.0);
+                    ui.label(
+                        RichText::new("How should Kestrel actions be approved?")
+                            .small()
+                            .strong()
+                            .color(tokens.text_secondary),
+                    );
+                    ui.label(
+                        RichText::new(format!("Scope: {scope_label}"))
+                            .small()
+                            .color(tokens.text_muted),
+                    );
+                    ui.add_space(6.0);
+                    for option in [
+                        kestrel_core::domain::ToolApprovalMode::AskEveryAction,
+                        kestrel_core::domain::ToolApprovalMode::AutoApproveSafeReads,
+                        kestrel_core::domain::ToolApprovalMode::FullAccess,
+                    ] {
+                        let is_selected = effective_mode == option;
+                        let title_color = if option.is_full_access() {
+                            tokens.status_warn
+                        } else {
+                            tokens.text_primary
+                        };
+                        let desc_color = if option.is_full_access() {
+                            tokens.status_warn
+                        } else {
+                            tokens.text_secondary
+                        };
+                        let row = Frame::NONE
+                            .fill(if is_selected {
+                                tokens.bg_elevated
+                            } else {
+                                Color32::TRANSPARENT
+                            })
+                            .stroke(Stroke::new(
+                                1.0,
+                                if is_selected {
+                                    tokens.border_control
+                                } else {
+                                    Color32::TRANSPARENT
+                                },
+                            ))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::symmetric(8, 6))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    let opt_icon = match option {
+                                        kestrel_core::domain::ToolApprovalMode::AskEveryAction => {
+                                            Icon::Sliders
+                                        }
+                                        kestrel_core::domain::ToolApprovalMode::AutoApproveSafeReads => {
+                                            Icon::CircleCheck
+                                        }
+                                        kestrel_core::domain::ToolApprovalMode::FullAccess => {
+                                            Icon::CircleAlert
+                                        }
+                                    };
+                                    ui.add(opt_icon.image(title_color, 14.0));
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            RichText::new(option.label())
+                                                .strong()
+                                                .small()
+                                                .color(title_color),
+                                        );
+                                        ui.add(
+                                            Label::new(
+                                                RichText::new(option.short_description())
+                                                    .small()
+                                                    .color(desc_color),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                                    if is_selected {
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                ui.add(Icon::CircleCheck.image(tokens.accent_primary, 14.0));
+                                            },
+                                        );
+                                    }
+                                });
+                            })
+                            .response
+                            .interact(egui::Sense::click());
+                        row.widget_info(|| {
+                            WidgetInfo::selected(
+                                Role::MenuItem,
+                                true,
+                                is_selected,
+                                format!("Set approval mode to {}", option.label()),
+                            )
+                        });
+                        if row.clicked() {
+                            chosen_mode = Some(option);
+                            ui.close();
+                        }
+                        ui.add_space(3.0);
+                    }
+                    ui.separator();
+                    ui.add_space(3.0);
+                    ui.label(
+                        RichText::new(
+                            "Deletions, external sharing, permission changes, and sandbox boundaries always remain protected.",
+                        )
+                        .small()
+                        .color(tokens.text_muted),
+                    );
+                });
+                if let Some(next_mode) = chosen_mode {
+                    if next_mode.is_full_access() && !effective_mode.is_full_access() {
+                        state.pending_full_access_confirm = Some(active_project_id);
+                    } else if next_mode != effective_mode {
+                        on_command(AppCommand::SetApprovalMode {
+                            project_id: active_project_id,
+                            mode: next_mode,
+                            confirmed_full_access: false,
+                        });
+                    }
+                }
+            }
+
             if state.settings.advanced_mode && !state.skills.is_empty() {
                 let enabled_skills: Vec<String> = state
                     .skills
@@ -2636,35 +2904,6 @@ fn render_floating_composer(
                 });
                 if let Some(tid) = picked_tpl {
                     state.open_apply_template(tid);
-                }
-            }
-
-            if !state.staged_edits.is_empty() {
-                let pending = state.pending_staged_edit_count();
-                let label = if pending > 0 {
-                    format!("Diffs ({pending} pending)")
-                } else {
-                    format!("Diffs ({})", state.staged_edits.len())
-                };
-                let diff_color = if pending > 0 {
-                    tokens.status_warn
-                } else {
-                    tokens.text_secondary
-                };
-                let diff_btn = ui
-                    .add(
-                        Button::new(RichText::new(label).small().color(diff_color))
-                            .fill(tokens.bg_input)
-                            .stroke(Stroke::new(1.0, diff_color))
-                            .corner_radius(CornerRadius::same(14))
-                            .min_size(Vec2::new(0.0, 28.0)),
-                    )
-                    .on_hover_text("Review staged Coding Agent diffs (Accept & Apply or Reject)");
-                diff_btn.widget_info(|| {
-                    WidgetInfo::labeled(Role::Button, true, "Review staged diffs")
-                });
-                if diff_btn.clicked() {
-                    state.staged_diffs_modal_open = true;
                 }
             }
 

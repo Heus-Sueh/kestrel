@@ -12,6 +12,7 @@ pub mod export;
 pub mod goal_integrity;
 pub mod model_service;
 pub mod onboarding;
+pub mod permissions;
 pub mod plan_mode;
 pub mod ports;
 pub mod resources;

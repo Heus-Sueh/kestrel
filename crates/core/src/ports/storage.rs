@@ -12,10 +12,12 @@ use crate::domain::{
     McpServerConfig, McpServerId, Message, MessageBranchInfo, MessageFinalize, MessageId, ModelId,
     ModelUserSettings, ProjectChunkHit, ProjectFileId, ProjectFileRecord, ProjectId, ProjectRecord,
     PromptTemplateId, PromptTemplateRecord, ProviderConfig, ProviderId, SearchHit, SecretRef,
-    SkillId, SkillRecord, SkillScope, SkillWriteRequest, StoredBlob, truncate_document_text,
+    SkillId, SkillRecord, SkillScope, SkillWriteRequest, StagedEdit, StagedEditId, StoredBlob,
+    truncate_document_text,
 };
 use crate::error::StorageError;
 use crate::goal_integrity::{GoalContract, GoalContractId};
+use crate::permissions::PermissionAuditEvent;
 use crate::plan_mode::{ExecutionPlan, PlanId};
 use crate::ports::BoxFuture;
 use crate::resources::{
@@ -641,6 +643,33 @@ pub trait ArtifactVersionRepository: Send + Sync {
         acceptance_status: Option<ArtifactAcceptanceStatus>,
         lifecycle_stage: Option<ArtifactLifecycleStage>,
     ) -> BoxFuture<'a, Result<Option<ArtifactVersionRecord>, StorageError>>;
+}
+
+/// Repository port for durable unified permission audit history (`permission_audit_log`, SQLite `v11`).
+pub trait PermissionAuditRepository: Send + Sync {
+    fn record_permission_audit(
+        &self,
+        event: PermissionAuditEvent,
+    ) -> BoxFuture<'_, Result<(), StorageError>>;
+
+    fn list_permission_audits<'a>(
+        &'a self,
+        project_id: Option<&'a ProjectId>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<PermissionAuditEvent>, StorageError>>;
+}
+
+/// Repository port for durable staged file edits (`staged_edits`, SQLite `v11`) so pending
+/// workspace diff reviews survive application restarts cleanly.
+pub trait StagedEditRepository: Send + Sync {
+    fn upsert_staged_edit(&self, edit: StagedEdit) -> BoxFuture<'_, Result<(), StorageError>>;
+
+    fn list_staged_edits(&self) -> BoxFuture<'_, Result<Vec<StagedEdit>, StorageError>>;
+
+    fn delete_staged_edit<'a>(
+        &'a self,
+        edit_id: &'a StagedEditId,
+    ) -> BoxFuture<'a, Result<(), StorageError>>;
 }
 
 /// Port for atomic UTF-8 export writes and size-bounded import reads outside `kestrel-core`.

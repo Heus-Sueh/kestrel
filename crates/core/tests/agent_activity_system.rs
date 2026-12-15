@@ -282,6 +282,8 @@ impl NativeToolProvider for MockCodingToolProvider {
                             unified_diff: "+<h1>Hello</h1>".to_owned(),
                             status: StagedEditStatus::Pending,
                             created_at: 1,
+                            backup_version_id: None,
+                            structural_diff_summary: None,
                         }),
                     })
                 }

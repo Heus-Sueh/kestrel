@@ -17,17 +17,19 @@ use kestrel_core::domain::{
     MessageId, MessageRole, MessageStatus, ModelCapabilityOverrides, ModelId, ModelUserSettings,
     ProjectChunkHit, ProjectFileId, ProjectFileRecord, ProjectId, ProjectRecord, PromptTemplateId,
     PromptTemplateRecord, ProviderConfig, ProviderId, ProviderKind, SamplingParams, SearchHit,
-    SecretRef, SkillId, TokenUsage,
+    SecretRef, SkillId, StagedEdit, StagedEditId, TokenUsage,
 };
 use kestrel_core::error::StorageError;
 use kestrel_core::goal_integrity::{GoalContract, GoalContractId};
+use kestrel_core::permissions::PermissionAuditEvent;
 use kestrel_core::plan_mode::{ExecutionPlan, PlanId};
 use kestrel_core::ports::BoxFuture;
 use kestrel_core::ports::storage::{
     AgentEventRepository, ArtifactVersionRepository, AssistantRepository, BackgroundJobRepository,
     ConversationRepository, GoalContractRepository, McpServerRepository, ModelSettingsRepository,
-    PlanRepository, ProjectRepository, ProviderRepository, ResourceRepository,
-    SkillAndTemplateRepository, VectorStore, WorkingMemoryRepository,
+    PermissionAuditRepository, PlanRepository, ProjectRepository, ProviderRepository,
+    ResourceRepository, SkillAndTemplateRepository, StagedEditRepository, VectorStore,
+    WorkingMemoryRepository,
 };
 use kestrel_core::resources::{
     ArtifactAcceptanceStatus, ArtifactCategory, ArtifactLifecycleStage, ArtifactValidationStatus,
@@ -427,6 +429,26 @@ enum DbRequest {
     DeleteModelSettings {
         provider_id: ProviderId,
         model_id: ModelId,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    RecordPermissionAudit {
+        event: PermissionAuditEvent,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    ListPermissionAudits {
+        project_id: Option<ProjectId>,
+        limit: usize,
+        reply: oneshot::Sender<Result<Vec<PermissionAuditEvent>, StorageError>>,
+    },
+    UpsertStagedEdit {
+        edit: StagedEdit,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    ListStagedEdits {
+        reply: oneshot::Sender<Result<Vec<StagedEdit>, StorageError>>,
+    },
+    DeleteStagedEdit {
+        edit_id: StagedEditId,
         reply: oneshot::Sender<Result<(), StorageError>>,
     },
     Shutdown {
@@ -1574,6 +1596,61 @@ impl ArtifactVersionRepository for SqliteStore {
     }
 }
 
+impl PermissionAuditRepository for SqliteStore {
+    fn record_permission_audit(
+        &self,
+        event: PermissionAuditEvent,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async move {
+            self.call(|reply| DbRequest::RecordPermissionAudit { event, reply })
+                .await
+        })
+    }
+
+    fn list_permission_audits<'a>(
+        &'a self,
+        project_id: Option<&'a ProjectId>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<PermissionAuditEvent>, StorageError>> {
+        let project_id = project_id.cloned();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::ListPermissionAudits {
+                project_id,
+                limit,
+                reply,
+            })
+            .await
+        })
+    }
+}
+
+impl StagedEditRepository for SqliteStore {
+    fn upsert_staged_edit(&self, edit: StagedEdit) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async move {
+            self.call(|reply| DbRequest::UpsertStagedEdit { edit, reply })
+                .await
+        })
+    }
+
+    fn list_staged_edits(&self) -> BoxFuture<'_, Result<Vec<StagedEdit>, StorageError>> {
+        Box::pin(async move {
+            self.call(|reply| DbRequest::ListStagedEdits { reply })
+                .await
+        })
+    }
+
+    fn delete_staged_edit<'a>(
+        &'a self,
+        edit_id: &'a StagedEditId,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        let edit_id = edit_id.clone();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::DeleteStagedEdit { edit_id, reply })
+                .await
+        })
+    }
+}
+
 impl ProviderRepository for SqliteStore {
     fn list_providers(&self) -> BoxFuture<'_, Result<Vec<ProviderConfig>, StorageError>> {
         Box::pin(async move { self.call(|reply| DbRequest::ListProviders { reply }).await })
@@ -2135,6 +2212,29 @@ fn worker_main(
                 reply,
             } => {
                 let _ = reply.send(handle_delete_model_settings(&conn, &provider_id, &model_id));
+            }
+            DbRequest::RecordPermissionAudit { event, reply } => {
+                let _ = reply.send(handle_record_permission_audit(&conn, event));
+            }
+            DbRequest::ListPermissionAudits {
+                project_id,
+                limit,
+                reply,
+            } => {
+                let _ = reply.send(handle_list_permission_audits(
+                    &conn,
+                    project_id.as_ref(),
+                    limit,
+                ));
+            }
+            DbRequest::UpsertStagedEdit { edit, reply } => {
+                let _ = reply.send(handle_upsert_staged_edit(&conn, edit));
+            }
+            DbRequest::ListStagedEdits { reply } => {
+                let _ = reply.send(handle_list_staged_edits(&conn));
+            }
+            DbRequest::DeleteStagedEdit { edit_id, reply } => {
+                let _ = reply.send(handle_delete_staged_edit(&conn, &edit_id));
             }
             DbRequest::Shutdown { reply } => {
                 let _ = reply.send(run_wal_checkpoint(&conn));
@@ -5528,4 +5628,134 @@ fn handle_update_artifact_version_status(
     }
     handle_upsert_artifact_version(conn, existing.clone())?;
     Ok(Some(existing))
+}
+
+fn handle_record_permission_audit(
+    conn: &Connection,
+    event: PermissionAuditEvent,
+) -> Result<(), StorageError> {
+    let event_json = serialize_json(&event)?;
+    conn.execute(
+        "INSERT OR REPLACE INTO permission_audit_log (
+            id, timestamp, project_id, conversation_id, approval_mode, category, tool_name,
+            target_resource, outcome, source, risk_level, binding_hash, reason, event_json
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        params![
+            event.id,
+            event.timestamp,
+            event.project_id.as_ref().map(ProjectId::as_str),
+            event.conversation_id.as_ref().map(ConversationId::as_str),
+            event.approval_mode.as_str(),
+            event.category.as_str(),
+            event.tool_name,
+            event.target_resource,
+            event.outcome,
+            event.source.as_str(),
+            event.risk_level.as_str(),
+            event.binding_hash,
+            event.reason,
+            event_json,
+        ],
+    )
+    .map_err(map_db_err)?;
+    Ok(())
+}
+
+fn handle_list_permission_audits(
+    conn: &Connection,
+    project_id: Option<&ProjectId>,
+    limit: usize,
+) -> Result<Vec<PermissionAuditEvent>, StorageError> {
+    let cap = i64::try_from(limit.clamp(1, 500)).unwrap_or(100);
+    let mut out = Vec::new();
+    if let Some(pid) = project_id {
+        let mut stmt = conn
+            .prepare(
+                "SELECT event_json FROM permission_audit_log
+                 WHERE project_id = ?1 OR project_id IS NULL
+                 ORDER BY timestamp DESC, id DESC
+                 LIMIT ?2",
+            )
+            .map_err(map_db_err)?;
+        let rows = stmt
+            .query_map(params![pid.as_str(), cap], |row| row.get::<_, String>(0))
+            .map_err(map_db_err)?;
+        for raw in rows {
+            let raw = raw.map_err(map_db_err)?;
+            out.push(deserialize_json(&raw)?);
+        }
+    } else {
+        let mut stmt = conn
+            .prepare(
+                "SELECT event_json FROM permission_audit_log
+                 ORDER BY timestamp DESC, id DESC
+                 LIMIT ?1",
+            )
+            .map_err(map_db_err)?;
+        let rows = stmt
+            .query_map(params![cap], |row| row.get::<_, String>(0))
+            .map_err(map_db_err)?;
+        for raw in rows {
+            let raw = raw.map_err(map_db_err)?;
+            out.push(deserialize_json(&raw)?);
+        }
+    }
+    Ok(out)
+}
+
+fn handle_upsert_staged_edit(conn: &Connection, edit: StagedEdit) -> Result<(), StorageError> {
+    let edit_json = serialize_json(&edit)?;
+    let updated_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(edit.created_at);
+    conn.execute(
+        "INSERT INTO staged_edits (
+            id, project_id, conversation_id, rel_path, status, created_at, updated_at, edit_json
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(id) DO UPDATE SET
+            status = excluded.status,
+            updated_at = excluded.updated_at,
+            edit_json = excluded.edit_json",
+        params![
+            edit.id.as_str(),
+            edit.project_id.as_ref().map(ProjectId::as_str),
+            edit.conversation_id.as_ref().map(ConversationId::as_str),
+            edit.rel_path,
+            edit.status.as_str(),
+            edit.created_at,
+            updated_at,
+            edit_json,
+        ],
+    )
+    .map_err(map_db_err)?;
+    Ok(())
+}
+
+fn handle_list_staged_edits(conn: &Connection) -> Result<Vec<StagedEdit>, StorageError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT edit_json FROM staged_edits
+             ORDER BY created_at DESC, id DESC
+             LIMIT 200",
+        )
+        .map_err(map_db_err)?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(map_db_err)?;
+    let mut out = Vec::new();
+    for raw in rows {
+        let raw = raw.map_err(map_db_err)?;
+        out.push(deserialize_json(&raw)?);
+    }
+    Ok(out)
+}
+
+fn handle_delete_staged_edit(
+    conn: &Connection,
+    edit_id: &StagedEditId,
+) -> Result<(), StorageError> {
+    conn.execute("DELETE FROM staged_edits WHERE id = ?1", [edit_id.as_str()])
+        .map_err(map_db_err)?;
+    Ok(())
 }

@@ -137,6 +137,8 @@ impl HeadlessSession {
         .with_vector_store(sqlite.clone())
         .with_working_memory(sqlite.clone())
         .with_artifact_versions(sqlite.clone())
+        .with_permission_audit(sqlite.clone())
+        .with_staged_edits_repo(sqlite.clone())
         .with_jobs(sqlite.clone())
         .with_skill_store(skill_store.clone())
         .with_skills_repo(sqlite.clone())

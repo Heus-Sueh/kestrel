@@ -221,14 +221,17 @@ impl NativeToolProvider for WorkToolProvider {
             ),
             (
                 "create_artifact",
-                "Validate a structured JSON artifact spec and deterministically render & read-back verify it into Markdown, CSV, XLSX, DOCX, PPTX, PDF, HTML, SVG, or LaTeX.",
+                "Create or revise a formatted document or artifact (DOCX, PDF, PPTX, XLSX, CSV, HTML, SVG, LaTeX, Markdown) inside the active workspace. Always use this tool (never coding__propose_edit) for .docx, .pdf, .pptx, and .xlsx files. Simplest call: pass output_path, title, and markdown_content (standard Markdown with headings, paragraphs, lists) — Kestrel deterministically renders and validates the target format. Alternatively pass a full structured spec object.",
                 json!({
                     "type": "object",
-                    "required": ["output_path", "spec"],
+                    "required": ["output_path"],
                     "properties": {
-                        "output_path": { "type": "string" },
-                        "spec": { "type": "object" },
-                        "allow_overwrite": { "type": "boolean" }
+                        "output_path": { "type": "string", "description": "Workspace-relative output file path (e.g. 'Documento_v2.docx', 'relatorio.pdf')." },
+                        "title": { "type": "string", "description": "Document title (used with markdown_content)." },
+                        "format": { "type": "string", "description": "Optional format (docx, pdf, pptx, xlsx, csv, html, markdown, latex, svg). Inferred from output_path extension when omitted." },
+                        "markdown_content": { "type": "string", "description": "Markdown document body deterministically converted into the target format." },
+                        "spec": { "type": "object", "description": "Optional full StructuredArtifactSpec JSON object instead of markdown_content." },
+                        "allow_overwrite": { "type": "boolean", "description": "Set true only when explicitly authorized to replace an existing file; otherwise prefer a new version filename." }
                     }
                 }),
             ),
@@ -764,10 +767,43 @@ async fn dispatch_work_tool(
                 .get("allow_overwrite")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let spec_val = args.get("spec").ok_or_else(|| {
-                WorkToolError::InvalidArgument("missing 'spec' object".to_owned())
-            })?;
-            let spec = validate_artifact_spec_json(spec_val)?;
+            let spec = if let Some(spec_val) = args.get("spec") {
+                validate_artifact_spec_json(spec_val)?
+            } else if let Some(md) = args
+                .get("markdown_content")
+                .or_else(|| args.get("content"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                let fmt = if let Some(f) = args.get("format").and_then(Value::as_str) {
+                    ArtifactOutputFormat::parse(f)?
+                } else {
+                    let ext = Path::new(&out_path)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("md");
+                    ArtifactOutputFormat::parse(ext)?
+                };
+                let title = args
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        Path::new(&out_path)
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("Document")
+                            .to_owned()
+                    });
+                markdown_to_artifact_spec(&title, md, fmt)?
+            } else {
+                return Err(WorkToolError::InvalidArgument(
+                    "provide either 'markdown_content' (simplest) or a structured 'spec' object"
+                        .to_owned(),
+                ));
+            };
             let rendered = render_artifact(&spec, templates)?;
             let validation = validate_rendered_artifact(&rendered, Some(&spec));
             if validation.status == ArtifactValidationStatus::Failed {
@@ -949,4 +985,98 @@ fn req_str_array(args: &Value, key: &str) -> Result<Vec<String>, WorkToolError> 
         out.push(s.to_owned());
     }
     Ok(out)
+}
+
+/// Deterministically converts standard Markdown (`#`/`##` headings, bullet lists, paragraphs)
+/// into a validated [`StructuredArtifactSpec`] so small models can cleanly generate valid
+/// DOCX, PDF, PPTX, HTML, or LaTeX documents without constructing deeply nested JSON manually.
+pub fn markdown_to_artifact_spec(
+    title: &str,
+    markdown: &str,
+    target_format: ArtifactOutputFormat,
+) -> Result<StructuredArtifactSpec, WorkToolError> {
+    let parsed = crate::document::parse_document_bytes("input.md", markdown.as_bytes())?;
+    let mut sections = Vec::new();
+    for (idx, sec) in parsed.sections.iter().enumerate() {
+        let mut blocks = Vec::new();
+        let mut list_buf: Vec<String> = Vec::new();
+        let mut para_buf: Vec<String> = Vec::new();
+
+        let flush_list = |buf: &mut Vec<String>, out: &mut Vec<crate::artifacts::ContentBlock>| {
+            if !buf.is_empty() {
+                out.push(crate::artifacts::ContentBlock::List {
+                    ordered: false,
+                    items: std::mem::take(buf),
+                });
+            }
+        };
+        let flush_para = |buf: &mut Vec<String>, out: &mut Vec<crate::artifacts::ContentBlock>| {
+            if !buf.is_empty() {
+                out.push(crate::artifacts::ContentBlock::Paragraph {
+                    text: std::mem::take(buf).join(" "),
+                });
+            }
+        };
+
+        for line in sec.content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                flush_list(&mut list_buf, &mut blocks);
+                flush_para(&mut para_buf, &mut blocks);
+            } else if let Some(item) = trimmed
+                .strip_prefix("- ")
+                .or_else(|| trimmed.strip_prefix("* "))
+                .or_else(|| trimmed.strip_prefix("• "))
+            {
+                flush_para(&mut para_buf, &mut blocks);
+                list_buf.push(item.trim().to_owned());
+            } else {
+                flush_list(&mut list_buf, &mut blocks);
+                para_buf.push(trimmed.to_owned());
+            }
+        }
+        flush_list(&mut list_buf, &mut blocks);
+        flush_para(&mut para_buf, &mut blocks);
+
+        if blocks.is_empty() {
+            blocks.push(crate::artifacts::ContentBlock::Paragraph {
+                text: sec.title.clone(),
+            });
+        }
+        sections.push(crate::artifacts::ArtifactSection {
+            id: format!("sec_{}", idx + 1),
+            heading: sec.title.clone(),
+            level: sec.level.clamp(1, 6),
+            blocks,
+            speaker_notes: None,
+        });
+    }
+
+    if sections.is_empty() {
+        sections.push(crate::artifacts::ArtifactSection {
+            id: "sec_1".to_owned(),
+            heading: title.to_owned(),
+            level: 1,
+            blocks: vec![crate::artifacts::ContentBlock::Paragraph {
+                text: markdown.trim().to_owned(),
+            }],
+            speaker_notes: None,
+        });
+    }
+
+    let spec = StructuredArtifactSpec {
+        schema_version: crate::artifacts::CURRENT_ARTIFACT_SCHEMA_VERSION,
+        title: title.to_owned(),
+        subtitle: None,
+        author: None,
+        summary: None,
+        template_id: None,
+        theme: ArtifactThemeMode::Light,
+        target_format,
+        metadata: std::collections::BTreeMap::new(),
+        sections,
+        sources: Vec::new(),
+    };
+    crate::artifacts::validate_artifact_spec(&spec)?;
+    Ok(spec)
 }

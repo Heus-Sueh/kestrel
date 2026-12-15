@@ -5,6 +5,7 @@ pub mod agent_panel;
 pub mod app;
 pub mod assistants_view;
 pub mod chat_view;
+pub mod diff_editor;
 pub mod hardware_view;
 pub mod icons;
 pub mod markdown;
@@ -29,10 +30,10 @@ pub use markdown::{
 pub use repaint::EguiRepaintSignal;
 pub use state::{
     ActiveConversationState, ActiveView, AgentPanelTab, ArtifactDiffViewState, AssistantDraft,
-    HardwareUiState, McpServerDraft, MessageUiEntry, ModelOptionsDrawerState, ModelPullUiState,
-    ModelsFilterTab, PendingConfirmation, ProjectDraft, ProjectWorkbenchTab, PromptTemplateDraft,
-    ProviderHealthState, ProviderPreset, ProviderSecretMode, ProviderUiState, QuickSearchState,
-    QuickStreamState, QuickStreamStatus, SettingsTab, SkillDraft, SkillsViewTab,
+    DiffViewMode, HardwareUiState, McpServerDraft, MessageUiEntry, ModelOptionsDrawerState,
+    ModelPullUiState, ModelsFilterTab, PendingConfirmation, ProjectDraft, ProjectWorkbenchTab,
+    PromptTemplateDraft, ProviderHealthState, ProviderPreset, ProviderSecretMode, ProviderUiState,
+    QuickSearchState, QuickStreamState, QuickStreamStatus, SettingsTab, SkillDraft, SkillsViewTab,
     TemplateApplyModalState, UiViewState,
 };
 pub use theme::{ThemeTokens, apply_theme, dark_visuals, light_visuals};

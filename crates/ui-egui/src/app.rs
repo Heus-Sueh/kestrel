@@ -14,7 +14,7 @@ use egui::{
 use fastframe_ui::{
     Alert, Button as FfButton, ButtonRole, Column, ColumnSort, Dialog, DialogEntrance, Disclosure,
     Kbd, Notification, NotificationId, NotificationPlacement, Notifications, Size,
-    Slider as FfSlider, Tab, TabBar, Table, TableState, alert_styles, tab_bar_styles,
+    Slider as FfSlider, Tab, TabBar, Table, TableState, Tag, alert_styles, tab_bar_styles,
 };
 use fastframe_ui_diff::{Diff, DiffDocument, DiffLayout};
 use fastframe_ui_editor::{CodeEditor, Language};
@@ -471,17 +471,24 @@ pub fn render_shell_with_cache(
     }
 
     if state.staged_diffs_modal_open && !state.staged_edits.is_empty() {
-        render_staged_diffs_modal(&ctx, state, &tokens, on_command);
+        state.open_workspace_diff(state.staged_diff_selected_edit.clone());
     }
 
-    if state.staged_diffs_modal_open
-        || state.template_apply_modal.is_some()
+    if let Some(target_project) = state.pending_full_access_confirm.clone() {
+        render_full_access_confirm_modal(&ctx, state, &tokens, target_project, on_command);
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            state.pending_full_access_confirm = None;
+        }
+        sync_and_render_notifications(&ctx, state);
+        return;
+    }
+
+    if state.template_apply_modal.is_some()
         || state.context_inspector_open
         || state.jobs_drawer_open
         || state.project_draft.is_some()
     {
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-            state.staged_diffs_modal_open = false;
             state.template_apply_modal = None;
             state.context_inspector_open = false;
             state.jobs_drawer_open = false;
@@ -541,6 +548,13 @@ fn handle_global_shortcuts(
             for cmd in cmds {
                 on_command(cmd);
             }
+        }
+        return;
+    }
+
+    if state.pending_full_access_confirm.is_some() {
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            state.pending_full_access_confirm = None;
         }
         return;
     }
@@ -1111,32 +1125,51 @@ fn render_settings_general(
         let ask = ui.radio_value(
             &mut approval_mode,
             kestrel_core::domain::ToolApprovalMode::AskEveryAction,
-            "Ask for every action",
+            "Ask for Approval (default)",
         );
         ask.widget_info(|| WidgetInfo::selected(
             Role::RadioButton,
             true,
             approval_mode == kestrel_core::domain::ToolApprovalMode::AskEveryAction,
-            "Ask for every action",
+            "Ask for Approval",
         ));
         let safe_reads = ui.radio_value(
             &mut approval_mode,
             kestrel_core::domain::ToolApprovalMode::AutoApproveSafeReads,
-            "Auto-approve safe project reads",
+            "Approve for Me (auto-approve safe reads, validations & new staged files)",
         );
         safe_reads.widget_info(|| WidgetInfo::selected(
             Role::RadioButton,
             true,
             approval_mode == kestrel_core::domain::ToolApprovalMode::AutoApproveSafeReads,
-            "Auto-approve safe project reads",
+            "Approve for Me",
+        ));
+        let full_access = ui.radio_value(
+            &mut approval_mode,
+            kestrel_core::domain::ToolApprovalMode::FullAccess,
+            "Full Access (reduce routine prompts inside authorized projects)",
+        );
+        full_access.widget_info(|| WidgetInfo::selected(
+            Role::RadioButton,
+            true,
+            approval_mode == kestrel_core::domain::ToolApprovalMode::FullAccess,
+            "Full Access",
         ));
         ui.label(
-            RichText::new("Only read-only built-in project tools are automatic. Commands, edits, commits, and MCP tools still ask first.")
+            RichText::new("Deletions, external sharing, permission changes, and sandbox boundaries always remain protected.")
                 .small()
                 .color(tokens.text_secondary),
         );
         if approval_mode != state.settings.tool_approval_mode {
-            on_command(state.set_tool_approval_mode(approval_mode));
+            if approval_mode.is_full_access() {
+                state.pending_full_access_confirm = Some(None);
+            } else {
+                on_command(AppCommand::SetApprovalMode {
+                    project_id: None,
+                    mode: approval_mode,
+                    confirmed_full_access: false,
+                });
+            }
         }
 
         if let Some(ref rt) = state.managed_runtime {
@@ -1626,6 +1659,72 @@ fn render_tool_approval_modal(
             }
         })
         .show(ctx, &mut open, |ui| {
+            // Contextual operation & risk badges (Unified Permission Manager).
+            if req.operation_category.is_some()
+                || req.risk_level.is_some()
+                || req.reversible.is_some()
+                || req.project_label.is_some()
+            {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if let Some(ref cat) = req.operation_category {
+                        ui.add(
+                            Tag::custom(
+                                cat,
+                                tokens.bg_elevated,
+                                tokens.text_primary,
+                                tokens.border_subtle,
+                            )
+                            .small(),
+                        );
+                    }
+                    if let Some(ref risk) = req.risk_level {
+                        let risk_color = match risk.as_str() {
+                            "critical" | "high" => tokens.status_error,
+                            "medium" => tokens.status_warn,
+                            _ => tokens.status_ok,
+                        };
+                        ui.add(
+                            Tag::custom(
+                                format!("{risk} risk"),
+                                tokens.bg_elevated,
+                                risk_color,
+                                tokens.border_subtle,
+                            )
+                            .small(),
+                        );
+                    }
+                    if let Some(rev) = req.reversible {
+                        let (rev_label, rev_color) = if rev {
+                            ("Reversible", tokens.text_secondary)
+                        } else {
+                            ("Irreversible", tokens.status_warn)
+                        };
+                        ui.add(
+                            Tag::custom(
+                                rev_label,
+                                tokens.bg_elevated,
+                                rev_color,
+                                tokens.border_subtle,
+                            )
+                            .small(),
+                        );
+                    }
+                    if let Some(ref proj) = req.project_label {
+                        ui.add(
+                            Tag::custom(
+                                format!("Project: {proj}"),
+                                tokens.bg_elevated,
+                                tokens.text_secondary,
+                                tokens.border_subtle,
+                            )
+                            .small(),
+                        );
+                    }
+                });
+                ui.add_space(6.0);
+            }
+
             if !summary.facts.is_empty() {
                 Frame::NONE
                     .fill(tokens.bg_sidebar)
@@ -1646,6 +1745,31 @@ fn render_tool_approval_modal(
                             ui.add(Label::new(val_text).wrap().selectable(true));
                         }
                     });
+            }
+
+            if let Some(ref excerpt) = req.preview_excerpt {
+                ui.add_space(6.0);
+                ui.add(
+                    Label::new(
+                        RichText::new(excerpt)
+                            .small()
+                            .color(tokens.text_secondary),
+                    )
+                    .wrap(),
+                );
+            }
+
+            if state.settings.advanced_mode
+                && let Some(ref hash) = req.binding_hash
+            {
+                let short_hash: String = hash.chars().take(12).collect();
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!("Binding SHA-256: {short_hash}…"))
+                        .monospace()
+                        .small()
+                        .color(tokens.text_muted),
+                );
             }
 
             if summary.incomplete_raw {
@@ -2262,6 +2386,115 @@ fn render_template_apply_modal(ctx: &egui::Context, state: &mut UiViewState, tok
     }
 }
 
+fn render_full_access_confirm_modal(
+    ctx: &egui::Context,
+    state: &mut UiViewState,
+    tokens: &ThemeTokens,
+    project_id: Option<kestrel_core::domain::ProjectId>,
+    on_command: &mut dyn FnMut(AppCommand),
+) {
+    let scope_desc = project_id
+        .as_ref()
+        .and_then(|pid| {
+            state
+                .projects
+                .iter()
+                .find(|p| &p.id == pid)
+                .map(|p| format!("project '{}'", p.name))
+        })
+        .unwrap_or_else(|| "the application default".to_owned());
+
+    let mut open = true;
+    let choice: Cell<Option<bool>> = Cell::new(None);
+    let choice_ref = &choice;
+
+    let resp = Dialog::new("kestrel_full_access_confirm_modal")
+        .title("Enable Full Access?")
+        .description(format!(
+            "Reduce routine approval prompts for {scope_desc}."
+        ))
+        .width(460.0)
+        .centered()
+        .close_button(true)
+        .overlay_closable(true)
+        .entrance(DialogEntrance::None)
+        .footer(move |ui| {
+            let confirm_btn = ui.add(FfButton::primary("Enable Full Access"));
+            confirm_btn
+                .widget_info(|| WidgetInfo::labeled(Role::Button, true, "Confirm enable Full Access"));
+            if confirm_btn.clicked() {
+                choice_ref.set(Some(true));
+            }
+            let cancel_btn = ui.add(FfButton::new("Cancel").role(ButtonRole::Cancel));
+            cancel_btn.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Cancel Full Access"));
+            if cancel_btn.clicked() {
+                choice_ref.set(Some(false));
+            }
+        })
+        .show(ctx, &mut open, |ui| {
+            Frame::NONE
+                .fill(tokens.bg_sidebar)
+                .stroke(Stroke::new(1.0, tokens.status_warn))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new("What Full Access allows:")
+                            .strong()
+                            .small()
+                            .color(tokens.text_primary),
+                    );
+                    ui.add(
+                        Label::new(
+                            RichText::new(
+                                "• Broader file creation, editing, and controlled command execution inside the authorized project scope.",
+                            )
+                            .small()
+                            .color(tokens.text_secondary),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("Protections that ALWAYS remain enforced:")
+                            .strong()
+                            .small()
+                            .color(tokens.status_warn),
+                    );
+                    ui.add(
+                        Label::new(
+                            RichText::new(
+                                "• Destructive deletions, external sharing/publishing, permission changes, and access outside the project sandbox still require confirmation or are denied.\n• You can return to Ask for Approval at any time from the chat toolbar.",
+                            )
+                            .small()
+                            .color(tokens.text_secondary),
+                        )
+                        .wrap(),
+                    );
+                });
+        });
+
+    match choice.get() {
+        Some(true) => {
+            state.pending_full_access_confirm = None;
+            on_command(AppCommand::SetApprovalMode {
+                project_id,
+                mode: kestrel_core::domain::ToolApprovalMode::FullAccess,
+                confirmed_full_access: true,
+            });
+        }
+        Some(false) => {
+            state.pending_full_access_confirm = None;
+        }
+        None if resp.closed || !open => {
+            state.pending_full_access_confirm = None;
+        }
+        None => {}
+    }
+}
+
+#[allow(dead_code)]
 fn render_staged_diffs_modal(
     ctx: &egui::Context,
     state: &mut UiViewState,
@@ -2460,9 +2693,11 @@ fn staged_edit_status_color(
 ) -> egui::Color32 {
     match edit.status {
         kestrel_core::domain::StagedEditStatus::Applied => tokens.status_ok,
-        kestrel_core::domain::StagedEditStatus::Rejected => tokens.status_error,
+        kestrel_core::domain::StagedEditStatus::Rejected
+        | kestrel_core::domain::StagedEditStatus::Conflict => tokens.status_error,
         kestrel_core::domain::StagedEditStatus::Pending
         | kestrel_core::domain::StagedEditStatus::Accepted => tokens.status_warn,
+        kestrel_core::domain::StagedEditStatus::RolledBack => tokens.text_muted,
     }
 }
 

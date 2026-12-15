@@ -66,6 +66,10 @@ use crate::goal_integrity::{
     wrap_untrusted_content,
 };
 use crate::model_service::{ModelEnsureOutcome, ModelService, ModelSwitchError};
+use crate::permissions::{
+    ApprovalMode, ApprovalSource, DeniedOperationLedger, OperationCategory, PermissionAuditEvent,
+    PermissionDecision, PermissionManager, PermissionRequest, RiskLevel, sha256_hex,
+};
 use crate::plan_mode::{
     ExecutionPlan, PlanFileImpact, PlanId, PlanItemStatus, PlanLifecycleState, PlanManager,
     PlanOperationClass, PlanStepItem, PlanValidator, PlannedFileAction,
@@ -78,9 +82,10 @@ use crate::ports::provider::{
 use crate::ports::storage::{
     AgentEventRepository, ArtifactVersionRepository, AssistantRepository, BackgroundJobRepository,
     BlobStore, ConversationRepository, ExportFileStore, FilePicker, GoalContractRepository,
-    McpServerRepository, ModelSettingsRepository, PlanRepository, ProjectRepository,
-    ProviderRepository, ResourceRepository, SecretStore, SettingsStore, SkillAndTemplateRepository,
-    SkillStore, VectorStore, WorkingMemoryRepository,
+    McpServerRepository, ModelSettingsRepository, PermissionAuditRepository, PlanRepository,
+    ProjectRepository, ProviderRepository, ResourceRepository, SecretStore, SettingsStore,
+    SkillAndTemplateRepository, SkillStore, StagedEditRepository, VectorStore,
+    WorkingMemoryRepository,
 };
 use crate::resources::{
     ArtifactAcceptanceStatus, ArtifactLifecycleStage, ArtifactValidationStatus, ArtifactVersionId,
@@ -783,6 +788,44 @@ impl ArtifactVersionRepository for NoopArtifactVersionRepository {
     }
 }
 
+struct NoopPermissionAuditRepository;
+
+impl PermissionAuditRepository for NoopPermissionAuditRepository {
+    fn record_permission_audit(
+        &self,
+        _event: PermissionAuditEvent,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn list_permission_audits<'a>(
+        &'a self,
+        _project_id: Option<&'a ProjectId>,
+        _limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<PermissionAuditEvent>, StorageError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
+struct NoopStagedEditRepository;
+
+impl StagedEditRepository for NoopStagedEditRepository {
+    fn upsert_staged_edit(&self, _edit: StagedEdit) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn list_staged_edits(&self) -> BoxFuture<'_, Result<Vec<StagedEdit>, StorageError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn delete_staged_edit<'a>(
+        &'a self,
+        _edit_id: &'a StagedEditId,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
 /// Port dependencies injected into [`AppCore::spawn`] by the composition root.
 #[derive(Clone)]
 pub struct CoreDependencies {
@@ -799,6 +842,8 @@ pub struct CoreDependencies {
     pub vector_store: Arc<dyn VectorStore>,
     pub working_memory: Arc<dyn WorkingMemoryRepository>,
     pub artifact_versions: Arc<dyn ArtifactVersionRepository>,
+    pub permission_audit: Arc<dyn PermissionAuditRepository>,
+    pub staged_edits_repo: Arc<dyn StagedEditRepository>,
     pub jobs: Arc<dyn BackgroundJobRepository>,
     pub skill_store: Arc<dyn SkillStore>,
     pub skills_repo: Arc<dyn SkillAndTemplateRepository>,
@@ -839,6 +884,8 @@ impl CoreDependencies {
             vector_store: Arc::new(NoopVectorStore),
             working_memory: Arc::new(NoopWorkingMemoryRepository),
             artifact_versions: Arc::new(NoopArtifactVersionRepository),
+            permission_audit: Arc::new(NoopPermissionAuditRepository),
+            staged_edits_repo: Arc::new(NoopStagedEditRepository),
             jobs: Arc::new(NoopBackgroundJobRepository),
             skill_store: Arc::new(NoopSkillStore),
             skills_repo: Arc::new(NoopSkillAndTemplateRepository),
@@ -952,6 +999,26 @@ impl CoreDependencies {
         artifact_versions: Arc<dyn ArtifactVersionRepository>,
     ) -> Self {
         self.artifact_versions = artifact_versions;
+        self
+    }
+
+    /// Replaces the [`PermissionAuditRepository`] used for persistent unified permission audits.
+    #[must_use]
+    pub fn with_permission_audit(
+        mut self,
+        permission_audit: Arc<dyn PermissionAuditRepository>,
+    ) -> Self {
+        self.permission_audit = permission_audit;
+        self
+    }
+
+    /// Replaces the [`StagedEditRepository`] used to persist pending workspace diff reviews.
+    #[must_use]
+    pub fn with_staged_edits_repo(
+        mut self,
+        staged_edits_repo: Arc<dyn StagedEditRepository>,
+    ) -> Self {
+        self.staged_edits_repo = staged_edits_repo;
         self
     }
 
@@ -1495,6 +1562,31 @@ async fn dispatch_command(
                 {
                     emit_ignoring_closed(ctx, ControlEvent::PromptTemplatesUpdated(templates))
                         .await;
+                }
+                if let Ok(persisted_edits) = ctx.deps.staged_edits_repo.list_staged_edits().await
+                    && !persisted_edits.is_empty()
+                {
+                    *ctx.staged_edits
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = persisted_edits.clone();
+                    emit_ignoring_closed(ctx, ControlEvent::StagedEditsUpdated(persisted_edits))
+                        .await;
+                }
+                if let Ok(audit_events) = ctx
+                    .deps
+                    .permission_audit
+                    .list_permission_audits(None, 50)
+                    .await
+                    && !audit_events.is_empty()
+                {
+                    emit_ignoring_closed(
+                        ctx,
+                        ControlEvent::PermissionAuditLoaded {
+                            project_id: None,
+                            events: audit_events,
+                        },
+                    )
+                    .await;
                 }
                 for (provider_id, reason) in startup_issues {
                     emit_ignoring_closed(
@@ -2076,6 +2168,32 @@ async fn dispatch_command(
         }
         AppCommand::RejectStagedEdit { edit_id } => {
             handle_reject_staged_edit_cmd(ctx, edit_id).await;
+        }
+        AppCommand::ApplyStagedHunk {
+            edit_id,
+            hunk_index,
+            accept,
+        } => {
+            handle_apply_staged_hunk_cmd(ctx, edit_id, hunk_index, accept).await;
+        }
+        AppCommand::AcceptAllStagedEdits { project_id } => {
+            handle_accept_all_staged_edits_cmd(ctx, project_id).await;
+        }
+        AppCommand::RejectAllStagedEdits { project_id } => {
+            handle_reject_all_staged_edits_cmd(ctx, project_id).await;
+        }
+        AppCommand::RollbackStagedEdit { edit_id } => {
+            handle_rollback_staged_edit_cmd(ctx, edit_id).await;
+        }
+        AppCommand::SetApprovalMode {
+            project_id,
+            mode,
+            confirmed_full_access,
+        } => {
+            handle_set_approval_mode_cmd(ctx, project_id, mode, confirmed_full_access).await;
+        }
+        AppCommand::LoadPermissionAudit { project_id, limit } => {
+            handle_load_permission_audit_cmd(ctx, project_id, limit).await;
         }
         AppCommand::OpenProjectFolderPicker => {
             let task_ctx = ctx.clone();
@@ -5456,6 +5574,18 @@ async fn run_persisted_chat_turn(
         .unwrap_or_else(|| "Working on your request".to_owned());
 
     let mut turn_resource_refs: Vec<(ResourceId, FilePresentation, Option<String>)> = Vec::new();
+    let mut denied_ledger = DeniedOperationLedger::new();
+    let active_project_label = if let Some(ref pid) = plan.conversation.project_id {
+        ctx.deps
+            .projects
+            .get_project(pid)
+            .await
+            .ok()
+            .flatten()
+            .map(|p| p.name)
+    } else {
+        None
+    };
     for round in 0..MAX_TOOL_ROUNDS {
         let now = unix_timestamp_secs();
         let (mut assistant_msg, assistant_prefill) = match pending_reopen.take() {
@@ -6305,11 +6435,29 @@ async fn run_persisted_chat_turn(
                                 },
                             );
                             let settings = ctx.settings_service.load().await.unwrap_or_default();
-                            let auto_approved = is_auto_approved_safe_tool(
+                            let perm_manager = PermissionManager::from_settings(
                                 settings.tool_approval_mode,
-                                &tool_def.server_id,
-                                safety_class,
+                                &settings.project_approval_modes,
                             );
+                            let effective_mode =
+                                perm_manager.effective_mode(plan.conversation.project_id.as_ref());
+                            let perm_req = PermissionRequest::from_tool_call(
+                                Some(conversation_id.clone()),
+                                plan.conversation.project_id.clone(),
+                                active_project_label.clone(),
+                                tool_ctx.project_root.as_deref(),
+                                tool_def.server_id.as_str(),
+                                &tool_def.server_name,
+                                &tool_def.name,
+                                &tool_def.qualified_name,
+                                safety_class,
+                                parsed_args.clone(),
+                                settings.web_search_enabled,
+                                InstructionAuthority::User,
+                            );
+                            let perm_decision =
+                                perm_manager.evaluate(&perm_req, Some(&denied_ledger));
+
                             emit_ignoring_closed(
                                 &ctx,
                                 ControlEvent::ToolActivityUpdated {
@@ -6339,104 +6487,225 @@ async fn run_persisted_chat_turn(
                             let decision = match policy_decision {
                                 PolicyDecision::Deny { reason, .. }
                                 | PolicyDecision::RequirePlanApproval { reason } => {
+                                    let audit = PermissionAuditEvent::new(
+                                        plan.conversation.project_id.clone(),
+                                        Some(conversation_id.clone()),
+                                        effective_mode,
+                                        perm_req.category,
+                                        tool_def.qualified_name.clone(),
+                                        perm_req.target_rel_path.clone(),
+                                        "deny",
+                                        ApprovalSource::DeniedPolicy,
+                                        perm_req.risk_level(),
+                                        String::new(),
+                                        reason.clone(),
+                                    );
+                                    record_and_emit_permission_audit(&ctx, audit).await;
                                     Some(ToolApprovalDecision::Deny {
                                         reason: Some(reason),
                                     })
                                 }
-                                PolicyDecision::Allow if auto_approved => {
-                                    Some(ToolApprovalDecision::Approve)
-                                }
-                                PolicyDecision::Allow => {
-                                    emit_ignoring_closed(
-                                        &ctx,
-                                        ControlEvent::ToolActivityUpdated {
-                                            conversation_id: conversation_id.clone(),
-                                            tool_call_id: call.id.clone(),
-                                            server_name: tool_def.server_name.clone(),
-                                            tool_name: tool_def.name.clone(),
-                                            action_summary: action_summary.clone(),
-                                            phase: ToolActivityPhase::AwaitingApproval,
-                                        },
-                                    )
-                                    .await;
-                                    let approval_id = new_ulid();
-                                    ctx.activity
-                                        .emit(
-                                            &task_id,
-                                            Some(&conversation_id),
-                                            AgentEventPayload::ApprovalRequired {
-                                                approval_id: approval_id.clone(),
-                                                tool_call_id: Some(call.id.clone()),
-                                                title: action_summary.clone(),
-                                                description: format!(
-                                                    "{} requested {}",
-                                                    tool_def.server_name, tool_def.name
-                                                ),
+                                PolicyDecision::Allow => match perm_decision {
+                                    PermissionDecision::Deny {
+                                        reason,
+                                        binding,
+                                        risk_level,
+                                        ..
+                                    } => {
+                                        let audit = PermissionAuditEvent::new(
+                                            plan.conversation.project_id.clone(),
+                                            Some(conversation_id.clone()),
+                                            effective_mode,
+                                            perm_req.category,
+                                            tool_def.qualified_name.clone(),
+                                            perm_req.target_rel_path.clone(),
+                                            "deny",
+                                            ApprovalSource::DeniedPolicy,
+                                            risk_level,
+                                            binding.hash,
+                                            reason.clone(),
+                                        );
+                                        record_and_emit_permission_audit(&ctx, audit).await;
+                                        Some(ToolApprovalDecision::Deny {
+                                            reason: Some(reason),
+                                        })
+                                    }
+                                    PermissionDecision::Allow {
+                                        source,
+                                        reason,
+                                        binding,
+                                        risk_level,
+                                        ..
+                                    } => {
+                                        let audit = PermissionAuditEvent::new(
+                                            plan.conversation.project_id.clone(),
+                                            Some(conversation_id.clone()),
+                                            effective_mode,
+                                            perm_req.category,
+                                            tool_def.qualified_name.clone(),
+                                            perm_req.target_rel_path.clone(),
+                                            "allow",
+                                            source,
+                                            risk_level,
+                                            binding.hash,
+                                            reason,
+                                        );
+                                        record_and_emit_permission_audit(&ctx, audit).await;
+                                        Some(ToolApprovalDecision::Approve)
+                                    }
+                                    PermissionDecision::RequireApproval {
+                                        reason,
+                                        binding,
+                                        risk_level,
+                                        reversible,
+                                    } => {
+                                        emit_ignoring_closed(
+                                            &ctx,
+                                            ControlEvent::ToolActivityUpdated {
+                                                conversation_id: conversation_id.clone(),
+                                                tool_call_id: call.id.clone(),
+                                                server_name: tool_def.server_name.clone(),
+                                                tool_name: tool_def.name.clone(),
+                                                action_summary: action_summary.clone(),
+                                                phase: ToolActivityPhase::AwaitingApproval,
                                             },
                                         )
                                         .await;
-                                    ctx.activity
-                                        .emit(
-                                            &task_id,
-                                            Some(&conversation_id),
-                                            AgentEventPayload::AgentWaiting {
-                                                reason: WaitingReason::UserApproval,
-                                                message: "Waiting for approval...".to_owned(),
-                                            },
-                                        )
-                                        .await;
-                                    let (tx, rx) = oneshot::channel();
-                                    ctx.pending_approvals
-                                        .lock()
-                                        .unwrap_or_else(PoisonError::into_inner)
-                                        .insert(approval_id.clone(), tx);
-
-                                    emit_ignoring_closed(
-                                        &ctx,
-                                        ControlEvent::ToolApprovalRequested(PendingToolApproval {
-                                            approval_id: approval_id.clone(),
-                                            conversation_id: conversation_id.clone(),
-                                            tool_call_id: call.id.clone(),
-                                            server_id: tool_def.server_id.clone(),
-                                            server_name: tool_def.server_name.clone(),
-                                            tool_name: tool_def.name.clone(),
-                                            qualified_name: tool_def.qualified_name.clone(),
-                                            arguments_pretty,
-                                        }),
-                                    )
-                                    .await;
-
-                                    let decision = tokio::select! {
-                                        biased;
-                                        () = plan.cancel.cancelled() => None,
-                                        res = rx => res.ok(),
-                                    };
-
-                                    ctx.pending_approvals
-                                        .lock()
-                                        .unwrap_or_else(PoisonError::into_inner)
-                                        .remove(&approval_id);
-                                    emit_ignoring_closed(
-                                        &ctx,
-                                        ControlEvent::ToolApprovalResolved { approval_id },
-                                    )
-                                    .await;
-                                    if matches!(decision, Some(ToolApprovalDecision::Approve)) {
+                                        let approval_id = new_ulid();
                                         ctx.activity
                                             .emit(
                                                 &task_id,
                                                 Some(&conversation_id),
-                                                AgentEventPayload::AgentResumed {
-                                                    message: deterministic_status_for_tool(
-                                                        &tool_def.name,
-                                                    )
-                                                    .to_owned(),
+                                                AgentEventPayload::ApprovalRequired {
+                                                    approval_id: approval_id.clone(),
+                                                    tool_call_id: Some(call.id.clone()),
+                                                    title: action_summary.clone(),
+                                                    description: format!(
+                                                        "{} requested {} ({})",
+                                                        tool_def.server_name,
+                                                        tool_def.name,
+                                                        perm_req.category.label()
+                                                    ),
                                                 },
                                             )
                                             .await;
+                                        ctx.activity
+                                            .emit(
+                                                &task_id,
+                                                Some(&conversation_id),
+                                                AgentEventPayload::AgentWaiting {
+                                                    reason: WaitingReason::UserApproval,
+                                                    message: "Waiting for approval...".to_owned(),
+                                                },
+                                            )
+                                            .await;
+                                        let (tx, rx) = oneshot::channel();
+                                        ctx.pending_approvals
+                                            .lock()
+                                            .unwrap_or_else(PoisonError::into_inner)
+                                            .insert(approval_id.clone(), tx);
+
+                                        emit_ignoring_closed(
+                                            &ctx,
+                                            ControlEvent::ToolApprovalRequested(
+                                                PendingToolApproval {
+                                                    approval_id: approval_id.clone(),
+                                                    conversation_id: conversation_id.clone(),
+                                                    tool_call_id: call.id.clone(),
+                                                    server_id: tool_def.server_id.clone(),
+                                                    server_name: tool_def.server_name.clone(),
+                                                    tool_name: tool_def.name.clone(),
+                                                    qualified_name: tool_def.qualified_name.clone(),
+                                                    arguments_pretty,
+                                                    operation_category: Some(
+                                                        perm_req.category.label().to_owned(),
+                                                    ),
+                                                    target_resource: perm_req
+                                                        .target_rel_path
+                                                        .clone()
+                                                        .or_else(|| {
+                                                            perm_req.external_service.clone()
+                                                        }),
+                                                    project_label: active_project_label.clone(),
+                                                    risk_level: Some(
+                                                        risk_level.as_str().to_owned(),
+                                                    ),
+                                                    reversible: Some(reversible),
+                                                    binding_hash: Some(binding.hash.clone()),
+                                                    preview_excerpt: Some(reason.clone()),
+                                                },
+                                            ),
+                                        )
+                                        .await;
+
+                                        let decision = tokio::select! {
+                                            biased;
+                                            () = plan.cancel.cancelled() => None,
+                                            res = rx => res.ok(),
+                                        };
+
+                                        ctx.pending_approvals
+                                            .lock()
+                                            .unwrap_or_else(PoisonError::into_inner)
+                                            .remove(&approval_id);
+                                        emit_ignoring_closed(
+                                            &ctx,
+                                            ControlEvent::ToolApprovalResolved { approval_id },
+                                        )
+                                        .await;
+                                        match &decision {
+                                            Some(ToolApprovalDecision::Approve) => {
+                                                let audit = PermissionAuditEvent::new(
+                                                    plan.conversation.project_id.clone(),
+                                                    Some(conversation_id.clone()),
+                                                    effective_mode,
+                                                    perm_req.category,
+                                                    tool_def.qualified_name.clone(),
+                                                    perm_req.target_rel_path.clone(),
+                                                    "allow",
+                                                    ApprovalSource::UserExplicit,
+                                                    risk_level,
+                                                    binding.hash,
+                                                    "Explicitly approved by user.",
+                                                );
+                                                record_and_emit_permission_audit(&ctx, audit).await;
+                                                ctx.activity
+                                                    .emit(
+                                                        &task_id,
+                                                        Some(&conversation_id),
+                                                        AgentEventPayload::AgentResumed {
+                                                            message: deterministic_status_for_tool(
+                                                                &tool_def.name,
+                                                            )
+                                                            .to_owned(),
+                                                        },
+                                                    )
+                                                    .await;
+                                            }
+                                            Some(ToolApprovalDecision::Deny { reason: deny_r }) => {
+                                                denied_ledger.record_denial(&perm_req, &binding);
+                                                let audit = PermissionAuditEvent::new(
+                                                    plan.conversation.project_id.clone(),
+                                                    Some(conversation_id.clone()),
+                                                    effective_mode,
+                                                    perm_req.category,
+                                                    tool_def.qualified_name.clone(),
+                                                    perm_req.target_rel_path.clone(),
+                                                    "deny",
+                                                    ApprovalSource::DeniedByUser,
+                                                    risk_level,
+                                                    binding.hash,
+                                                    deny_r.clone().unwrap_or_else(|| {
+                                                        "Denied by user.".to_owned()
+                                                    }),
+                                                );
+                                                record_and_emit_permission_audit(&ctx, audit).await;
+                                            }
+                                            None => {}
+                                        }
+                                        decision
                                     }
-                                    decision
-                                }
+                                },
                             };
 
                             let Some(decision) = decision else {
@@ -6582,6 +6851,11 @@ async fn run_persisted_chat_turn(
                                                             .await;
                                                         }
                                                     }
+                                                    let _ = ctx
+                                                        .deps
+                                                        .staged_edits_repo
+                                                        .upsert_staged_edit(edit.clone())
+                                                        .await;
                                                     let snapshot = {
                                                         let mut edits =
                                                             ctx.staged_edits.lock().unwrap_or_else(
@@ -10028,16 +10302,6 @@ fn tool_activity_summary(tool_name: &str, arguments: &serde_json::Value) -> Stri
     }
 }
 
-fn is_auto_approved_safe_tool(
-    mode: ToolApprovalMode,
-    server_id: &McpServerId,
-    safety_class: ToolSafetyClass,
-) -> bool {
-    mode == ToolApprovalMode::AutoApproveSafeReads
-        && server_id.as_str() == "native-coding"
-        && safety_class == ToolSafetyClass::ReadOnly
-}
-
 async fn handle_delete_project_file_cmd(
     ctx: &RuntimeCtx,
     project_id: ProjectId,
@@ -12015,6 +12279,121 @@ async fn handle_resume_execution_plan_cmd(ctx: &RuntimeCtx, plan_id: PlanId) {
     persist_and_emit_plan(ctx, plan).await;
 }
 
+async fn record_and_emit_permission_audit(ctx: &RuntimeCtx, event: PermissionAuditEvent) {
+    let _ = ctx
+        .deps
+        .permission_audit
+        .record_permission_audit(event.clone())
+        .await;
+    emit_ignoring_closed(ctx, ControlEvent::PermissionAuditRecorded(event)).await;
+}
+
+async fn handle_set_approval_mode_cmd(
+    ctx: &RuntimeCtx,
+    project_id: Option<ProjectId>,
+    mode: ToolApprovalMode,
+    confirmed_full_access: bool,
+) {
+    if mode == ToolApprovalMode::FullAccess && !confirmed_full_access {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner(
+                "Enabling Full Access requires explicit user confirmation.".to_owned(),
+            ),
+        )
+        .await;
+        return;
+    }
+    let mut settings = match ctx.settings_service.load().await {
+        Ok(s) => s,
+        Err(err) => {
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+            return;
+        }
+    };
+    if let Some(ref pid) = project_id {
+        settings
+            .project_approval_modes
+            .insert(pid.as_str().to_owned(), mode);
+    } else {
+        settings.tool_approval_mode = mode;
+    }
+    match ctx.settings_service.update(settings).await {
+        Ok(saved) => {
+            emit_ignoring_closed(ctx, ControlEvent::SettingsUpdated(saved)).await;
+            let scope_desc = project_id
+                .as_ref()
+                .map(|p| format!("project '{}'", p.as_str()))
+                .unwrap_or_else(|| "application default".to_owned());
+            let audit = PermissionAuditEvent::new(
+                project_id,
+                None,
+                ApprovalMode::from(mode),
+                OperationCategory::Permission,
+                "kestrel__set_approval_mode",
+                Some(scope_desc.clone()),
+                "allow",
+                ApprovalSource::UserExplicit,
+                if mode == ToolApprovalMode::FullAccess {
+                    RiskLevel::High
+                } else {
+                    RiskLevel::Low
+                },
+                sha256_hex(format!("mode:{}|scope:{scope_desc}", mode.as_str()).as_bytes()),
+                format!(
+                    "User changed approval mode to '{}' for {scope_desc}.",
+                    mode.label()
+                ),
+            );
+            record_and_emit_permission_audit(ctx, audit).await;
+        }
+        Err(err) => {
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        }
+    }
+}
+
+async fn handle_load_permission_audit_cmd(
+    ctx: &RuntimeCtx,
+    project_id: Option<ProjectId>,
+    limit: usize,
+) {
+    match ctx
+        .deps
+        .permission_audit
+        .list_permission_audits(project_id.as_ref(), limit)
+        .await
+    {
+        Ok(events) => {
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::PermissionAuditLoaded { project_id, events },
+            )
+            .await;
+        }
+        Err(err) => {
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        }
+    }
+}
+
+async fn resolve_tool_ctx_for_staged_edit(
+    ctx: &RuntimeCtx,
+    edit: &StagedEdit,
+) -> ToolExecutionContext {
+    let project_root = if let Some(ref pid) = edit.project_id {
+        resolve_project_root_dir(ctx, pid).await
+    } else {
+        None
+    }
+    .or_else(|| resolve_conversation_workspace_dir(ctx, edit.conversation_id.as_ref()));
+    ToolExecutionContext {
+        project_id: edit.project_id.clone(),
+        project_root,
+        conversation_id: edit.conversation_id.clone(),
+    }
+}
+
 async fn handle_apply_staged_edit_cmd(ctx: &RuntimeCtx, edit_id: StagedEditId) {
     let target = {
         let edits = ctx
@@ -12023,7 +12402,7 @@ async fn handle_apply_staged_edit_cmd(ctx: &RuntimeCtx, edit_id: StagedEditId) {
             .unwrap_or_else(PoisonError::into_inner);
         edits.iter().find(|e| e.id == edit_id).cloned()
     };
-    let Some(edit) = target else {
+    let Some(mut edit) = target else {
         emit_ignoring_closed(
             ctx,
             ControlEvent::ErrorBanner(format!("Staged edit '{edit_id}' not found.")),
@@ -12034,54 +12413,399 @@ async fn handle_apply_staged_edit_cmd(ctx: &RuntimeCtx, edit_id: StagedEditId) {
     if edit.status != StagedEditStatus::Pending && edit.status != StagedEditStatus::Accepted {
         return;
     }
-    let project_root = if let Some(ref pid) = edit.project_id {
-        resolve_project_root_dir(ctx, pid).await
-    } else {
-        None
+    let tool_ctx = resolve_tool_ctx_for_staged_edit(ctx, &edit).await;
+    let settings = ctx.settings_service.load().await.unwrap_or_default();
+    let effective_mode =
+        ApprovalMode::from(settings.effective_approval_mode(edit.project_id.as_ref()));
+
+    // Preserve a backup record in the Artifact Library before mutating an existing file.
+    if let Some(ref pid) = edit.project_id {
+        let backup_id = ArtifactVersionId::new_ulid();
+        let filename = Path::new(&edit.rel_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&edit.rel_path)
+            .to_owned();
+        let backup_record = ArtifactVersionRecord {
+            version_id: backup_id.clone(),
+            resource_id: ResourceId::new(format!("staged:{}", edit.id.as_str())),
+            project_id: pid.clone(),
+            session_id: edit.conversation_id.clone(),
+            original_filename: filename,
+            stored_path: edit.rel_path.clone(),
+            mime_type: None,
+            category: crate::resources::ArtifactCategory::Other,
+            version_number: 1,
+            originating_task_id: None,
+            parent_version_id: None,
+            change_description: if edit.description.trim().is_empty() {
+                format!("Pre-apply backup for {}", edit.rel_path)
+            } else {
+                format!("Pre-apply backup: {}", edit.description)
+            },
+            validation_status: ArtifactValidationStatus::Passed,
+            acceptance_status: ArtifactAcceptanceStatus::Accepted,
+            lifecycle_stage: ArtifactLifecycleStage::Accepted,
+            content_sha256: edit
+                .original_sha256
+                .clone()
+                .unwrap_or_else(|| sha256_hex(edit.original_content.as_bytes())),
+            provenance: serde_json::json!({
+                "staged_edit_id": edit.id.as_str(),
+                "original_bytes": edit.original_content.len(),
+                "proposed_bytes": edit.proposed_content.len(),
+            }),
+            created_at: unix_timestamp_secs(),
+        };
+        if ctx
+            .deps
+            .artifact_versions
+            .upsert_artifact_version(backup_record)
+            .await
+            .is_ok()
+        {
+            edit.backup_version_id = Some(backup_id.as_str().to_owned());
+        }
     }
-    .or_else(|| resolve_conversation_workspace_dir(ctx, edit.conversation_id.as_ref()));
-    let tool_ctx = ToolExecutionContext {
-        project_id: edit.project_id.clone(),
-        project_root,
-        conversation_id: edit.conversation_id.clone(),
-    };
+
     match ctx
         .deps
         .tool_registry
         .apply_staged_edit(&tool_ctx, &edit)
         .await
     {
-        Ok(_) => {
+        Ok(msg) => {
+            edit.status = StagedEditStatus::Applied;
+            let _ = ctx
+                .deps
+                .staged_edits_repo
+                .upsert_staged_edit(edit.clone())
+                .await;
             let snapshot = {
                 let mut edits = ctx
                     .staged_edits
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
                 if let Some(slot) = edits.iter_mut().find(|e| e.id == edit_id) {
-                    slot.status = StagedEditStatus::Applied;
+                    *slot = edit.clone();
                 }
                 edits.clone()
             };
             emit_ignoring_closed(ctx, ControlEvent::StagedEditsUpdated(snapshot)).await;
+            let audit = PermissionAuditEvent::new(
+                edit.project_id.clone(),
+                edit.conversation_id.clone(),
+                effective_mode,
+                if edit.original_sha256.is_none() {
+                    OperationCategory::Create
+                } else {
+                    OperationCategory::Modify
+                },
+                "kestrel__apply_staged_edit",
+                Some(edit.rel_path.clone()),
+                "applied",
+                ApprovalSource::UserExplicit,
+                RiskLevel::Medium,
+                sha256_hex(edit.proposed_content.as_bytes()),
+                msg,
+            );
+            record_and_emit_permission_audit(ctx, audit).await;
         }
         Err(err) => {
-            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+            let err_str = err.to_string();
+            if err_str.contains("changed on disk since this edit was staged")
+                || err_str.to_ascii_lowercase().contains("stale")
+            {
+                edit.status = StagedEditStatus::Conflict;
+                let _ = ctx
+                    .deps
+                    .staged_edits_repo
+                    .upsert_staged_edit(edit.clone())
+                    .await;
+                let snapshot = {
+                    let mut edits = ctx
+                        .staged_edits
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if let Some(slot) = edits.iter_mut().find(|e| e.id == edit_id) {
+                        *slot = edit.clone();
+                    }
+                    edits.clone()
+                };
+                emit_ignoring_closed(ctx, ControlEvent::StagedEditsUpdated(snapshot)).await;
+            }
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err_str)).await;
+        }
+    }
+}
+
+async fn handle_apply_staged_hunk_cmd(
+    ctx: &RuntimeCtx,
+    edit_id: StagedEditId,
+    hunk_index: usize,
+    accept: bool,
+) {
+    let target = {
+        let edits = ctx
+            .staged_edits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        edits.iter().find(|e| e.id == edit_id).cloned()
+    };
+    let Some(mut edit) = target else {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner(format!("Staged edit '{edit_id}' not found.")),
+        )
+        .await;
+        return;
+    };
+    if edit.status != StagedEditStatus::Pending && edit.status != StagedEditStatus::Accepted {
+        return;
+    }
+    let tool_ctx = resolve_tool_ctx_for_staged_edit(ctx, &edit).await;
+    let settings = ctx.settings_service.load().await.unwrap_or_default();
+    let effective_mode =
+        ApprovalMode::from(settings.effective_approval_mode(edit.project_id.as_ref()));
+
+    match ctx
+        .deps
+        .tool_registry
+        .apply_staged_hunk(&tool_ctx, &edit, hunk_index, accept)
+        .await
+    {
+        Ok(updated) => {
+            let _ = ctx
+                .deps
+                .staged_edits_repo
+                .upsert_staged_edit(updated.clone())
+                .await;
+            let snapshot = {
+                let mut edits = ctx
+                    .staged_edits
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Some(slot) = edits.iter_mut().find(|e| e.id == edit_id) {
+                    *slot = updated.clone();
+                }
+                edits.clone()
+            };
+            emit_ignoring_closed(ctx, ControlEvent::StagedEditsUpdated(snapshot)).await;
+            let audit = PermissionAuditEvent::new(
+                updated.project_id.clone(),
+                updated.conversation_id.clone(),
+                effective_mode,
+                OperationCategory::Modify,
+                "kestrel__apply_staged_hunk",
+                Some(updated.rel_path.clone()),
+                if accept {
+                    "hunk_applied"
+                } else {
+                    "hunk_rejected"
+                },
+                ApprovalSource::UserExplicit,
+                RiskLevel::Medium,
+                sha256_hex(format!("{}:{hunk_index}:{accept}", updated.id.as_str()).as_bytes()),
+                if accept {
+                    format!(
+                        "Accepted and applied hunk #{} in '{}'.",
+                        hunk_index + 1,
+                        updated.rel_path
+                    )
+                } else {
+                    format!(
+                        "Rejected hunk #{} in '{}'.",
+                        hunk_index + 1,
+                        updated.rel_path
+                    )
+                },
+            );
+            record_and_emit_permission_audit(ctx, audit).await;
+        }
+        Err(err) => {
+            let err_str = err.to_string();
+            if err_str.contains("changed on disk since this edit was staged")
+                || err_str.to_ascii_lowercase().contains("stale")
+            {
+                edit.status = StagedEditStatus::Conflict;
+                let _ = ctx
+                    .deps
+                    .staged_edits_repo
+                    .upsert_staged_edit(edit.clone())
+                    .await;
+                let snapshot = {
+                    let mut edits = ctx
+                        .staged_edits
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if let Some(slot) = edits.iter_mut().find(|e| e.id == edit_id) {
+                        *slot = edit.clone();
+                    }
+                    edits.clone()
+                };
+                emit_ignoring_closed(ctx, ControlEvent::StagedEditsUpdated(snapshot)).await;
+            }
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err_str)).await;
         }
     }
 }
 
 async fn handle_reject_staged_edit_cmd(ctx: &RuntimeCtx, edit_id: StagedEditId) {
-    let snapshot = {
+    let updated_edit = {
         let mut edits = ctx
             .staged_edits
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        let mut found = None;
         if let Some(slot) = edits.iter_mut().find(|e| e.id == edit_id) {
             slot.status = StagedEditStatus::Rejected;
+            found = Some(slot.clone());
         }
-        edits.clone()
+        (found, edits.clone())
     };
-    emit_ignoring_closed(ctx, ControlEvent::StagedEditsUpdated(snapshot)).await;
+    if let Some(edit) = updated_edit.0 {
+        let _ = ctx
+            .deps
+            .staged_edits_repo
+            .upsert_staged_edit(edit.clone())
+            .await;
+        let settings = ctx.settings_service.load().await.unwrap_or_default();
+        let effective_mode =
+            ApprovalMode::from(settings.effective_approval_mode(edit.project_id.as_ref()));
+        let audit = PermissionAuditEvent::new(
+            edit.project_id.clone(),
+            edit.conversation_id.clone(),
+            effective_mode,
+            OperationCategory::Modify,
+            "kestrel__reject_staged_edit",
+            Some(edit.rel_path.clone()),
+            "rejected",
+            ApprovalSource::DeniedByUser,
+            RiskLevel::Low,
+            sha256_hex(edit.id.as_str().as_bytes()),
+            format!("User rejected staged edit for '{}'.", edit.rel_path),
+        );
+        record_and_emit_permission_audit(ctx, audit).await;
+    }
+    emit_ignoring_closed(ctx, ControlEvent::StagedEditsUpdated(updated_edit.1)).await;
+}
+
+async fn handle_accept_all_staged_edits_cmd(ctx: &RuntimeCtx, project_id: Option<ProjectId>) {
+    let pending_ids: Vec<StagedEditId> = {
+        let edits = ctx
+            .staged_edits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        edits
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.status,
+                    StagedEditStatus::Pending | StagedEditStatus::Accepted
+                ) && (project_id.is_none() || e.project_id == project_id)
+            })
+            .map(|e| e.id.clone())
+            .collect()
+    };
+    for id in pending_ids {
+        handle_apply_staged_edit_cmd(ctx, id).await;
+    }
+}
+
+async fn handle_reject_all_staged_edits_cmd(ctx: &RuntimeCtx, project_id: Option<ProjectId>) {
+    let pending_ids: Vec<StagedEditId> = {
+        let edits = ctx
+            .staged_edits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        edits
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.status,
+                    StagedEditStatus::Pending | StagedEditStatus::Accepted
+                ) && (project_id.is_none() || e.project_id == project_id)
+            })
+            .map(|e| e.id.clone())
+            .collect()
+    };
+    for id in pending_ids {
+        handle_reject_staged_edit_cmd(ctx, id).await;
+    }
+}
+
+async fn handle_rollback_staged_edit_cmd(ctx: &RuntimeCtx, edit_id: StagedEditId) {
+    let target = {
+        let edits = ctx
+            .staged_edits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        edits.iter().find(|e| e.id == edit_id).cloned()
+    };
+    let Some(mut edit) = target else {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner(format!("Staged edit '{edit_id}' not found.")),
+        )
+        .await;
+        return;
+    };
+    if edit.status != StagedEditStatus::Applied {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner("Only applied edits can be rolled back.".to_owned()),
+        )
+        .await;
+        return;
+    }
+    let tool_ctx = resolve_tool_ctx_for_staged_edit(ctx, &edit).await;
+    let settings = ctx.settings_service.load().await.unwrap_or_default();
+    let effective_mode =
+        ApprovalMode::from(settings.effective_approval_mode(edit.project_id.as_ref()));
+
+    match ctx
+        .deps
+        .tool_registry
+        .rollback_staged_edit(&tool_ctx, &edit)
+        .await
+    {
+        Ok(msg) => {
+            edit.status = StagedEditStatus::RolledBack;
+            let _ = ctx
+                .deps
+                .staged_edits_repo
+                .upsert_staged_edit(edit.clone())
+                .await;
+            let snapshot = {
+                let mut edits = ctx
+                    .staged_edits
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Some(slot) = edits.iter_mut().find(|e| e.id == edit_id) {
+                    *slot = edit.clone();
+                }
+                edits.clone()
+            };
+            emit_ignoring_closed(ctx, ControlEvent::StagedEditsUpdated(snapshot)).await;
+            let audit = PermissionAuditEvent::new(
+                edit.project_id.clone(),
+                edit.conversation_id.clone(),
+                effective_mode,
+                OperationCategory::Modify,
+                "kestrel__rollback_staged_edit",
+                Some(edit.rel_path.clone()),
+                "rolled_back",
+                ApprovalSource::UserExplicit,
+                RiskLevel::Medium,
+                sha256_hex(edit.original_content.as_bytes()),
+                msg,
+            );
+            record_and_emit_permission_audit(ctx, audit).await;
+        }
+        Err(err) => {
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        }
+    }
 }
 
 async fn handle_managed_runtime_cmd(ctx: &RuntimeCtx, restart: bool, tasks: &mut JoinSet<()>) {
@@ -12411,28 +13135,87 @@ mod tests {
     }
 
     #[test]
-    fn automatic_approval_only_covers_read_only_builtin_workspace_tools() {
-        assert!(!is_auto_approved_safe_tool(
-            ToolApprovalMode::AskEveryAction,
-            &McpServerId::new("native-coding"),
-            ToolSafetyClass::ReadOnly,
-        ));
-        assert!(is_auto_approved_safe_tool(
+    fn automatic_approval_follows_unified_permission_manager_policy() {
+        let ask_mgr =
+            PermissionManager::from_settings(ToolApprovalMode::AskEveryAction, &BTreeMap::new());
+        let auto_mgr = PermissionManager::from_settings(
             ToolApprovalMode::AutoApproveSafeReads,
-            &McpServerId::new("native-coding"),
+            &BTreeMap::new(),
+        );
+        let read_req = PermissionRequest::from_tool_call(
+            None,
+            Some(ProjectId::new("proj-1")),
+            None,
+            None,
+            "native-coding",
+            "Coding Agent",
+            "read_file",
+            "coding__read_file",
             ToolSafetyClass::ReadOnly,
+            serde_json::json!({"path": "README.md"}),
+            false,
+            InstructionAuthority::User,
+        );
+        assert!(matches!(
+            ask_mgr.evaluate(&read_req, None),
+            PermissionDecision::RequireApproval { .. }
         ));
-        for (server, safety) in [
-            ("external-mcp", ToolSafetyClass::ReadOnly),
-            ("native-coding", ToolSafetyClass::ProposeEdit),
-            ("native-coding", ToolSafetyClass::ExecuteCommand),
-            ("native-coding", ToolSafetyClass::GitCommit),
+        assert!(matches!(
+            auto_mgr.evaluate(&read_req, None),
+            PermissionDecision::Allow { .. }
+        ));
+
+        for (server, tool, safety, target_exists) in [
+            (
+                "external-mcp",
+                "read_file",
+                ToolSafetyClass::ReadOnly,
+                false,
+            ),
+            (
+                "native-coding",
+                "propose_edit",
+                ToolSafetyClass::ProposeEdit,
+                true,
+            ),
+            (
+                "native-coding",
+                "run_command",
+                ToolSafetyClass::ExecuteCommand,
+                false,
+            ),
+            (
+                "native-coding",
+                "git_commit",
+                ToolSafetyClass::GitCommit,
+                false,
+            ),
         ] {
-            assert!(!is_auto_approved_safe_tool(
-                ToolApprovalMode::AutoApproveSafeReads,
-                &McpServerId::new(server),
+            let mut req = PermissionRequest::from_tool_call(
+                None,
+                Some(ProjectId::new("proj-1")),
+                None,
+                None,
+                server,
+                server,
+                tool,
+                format!("{server}__{tool}"),
                 safety,
-            ));
+                serde_json::json!({"path": "src/main.rs"}),
+                false,
+                InstructionAuthority::User,
+            );
+            req.target_exists = target_exists;
+            if target_exists && safety == ToolSafetyClass::ProposeEdit {
+                req.category = OperationCategory::Modify;
+            }
+            assert!(
+                matches!(
+                    auto_mgr.evaluate(&req, None),
+                    PermissionDecision::RequireApproval { .. }
+                ),
+                "expected RequireApproval for ({server}, {tool}, {safety:?}, target_exists={target_exists})"
+            );
         }
     }
 

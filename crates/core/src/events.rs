@@ -20,10 +20,11 @@ use crate::domain::{
     ProjectFileRecord, ProjectId, ProjectRecord, PromptTemplateId, PromptTemplateRecord,
     ProviderConfig, ProviderId, ProviderStatus, PullProgressEvent, PullRequest, SamplingParams,
     SearchHit, SkillId, SkillRecord, SkillScope, SkillWriteRequest, StagedEdit, StagedEditId,
-    StagedImageInput, SystemInfo, SystemStats, ToolApprovalDecision,
+    StagedImageInput, SystemInfo, SystemStats, ToolApprovalDecision, ToolApprovalMode,
 };
 use crate::error::CoreError;
 use crate::goal_integrity::{DriftReport, ExecutionPlanProposal, GoalContract, OmissionReport};
+use crate::permissions::PermissionAuditEvent;
 use crate::plan_mode::{ExecutionPlan, PlanId, PlanOperationClass, PlanStepItem};
 use crate::resources::{
     ArtifactVersionId, ArtifactVersionRecord, Resource, ResourceId, ResourcePreviewPayload,
@@ -397,6 +398,31 @@ pub enum AppCommand {
     ApplyStagedEdit { edit_id: StagedEditId },
     /// Rejects a pending Coding Agent [`StagedEdit`] without modifying disk.
     RejectStagedEdit { edit_id: StagedEditId },
+    /// Accepts (`accept = true`, applying immediately to disk) or rejects (`accept = false`) one
+    /// diff hunk of a pending [`StagedEdit`].
+    ApplyStagedHunk {
+        edit_id: StagedEditId,
+        hunk_index: usize,
+        accept: bool,
+    },
+    /// Accepts and applies all currently pending [`StagedEdit`]s (scoped to `project_id` if set).
+    AcceptAllStagedEdits { project_id: Option<ProjectId> },
+    /// Rejects all currently pending [`StagedEdit`]s (scoped to `project_id` if set).
+    RejectAllStagedEdits { project_id: Option<ProjectId> },
+    /// Rolls back a previously applied [`StagedEdit`] to its pre-apply backup content.
+    RollbackStagedEdit { edit_id: StagedEditId },
+    /// Updates the approval mode either app-wide (`project_id: None`) or for a specific project.
+    /// Enabling `ToolApprovalMode::FullAccess` requires `confirmed_full_access == true`.
+    SetApprovalMode {
+        project_id: Option<ProjectId>,
+        mode: ToolApprovalMode,
+        confirmed_full_access: bool,
+    },
+    /// Loads recent permission audit records for inspection (surfaced in Advanced Mode).
+    LoadPermissionAudit {
+        project_id: Option<ProjectId>,
+        limit: usize,
+    },
     /// Opens the native OS folder chooser off the UI thread for selecting a Project working folder.
     OpenProjectFolderPicker,
     /// Ensures the internally managed local inference runtime is started and healthy (`M10.5`).
@@ -760,6 +786,13 @@ pub enum ControlEvent {
     PromptTemplatesUpdated(Vec<PromptTemplateRecord>),
     /// Updated list of staged Coding Agent file edits awaiting user diff review.
     StagedEditsUpdated(Vec<StagedEdit>),
+    /// Recent permission audit log entries loaded for Advanced Mode inspection.
+    PermissionAuditLoaded {
+        project_id: Option<ProjectId>,
+        events: Vec<PermissionAuditEvent>,
+    },
+    /// One new permission decision or diff apply/rollback audit event was recorded.
+    PermissionAuditRecorded(PermissionAuditEvent),
     /// Folder selected via the native OS directory chooser for a Project working directory.
     ProjectFolderPicked { path: PathBuf },
     /// Updated lifecycle snapshot of Kestrel's managed local inference runtime (`M10.5`).
