@@ -150,6 +150,8 @@ async fn sqlite_v7_persists_resources_multi_message_links_plan_revisions_and_rec
                     status: PlanItemStatus::Completed,
                     actual_summary: Some("Found expiry check".to_owned()),
                     non_idempotent: false,
+                    evidence: vec![],
+                    blocked_reason: None,
                 },
                 PlanStepItem {
                     id: "s2".to_owned(),
@@ -166,6 +168,8 @@ async fn sqlite_v7_persists_resources_multi_message_links_plan_revisions_and_rec
                     status: PlanItemStatus::Pending,
                     actual_summary: None,
                     non_idempotent: true,
+                    evidence: vec![],
+                    blocked_reason: None,
                 },
             ],
             vec![],

@@ -171,6 +171,8 @@ fn sample_plan(conv_id: &ConversationId, res_id: &ResourceId) -> ExecutionPlan {
                 status: PlanItemStatus::Pending,
                 actual_summary: None,
                 non_idempotent: false,
+                evidence: vec![],
+                blocked_reason: None,
             },
             PlanStepItem {
                 id: "s2".to_owned(),
@@ -193,6 +195,8 @@ fn sample_plan(conv_id: &ConversationId, res_id: &ResourceId) -> ExecutionPlan {
                 status: PlanItemStatus::Pending,
                 actual_summary: None,
                 non_idempotent: false,
+                evidence: vec![],
+                blocked_reason: None,
             },
         ],
         vec![ClarificationQuestion {

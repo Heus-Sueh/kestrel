@@ -1,0 +1,8 @@
+family = "mistral"
+match_patterns = ["mistral", "ministral", "mixtral", "devstral"]
+tool_format = "open_ai_native"
+supports_grammar = true
+banned_token_ids = [2]
+leaked_control_markers = ["[/INST]", "[INST]", "</s>", "[TOOL_CALLS]"]
+recommended_max_tools = 8
+max_context_overhead_tokens = 2400

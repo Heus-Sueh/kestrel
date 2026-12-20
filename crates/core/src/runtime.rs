@@ -51,9 +51,9 @@ use crate::domain::{
 };
 use crate::error::{CoreError, ProviderError, StorageError};
 use crate::events::{
-    AppCommand, COMMAND_CHANNEL_CAPACITY, CONTROL_CHANNEL_CAPACITY, ControlEvent,
-    ProviderSecretUpdate, RepaintSignal, StreamDelta, StreamDeltaCoalescer, ToolActivityPhase,
-    emit_control_event,
+    AgentEventBroadcastBus, AppCommand, COMMAND_CHANNEL_CAPACITY, CONTROL_CHANNEL_CAPACITY,
+    ControlEvent, LifecycleHookEvent, ProviderSecretUpdate, RepaintSignal, StreamDelta,
+    StreamDeltaCoalescer, ToolActivityPhase, emit_control_event,
 };
 use crate::export::{
     MAX_IMPORT_BYTES, exporter_for, parse_and_validate_backup, prepare_backup_for_import,
@@ -64,6 +64,9 @@ use crate::goal_integrity::{
     InstructionAuthority, PolicyDecision, PolicyGate, ProposedPlanStep, ToolGateRequest,
     TrustSource, detect_goal_drift, detect_omissions, extract_argument_paths,
     wrap_untrusted_content,
+};
+use crate::harness::{
+    HarnessId, HarnessProfile, filter_tools_for_harness, select_harness_deterministic,
 };
 use crate::model_service::{ModelEnsureOutcome, ModelService, ModelSwitchError};
 use crate::permissions::{
@@ -87,6 +90,7 @@ use crate::ports::storage::{
     SkillAndTemplateRepository, SkillStore, StagedEditRepository, VectorStore,
     WorkingMemoryRepository,
 };
+use crate::protocol::{ModelCompatibilityProfileRegistry, normalize_assistant_output};
 use crate::resources::{
     ArtifactAcceptanceStatus, ArtifactLifecycleStage, ArtifactValidationStatus, ArtifactVersionId,
     ArtifactVersionRecord, FilePresentation, MAX_RESOURCE_PREVIEW_BYTES, MessageBlock,
@@ -106,6 +110,7 @@ use crate::small_model::{
     StructuredWorkingMemory, classify_task, compose_adaptive_prompt, compose_skills,
     select_and_resolve_skills,
 };
+use crate::state_store::{ExecutionStateEngine, ExecutionStateToolProvider, SessionEvidenceLedger};
 use crate::tool_reliability::{
     BackendToolCapabilities, IntentDetectionContext, RecoveryDirective, RecoveryPolicy,
     RecoveryStrategyKind, StreamingToolCallTracker, StructuralToolCallValidator,
@@ -1366,6 +1371,16 @@ struct RuntimeCtx {
     last_skills_project_id: Arc<StdMutex<Option<ProjectId>>>,
     telemetry_poller: Arc<StdMutex<Option<CancellationToken>>>,
     pending_new_chat_plan_mode: Arc<AtomicBool>,
+    /// Single GPU execution lock serializing local LLM inference on <= 8 GiB VRAM (Task 96410).
+    gpu_inference_lock: Arc<tokio::sync::Mutex<()>>,
+    /// In-memory `tokio::sync::broadcast` bus for typed lifecycle hooks (Task 96410 §3D).
+    event_bus: AgentEventBroadcastBus,
+    /// Verified session evidence ledger backing `task.complete` checks (Task 96410 §3C).
+    evidence_ledger: Arc<SessionEvidenceLedger>,
+    /// Explicit per-conversation execution harness mode overrides (`None` = deterministic auto-routing).
+    harness_overrides: Arc<StdMutex<HashMap<ConversationId, HarnessId>>>,
+    /// Compiled-in + optional disk-overridden model compatibility profiles (`config/model_profiles/*.toml`).
+    model_compat_registry: Arc<ModelCompatibilityProfileRegistry>,
     coalescer: StreamDeltaCoalescer,
     control_tx: mpsc::Sender<ControlEvent>,
     repaint: Arc<dyn RepaintSignal>,
@@ -1374,13 +1389,19 @@ struct RuntimeCtx {
 }
 
 async fn run_event_loop(
-    deps: CoreDependencies,
+    mut deps: CoreDependencies,
     repaint: Arc<dyn RepaintSignal>,
     coalescer: StreamDeltaCoalescer,
     mut command_rx: mpsc::Receiver<AppCommand>,
     control_tx: mpsc::Sender<ControlEvent>,
     shutdown_token: CancellationToken,
 ) {
+    let evidence_ledger = Arc::new(SessionEvidenceLedger::new());
+    deps.tool_registry
+        .register(Arc::new(ExecutionStateToolProvider::new(
+            Arc::clone(&deps.plans),
+            Arc::clone(&evidence_ledger),
+        )));
     let activity = AgentEventDispatcher::new()
         .with_runtime_bridge(control_tx.clone(), Arc::clone(&repaint), coalescer.clone())
         .with_repository(Arc::clone(&deps.agent_events));
@@ -1401,6 +1422,11 @@ async fn run_event_loop(
         last_skills_project_id: Arc::new(StdMutex::new(None)),
         telemetry_poller: Arc::new(StdMutex::new(None)),
         pending_new_chat_plan_mode: Arc::new(AtomicBool::new(false)),
+        gpu_inference_lock: Arc::new(tokio::sync::Mutex::new(())),
+        event_bus: AgentEventBroadcastBus::default(),
+        evidence_ledger,
+        harness_overrides: Arc::new(StdMutex::new(HashMap::new())),
+        model_compat_registry: Arc::new(ModelCompatibilityProfileRegistry::with_builtin_profiles()),
         deps,
         coalescer,
         control_tx,
@@ -2191,6 +2217,36 @@ async fn dispatch_command(
             confirmed_full_access,
         } => {
             handle_set_approval_mode_cmd(ctx, project_id, mode, confirmed_full_access).await;
+        }
+        AppCommand::SetHarnessMode {
+            conversation_id,
+            harness,
+        } => {
+            {
+                let mut guard = ctx
+                    .harness_overrides
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                match harness {
+                    Some(id) => {
+                        guard.insert(conversation_id.clone(), id);
+                    }
+                    None => {
+                        guard.remove(&conversation_id);
+                    }
+                }
+            }
+            if let Some(id) = harness {
+                emit_ignoring_closed(
+                    ctx,
+                    ControlEvent::HarnessSelected {
+                        conversation_id,
+                        harness: id,
+                        explicit: true,
+                    },
+                )
+                .await;
+            }
         }
         AppCommand::LoadPermissionAudit { project_id, limit } => {
             handle_load_permission_audit_cmd(ctx, project_id, limit).await;
@@ -5709,6 +5765,12 @@ async fn run_persisted_chat_turn(
                 message: format!("provider '{provider_id}' is not configured or is disabled"),
             },
             Some(provider) => {
+                // Task 96410: Serialize local GPU inference via single execution lock on <= 8 GiB VRAM.
+                let _gpu_guard = if provider.kind() == ProviderKind::Lemonade {
+                    Some(ctx.gpu_inference_lock.lock().await)
+                } else {
+                    None
+                };
                 run_persisted_chat_turn_inner(
                     &ctx,
                     &plan.conversation,
@@ -5953,6 +6015,23 @@ async fn run_persisted_chat_turn(
 
         // Strict ordering barrier: flush buffered deltas before committing & emitting terminal/tool events.
         ctx.coalescer.flush_stream(&conversation_id, &message_id);
+
+        // Task 96410 Phase 2: Canonical protocol normalization (strip leaked control tokens & normalize
+        // XML/PromptJson tool invocations into the single ToolCall contract before validation/runtime).
+        let compat_profile = ctx.model_compat_registry.resolve(model_id.as_str());
+        let normalized_output = normalize_assistant_output(
+            &accumulated_content,
+            std::mem::take(&mut accumulated_tool_calls),
+            &compat_profile,
+        );
+        accumulated_content = normalized_output.content;
+        accumulated_tool_calls = normalized_output.tool_calls;
+        ctx.event_bus
+            .publish(LifecycleHookEvent::AfterModelResponse {
+                conversation_id: conversation_id.clone(),
+                tool_call_count: accumulated_tool_calls.len(),
+                stripped_markers: normalized_output.stripped_markers.len(),
+            });
 
         let tool_ctx_post = resolve_tool_ctx_for_conversation(&ctx, &plan.conversation).await;
         let round_settings = ctx.settings_service.load().await.unwrap_or_default();
@@ -6714,6 +6793,12 @@ async fn run_persisted_chat_turn(
                             };
                             let was_denied = matches!(&decision, ToolApprovalDecision::Deny { .. });
                             if !was_denied {
+                                ctx.event_bus
+                                    .publish(LifecycleHookEvent::BeforeToolExecution {
+                                        conversation_id: conversation_id.clone(),
+                                        tool_call_id: call.id.clone(),
+                                        tool_name: tool_def.qualified_name.clone(),
+                                    });
                                 emit_ignoring_closed(
                                     &ctx,
                                     ControlEvent::ToolActivityUpdated {
@@ -6964,6 +7049,93 @@ async fn run_persisted_chat_turn(
                             let tool_elapsed_ms = u64::try_from(tool_started.elapsed().as_millis())
                                 .unwrap_or(u64::MAX);
                             total_tools_executed = total_tools_executed.saturating_add(1);
+                            // Task 96410: Record verified tool & command outcomes in session evidence ledger
+                            // and publish typed AfterToolExecution hook on the in-memory broadcast bus.
+                            let tool_succeeded = !was_denied && !exec_res.is_error;
+                            ctx.evidence_ledger
+                                .record_tool_output(&call.id, tool_succeeded);
+                            if tool_def.name == "run_command" && !was_denied {
+                                let exit_code = if exec_res.is_error {
+                                    exec_res
+                                        .content
+                                        .split("exit code ")
+                                        .nth(1)
+                                        .and_then(|s| {
+                                            s.split(|c: char| !c.is_ascii_digit() && c != '-')
+                                                .next()
+                                        })
+                                        .and_then(|n| n.parse::<i32>().ok())
+                                        .unwrap_or(1)
+                                } else {
+                                    0
+                                };
+                                ctx.evidence_ledger
+                                    .record_command_result(&call.id, exit_code);
+                            }
+                            // Task 96410 §3E: Unify Work Agent artifact outputs into the same content-hashed
+                            // staging/changes pipeline used by Coding Agent.
+                            if tool_succeeded
+                                && tool_def.qualified_name.starts_with("work__")
+                                && (tool_def.name.starts_with("create_")
+                                    || tool_def.name.starts_with("generate_")
+                                    || tool_def.name == "export_artifact")
+                                && created_artifact_path.is_none()
+                                && let Some(out_path) = parsed_args
+                                    .get("output_path")
+                                    .or_else(|| parsed_args.get("target_rel_path"))
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                            {
+                                let content_hash = sha256_hex(exec_res.content.as_bytes());
+                                let work_edit = StagedEdit {
+                                    id: StagedEditId::new_ulid(),
+                                    project_id: plan.conversation.project_id.clone(),
+                                    conversation_id: Some(conversation_id.clone()),
+                                    rel_path: out_path.to_owned(),
+                                    description: format!(
+                                        "Work artifact generated via {} (sha256: {}…)",
+                                        tool_def.name,
+                                        &content_hash[..12]
+                                    ),
+                                    original_sha256: None,
+                                    original_content: String::new(),
+                                    proposed_content: String::new(),
+                                    unified_diff: String::new(),
+                                    status: StagedEditStatus::Applied,
+                                    created_at: unix_timestamp_secs(),
+                                    backup_version_id: None,
+                                    structural_diff_summary: Some(
+                                        exec_res.content.chars().take(600).collect(),
+                                    ),
+                                };
+                                let _ = ctx
+                                    .deps
+                                    .staged_edits_repo
+                                    .upsert_staged_edit(work_edit.clone())
+                                    .await;
+                                let snapshot = {
+                                    let mut edits = ctx
+                                        .staged_edits
+                                        .lock()
+                                        .unwrap_or_else(PoisonError::into_inner);
+                                    edits.push(work_edit);
+                                    edits.clone()
+                                };
+                                emit_ignoring_closed(
+                                    &ctx,
+                                    ControlEvent::StagedEditsUpdated(snapshot),
+                                )
+                                .await;
+                            }
+                            ctx.event_bus
+                                .publish(LifecycleHookEvent::AfterToolExecution {
+                                    conversation_id: conversation_id.clone(),
+                                    tool_call_id: call.id.clone(),
+                                    tool_name: tool_def.qualified_name.clone(),
+                                    succeeded: tool_succeeded,
+                                    elapsed_ms: tool_elapsed_ms,
+                                });
                             if was_denied || exec_res.is_error {
                                 ctx.activity
                                     .emit(
@@ -7455,7 +7627,64 @@ async fn run_persisted_chat_turn_inner(
     if !settings.web_search_enabled {
         tools.retain(|t| !t.qualified_name.starts_with("web__"));
     }
+
+    // Task 96410 Phase 2: Deterministic Harness Routing & tool schema cap (<= 6–8 for <= 8B models).
+    let explicit_harness = ctx
+        .harness_overrides
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&conversation.id)
+        .copied();
+    let attachment_exts: Vec<String> = docs_by_message
+        .values()
+        .flat_map(|docs| docs.iter())
+        .filter_map(|doc| {
+            Path::new(&doc.filename)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+        })
+        .collect();
+    let active_harness_id = select_harness_deterministic(
+        explicit_harness,
+        latest_user_query,
+        bound_project.is_some(),
+        &attachment_exts,
+        settings.web_search_enabled,
+    );
+    let active_harness = HarnessProfile::for_id(active_harness_id);
+    let compat_profile = ctx.model_compat_registry.resolve(model_id.as_str());
+    let active_plan_for_turn = ctx
+        .deps
+        .plans
+        .get_active_plan_for_session(&conversation.id)
+        .await
+        .ok()
+        .flatten();
+    if !tools.is_empty() {
+        if active_harness_id != HarnessId::Chat {
+            tools = filter_tools_for_harness(
+                &tools,
+                &active_harness,
+                compat_profile.recommended_max_tools,
+                active_plan_for_turn.is_some(),
+            );
+        } else if active_plan_for_turn.is_none() {
+            // Avoid polluting casual Chat/MCP requests with atomic DAG mutation tools
+            // when no multi-step execution plan is active.
+            tools.retain(|tool| !tool.qualified_name.starts_with("task__"));
+        }
+    }
     sort_tools_deterministically(&mut tools);
+    emit_ignoring_closed(
+        ctx,
+        ControlEvent::HarnessSelected {
+            conversation_id: conversation.id.clone(),
+            harness: active_harness_id,
+            explicit: explicit_harness.is_some(),
+        },
+    )
+    .await;
 
     let has_coding_tools = tools
         .iter()
@@ -7515,6 +7744,8 @@ async fn run_persisted_chat_turn_inner(
         max_active_skills: model_profile.max_active_skills,
         token_budget: skill_token_budget,
         pinned_slugs: settings.pinned_skills.clone(),
+        harness_id: Some(active_harness_id.as_str().to_owned()),
+        document_formats: attachment_exts.clone(),
         ..SkillSelectionPolicy::default()
     };
     let skill_selection = select_and_resolve_skills(
@@ -7595,7 +7826,7 @@ async fn run_persisted_chat_turn_inner(
         || active_working_memory.is_some()
         || bound_project.is_some()
         || !skill_selection.selected.is_empty();
-    let effective_system_final =
+    let mut effective_system_final =
         if !is_agentic_or_structured_turn || prompt_bundle.task_volatile_block.is_empty() {
             prompt_bundle.persistent_prefix.clone()
         } else if prompt_bundle.persistent_prefix.is_empty() {
@@ -7606,6 +7837,32 @@ async fn run_persisted_chat_turn_inner(
                 prompt_bundle.persistent_prefix, prompt_bundle.task_volatile_block
             )
         };
+    // Task 96410: Inject compact Harness guidance & active ExecutionPlan DAG summary automatically
+    // (eliminates `task.get_state` tool calls and keeps context tight for <= 8B models).
+    if active_harness_id != HarnessId::Chat {
+        if !effective_system_final.is_empty() {
+            effective_system_final.push_str("\n\n");
+        }
+        effective_system_final.push_str(&active_harness.prompt_template);
+    }
+    if let Some(ref exec_plan) = active_plan_for_turn {
+        let plan_summary = ExecutionStateEngine::render_plan_prompt_summary(
+            exec_plan,
+            320,
+            context_cfg.tokenizer_profile,
+        );
+        if !effective_system_final.is_empty() {
+            effective_system_final.push_str("\n\n");
+        }
+        effective_system_final.push_str(&plan_summary);
+    }
+    ctx.event_bus
+        .publish(LifecycleHookEvent::BeforeModelRequest {
+            conversation_id: conversation.id.clone(),
+            harness: active_harness_id,
+            active_tool_count: tools.len(),
+            estimated_prompt_tokens: estimate_tokens(&effective_system_final),
+        });
 
     // M10.6b Adaptive Attachment Ingestion: choose DirectInclusion, ExtractedText,
     // ChunkedSelectiveRetrieval, or SummaryOnly based on document size and remaining budget.
@@ -11213,6 +11470,8 @@ async fn handle_propose_goal_plan_cmd(
                 },
                 actual_summary: None,
                 non_idempotent: false,
+                evidence: Vec::new(),
+                blocked_reason: None,
             }
         })
         .collect();

@@ -119,6 +119,8 @@ fn sample_step(title: &str, desc: &str) -> PlanStepItem {
         status: PlanItemStatus::Running,
         actual_summary: None,
         non_idempotent: false,
+        evidence: Vec::new(),
+        blocked_reason: None,
     }
 }
 

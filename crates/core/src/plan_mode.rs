@@ -13,6 +13,7 @@ use crate::chat_service::unix_timestamp_secs;
 use crate::domain::{ConversationId, ProjectId, new_ulid};
 use crate::goal_integrity::GoalContractId;
 use crate::resources::{ResourceId, ResourceLifecycleState, validate_safe_relative_path};
+use crate::state_store::EvidenceRef;
 
 /// Stable unique identifier for a persisted [`ExecutionPlan`] (ULID).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -227,6 +228,12 @@ pub struct PlanStepItem {
     /// automatically re-run without explicit verification.
     #[serde(default)]
     pub non_idempotent: bool,
+    /// Typed, deterministically verified completion evidence attached on `task.complete`.
+    #[serde(default)]
+    pub evidence: Vec<EvidenceRef>,
+    /// Explicit blocker or failure reason recorded via `task.fail_or_block`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_reason: Option<String>,
 }
 
 /// Clarification prompt surfaced before approval when essential user intent is missing.
@@ -909,6 +916,8 @@ mod tests {
                 status: PlanItemStatus::Pending,
                 actual_summary: None,
                 non_idempotent: false,
+                evidence: Vec::new(),
+                blocked_reason: None,
             },
             PlanStepItem {
                 id: "s2".to_owned(),
@@ -931,6 +940,8 @@ mod tests {
                 status: PlanItemStatus::Pending,
                 actual_summary: None,
                 non_idempotent: false,
+                evidence: Vec::new(),
+                blocked_reason: None,
             },
         ]
     }

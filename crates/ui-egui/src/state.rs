@@ -26,6 +26,7 @@ use kestrel_core::events::{
     AppCommand, ControlEvent, ProviderSecretUpdate, StreamDelta, ToolActivityPhase,
 };
 use kestrel_core::goal_integrity::{DriftReport, GoalContract, OmissionReport};
+use kestrel_core::harness::HarnessId;
 use kestrel_core::onboarding::{friendly_runtime_error, recommend_starter_models};
 use kestrel_core::permissions::PermissionAuditEvent;
 use kestrel_core::plan_mode::{ExecutionPlan, PlanId};
@@ -1418,9 +1419,14 @@ pub struct UiViewState {
     pub artifact_export_notice: Option<String>,
     pub execution_plans: BTreeMap<ConversationId, ExecutionPlan>,
     pub expanded_plan_steps: HashSet<String>,
+    pub expanded_plan_dag_inspectors: HashSet<PlanId>,
     pub editing_plan_step: Option<(PlanId, String, String, String)>,
     pub plan_requirement_draft: String,
     pub plan_clarification_drafts: HashMap<String, String>,
+    /// Active execution harness resolved per conversation (`Task 96410`).
+    pub active_harnesses: BTreeMap<ConversationId, HarnessId>,
+    /// Whether the active harness was explicitly chosen by the user toggle vs auto-routed.
+    pub harness_explicit: BTreeMap<ConversationId, bool>,
     pub managed_runtime: Option<ManagedRuntimeStatus>,
     pub host_hardware: HostHardwareProfile,
     pub mcp_servers: Vec<McpServerConfig>,
@@ -1553,9 +1559,12 @@ impl Default for UiViewState {
             artifact_export_notice: None,
             execution_plans: BTreeMap::new(),
             expanded_plan_steps: HashSet::new(),
+            expanded_plan_dag_inspectors: HashSet::new(),
             editing_plan_step: None,
             plan_requirement_draft: String::new(),
             plan_clarification_drafts: HashMap::new(),
+            active_harnesses: BTreeMap::new(),
+            harness_explicit: BTreeMap::new(),
             managed_runtime: None,
             host_hardware: HostHardwareProfile::default(),
             mcp_servers: Vec::new(),
@@ -2721,6 +2730,15 @@ impl UiViewState {
                 if self.permission_audit_events.len() > 200 {
                     self.permission_audit_events.truncate(200);
                 }
+            }
+            ControlEvent::HarnessSelected {
+                conversation_id,
+                harness,
+                explicit,
+            } => {
+                self.active_harnesses
+                    .insert(conversation_id.clone(), harness);
+                self.harness_explicit.insert(conversation_id, explicit);
             }
             ControlEvent::ManagedRuntimeStatusUpdated(status) => {
                 if status.state.is_ready()
@@ -4651,6 +4669,26 @@ impl UiViewState {
     #[must_use]
     pub fn active_approval_project_id(&self) -> Option<ProjectId> {
         self.effective_project_id().cloned()
+    }
+
+    /// Returns the active execution harness for the current conversation (`Task 96410`).
+    #[must_use]
+    pub fn active_harness(&self) -> HarnessId {
+        self.active_chat
+            .conversation
+            .as_ref()
+            .and_then(|c| self.active_harnesses.get(&c.id).copied())
+            .unwrap_or(HarnessId::Chat)
+    }
+
+    /// Returns `true` when the active harness was explicitly toggled by the user.
+    #[must_use]
+    pub fn is_active_harness_explicit(&self) -> bool {
+        self.active_chat
+            .conversation
+            .as_ref()
+            .and_then(|c| self.harness_explicit.get(&c.id).copied())
+            .unwrap_or(false)
     }
 
     /// Sets the tool approval preference and persists it through the settings command.

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 
 use crate::activity::AgentEvent;
 use crate::context::ContextAssemblyReport;
@@ -24,6 +24,7 @@ use crate::domain::{
 };
 use crate::error::CoreError;
 use crate::goal_integrity::{DriftReport, ExecutionPlanProposal, GoalContract, OmissionReport};
+use crate::harness::HarnessId;
 use crate::permissions::PermissionAuditEvent;
 use crate::plan_mode::{ExecutionPlan, PlanId, PlanOperationClass, PlanStepItem};
 use crate::resources::{
@@ -39,6 +40,88 @@ pub const CONTROL_CHANNEL_CAPACITY: usize = 256;
 /// Maximum repaint throttle interval (~60 Hz) for coalesced streaming deltas.
 pub const DEFAULT_REPAINT_INTERVAL: Duration = Duration::from_millis(16);
 
+/// Standardized typed lifecycle hook events across Kestrel's single Agent Loop (`Task 96410 §3D`).
+///
+/// State-mutating events (checkpoints, approvals, tool results, plan versions) persist to SQLite;
+/// high-frequency UI streaming/progress updates broadcast in memory over [`AgentEventBroadcastBus`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LifecycleHookEvent {
+    BeforeModelRequest {
+        conversation_id: ConversationId,
+        harness: HarnessId,
+        active_tool_count: usize,
+        estimated_prompt_tokens: usize,
+    },
+    AfterModelResponse {
+        conversation_id: ConversationId,
+        tool_call_count: usize,
+        stripped_markers: usize,
+    },
+    BeforeToolExecution {
+        conversation_id: ConversationId,
+        tool_call_id: String,
+        tool_name: String,
+    },
+    AfterToolExecution {
+        conversation_id: ConversationId,
+        tool_call_id: String,
+        tool_name: String,
+        succeeded: bool,
+        elapsed_ms: u64,
+    },
+    OnContextCompaction {
+        conversation_id: ConversationId,
+        before_tokens: usize,
+        after_tokens: usize,
+    },
+    OnExecutionCheckpoint {
+        conversation_id: ConversationId,
+        plan_revision: u32,
+        completed_steps: usize,
+        total_steps: usize,
+    },
+    OnTaskVerification {
+        conversation_id: ConversationId,
+        task_id: String,
+        verified: bool,
+    },
+    OnExecutionRecovery {
+        conversation_id: ConversationId,
+        strategy: String,
+        attempt: u32,
+    },
+}
+
+/// Lightweight in-memory `tokio::sync::broadcast` bus separating live UI/observer hooks
+/// from durable SQLite state-mutation persistence (`Task 96410 §3D`).
+#[derive(Clone, Debug)]
+pub struct AgentEventBroadcastBus {
+    tx: broadcast::Sender<LifecycleHookEvent>,
+}
+
+impl Default for AgentEventBroadcastBus {
+    fn default() -> Self {
+        Self::new(256)
+    }
+}
+
+impl AgentEventBroadcastBus {
+    #[must_use]
+    pub fn new(capacity: usize) -> Self {
+        let (tx, _) = broadcast::channel(capacity.max(16));
+        Self { tx }
+    }
+
+    pub fn publish(&self, event: LifecycleHookEvent) {
+        // Non-blocking best-effort broadcast; never stalls the runtime when no UI subscriber is attached.
+        let _ = self.tx.send(event);
+    }
+
+    #[must_use]
+    pub fn subscribe(&self) -> broadcast::Receiver<LifecycleHookEvent> {
+        self.tx.subscribe()
+    }
+}
 /// One observable step in the lifecycle of an assistant tool call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolActivityPhase {
@@ -418,6 +501,11 @@ pub enum AppCommand {
         mode: ToolApprovalMode,
         confirmed_full_access: bool,
     },
+    /// Selects an explicit execution harness (`Chat`, `Code`, `Work`, `Research`) or `None` for Auto routing.
+    SetHarnessMode {
+        conversation_id: ConversationId,
+        harness: Option<HarnessId>,
+    },
     /// Loads recent permission audit records for inspection (surfaced in Advanced Mode).
     LoadPermissionAudit {
         project_id: Option<ProjectId>,
@@ -786,6 +874,12 @@ pub enum ControlEvent {
     PromptTemplatesUpdated(Vec<PromptTemplateRecord>),
     /// Updated list of staged Coding Agent file edits awaiting user diff review.
     StagedEditsUpdated(Vec<StagedEdit>),
+    /// Active execution harness resolved for `conversation_id` (`Task 96410`).
+    HarnessSelected {
+        conversation_id: ConversationId,
+        harness: HarnessId,
+        explicit: bool,
+    },
     /// Recent permission audit log entries loaded for Advanced Mode inspection.
     PermissionAuditLoaded {
         project_id: Option<ProjectId>,

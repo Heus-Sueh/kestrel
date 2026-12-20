@@ -1,0 +1,8 @@
+family = "llama3"
+match_patterns = ["llama-3", "llama3", "llama-3.1", "llama-3.2", "llama-3.3"]
+tool_format = "open_ai_native"
+supports_grammar = true
+banned_token_ids = [128009, 128008]
+leaked_control_markers = ["<|eot_id|>", "<|eom_id|>", "<|start_header_id|>", "<|end_header_id|>"]
+recommended_max_tools = 8
+max_context_overhead_tokens = 2400

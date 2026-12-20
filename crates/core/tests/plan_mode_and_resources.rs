@@ -397,6 +397,8 @@ fn sample_step(id: &str, title: &str, op: PlanOperationClass, deps: &[&str]) -> 
         status: PlanItemStatus::Pending,
         actual_summary: None,
         non_idempotent: false,
+        evidence: Vec::new(),
+        blocked_reason: None,
     }
 }
 

@@ -1,0 +1,8 @@
+family = "qwen"
+match_patterns = ["qwen", "qwen2", "qwen2.5", "qwen3"]
+tool_format = "open_ai_native"
+supports_grammar = true
+banned_token_ids = [151645, 151643]
+leaked_control_markers = ["<|im_end|>", "<|im_start|>", "<|endoftext|>"]
+recommended_max_tools = 8
+max_context_overhead_tokens = 2400

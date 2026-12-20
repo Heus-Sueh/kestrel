@@ -1,0 +1,8 @@
+family = "gemma"
+match_patterns = ["gemma", "gemma-2", "gemma-3", "gemma-4"]
+tool_format = "xml_tags"
+supports_grammar = true
+banned_token_ids = [106, 107]
+leaked_control_markers = ["<end_of_turn>", "<start_of_turn>", "<eos>"]
+recommended_max_tools = 6
+max_context_overhead_tokens = 2200

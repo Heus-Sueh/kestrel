@@ -138,6 +138,8 @@ pub enum SkillProvenance {
 /// Optional Kestrel-specific Skill metadata extension (`kestrel-skill.yaml` or `SKILL.md` frontmatter).
 ///
 /// Always optional — plain open-standard `SKILL.md` files continue working identically.
+/// Extended in `M11.5` with Work Agent document-format, tool, operation, priority, and
+/// input/output contract metadata without introducing a second Skill Registry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillMetadataManifest {
     #[serde(default = "default_manifest_schema_version")]
@@ -153,6 +155,33 @@ pub struct SkillMetadataManifest {
     pub triggers: Vec<String>,
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// Supported document/artifact formats (e.g. `pdf`, `docx`, `xlsx`, `csv`, `pptx`, `sql`, `html`, `svg`, `mermaid`, `image`).
+    #[serde(default)]
+    pub formats: Vec<String>,
+    /// Authoritative `ToolRegistry` tool names or capability aliases supported by this skill (never replaces ToolRegistry schemas).
+    #[serde(default)]
+    pub tools: Vec<String>,
+    /// Supported Work Agent operations (`inspect`, `extract`, `analyze`, `clean`, `transform`, `generate`, `author`, `format`, `query`, `visualize`, `ocr`, `validate`, `compare`, `summarize`, `export`).
+    #[serde(default)]
+    pub operations: Vec<String>,
+    /// Relative scheduling priority (`0..=100`, default `50`). Higher priority breaks ties deterministically.
+    #[serde(default = "default_skill_priority")]
+    pub priority: u8,
+    /// Required input artifacts or context signals expected before applying this skill.
+    #[serde(default)]
+    pub required_inputs: Vec<String>,
+    /// Expected output structures or artifacts produced when following this skill.
+    #[serde(default)]
+    pub expected_outputs: Vec<String>,
+    /// Compatible related skills that compose well with this skill.
+    #[serde(default)]
+    pub related_skills: Vec<String>,
+    /// Optional Work execution phases where this skill is active (`task_understanding`, `document_inspection`, `data_processing`, `artifact_generation`, `validation`, etc.).
+    #[serde(default)]
+    pub phases: Vec<String>,
+    /// Optional execution harness IDs (`chat`, `code`, `work`, `research`) restricting automatic activation.
+    #[serde(default)]
+    pub harness_ids: Vec<String>,
     #[serde(default)]
     pub min_complexity: TaskComplexity,
     #[serde(default)]
@@ -175,6 +204,10 @@ pub struct SkillMetadataManifest {
 
 const fn default_manifest_schema_version() -> u32 {
     SKILL_MANIFEST_SCHEMA_VERSION
+}
+
+const fn default_skill_priority() -> u8 {
+    50
 }
 
 fn default_skill_version() -> String {
@@ -201,6 +234,15 @@ impl SkillMetadataManifest {
             task_types: infer_task_types_from_text(&skill.name, &skill.description, &skill.tags),
             triggers: skill.tags.clone(),
             capabilities: Vec::new(),
+            formats: Vec::new(),
+            tools: Vec::new(),
+            operations: Vec::new(),
+            priority: default_skill_priority(),
+            required_inputs: Vec::new(),
+            expected_outputs: Vec::new(),
+            related_skills: Vec::new(),
+            phases: Vec::new(),
+            harness_ids: Vec::new(),
             min_complexity: TaskComplexity::Low,
             loading: SkillLoadingStrategy::Progressive,
             estimated_tokens,
@@ -326,6 +368,27 @@ pub fn validate_skill_manifest(manifest: &SkillMetadataManifest) -> Vec<SkillMan
             });
         }
     }
+    for tool in &manifest.tools {
+        let lower = tool.trim().to_ascii_lowercase();
+        if lower.contains("bypass")
+            || lower.contains("grant_permission")
+            || lower.contains("override_policy")
+            || lower.contains("disable_approval")
+        {
+            issues.push(SkillManifestIssue {
+                field: "tools".into(),
+                message: format!("forbidden privilege-escalation tool declaration '{tool}'"),
+            });
+        }
+    }
+    for rel in &manifest.related_skills {
+        if normalize_skill_slug(rel).is_err() {
+            issues.push(SkillManifestIssue {
+                field: "related_skills".into(),
+                message: format!("invalid related skill slug '{rel}'"),
+            });
+        }
+    }
 
     issues
 }
@@ -342,6 +405,15 @@ pub fn parse_skill_manifest_yaml(
     let mut task_types = Vec::new();
     let mut triggers = Vec::new();
     let mut capabilities = Vec::new();
+    let mut formats = Vec::new();
+    let mut tools = Vec::new();
+    let mut operations = Vec::new();
+    let mut priority = default_skill_priority();
+    let mut required_inputs = Vec::new();
+    let mut expected_outputs = Vec::new();
+    let mut related_skills = Vec::new();
+    let mut phases = Vec::new();
+    let mut harness_ids = Vec::new();
     let mut min_complexity = TaskComplexity::Low;
     let mut loading = SkillLoadingStrategy::Progressive;
     let mut estimated_tokens = None;
@@ -370,6 +442,18 @@ pub fn parse_skill_manifest_yaml(
                 Some("task_types") => task_types.push(val),
                 Some("triggers") => triggers.push(val),
                 Some("capabilities") => capabilities.push(val),
+                Some("formats") | Some("document_formats") => {
+                    formats.push(val.to_ascii_lowercase());
+                }
+                Some("tools") => tools.push(val),
+                Some("operations") => operations.push(val.to_ascii_lowercase()),
+                Some("required_inputs") | Some("inputs") => required_inputs.push(val),
+                Some("expected_outputs") | Some("outputs") => expected_outputs.push(val),
+                Some("related_skills") | Some("related") => related_skills.push(val),
+                Some("phases") => phases.push(val.to_ascii_lowercase()),
+                Some("harness_ids") | Some("harnesses") => {
+                    harness_ids.push(val.to_ascii_lowercase());
+                }
                 Some("dependencies") => dependencies.push(val),
                 Some("conflicts") => conflicts.push(val),
                 Some("required") | Some("validation.required") | Some("required_validations") => {
@@ -422,6 +506,20 @@ pub fn parse_skill_manifest_yaml(
                 "task_types" => task_types.extend(items),
                 "triggers" => triggers.extend(items),
                 "capabilities" => capabilities.extend(items),
+                "formats" | "document_formats" => {
+                    formats.extend(items.into_iter().map(|s| s.to_ascii_lowercase()));
+                }
+                "tools" => tools.extend(items),
+                "operations" => {
+                    operations.extend(items.into_iter().map(|s| s.to_ascii_lowercase()));
+                }
+                "required_inputs" | "inputs" => required_inputs.extend(items),
+                "expected_outputs" | "outputs" => expected_outputs.extend(items),
+                "related_skills" | "related" => related_skills.extend(items),
+                "phases" => phases.extend(items.into_iter().map(|s| s.to_ascii_lowercase())),
+                "harness_ids" | "harnesses" => {
+                    harness_ids.extend(items.into_iter().map(|s| s.to_ascii_lowercase()));
+                }
                 "dependencies" => dependencies.extend(items),
                 "conflicts" => conflicts.extend(items),
                 "validation.required" | "required_validations" => {
@@ -451,10 +549,21 @@ pub fn parse_skill_manifest_yaml(
             "id" => id = val,
             "version" => version = val,
             "category" => category = val,
+            "harness_id" => {
+                harness_ids.push(val.to_ascii_lowercase());
+            }
+            "document_format" => {
+                formats.push(val.to_ascii_lowercase());
+            }
+            "priority" => {
+                if let Ok(parsed) = val.parse::<u8>() {
+                    priority = parsed.min(100);
+                }
+            }
             "complexity.min" | "min_complexity" => {
                 min_complexity = TaskComplexity::parse_flexible(&val);
             }
-            "context.loading" | "loading" => {
+            "context.loading" | "loading" | "loading_level" => {
                 loading = match val.to_ascii_lowercase().as_str() {
                     "eager" => SkillLoadingStrategy::Eager,
                     "on_demand" | "ondemand" => SkillLoadingStrategy::OnDemand,
@@ -476,6 +585,15 @@ pub fn parse_skill_manifest_yaml(
         task_types,
         triggers,
         capabilities,
+        formats,
+        tools,
+        operations,
+        priority,
+        required_inputs,
+        expected_outputs,
+        related_skills,
+        phases,
+        harness_ids,
         min_complexity,
         loading,
         estimated_tokens,
@@ -782,6 +900,12 @@ pub struct SkillSelectionPolicy {
     pub pinned_slugs: Vec<String>,
     pub weights: SkillRankingWeights,
     pub min_historical_samples: u32,
+    /// Optional active execution harness filter (`chat`, `code`, `work`, `research`) — Task 96410.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_id: Option<String>,
+    /// Optional active document format filters (`pdf`, `docx`, `xlsx`, `csv`, `pptx`, `sql`, etc.) — Task 96410.
+    #[serde(default)]
+    pub document_formats: Vec<String>,
 }
 
 impl Default for SkillSelectionPolicy {
@@ -794,6 +918,8 @@ impl Default for SkillSelectionPolicy {
             pinned_slugs: Vec::new(),
             weights: SkillRankingWeights::default(),
             min_historical_samples: MIN_HISTORICAL_EVAL_SAMPLES,
+            harness_id: None,
+            document_formats: Vec::new(),
         }
     }
 }
@@ -976,6 +1102,27 @@ pub fn select_and_resolve_skills(
             }
             let manifest = manifest_for(skill);
             if classification.complexity < manifest.min_complexity {
+                continue;
+            }
+            // Task 96410 consolidation: respect optional harness_id and document_format metadata filters.
+            if let Some(ref active_harness) = policy.harness_id
+                && !manifest.harness_ids.is_empty()
+                && !manifest
+                    .harness_ids
+                    .iter()
+                    .any(|h| h.eq_ignore_ascii_case(active_harness))
+            {
+                continue;
+            }
+            if !policy.document_formats.is_empty()
+                && !manifest.formats.is_empty()
+                && !manifest.formats.iter().any(|mf| {
+                    policy
+                        .document_formats
+                        .iter()
+                        .any(|df| df.eq_ignore_ascii_case(mf))
+                })
+            {
                 continue;
             }
             let breakdown = score_skill_candidate(

@@ -1,0 +1,8 @@
+family = "smollm"
+match_patterns = ["smollm", "smollm2", "smollm3", "lfm", "phi-4-mini", "phi-3"]
+tool_format = "prompt_json"
+supports_grammar = true
+banned_token_ids = [0, 2]
+leaked_control_markers = ["<|im_end|>", "<|end|>", "<|endoftext|>"]
+recommended_max_tools = 6
+max_context_overhead_tokens = 2000

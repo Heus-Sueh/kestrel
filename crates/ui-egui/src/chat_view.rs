@@ -2646,6 +2646,84 @@ fn render_floating_composer(
                 }
             }
 
+            // Task 96410: Compact Task-Specialized Harness Mode selector (Auto / Chat / Code / Work / Research).
+            if let Some(ref cid) = state.active_chat.conversation.as_ref().map(|c| c.id.clone())
+                && !state.active_chat.ephemeral
+            {
+                let active_harness = state.active_harness();
+                let is_explicit = state.is_active_harness_explicit();
+                let h_label = if is_explicit {
+                    active_harness.label().to_owned()
+                } else {
+                    format!("Auto ({})", active_harness.label())
+                };
+                let h_fg = if active_harness != kestrel_core::harness::HarnessId::Chat {
+                    tokens.accent_primary
+                } else {
+                    tokens.text_secondary
+                };
+                let h_btn = ui
+                    .add(
+                        Button::new((
+                            RichText::new(h_label).small().color(h_fg),
+                            icon_atom(Icon::ChevronDown, 11.0, h_fg),
+                        ))
+                        .fill(if active_harness != kestrel_core::harness::HarnessId::Chat {
+                            active_tint
+                        } else {
+                            Color32::TRANSPARENT
+                        })
+                        .stroke(if active_harness != kestrel_core::harness::HarnessId::Chat {
+                            Stroke::new(1.0, active_border)
+                        } else {
+                            Stroke::NONE
+                        })
+                        .corner_radius(CornerRadius::same(14))
+                        .min_size(Vec2::new(0.0, 28.0)),
+                    )
+                    .on_hover_text("Select execution harness (Chat / Code / Work / Research) or Auto routing");
+                h_btn.widget_info(|| {
+                    WidgetInfo::labeled(
+                        Role::ComboBox,
+                        true,
+                        format!("Execution harness: {}", active_harness.label()),
+                    )
+                });
+                let mut picked_harness: Option<Option<kestrel_core::harness::HarnessId>> = None;
+                egui::Popup::menu(&h_btn).show(|ui| {
+                    ui.set_min_width(210.0);
+                    let auto_item = ui.selectable_label(!is_explicit, "Auto (route deterministically)");
+                    if auto_item.clicked() {
+                        picked_harness = Some(None);
+                        ui.close();
+                    }
+                    ui.separator();
+                    for h in kestrel_core::harness::HarnessId::all() {
+                        let profile = kestrel_core::harness::HarnessProfile::for_id(*h);
+                        let selected = is_explicit && active_harness == *h;
+                        let item = ui
+                            .selectable_label(selected, profile.label)
+                            .on_hover_text(profile.short_description);
+                        if item.clicked() {
+                            picked_harness = Some(Some(*h));
+                            ui.close();
+                        }
+                    }
+                });
+                if let Some(choice) = picked_harness {
+                    if let Some(h) = choice {
+                        state.active_harnesses.insert(cid.clone(), h);
+                        state.harness_explicit.insert(cid.clone(), true);
+                    } else {
+                        state.harness_explicit.insert(cid.clone(), false);
+                    }
+                    on_command(AppCommand::SetHarnessMode {
+                        conversation_id: cid.clone(),
+                        harness: choice,
+                    });
+                }
+            }
+
             // Unified Approval Mode selector pill + popover (A1: bottom composer toolbar).
             {
                 let effective_mode = state.effective_approval_mode();

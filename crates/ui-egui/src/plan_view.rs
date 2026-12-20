@@ -141,40 +141,37 @@ pub fn render_execution_plan_card(
                 render_clarifications_section(ui, plan, state, tokens, font_scale, on_command);
             }
 
-            // ── Execution Progress Strip ─────────────────────────────────────────────────────
-            if matches!(
-                plan.state,
-                PlanLifecycleState::Executing
-                    | PlanLifecycleState::Paused
-                    | PlanLifecycleState::Interrupted
-            ) {
-                ui.add_space(10.0);
-                let completed = plan
-                    .steps
-                    .iter()
-                    .filter(|s| s.status == PlanItemStatus::Completed)
-                    .count();
-                let total = plan.steps.len().max(1);
-                let frac = completed as f32 / total as f32;
+            // ── Execution Progress Strip (Progressive Checklist UI — Task 96410 §3E) ────────
+            {
+                let (completed, total_steps) =
+                    kestrel_core::state_store::ExecutionStateEngine::progress_counts(plan);
+                let total_denom = total_steps.max(1);
+                let frac = completed as f32 / total_denom as f32;
+                ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if plan.state == PlanLifecycleState::Executing {
                         ui.spinner();
                     }
                     let caption = match plan.state {
                         PlanLifecycleState::Executing => {
-                            format!("Executing approved plan · {completed}/{total} steps completed")
+                            format!("{completed} of {total_steps} steps completed")
                         }
                         PlanLifecycleState::Paused => {
-                            format!("Paused at checkpoint · {completed}/{total} steps completed")
+                            format!("Paused · {completed} of {total_steps} steps completed")
                         }
                         PlanLifecycleState::Interrupted => {
                             format!(
-                                "Recovered interrupted plan · {completed}/{total} completed (non-idempotent steps protected)"
+                                "Recovered · {completed} of {total_steps} steps completed (non-idempotent protected)"
                             )
                         }
-                        _ => String::new(),
+                        _ => format!("{completed} of {total_steps} steps completed"),
                     };
-                    ui.label(RichText::new(caption).small().strong().color(tokens.text_primary));
+                    ui.label(
+                        RichText::new(caption)
+                            .small()
+                            .strong()
+                            .color(tokens.text_primary),
+                    );
                 });
                 ui.add_space(4.0);
                 ui.add(
@@ -182,6 +179,80 @@ pub fn render_execution_plan_card(
                         .desired_width(ui.available_width())
                         .desired_height(5.0),
                 );
+                // Expandable Advanced / Inspector drawer keeping raw DAG IDs, dependencies,
+                // and graph revision versions out of the default clean checklist view.
+                let inspector_open = state.expanded_plan_dag_inspectors.contains(&plan.id);
+                let insp_label = if inspector_open {
+                    "Hide Advanced / Inspector"
+                } else {
+                    "Advanced / Inspector"
+                };
+                ui.add_space(4.0);
+                let insp_btn = ui.add(
+                    Button::new(RichText::new(insp_label).small().color(tokens.text_muted))
+                        .frame(false),
+                );
+                insp_btn.widget_info(|| {
+                    WidgetInfo::labeled(
+                        Role::Button,
+                        true,
+                        "Toggle DAG Advanced Inspector",
+                    )
+                });
+                if insp_btn.clicked() {
+                    if inspector_open {
+                        state.expanded_plan_dag_inspectors.remove(&plan.id);
+                    } else {
+                        state.expanded_plan_dag_inspectors.insert(plan.id.clone());
+                    }
+                }
+                if inspector_open {
+                    Frame::NONE
+                        .fill(tokens.bg_sidebar)
+                        .stroke(Stroke::new(1.0, tokens.border_subtle))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                RichText::new(format!(
+                                    "Plan ID: {} · Graph Version: v{} · Approved Rev: {:?}",
+                                    plan.id.as_str(),
+                                    plan.revision,
+                                    plan.approved_revision
+                                ))
+                                .monospace()
+                                .small()
+                                .color(tokens.text_secondary),
+                            );
+                            for step in &plan.steps {
+                                let deps = if step.depends_on.is_empty() {
+                                    "none".to_owned()
+                                } else {
+                                    step.depends_on.join(", ")
+                                };
+                                let ev = if step.evidence.is_empty() {
+                                    "none".to_owned()
+                                } else {
+                                    step.evidence
+                                        .iter()
+                                        .map(|e| e.short_label())
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                };
+                                ui.label(
+                                    RichText::new(format!(
+                                        "  {} [{}] deps=[{deps}] evidence=[{ev}]",
+                                        step.id,
+                                        step.status.label()
+                                    ))
+                                    .monospace()
+                                    .small()
+                                    .color(tokens.text_muted),
+                                );
+                            }
+                        });
+                }
             }
 
             // ── Scope & Constraints ──────────────────────────────────────────────────────────
