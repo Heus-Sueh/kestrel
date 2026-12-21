@@ -365,16 +365,8 @@ pub fn render_workspace_diff_editor(
     ui.add_space(6.0);
 
     // 4. Diff body scroll area.
-    let add_bg = if dark_mode {
-        Color32::from_rgba_unmultiplied(34, 197, 94, 28)
-    } else {
-        Color32::from_rgba_unmultiplied(22, 163, 74, 24)
-    };
-    let del_bg = if dark_mode {
-        Color32::from_rgba_unmultiplied(239, 68, 68, 30)
-    } else {
-        Color32::from_rgba_unmultiplied(220, 38, 38, 22)
-    };
+    let add_bg = ThemeTokens::diff_add_bg(dark_mode);
+    let del_bg = ThemeTokens::diff_remove_bg(dark_mode);
 
     ScrollArea::both()
         .id_salt(Id::unique((

@@ -171,9 +171,7 @@ fn render_sidebar_contents(
         || state.open_quick_search(),
     );
 
-    ui.add_space(8.0);
-    ui.label(RichText::new("GLOBAL").small().color(tokens.text_muted));
-    ui.add_space(3.0);
+    ui.add_space(10.0);
 
     render_nav_item(
         ui,
@@ -245,7 +243,7 @@ fn render_sidebar_contents(
         .add_sized(
             [ui.available_width(), 22.0],
             Button::new((
-                RichText::new("WORKSPACE").small().color(tokens.text_muted),
+                RichText::new("Library").small().color(tokens.text_muted),
                 Atom::grow(),
                 icon_atom(ws_chevron, 12.0, tokens.text_muted),
             ))
@@ -315,7 +313,7 @@ fn render_sidebar_contents(
         ui.add_space(2.0);
         render_nav_item(
             ui,
-            Icon::BookOpen,
+            Icon::Lightbulb,
             icon_sz,
             "Memory",
             None,

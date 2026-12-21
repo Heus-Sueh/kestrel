@@ -757,21 +757,23 @@ fn render_catalog_row(
                 }
             });
 
-            // Metadata line: recipe, size, labels.
+            // Metadata line: calm summary in Simple Mode; recipe & raw labels in Advanced Mode.
             let mut meta_parts = Vec::new();
-            if let Some(ref recipe) = row.model.recipe {
-                meta_parts.push(format!("Recipe: {recipe}"));
-            }
             if let Some(size) = row.model.size_bytes {
                 meta_parts.push(format_bytes_human(size));
             }
-            if !row.model.labels.is_empty() {
-                meta_parts.push(row.model.labels.join(", "));
+            if state.settings.advanced_mode {
+                if let Some(ref recipe) = row.model.recipe {
+                    meta_parts.push(format!("Recipe: {recipe}"));
+                }
+                if !row.model.labels.is_empty() {
+                    meta_parts.push(row.model.labels.join(", "));
+                }
             }
             if !meta_parts.is_empty() {
                 ui.add_space(2.0);
                 ui.label(
-                    RichText::new(meta_parts.join(" · "))
+                    RichText::new(meta_parts.join("  "))
                         .small()
                         .color(tokens.text_secondary),
                 );

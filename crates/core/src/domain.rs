@@ -309,6 +309,60 @@ impl ToolApprovalMode {
     }
 }
 
+/// User-selected accent preset (or custom `#RRGGBB` hex) applied live across `ThemeTokens` (`Task 97440`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccentColor {
+    #[default]
+    SlateBlue,
+    Sage,
+    SoftIndigo,
+    MutedAmber,
+    Graphite,
+    Custom(String),
+}
+
+impl AccentColor {
+    #[must_use]
+    pub const fn label(&self) -> &'static str {
+        match self {
+            Self::SlateBlue => "Slate Blue",
+            Self::Sage => "Sage",
+            Self::SoftIndigo => "Soft Indigo",
+            Self::MutedAmber => "Muted Amber",
+            Self::Graphite => "Graphite",
+            Self::Custom(_) => "Custom",
+        }
+    }
+}
+
+/// Comfortable vs. wide reading measure for chat and workspace views (`Task 97440`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadingWidth {
+    #[default]
+    Comfortable,
+    Wide,
+}
+
+impl ReadingWidth {
+    #[must_use]
+    pub const fn max_width_px(self) -> f32 {
+        match self {
+            Self::Comfortable => 700.0,
+            Self::Wide => 920.0,
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Comfortable => "Comfortable",
+            Self::Wide => "Wide",
+        }
+    }
+}
+
 /// Versioned application settings persisted in `settings.toml`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
@@ -353,6 +407,12 @@ pub struct AppSettings {
     /// Capture policy for M13 durable memories (`ask` default, `auto_with_badge`, `off`).
     #[serde(default)]
     pub memory_capture_policy: crate::memory::MemoryCapturePolicy,
+    /// Accent color preset or custom `#RRGGBB` hex (`Task 97440`).
+    #[serde(default)]
+    pub accent_color: AccentColor,
+    /// Reading column width preference (`Comfortable` 700px / `Wide` 920px, `Task 97440`).
+    #[serde(default)]
+    pub reading_width: ReadingWidth,
 }
 
 impl AppSettings {
@@ -416,6 +476,8 @@ impl Default for AppSettings {
             auto_model_routing: false,
             auto_routing_strategy: crate::routing::RoutingStrategy::LocalFirst,
             memory_capture_policy: crate::memory::MemoryCapturePolicy::Ask,
+            accent_color: AccentColor::SlateBlue,
+            reading_width: ReadingWidth::Comfortable,
         }
     }
 }

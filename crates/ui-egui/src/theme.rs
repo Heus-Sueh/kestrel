@@ -7,7 +7,7 @@ use egui::style::{Selection, Spacing, TextCursorStyle, WidgetVisuals, Widgets};
 use egui::{Color32, CornerRadius, FontData, FontFamily, FontId, Id, Stroke, TextStyle, Visuals};
 use fastframe_fonts::{FontSetup, Monospace, Primary, Weight};
 use fastframe_ui::{BaseColors, Colors, Look, Theme as FastframeTheme, TypeScale};
-use kestrel_core::domain::{AppSettings, ThemePreference};
+use kestrel_core::domain::{AccentColor, AppSettings, ReadingWidth, ThemePreference};
 
 /// Default desktop body font size (logical points at `font_scale = 1.0`).
 pub const BASE_BODY_FONT_SIZE: f32 = 15.0;
@@ -21,6 +21,7 @@ pub const MAX_FONT_SCALE: f32 = 1.60;
 const VISUALS_INSTALLED_KEY: &str = "kestrel_theme_visuals_installed";
 const FONTS_INSTALLED_KEY: &str = "kestrel_fonts_installed";
 const LAST_FONT_SCALE_KEY: &str = "kestrel_last_applied_font_scale";
+const LAST_ACCENT_KEY: &str = "kestrel_last_applied_accent";
 
 /// Primary monospace font key (`JetBrains Mono`, SIL OFL 1.1).
 pub const FONT_KEY_JETBRAINS_MONO: &str = "kestrel_jetbrains_mono";
@@ -50,49 +51,109 @@ pub struct ThemeTokens {
 }
 
 impl ThemeTokens {
-    /// Default WCAG 2.2 AA Obsidian Dark theme tokens (Jan-inspired neutral charcoal + warm terracotta accent).
+    /// Default WCAG 2.2 AA Graphite Dark theme tokens (calm slate-neutral canvas + Slate Blue accent).
     #[must_use]
     pub const fn dark() -> Self {
         Self {
-            bg_canvas: Color32::from_rgb(18, 18, 18),
-            bg_sidebar: Color32::from_rgb(23, 23, 23),
-            bg_elevated: Color32::from_rgb(30, 30, 30),
-            bg_input: Color32::from_rgb(24, 24, 24),
-            text_primary: Color32::from_rgb(240, 240, 240),
-            text_secondary: Color32::from_rgb(176, 176, 176),
-            text_muted: Color32::from_rgb(154, 154, 154),
-            accent_primary: Color32::from_rgb(184, 78, 52),
+            bg_canvas: Color32::from_rgb(22, 24, 29),
+            bg_sidebar: Color32::from_rgb(17, 19, 23),
+            bg_elevated: Color32::from_rgb(30, 33, 40),
+            bg_input: Color32::from_rgb(24, 26, 32),
+            text_primary: Color32::from_rgb(235, 238, 242),
+            text_secondary: Color32::from_rgb(164, 172, 185),
+            text_muted: Color32::from_rgb(142, 151, 166),
+            accent_primary: Color32::from_rgb(59, 110, 201),
             accent_text: Color32::from_rgb(255, 255, 255),
-            status_ok: Color32::from_rgb(74, 222, 128),
-            status_warn: Color32::from_rgb(245, 185, 94),
-            status_error: Color32::from_rgb(240, 120, 120),
-            border_subtle: Color32::from_rgb(46, 46, 46),
-            border_control: Color32::from_rgb(112, 112, 112),
-            border_focus: Color32::from_rgb(212, 102, 72),
+            status_ok: Color32::from_rgb(74, 210, 138),
+            status_warn: Color32::from_rgb(232, 176, 86),
+            status_error: Color32::from_rgb(235, 115, 115),
+            border_subtle: Color32::from_rgb(43, 47, 58),
+            border_control: Color32::from_rgb(106, 114, 130),
+            border_focus: Color32::from_rgb(99, 155, 255),
             focus_ring: Color32::from_rgb(255, 255, 255),
         }
     }
 
-    /// WCAG 2.2 AA Warm Neutral Light theme tokens (studio white canvas + quiet neutral rail + warm terracotta accent).
+    /// WCAG 2.2 AA Paper Light theme tokens (quiet off-white canvas + cool rail + Slate Blue accent).
     #[must_use]
     pub const fn light() -> Self {
         Self {
-            bg_canvas: Color32::from_rgb(255, 255, 255),
-            bg_sidebar: Color32::from_rgb(245, 245, 244),
+            bg_canvas: Color32::from_rgb(250, 250, 251),
+            bg_sidebar: Color32::from_rgb(242, 244, 247),
             bg_elevated: Color32::from_rgb(255, 255, 255),
-            bg_input: Color32::from_rgb(246, 246, 245),
-            text_primary: Color32::from_rgb(23, 23, 23),
-            text_secondary: Color32::from_rgb(82, 82, 82),
-            text_muted: Color32::from_rgb(102, 102, 102),
-            accent_primary: Color32::from_rgb(176, 68, 42),
+            bg_input: Color32::from_rgb(244, 246, 249),
+            text_primary: Color32::from_rgb(24, 28, 35),
+            text_secondary: Color32::from_rgb(85, 94, 109),
+            text_muted: Color32::from_rgb(98, 107, 122),
+            accent_primary: Color32::from_rgb(59, 114, 217),
             accent_text: Color32::from_rgb(255, 255, 255),
-            status_ok: Color32::from_rgb(19, 115, 68),
-            status_warn: Color32::from_rgb(150, 74, 12),
-            status_error: Color32::from_rgb(186, 40, 46),
-            border_subtle: Color32::from_rgb(224, 224, 221),
-            border_control: Color32::from_rgb(138, 138, 136),
-            border_focus: Color32::from_rgb(176, 68, 42),
-            focus_ring: Color32::from_rgb(23, 23, 23),
+            status_ok: Color32::from_rgb(20, 118, 72),
+            status_warn: Color32::from_rgb(148, 86, 14),
+            status_error: Color32::from_rgb(184, 46, 52),
+            border_subtle: Color32::from_rgb(227, 230, 236),
+            border_control: Color32::from_rgb(138, 146, 160),
+            border_focus: Color32::from_rgb(43, 95, 196),
+            focus_ring: Color32::from_rgb(24, 28, 35),
+        }
+    }
+
+    /// Builds theme tokens applying the user's configured [`AccentColor`] preset or custom hex
+    /// while guaranteeing WCAG-AA-compliant `accent_text` contrast.
+    #[must_use]
+    pub fn for_settings(settings: &AppSettings, dark_mode: bool) -> Self {
+        let mut tokens = if dark_mode {
+            Self::dark()
+        } else {
+            Self::light()
+        };
+        let (accent, on_accent) = resolve_accent_pair(&settings.accent_color, dark_mode);
+        tokens.accent_primary = accent;
+        tokens.accent_text = on_accent;
+        tokens.border_focus = accent;
+        tokens
+    }
+
+    /// Subtle translucent tint derived from `accent_primary` (replaces hardcoded rgba literals).
+    #[must_use]
+    pub fn accent_tint(&self, dark_mode: bool) -> Color32 {
+        let a = if dark_mode { 30 } else { 20 };
+        Color32::from_rgba_unmultiplied(
+            self.accent_primary.r(),
+            self.accent_primary.g(),
+            self.accent_primary.b(),
+            a,
+        )
+    }
+
+    /// Subtle warning tint derived from `status_warn`.
+    #[must_use]
+    pub fn warn_tint(&self, dark_mode: bool) -> Color32 {
+        let a = if dark_mode { 34 } else { 24 };
+        Color32::from_rgba_unmultiplied(
+            self.status_warn.r(),
+            self.status_warn.g(),
+            self.status_warn.b(),
+            a,
+        )
+    }
+
+    /// Subtle diff-add background tint centralized inside `ThemeTokens`.
+    #[must_use]
+    pub fn diff_add_bg(dark_mode: bool) -> Color32 {
+        if dark_mode {
+            Color32::from_rgba_unmultiplied(34, 197, 94, 28)
+        } else {
+            Color32::from_rgba_unmultiplied(22, 163, 74, 24)
+        }
+    }
+
+    /// Subtle diff-remove background tint centralized inside `ThemeTokens`.
+    #[must_use]
+    pub fn diff_remove_bg(dark_mode: bool) -> Color32 {
+        if dark_mode {
+            Color32::from_rgba_unmultiplied(239, 68, 68, 30)
+        } else {
+            Color32::from_rgba_unmultiplied(220, 38, 38, 22)
         }
     }
 
@@ -100,9 +161,9 @@ impl ThemeTokens {
     #[must_use]
     pub const fn user_bubble_fill(dark_mode: bool) -> Color32 {
         if dark_mode {
-            Color32::from_rgb(38, 38, 38)
+            Color32::from_rgb(33, 37, 46)
         } else {
-            Color32::from_rgb(242, 242, 240)
+            Color32::from_rgb(239, 242, 246)
         }
     }
 
@@ -110,9 +171,9 @@ impl ThemeTokens {
     #[must_use]
     pub const fn surface_selected(dark_mode: bool) -> Color32 {
         if dark_mode {
-            Color32::from_rgb(42, 42, 42)
+            Color32::from_rgb(38, 42, 52)
         } else {
-            Color32::from_rgb(235, 235, 232)
+            Color32::from_rgb(232, 236, 242)
         }
     }
 
@@ -120,9 +181,9 @@ impl ThemeTokens {
     #[must_use]
     pub const fn callout_fill(dark_mode: bool) -> Color32 {
         if dark_mode {
-            Color32::from_rgb(36, 30, 28)
+            Color32::from_rgb(27, 31, 40)
         } else {
-            Color32::from_rgb(250, 243, 240)
+            Color32::from_rgb(239, 243, 250)
         }
     }
 
@@ -265,12 +326,71 @@ pub fn light_visuals() -> Visuals {
     ThemeTokens::light().visuals(false)
 }
 
-/// Builds a [`fastframe_ui::Theme`] matching Kestrel's WCAG AA Obsidian Dark & Warm Neutral
-/// Light palettes so all `fastframe-ui` and `fastframe-ui-editor` components match Kestrel's design system.
+/// Parses a `#RRGGBB` or `RRGGBB` hex string into an opaque [`Color32`].
 #[must_use]
-pub fn kestrel_fastframe_theme() -> FastframeTheme {
-    let dark_tokens = ThemeTokens::dark();
-    let light_tokens = ThemeTokens::light();
+pub fn parse_hex_color(raw: &str) -> Option<Color32> {
+    let hex = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some(Color32::from_rgb(r, g, b))
+}
+
+/// Resolves an [`AccentColor`] preset or custom hex into `(accent_primary, accent_text)` with
+/// automatic WCAG contrast selection (`#FFFFFF` vs `#111317`).
+#[must_use]
+pub fn resolve_accent_pair(accent: &AccentColor, dark_mode: bool) -> (Color32, Color32) {
+    let primary = match (accent, dark_mode) {
+        (AccentColor::SlateBlue, true) => Color32::from_rgb(59, 110, 201),
+        (AccentColor::SlateBlue, false) => Color32::from_rgb(59, 114, 217),
+        (AccentColor::Sage, true) => Color32::from_rgb(46, 125, 96),
+        (AccentColor::Sage, false) => Color32::from_rgb(42, 128, 96),
+        (AccentColor::SoftIndigo, true) => Color32::from_rgb(91, 94, 201),
+        (AccentColor::SoftIndigo, false) => Color32::from_rgb(95, 99, 207),
+        (AccentColor::MutedAmber, true) => Color32::from_rgb(156, 100, 16),
+        (AccentColor::MutedAmber, false) => Color32::from_rgb(156, 100, 16),
+        (AccentColor::Graphite, true) => Color32::from_rgb(90, 98, 114),
+        (AccentColor::Graphite, false) => Color32::from_rgb(89, 98, 115),
+        (AccentColor::Custom(hex), _) => parse_hex_color(hex).unwrap_or_else(|| {
+            if dark_mode {
+                Color32::from_rgb(59, 110, 201)
+            } else {
+                Color32::from_rgb(59, 114, 217)
+            }
+        }),
+    };
+    let white = Color32::WHITE;
+    let ink = Color32::from_rgb(17, 19, 23);
+    let on_accent = if contrast_ratio(white, primary) >= contrast_ratio(ink, primary) {
+        white
+    } else {
+        ink
+    };
+    (primary, on_accent)
+}
+
+/// Returns the user's configured reading column width in logical pixels (`Task 97440`).
+#[must_use]
+pub const fn reading_max_width(width: ReadingWidth) -> f32 {
+    width.max_width_px()
+}
+
+/// Builds a [`fastframe_ui::Theme`] matching Kestrel's customizable Graphite Dark & Paper Light
+/// palettes so all `fastframe-ui` and `fastframe-ui-editor` components stay synchronized.
+#[must_use]
+pub fn kestrel_fastframe_theme_for_accent(accent: &AccentColor) -> FastframeTheme {
+    let mut dark_tokens = ThemeTokens::dark();
+    let (da, don) = resolve_accent_pair(accent, true);
+    dark_tokens.accent_primary = da;
+    dark_tokens.accent_text = don;
+
+    let mut light_tokens = ThemeTokens::light();
+    let (la, lon) = resolve_accent_pair(accent, false);
+    light_tokens.accent_primary = la;
+    light_tokens.accent_text = lon;
 
     let mut dark = Colors::from_base(
         "Kestrel Dark",
@@ -279,13 +399,13 @@ pub fn kestrel_fastframe_theme() -> FastframeTheme {
             window: dark_tokens.bg_canvas,
             panel: dark_tokens.bg_sidebar,
             surface: dark_tokens.bg_input,
-            surface_hover: Color32::from_rgb(37, 37, 37),
-            surface_active: Color32::from_rgb(48, 48, 48),
+            surface_hover: Color32::from_rgb(35, 39, 48),
+            surface_active: Color32::from_rgb(44, 49, 60),
             outline: dark_tokens.border_control,
             text: dark_tokens.text_primary,
             secondary: dark_tokens.text_secondary,
             accent: dark_tokens.accent_primary,
-            accent_hover: Color32::from_rgb(204, 92, 63),
+            accent_hover: dark_tokens.accent_primary.gamma_multiply(1.12),
             on_accent: dark_tokens.accent_text,
             danger: Color32::from_rgb(196, 54, 60),
             warning: dark_tokens.status_warn,
@@ -303,13 +423,13 @@ pub fn kestrel_fastframe_theme() -> FastframeTheme {
             window: light_tokens.bg_canvas,
             panel: light_tokens.bg_sidebar,
             surface: light_tokens.bg_input,
-            surface_hover: Color32::from_rgb(238, 238, 236),
-            surface_active: Color32::from_rgb(228, 228, 225),
+            surface_hover: Color32::from_rgb(235, 238, 244),
+            surface_active: Color32::from_rgb(225, 230, 238),
             outline: light_tokens.border_control,
             text: light_tokens.text_primary,
             secondary: light_tokens.text_secondary,
             accent: light_tokens.accent_primary,
-            accent_hover: Color32::from_rgb(156, 56, 32),
+            accent_hover: light_tokens.accent_primary.gamma_multiply(0.90),
             on_accent: light_tokens.accent_text,
             danger: light_tokens.status_error,
             warning: light_tokens.status_warn,
@@ -323,14 +443,26 @@ pub fn kestrel_fastframe_theme() -> FastframeTheme {
     FastframeTheme::new("Kestrel", light, dark)
 }
 
+/// Builds a [`fastframe_ui::Theme`] matching Kestrel's default Slate Blue Dark & Light palettes.
+#[must_use]
+pub fn kestrel_fastframe_theme() -> FastframeTheme {
+    kestrel_fastframe_theme_for_accent(&AccentColor::SlateBlue)
+}
+
 /// Builds Kestrel's [`fastframe_ui::Look`] scaled to `font_scale`, keeping Kestrel's own
 /// `egui::Visuals` (with `fastframe-text` coverage/hinting) intact.
 #[must_use]
 pub fn kestrel_fastframe_look(scale: f32) -> Look {
+    kestrel_fastframe_look_for_accent(scale, &AccentColor::SlateBlue)
+}
+
+/// Builds Kestrel's [`fastframe_ui::Look`] synchronized to both `font_scale` and `accent`.
+#[must_use]
+pub fn kestrel_fastframe_look_for_accent(scale: f32, accent: &AccentColor) -> Look {
     let clamped = clamp_font_scale(scale);
     Look::fastframe()
         .named("Kestrel")
-        .with_theme(kestrel_fastframe_theme())
+        .with_theme(kestrel_fastframe_theme_for_accent(accent))
         .with_shape(|shape| {
             shape.radius = 8.0;
             shape.radius_lg = 14.0;
@@ -476,10 +608,27 @@ pub fn apply_theme(ctx: &egui::Context, settings: &AppSettings) {
 
     let target_scale = clamp_font_scale(settings.font_scale);
     let scale_key = Id::unique(LAST_FONT_SCALE_KEY);
+    let accent_key = Id::unique(LAST_ACCENT_KEY);
     let last_applied = ctx.data(|d| d.get_temp::<f32>(scale_key));
-    if last_applied.is_none_or(|prev| (prev - target_scale).abs() > 1e-4) {
-        ctx.data_mut(|d| d.insert_temp(scale_key, target_scale));
-        fastframe_ui::set_look(ctx, kestrel_fastframe_look(target_scale));
+    let last_accent = ctx.data(|d| d.get_temp::<AccentColor>(accent_key));
+    let accent_changed = last_accent.as_ref() != Some(&settings.accent_color);
+    if last_applied.is_none_or(|prev| (prev - target_scale).abs() > 1e-4) || accent_changed {
+        ctx.data_mut(|d| {
+            d.insert_temp(scale_key, target_scale);
+            d.insert_temp(accent_key, settings.accent_color.clone());
+        });
+        ctx.set_visuals_of(
+            egui::Theme::Dark,
+            ThemeTokens::for_settings(settings, true).visuals(true),
+        );
+        ctx.set_visuals_of(
+            egui::Theme::Light,
+            ThemeTokens::for_settings(settings, false).visuals(false),
+        );
+        fastframe_ui::set_look(
+            ctx,
+            kestrel_fastframe_look_for_accent(target_scale, &settings.accent_color),
+        );
         ctx.all_styles_mut(|style| {
             style.text_styles = scaled_text_styles(target_scale);
             style.spacing = scaled_spacing(target_scale);

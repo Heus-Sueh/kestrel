@@ -3049,7 +3049,7 @@ fn render_floating_composer(
                     kestrel_core::domain::ToolApprovalMode::FullAccess => (
                         Icon::CircleAlert,
                         tokens.status_warn,
-                        Color32::from_rgba_unmultiplied(245, 158, 11, if dark_mode { 36 } else { 26 }),
+                        tokens.warn_tint(dark_mode),
                         Stroke::new(1.0, tokens.status_warn),
                     ),
                 };

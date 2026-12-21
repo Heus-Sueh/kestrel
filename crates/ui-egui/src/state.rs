@@ -1541,6 +1541,8 @@ pub struct UiViewState {
     pub supersede_draft_title: String,
     pub supersede_draft_summary: String,
     pub supersede_draft_rationale: String,
+    /// Draft `#RRGGBB` input for custom accent color in `Settings → Appearance` (`Task 97440`).
+    pub accent_hex_draft: String,
     pub learn_generating_material: bool,
     pub learn_guide_expanded: bool,
     /// Active in-session Study Pack generated from the locked `SourceScope`.
@@ -1726,6 +1728,7 @@ impl Default for UiViewState {
             supersede_draft_title: String::new(),
             supersede_draft_summary: String::new(),
             supersede_draft_rationale: String::new(),
+            accent_hex_draft: String::new(),
             learn_generating_material: false,
             learn_guide_expanded: false,
             learn_study_pack: None,
@@ -3721,6 +3724,32 @@ impl UiViewState {
             return None;
         }
         self.settings.font_scale = clamped;
+        Some(AppCommand::UpdateSettings(self.settings.clone()))
+    }
+
+    /// Updates the accent color preset or validated custom hex (`Task 97440`).
+    #[must_use]
+    pub fn set_accent_color(
+        &mut self,
+        accent: kestrel_core::domain::AccentColor,
+    ) -> Option<AppCommand> {
+        if self.settings.accent_color == accent {
+            return None;
+        }
+        self.settings.accent_color = accent;
+        Some(AppCommand::UpdateSettings(self.settings.clone()))
+    }
+
+    /// Updates the reading column width preference (`Comfortable` / `Wide`, `Task 97440`).
+    #[must_use]
+    pub fn set_reading_width(
+        &mut self,
+        width: kestrel_core::domain::ReadingWidth,
+    ) -> Option<AppCommand> {
+        if self.settings.reading_width == width {
+            return None;
+        }
+        self.settings.reading_width = width;
         Some(AppCommand::UpdateSettings(self.settings.clone()))
     }
 

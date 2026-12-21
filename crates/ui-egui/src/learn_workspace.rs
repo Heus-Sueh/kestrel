@@ -69,7 +69,7 @@ pub(crate) fn render_learn_model_picker(
                 .find(|(p, m, _, _)| p == sp && m == sm)
                 .map(|(_, _, lbl, loaded)| {
                     if *loaded {
-                        format!("{lbl} · Carregado")
+                        format!("{lbl} (Carregado)")
                     } else {
                         lbl.clone()
                     }
@@ -175,7 +175,11 @@ pub fn render_learn_workspace(
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                let back_btn = ui.add(FfButton::ghost("← Voltar para Learn").small());
+                let back_btn = ui.add(
+                    FfButton::ghost("Voltar para Learn")
+                        .icon(Icon::ChevronLeft.image(tokens.text_secondary, 14.0))
+                        .small(),
+                );
                 back_btn.widget_info(|| {
                     WidgetInfo::labeled(Role::Button, true, "Voltar para Learn Home")
                 });

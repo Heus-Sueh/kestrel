@@ -51,21 +51,7 @@ pub fn render_learn_home(
     let due_total = state.learn_total_due_flashcards;
     if due_total > 0 {
         let dark = ui.visuals().dark_mode;
-        let fill = if dark {
-            egui::Color32::from_rgba_unmultiplied(
-                tokens.accent_primary.r(),
-                tokens.accent_primary.g(),
-                tokens.accent_primary.b(),
-                26,
-            )
-        } else {
-            egui::Color32::from_rgba_unmultiplied(
-                tokens.accent_primary.r(),
-                tokens.accent_primary.g(),
-                tokens.accent_primary.b(),
-                18,
-            )
-        };
+        let fill = tokens.accent_tint(dark);
         Frame::NONE
             .fill(fill)
             .stroke(Stroke::new(1.0, tokens.accent_primary))
@@ -131,21 +117,21 @@ pub fn render_learn_home(
             LearnCreateMode::SourceNotebook,
             Icon::BookOpen,
             "Novo Caderno",
-            "SourceScope fechado para PDFs, Markdown, CSVs ou código (estilo NotebookLM).",
+            "Reúna PDFs, notas, CSVs ou código em um caderno fechado com citações verificáveis.",
             "Criar caderno",
         ),
         (
             LearnCreateMode::ProjectPath,
             Icon::LayoutGrid,
             "Trilha de Projeto",
-            "Passos guiados que terminam em um capstone verificado no workspace (estilo Skillshare).",
+            "Passos práticos em sequência até concluir um projeto verificado no workspace.",
             "Criar trilha",
         ),
         (
             LearnCreateMode::FromWorkspace,
             Icon::Terminal,
             "Aprender do Workspace",
-            "Transforme um arquivo do projeto ou erro de teste/compilação em micro-exercício.",
+            "Transforme um arquivo do projeto ou erro de teste em um micro-exercício guiado.",
             "Usar workspace",
         ),
     ];
