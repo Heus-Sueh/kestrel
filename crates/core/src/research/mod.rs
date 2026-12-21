@@ -1,8 +1,14 @@
 //! `M14 — Deep Research Agent`: domain types, deterministic quote-grounded verification,
 //! contradiction detection, and structured report builders.
 
+pub mod pipeline;
 pub mod types;
 pub mod verify;
+
+pub use pipeline::{
+    DeepResearchDeps, DeepResearchRequest, DeepResearchRunner, SessionUpdateHook,
+    export_research_report,
+};
 
 pub use types::{
     CandidateClaim, ClaimCitation, ClaimVerificationStatus, ConfidenceLevel, ResearchBudget,
