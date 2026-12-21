@@ -41,39 +41,15 @@ pub fn lifecycle_colors(
     lifecycle: ResourceLifecycleState,
     tokens: &ThemeTokens,
 ) -> (Color32, Color32) {
+    let dark_mode = tokens.bg_canvas.r() < 128;
     match lifecycle {
-        ResourceLifecycleState::Existing => (
-            tokens.text_primary,
-            Color32::from_rgba_unmultiplied(125, 211, 252, 24),
-        ),
-        ResourceLifecycleState::Created => (
-            tokens.status_ok,
-            Color32::from_rgba_unmultiplied(
-                tokens.status_ok.r(),
-                tokens.status_ok.g(),
-                tokens.status_ok.b(),
-                26,
-            ),
-        ),
-        ResourceLifecycleState::Modified => (
-            tokens.status_warn,
-            Color32::from_rgba_unmultiplied(
-                tokens.status_warn.r(),
-                tokens.status_warn.g(),
-                tokens.status_warn.b(),
-                28,
-            ),
-        ),
+        ResourceLifecycleState::Existing => (tokens.text_primary, tokens.accent_tint(dark_mode)),
+        ResourceLifecycleState::Created => (tokens.status_ok, tokens.ok_tint(dark_mode)),
+        ResourceLifecycleState::Modified => (tokens.status_warn, tokens.warn_tint(dark_mode)),
         ResourceLifecycleState::Planned => (tokens.text_muted, tokens.bg_input),
-        ResourceLifecycleState::Deleted | ResourceLifecycleState::Unavailable => (
-            tokens.status_error,
-            Color32::from_rgba_unmultiplied(
-                tokens.status_error.r(),
-                tokens.status_error.g(),
-                tokens.status_error.b(),
-                26,
-            ),
-        ),
+        ResourceLifecycleState::Deleted | ResourceLifecycleState::Unavailable => {
+            (tokens.status_error, tokens.error_tint(dark_mode))
+        }
     }
 }
 
@@ -92,25 +68,10 @@ pub fn render_inline_resource_chip(
     let (dot_color, _) = lifecycle_colors(resource.lifecycle, tokens);
     let is_planned = resource.lifecycle == ResourceLifecycleState::Planned;
     let border = match resource.lifecycle {
-        ResourceLifecycleState::Created => Color32::from_rgba_unmultiplied(
-            tokens.status_ok.r(),
-            tokens.status_ok.g(),
-            tokens.status_ok.b(),
-            110,
-        ),
-        ResourceLifecycleState::Modified => Color32::from_rgba_unmultiplied(
-            tokens.status_warn.r(),
-            tokens.status_warn.g(),
-            tokens.status_warn.b(),
-            115,
-        ),
+        ResourceLifecycleState::Created => tokens.status_ok.linear_multiply(0.55),
+        ResourceLifecycleState::Modified => tokens.status_warn.linear_multiply(0.55),
         ResourceLifecycleState::Unavailable | ResourceLifecycleState::Deleted => {
-            Color32::from_rgba_unmultiplied(
-                tokens.status_error.r(),
-                tokens.status_error.g(),
-                tokens.status_error.b(),
-                120,
-            )
+            tokens.status_error.linear_multiply(0.55)
         }
         _ => tokens.border_subtle,
     };
@@ -721,12 +682,7 @@ pub fn render_resource_preview_pane(
     match &payload.preview_kind {
         PreviewKind::Unavailable { reason } => {
             Frame::NONE
-                .fill(Color32::from_rgba_unmultiplied(
-                    tokens.status_error.r(),
-                    tokens.status_error.g(),
-                    tokens.status_error.b(),
-                    20,
-                ))
+                .fill(tokens.error_tint(ui.visuals().dark_mode))
                 .stroke(Stroke::new(1.0, tokens.status_error))
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(Margin::same(14))

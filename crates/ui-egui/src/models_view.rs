@@ -822,7 +822,8 @@ fn render_catalog_row(
                             )
                             .fill(tokens.accent_primary)
                             .stroke(Stroke::NONE)
-                            .corner_radius(CornerRadius::same(8)),
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(egui::vec2(0.0, 26.0)),
                         );
                         dl_btn.widget_info(|| {
                             WidgetInfo::labeled(Role::Button, true, format!("Download {model_id}"))
@@ -857,7 +858,10 @@ fn render_catalog_row(
                                     Button::new(
                                         RichText::new("Delete").small().color(tokens.status_error),
                                     )
-                                    .frame(false),
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::new(1.0, tokens.border_subtle))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .min_size(egui::vec2(0.0, 26.0)),
                                 )
                                 .on_disabled_hover_text(
                                     "Wait for model operation to finish before deleting",
@@ -865,7 +869,7 @@ fn render_catalog_row(
                             if del_btn.has_focus() {
                                 ui.painter().rect_stroke(
                                     del_btn.rect,
-                                    CornerRadius::same(6),
+                                    CornerRadius::same(8),
                                     Stroke::new(2.0, tokens.focus_ring),
                                     egui::StrokeKind::Outside,
                                 );
@@ -885,7 +889,15 @@ fn render_catalog_row(
                             }
                         }
 
-                        let opts_btn = ui.small_button("Options");
+                        let opts_btn = ui.add(
+                            Button::new(
+                                RichText::new("Options").small().color(tokens.text_primary),
+                            )
+                            .fill(tokens.bg_input)
+                            .stroke(Stroke::new(1.0, tokens.border_subtle))
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(egui::vec2(0.0, 26.0)),
+                        );
                         opts_btn.widget_info(|| {
                             WidgetInfo::labeled(
                                 Role::Button,
@@ -912,7 +924,18 @@ fn render_catalog_row(
                                     _ => "Unload",
                                 };
                                 let unload_btn = ui
-                                    .add_enabled(!row.is_busy, Button::new(unload_text).small())
+                                    .add_enabled(
+                                        !row.is_busy,
+                                        Button::new(
+                                            RichText::new(unload_text)
+                                                .small()
+                                                .color(tokens.text_primary),
+                                        )
+                                        .fill(tokens.bg_input)
+                                        .stroke(Stroke::new(1.0, tokens.border_subtle))
+                                        .corner_radius(CornerRadius::same(8))
+                                        .min_size(egui::vec2(0.0, 26.0)),
+                                    )
                                     .on_disabled_hover_text(
                                         "Model lifecycle operation in progress",
                                     );
@@ -941,7 +964,8 @@ fn render_catalog_row(
                                             )
                                             .fill(tokens.accent_primary)
                                             .stroke(Stroke::NONE)
-                                            .corner_radius(CornerRadius::same(8)),
+                                            .corner_radius(CornerRadius::same(8))
+                                            .min_size(egui::vec2(0.0, 26.0)),
                                         )
                                         .on_disabled_hover_text(
                                             "Model lifecycle operation in progress",
@@ -985,7 +1009,8 @@ fn render_catalog_row(
                                         )
                                         .fill(tokens.accent_primary)
                                         .stroke(Stroke::NONE)
-                                        .corner_radius(CornerRadius::same(8)),
+                                        .corner_radius(CornerRadius::same(8))
+                                        .min_size(egui::vec2(0.0, 26.0)),
                                     )
                                     .on_disabled_hover_text(
                                         "Model lifecycle operation in progress",

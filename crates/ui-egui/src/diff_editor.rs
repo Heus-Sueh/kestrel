@@ -263,7 +263,7 @@ pub fn render_workspace_diff_editor(
     if edit.status == StagedEditStatus::Conflict {
         ui.add_space(6.0);
         Frame::NONE
-            .fill(Color32::from_rgba_unmultiplied(239, 68, 68, 22))
+            .fill(tokens.error_tint(ui.visuals().dark_mode))
             .stroke(Stroke::new(1.0, tokens.status_error))
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::symmetric(10, 8))
@@ -716,20 +716,13 @@ pub(crate) fn status_badge_colors(
     dark_mode: bool,
 ) -> (Color32, Color32) {
     match status {
-        StagedEditStatus::Pending | StagedEditStatus::Accepted => (
-            Color32::from_rgba_unmultiplied(245, 158, 11, if dark_mode { 36 } else { 28 }),
-            tokens.status_warn,
-        ),
-        StagedEditStatus::Applied => (
-            Color32::from_rgba_unmultiplied(34, 197, 94, if dark_mode { 36 } else { 28 }),
-            tokens.status_ok,
-        ),
+        StagedEditStatus::Pending | StagedEditStatus::Accepted => {
+            (tokens.warn_tint(dark_mode), tokens.status_warn)
+        }
+        StagedEditStatus::Applied => (tokens.ok_tint(dark_mode), tokens.status_ok),
         StagedEditStatus::Rejected | StagedEditStatus::RolledBack => {
             (tokens.bg_elevated, tokens.text_muted)
         }
-        StagedEditStatus::Conflict => (
-            Color32::from_rgba_unmultiplied(239, 68, 68, if dark_mode { 36 } else { 28 }),
-            tokens.status_error,
-        ),
+        StagedEditStatus::Conflict => (tokens.error_tint(dark_mode), tokens.status_error),
     }
 }

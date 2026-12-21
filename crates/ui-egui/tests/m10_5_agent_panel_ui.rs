@@ -243,14 +243,19 @@ fn chat_header_owns_project_context_without_model_picker_or_session_tabs() {
         .join("\n");
 
     assert!(
-        !painted_text.contains("Workspace Alpha"),
-        "chat header must remain uncluttered without the removable project chip: {painted_text}"
+        painted_text.contains("Workspace Alpha"),
+        "active project context must remain clearly indicated when a project is open: {painted_text}"
     );
     assert!(!painted_text.contains("Project:"));
     assert!(
         !labels
             .iter()
             .any(|label| label == "Remove project from this chat")
+    );
+    assert!(
+        labels
+            .iter()
+            .any(|label| label == "Leave project Workspace Alpha")
     );
     assert!(labels.iter().any(|label| label == "Web search"));
     assert!(labels.iter().any(|label| label == "Plan mode"));

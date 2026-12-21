@@ -600,6 +600,30 @@ fn render_active_conversation_header_contents(
             persisted_conv = Some(conv);
         }
 
+        if let Some(proj_name) = state.active_project().map(|p| p.name.clone()) {
+            let dark_mode = ui.visuals().dark_mode;
+            let proj_btn = ui
+                .add(
+                    Button::new(
+                        RichText::new(proj_name.clone())
+                            .small()
+                            .strong()
+                            .color(tokens.accent_primary),
+                    )
+                    .fill(tokens.accent_tint(dark_mode))
+                    .stroke(Stroke::new(1.0, tokens.border_subtle))
+                    .corner_radius(CornerRadius::same(12))
+                    .min_size(Vec2::new(0.0, 24.0)),
+                )
+                .on_hover_text("Active project — click to manage projects");
+            proj_btn.widget_info(|| {
+                WidgetInfo::labeled(Role::Button, true, format!("Active project: {proj_name}"))
+            });
+            if proj_btn.clicked() {
+                state.open_projects();
+            }
+        }
+
         if state.installed_models().len() > 1 || state.settings.advanced_mode {
             render_model_picker_combo(ui, state, tokens, "kestrel_chat_model_picker", on_command);
         }
@@ -3543,6 +3567,33 @@ fn render_empty_chat_view(
                 ui.horizontal_wrapped(|ui| {
                     if state.settings.sidebar_collapsed {
                         render_expand_sidebar_button(ui, state, tokens, on_command);
+                    }
+                    if let Some(proj_name) = state.active_project().map(|p| p.name.clone()) {
+                        let dark_mode = ui.visuals().dark_mode;
+                        let proj_btn = ui
+                            .add(
+                                Button::new(
+                                    RichText::new(proj_name.clone())
+                                        .small()
+                                        .strong()
+                                        .color(tokens.accent_primary),
+                                )
+                                .fill(tokens.accent_tint(dark_mode))
+                                .stroke(Stroke::new(1.0, tokens.border_subtle))
+                                .corner_radius(CornerRadius::same(12))
+                                .min_size(Vec2::new(0.0, 24.0)),
+                            )
+                            .on_hover_text("Active project — click to manage projects");
+                        proj_btn.widget_info(|| {
+                            WidgetInfo::labeled(
+                                Role::Button,
+                                true,
+                                format!("Active project: {proj_name}"),
+                            )
+                        });
+                        if proj_btn.clicked() {
+                            state.open_projects();
+                        }
                     }
                     if state.installed_models().len() > 1 || state.settings.advanced_mode {
                         render_model_picker_combo(

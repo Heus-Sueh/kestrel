@@ -137,6 +137,30 @@ impl ThemeTokens {
         )
     }
 
+    /// Subtle success tint derived from `status_ok`.
+    #[must_use]
+    pub fn ok_tint(&self, dark_mode: bool) -> Color32 {
+        let a = if dark_mode { 32 } else { 22 };
+        Color32::from_rgba_unmultiplied(
+            self.status_ok.r(),
+            self.status_ok.g(),
+            self.status_ok.b(),
+            a,
+        )
+    }
+
+    /// Subtle error/conflict tint derived from `status_error`.
+    #[must_use]
+    pub fn error_tint(&self, dark_mode: bool) -> Color32 {
+        let a = if dark_mode { 32 } else { 22 };
+        Color32::from_rgba_unmultiplied(
+            self.status_error.r(),
+            self.status_error.g(),
+            self.status_error.b(),
+            a,
+        )
+    }
+
     /// Subtle diff-add background tint centralized inside `ThemeTokens`.
     #[must_use]
     pub fn diff_add_bg(dark_mode: bool) -> Color32 {

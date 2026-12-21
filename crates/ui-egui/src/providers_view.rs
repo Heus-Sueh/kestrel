@@ -110,10 +110,10 @@ pub fn render_providers_view(
                 let selected = !is_adding_new && pid == current_id;
                 let mut label = name.clone();
                 if !enabled {
-                    label.push_str(" · Disabled");
+                    label.push_str(" (Disabled)");
                 }
                 if insecure_http {
-                    label.push_str(" · Insecure HTTP");
+                    label.push_str(" (Insecure HTTP)");
                 }
                 let text_color = if insecure_http {
                     tokens.status_warn
@@ -309,9 +309,16 @@ pub fn render_providers_view(
 
                 if !is_builtin_lemonade {
                     let del_btn = ui.add(
-                        fastframe_ui::Button::destructive("Delete Provider")
-                            .accessibility_label("Delete Provider"),
+                        egui::Button::new(
+                            RichText::new("Delete Provider").color(tokens.status_error),
+                        )
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::new(1.0, tokens.border_subtle))
+                        .corner_radius(CornerRadius::same(8))
+                        .min_size(egui::vec2(0.0, 30.0)),
                     );
+                    del_btn
+                        .widget_info(|| WidgetInfo::labeled(Role::Button, true, "Delete Provider"));
                     if del_btn.clicked() {
                         request_delete = true;
                     }
@@ -1154,7 +1161,7 @@ fn format_model_metadata(row: &ProviderModelRow) -> Option<String> {
         let gib = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
         parts.push(format!("{gib:.1} GiB"));
     }
-    (!parts.is_empty()).then(|| parts.join(" · "))
+    (!parts.is_empty()).then(|| parts.join("  "))
 }
 
 fn provider_status_color(provider: &ProviderUiState, tokens: &ThemeTokens) -> Color32 {

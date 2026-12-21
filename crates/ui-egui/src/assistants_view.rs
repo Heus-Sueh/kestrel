@@ -111,7 +111,7 @@ pub fn render_assistants_view(
                     (
                         pid.clone(),
                         m.id.clone(),
-                        format!("{} · {}", m.display_name, pname),
+                        format!("{} ({pname})", m.display_name),
                     )
                 })
         })
@@ -265,7 +265,13 @@ pub fn render_assistants_view(
                     duplicate_for = Some(assistant.clone());
                 }
 
-                let del_btn = ui.add(FfButton::destructive("Delete").small());
+                let del_btn = ui.add(
+                    egui::Button::new(RichText::new("Delete").small().color(tokens.status_error))
+                        .fill(egui::Color32::TRANSPARENT)
+                        .stroke(Stroke::new(1.0, tokens.border_subtle))
+                        .corner_radius(CornerRadius::same(8))
+                        .min_size(egui::vec2(0.0, 26.0)),
+                );
                 del_btn.widget_info(|| {
                     WidgetInfo::labeled(
                         Role::Button,
@@ -332,7 +338,7 @@ fn render_assistant_editor_card(
         ui.add_space(4.0);
         ui.label(
             RichText::new(
-                "Sections: 1. Identity · 2. Model · 3. Instructions · 4. Knowledge · 5. Skills · 6. Tools · 7. Behavior · 8. Evaluation · 9. History",
+                "Identity, Model, Instructions, Knowledge, Skills, Tools, Behavior, Evaluation, History",
             )
             .small()
             .color(tokens.text_muted),

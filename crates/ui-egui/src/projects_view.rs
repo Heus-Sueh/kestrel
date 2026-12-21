@@ -181,12 +181,19 @@ fn render_project_workbench(
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(format!("{} · Workbench", project.name))
-                        .strong()
-                        .size(15.0)
-                        .color(tokens.text_primary),
-                );
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(&project.name)
+                            .strong()
+                            .size(15.0)
+                            .color(tokens.text_primary),
+                    );
+                    ui.label(
+                        RichText::new("Workbench")
+                            .small()
+                            .color(tokens.text_muted),
+                    );
+                });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let refresh_btn = ui.add(FfButton::new("Refresh Artifacts").small());
                     refresh_btn.widget_info(|| {
@@ -956,15 +963,17 @@ fn render_project_card(
                     });
                     egui::Popup::menu(&more_btn)
                         .id(Id::unique(("kestrel_project_menu", project.id.as_str())))
+                        .align(egui::RectAlign::BOTTOM_END)
                         .show(|ui| {
-                            ui.set_min_width(156.0);
-                            let new_sess_btn = ui.add(
-                                Button::new(
-                                    RichText::new("New session").color(tokens.text_primary),
+                            ui.set_width(164.0);
+                            let menu_btn = |ui: &mut Ui, label: &str, color: egui::Color32| {
+                                ui.add(
+                                    Button::new(RichText::new(label).color(color))
+                                        .frame(false)
+                                        .min_size(egui::vec2(160.0, 28.0)),
                                 )
-                                .frame(false)
-                                .min_size(egui::vec2(ui.available_width(), 28.0)),
-                            );
+                            };
+                            let new_sess_btn = menu_btn(ui, "New session", tokens.text_primary);
                             new_sess_btn.widget_info(|| {
                                 WidgetInfo::labeled(
                                     Role::MenuItem,
@@ -982,11 +991,7 @@ fn render_project_card(
                                 ui.close();
                             }
 
-                            let wb_btn = ui.add(
-                                Button::new(RichText::new("Workbench").color(tokens.text_primary))
-                                    .frame(false)
-                                    .min_size(egui::vec2(ui.available_width(), 28.0)),
-                            );
+                            let wb_btn = menu_btn(ui, "Workbench", tokens.text_primary);
                             wb_btn.widget_info(|| {
                                 WidgetInfo::labeled(
                                     Role::MenuItem,
@@ -1002,11 +1007,7 @@ fn render_project_card(
                                 ui.close();
                             }
 
-                            let edit_btn = ui.add(
-                                Button::new(RichText::new("Edit").color(tokens.text_primary))
-                                    .frame(false)
-                                    .min_size(egui::vec2(ui.available_width(), 28.0)),
-                            );
+                            let edit_btn = menu_btn(ui, "Edit", tokens.text_primary);
                             edit_btn.widget_info(|| {
                                 WidgetInfo::labeled(
                                     Role::MenuItem,
@@ -1024,11 +1025,7 @@ fn render_project_card(
                             } else {
                                 "Archive"
                             };
-                            let arch_btn = ui.add(
-                                Button::new(RichText::new(arch_label).color(tokens.text_primary))
-                                    .frame(false)
-                                    .min_size(egui::vec2(ui.available_width(), 28.0)),
-                            );
+                            let arch_btn = menu_btn(ui, arch_label, tokens.text_primary);
                             arch_btn.widget_info(|| {
                                 WidgetInfo::labeled(
                                     Role::MenuItem,
@@ -1046,11 +1043,7 @@ fn render_project_card(
 
                             ui.separator();
 
-                            let del_btn = ui.add(
-                                Button::new(RichText::new("Delete").color(tokens.status_error))
-                                    .frame(false)
-                                    .min_size(egui::vec2(ui.available_width(), 28.0)),
-                            );
+                            let del_btn = menu_btn(ui, "Delete", tokens.status_error);
                             del_btn.widget_info(|| {
                                 WidgetInfo::labeled(
                                     Role::MenuItem,

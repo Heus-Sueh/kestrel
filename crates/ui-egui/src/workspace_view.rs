@@ -57,7 +57,7 @@ pub fn render_workspace_overview(
             Icon::Assistants,
             "Assistants & Models",
             format!(
-                "{} assistants · {model_count} models ({loaded_count} loaded)",
+                "{} assistants, {model_count} models ({loaded_count} loaded)",
                 state.assistants.len()
             ),
             "Reusable persona presets wrapping any base model without changing model weights.",
@@ -67,7 +67,7 @@ pub fn render_workspace_overview(
             Icon::BookOpen,
             "Knowledge",
             format!(
-                "{} projects · {doc_count} indexed files",
+                "{} projects, {doc_count} indexed files",
                 state.projects.len()
             ),
             "Project sources, documents, and retrieval provenance backed by FTS5 + Vector RRF.",
@@ -76,7 +76,7 @@ pub fn render_workspace_overview(
         (
             Icon::FileText,
             "Skills",
-            format!("{enabled_skills} enabled · {} total", state.skills.len()),
+            format!("{enabled_skills} enabled of {}", state.skills.len()),
             "Modular SKILL.md playbooks loaded progressively and invoked in chat.",
             2,
         ),
@@ -91,7 +91,7 @@ pub fn render_workspace_overview(
             Icon::Wrench,
             "Tools",
             format!(
-                "{} MCP servers · {mcp_tools} MCP tools",
+                "{} MCP servers, {mcp_tools} MCP tools",
                 state.mcp_servers.len()
             ),
             "Built-in Coding/Work/Web/Task tools and local stdio MCP integrations.",
@@ -100,7 +100,7 @@ pub fn render_workspace_overview(
         (
             Icon::Models,
             "Base Models",
-            format!("{loaded_count} loaded · {model_count} catalog entries"),
+            format!("{loaded_count} loaded of {model_count} catalog entries"),
             "Download, load, unload, and configure inference runtimes.",
             5,
         ),

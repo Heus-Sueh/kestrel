@@ -427,7 +427,45 @@ fn render_sidebar_contents(
     );
 
     ui.add_space(14.0);
-    ui.label(RichText::new("Chats").small().color(tokens.text_muted));
+    let active_project_header = state
+        .active_project()
+        .map(|p| (p.id.clone(), p.name.clone()));
+    if let Some((_pid, project_name)) = &active_project_header {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            ui.add(Icon::Folder.image(tokens.accent_primary, 13.0));
+            ui.add(
+                egui::Label::new(
+                    RichText::new(project_name)
+                        .small()
+                        .strong()
+                        .color(tokens.text_primary),
+                )
+                .truncate(),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let clear_btn = ui
+                    .add(
+                        Button::new(icon_atom(Icon::Close, 12.0, tokens.text_muted))
+                            .frame(false)
+                            .min_size(Vec2::splat(20.0)),
+                    )
+                    .on_hover_text("Leave project filter and show all chats");
+                clear_btn.widget_info(|| {
+                    WidgetInfo::labeled(Role::Button, true, format!("Leave project {project_name}"))
+                });
+                if clear_btn.clicked() {
+                    let mut cmds = Vec::new();
+                    state.select_project(None, &mut cmds);
+                    for cmd in cmds {
+                        on_command(cmd);
+                    }
+                }
+            });
+        });
+    } else {
+        ui.label(RichText::new("Chats").small().color(tokens.text_muted));
+    }
     ui.add_space(6.0);
 
     let footer_height = btn_h + 18.0;
@@ -454,11 +492,12 @@ fn render_sidebar_contents(
                 .collect();
 
             if visible_convs.is_empty() {
-                ui.label(
-                    RichText::new("No chats yet.")
-                        .small()
-                        .color(tokens.text_muted),
-                );
+                let empty_msg = if active_project_header.is_some() {
+                    "No chats in this project yet."
+                } else {
+                    "No chats yet."
+                };
+                ui.label(RichText::new(empty_msg).small().color(tokens.text_muted));
                 return;
             }
 

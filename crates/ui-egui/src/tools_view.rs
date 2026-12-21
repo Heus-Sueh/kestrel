@@ -29,7 +29,7 @@ pub fn render_settings_tools(
                         .color(tokens.text_primary),
                 );
                 ui.add_space(6.0);
-                let summary = format!("{server_count} servers · {tool_count} tools");
+                let summary = format!("{server_count} servers, {tool_count} tools");
                 let summary_color = if tool_count > 0 {
                     tokens.status_ok
                 } else {
@@ -249,7 +249,7 @@ fn render_mcp_server_card(
         McpServerStatus::Disconnected => ("Disconnected".to_owned(), tokens.text_secondary),
         McpServerStatus::Connecting => ("Connecting…".to_owned(), tokens.status_warn),
         McpServerStatus::Connected { tools } => (
-            format!("Connected · {} tools", tools.len()),
+            format!("Connected ({} tools)", tools.len()),
             tokens.status_ok,
         ),
         McpServerStatus::Error(_) => ("Error".to_owned(), tokens.status_error),
@@ -414,7 +414,13 @@ fn render_mcp_server_card(
                 state.begin_edit_mcp_server(server);
             }
 
-            let del_btn = ui.add(FfButton::destructive("Delete").small());
+            let del_btn = ui.add(
+                egui::Button::new(RichText::new("Delete").small().color(tokens.status_error))
+                    .fill(egui::Color32::TRANSPARENT)
+                    .stroke(Stroke::new(1.0, tokens.border_subtle))
+                    .corner_radius(CornerRadius::same(8))
+                    .min_size(egui::vec2(0.0, 26.0)),
+            );
             del_btn.widget_info(|| {
                 WidgetInfo::labeled(
                     Role::Button,
