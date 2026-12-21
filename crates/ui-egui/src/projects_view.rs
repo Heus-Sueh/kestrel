@@ -29,7 +29,7 @@ pub fn render_projects_view(
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let new_btn = ui
                 .add(
-                    FfButton::primary("New Project")
+                    FfButton::primary("New project")
                         .icon(Icon::Plus.image(tokens.accent_text, 14.0))
                         .disabled(is_editing),
                 )
@@ -888,10 +888,10 @@ fn render_project_card(
         .fill(tokens.bg_elevated)
         .stroke(Stroke::new(1.0, border))
         .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::same(16))
+        .inner_margin(Margin::symmetric(16, 12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
+            ui.horizontal(|ui| {
                 ui.add(Icon::Folder.image(
                     if is_active {
                         tokens.accent_primary
@@ -927,15 +927,162 @@ fn render_project_card(
                         .small(),
                     );
                 }
-                ui.add(
-                    Tag::custom(
-                        format!("{chat_count} chats"),
-                        tokens.bg_sidebar,
-                        tokens.text_secondary,
-                        tokens.border_subtle,
-                    )
-                    .small(),
-                );
+                let chats_label = if chat_count == 1 {
+                    "1 chat".to_owned()
+                } else {
+                    format!("{chat_count} chats")
+                };
+                ui.label(RichText::new(chats_label).small().color(tokens.text_muted));
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let more_btn = ui
+                        .add(
+                            Button::new(icon_atom(
+                                Icon::MoreHorizontal,
+                                15.0,
+                                tokens.text_secondary,
+                            ))
+                            .frame(false)
+                            .min_size(Vec2::splat(28.0)),
+                        )
+                        .on_hover_text("Project actions");
+                    more_btn.widget_info(|| {
+                        WidgetInfo::labeled(
+                            Role::Button,
+                            true,
+                            format!("More actions for project {}", project.name),
+                        )
+                    });
+                    egui::Popup::menu(&more_btn)
+                        .id(Id::unique(("kestrel_project_menu", project.id.as_str())))
+                        .show(|ui| {
+                            ui.set_min_width(156.0);
+                            let new_sess_btn = ui.add(
+                                Button::new(
+                                    RichText::new("New session").color(tokens.text_primary),
+                                )
+                                .frame(false)
+                                .min_size(egui::vec2(ui.available_width(), 28.0)),
+                            );
+                            new_sess_btn.widget_info(|| {
+                                WidgetInfo::labeled(
+                                    Role::MenuItem,
+                                    true,
+                                    format!("New session in project {}", project.name),
+                                )
+                            });
+                            if new_sess_btn.clicked() {
+                                let mut cmds = Vec::new();
+                                state.select_project(Some(project.id.clone()), &mut cmds);
+                                state.new_session_in_project(Some(project.id.clone()), &mut cmds);
+                                for cmd in cmds {
+                                    on_command(cmd);
+                                }
+                                ui.close();
+                            }
+
+                            let wb_btn = ui.add(
+                                Button::new(RichText::new("Workbench").color(tokens.text_primary))
+                                    .frame(false)
+                                    .min_size(egui::vec2(ui.available_width(), 28.0)),
+                            );
+                            wb_btn.widget_info(|| {
+                                WidgetInfo::labeled(
+                                    Role::MenuItem,
+                                    true,
+                                    format!("Open artifact workbench for {}", project.name),
+                                )
+                            });
+                            if wb_btn.clicked() {
+                                state.workbench_project_id = Some(project.id.clone());
+                                on_command(AppCommand::ListProjectArtifactVersions {
+                                    project_id: project.id.clone(),
+                                });
+                                ui.close();
+                            }
+
+                            let edit_btn = ui.add(
+                                Button::new(RichText::new("Edit").color(tokens.text_primary))
+                                    .frame(false)
+                                    .min_size(egui::vec2(ui.available_width(), 28.0)),
+                            );
+                            edit_btn.widget_info(|| {
+                                WidgetInfo::labeled(
+                                    Role::MenuItem,
+                                    true,
+                                    format!("Edit project {}", project.name),
+                                )
+                            });
+                            if edit_btn.clicked() {
+                                state.begin_edit_project(project);
+                                ui.close();
+                            }
+
+                            let arch_label = if project.archived {
+                                "Unarchive"
+                            } else {
+                                "Archive"
+                            };
+                            let arch_btn = ui.add(
+                                Button::new(RichText::new(arch_label).color(tokens.text_primary))
+                                    .frame(false)
+                                    .min_size(egui::vec2(ui.available_width(), 28.0)),
+                            );
+                            arch_btn.widget_info(|| {
+                                WidgetInfo::labeled(
+                                    Role::MenuItem,
+                                    true,
+                                    format!("{arch_label} project {}", project.name),
+                                )
+                            });
+                            if arch_btn.clicked() {
+                                on_command(AppCommand::ArchiveProject {
+                                    project_id: project.id.clone(),
+                                    archived: !project.archived,
+                                });
+                                ui.close();
+                            }
+
+                            ui.separator();
+
+                            let del_btn = ui.add(
+                                Button::new(RichText::new("Delete").color(tokens.status_error))
+                                    .frame(false)
+                                    .min_size(egui::vec2(ui.available_width(), 28.0)),
+                            );
+                            del_btn.widget_info(|| {
+                                WidgetInfo::labeled(
+                                    Role::MenuItem,
+                                    true,
+                                    format!("Delete project {}", project.name),
+                                )
+                            });
+                            if del_btn.clicked() {
+                                state.request_delete_project(
+                                    project.id.clone(),
+                                    project.name.clone(),
+                                );
+                                ui.close();
+                            }
+                        });
+
+                    let open_btn = ui.add(FfButton::primary("Open").small());
+                    open_btn.widget_info(|| {
+                        WidgetInfo::labeled(
+                            Role::Button,
+                            true,
+                            format!("Open project {}", project.name),
+                        )
+                    });
+                    if open_btn.clicked() {
+                        let mut cmds = Vec::new();
+                        state.open_project(project.id.clone(), &mut cmds);
+                        for cmd in cmds {
+                            on_command(cmd);
+                        }
+                    }
+                });
             });
 
             if !project.goal.trim().is_empty() {
@@ -947,7 +1094,7 @@ fn render_project_card(
                 );
             }
             if let Some(ref root) = project.root_dir {
-                ui.add_space(4.0);
+                ui.add_space(2.0);
                 ui.label(
                     RichText::new(root)
                         .monospace()
@@ -1026,7 +1173,7 @@ fn render_project_card(
                                 format!("Shared file path for project {}", project.name),
                             )
                         });
-                        let add_btn = ui.add(FfButton::new("Index File").small());
+                        let add_btn = ui.add(FfButton::new("Index file").small());
                         add_btn.widget_info(|| {
                             WidgetInfo::labeled(
                                 Role::Button,
@@ -1047,104 +1194,5 @@ fn render_project_card(
                     }
                 });
             }
-
-            ui.add_space(12.0);
-            ui.horizontal_wrapped(|ui| {
-                let open_btn = ui.add(FfButton::primary("Open").small());
-                open_btn.widget_info(|| {
-                    WidgetInfo::labeled(
-                        Role::Button,
-                        true,
-                        format!("Open project {}", project.name),
-                    )
-                });
-                if open_btn.clicked() {
-                    let mut cmds = Vec::new();
-                    state.open_project(project.id.clone(), &mut cmds);
-                    for cmd in cmds {
-                        on_command(cmd);
-                    }
-                }
-
-                let new_sess_btn = ui.add(
-                    FfButton::new("New Session")
-                        .icon(Icon::Plus.image(tokens.text_primary, 13.0))
-                        .small(),
-                );
-                new_sess_btn.widget_info(|| {
-                    WidgetInfo::labeled(
-                        Role::Button,
-                        true,
-                        format!("New session in project {}", project.name),
-                    )
-                });
-                if new_sess_btn.clicked() {
-                    let mut cmds = Vec::new();
-                    state.select_project(Some(project.id.clone()), &mut cmds);
-                    state.new_session_in_project(Some(project.id.clone()), &mut cmds);
-                    for cmd in cmds {
-                        on_command(cmd);
-                    }
-                }
-
-                let wb_btn = ui.add(FfButton::new("Workbench").small());
-                wb_btn.widget_info(|| {
-                    WidgetInfo::labeled(
-                        Role::Button,
-                        true,
-                        format!("Open artifact workbench for {}", project.name),
-                    )
-                });
-                if wb_btn.clicked() {
-                    state.workbench_project_id = Some(project.id.clone());
-                    on_command(AppCommand::ListProjectArtifactVersions {
-                        project_id: project.id.clone(),
-                    });
-                }
-
-                let edit_btn = ui.add(FfButton::new("Edit").small());
-                edit_btn.widget_info(|| {
-                    WidgetInfo::labeled(
-                        Role::Button,
-                        true,
-                        format!("Edit project {}", project.name),
-                    )
-                });
-                if edit_btn.clicked() {
-                    state.begin_edit_project(project);
-                }
-
-                let arch_label = if project.archived {
-                    "Unarchive"
-                } else {
-                    "Archive"
-                };
-                let arch_btn = ui.add(FfButton::new(arch_label).small());
-                arch_btn.widget_info(|| {
-                    WidgetInfo::labeled(
-                        Role::Button,
-                        true,
-                        format!("{arch_label} project {}", project.name),
-                    )
-                });
-                if arch_btn.clicked() {
-                    on_command(AppCommand::ArchiveProject {
-                        project_id: project.id.clone(),
-                        archived: !project.archived,
-                    });
-                }
-
-                let del_btn = ui.add(FfButton::destructive("Delete").small());
-                del_btn.widget_info(|| {
-                    WidgetInfo::labeled(
-                        Role::Button,
-                        true,
-                        format!("Delete project {}", project.name),
-                    )
-                });
-                if del_btn.clicked() {
-                    state.request_delete_project(project.id.clone(), project.name.clone());
-                }
-            });
         });
 }

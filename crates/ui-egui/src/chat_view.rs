@@ -3082,119 +3082,135 @@ fn render_floating_composer(
                     )
                 });
                 let mut chosen_mode: Option<kestrel_core::domain::ToolApprovalMode> = None;
-                egui::Popup::menu(&mode_btn).show(|ui| {
-                    ui.set_min_width(290.0);
-                    ui.label(
-                        RichText::new("How should Kestrel actions be approved?")
-                            .small()
-                            .strong()
-                            .color(tokens.text_secondary),
-                    );
-                    ui.label(
-                        RichText::new(format!("Scope: {scope_label}"))
-                            .small()
-                            .color(tokens.text_muted),
-                    );
-                    ui.add_space(6.0);
-                    for option in [
-                        kestrel_core::domain::ToolApprovalMode::AskEveryAction,
-                        kestrel_core::domain::ToolApprovalMode::AutoApproveSafeReads,
-                        kestrel_core::domain::ToolApprovalMode::FullAccess,
-                    ] {
-                        let is_selected = effective_mode == option;
-                        let title_color = if option.is_full_access() {
-                            tokens.status_warn
-                        } else {
-                            tokens.text_primary
-                        };
-                        let desc_color = if option.is_full_access() {
-                            tokens.status_warn
-                        } else {
-                            tokens.text_secondary
-                        };
-                        let row = Frame::NONE
-                            .fill(if is_selected {
-                                tokens.bg_elevated
+                let popup_anchor = egui::Rect::from_min_max(
+                    egui::pos2(mode_btn.rect.left(), composer_resp.rect.top() - 12.0),
+                    egui::pos2(mode_btn.rect.right(), mode_btn.rect.bottom()),
+                );
+                egui::Popup::menu(&mode_btn)
+                    .anchor(egui::PopupAnchor::ParentRect(popup_anchor))
+                    .align(egui::RectAlign::TOP_START)
+                    .gap(8.0)
+                    .show(|ui| {
+                        ui.set_min_width(300.0);
+                        ui.label(
+                            RichText::new("How should Kestrel actions be approved?")
+                                .small()
+                                .strong()
+                                .color(tokens.text_secondary),
+                        );
+                        ui.label(
+                            RichText::new(format!("Scope: {scope_label}"))
+                                .small()
+                                .color(tokens.text_muted),
+                        );
+                        ui.add_space(6.0);
+                        for option in [
+                            kestrel_core::domain::ToolApprovalMode::AskEveryAction,
+                            kestrel_core::domain::ToolApprovalMode::AutoApproveSafeReads,
+                            kestrel_core::domain::ToolApprovalMode::FullAccess,
+                        ] {
+                            let is_selected = effective_mode == option;
+                            let title_color = if option.is_full_access() {
+                                tokens.status_warn
                             } else {
-                                Color32::TRANSPARENT
-                            })
-                            .stroke(Stroke::new(
-                                1.0,
-                                if is_selected {
-                                    tokens.border_control
+                                tokens.text_primary
+                            };
+                            let desc_color = if option.is_full_access() {
+                                tokens.status_warn
+                            } else {
+                                tokens.text_secondary
+                            };
+                            let row = Frame::NONE
+                                .fill(if is_selected {
+                                    tokens.accent_tint(dark_mode)
                                 } else {
                                     Color32::TRANSPARENT
-                                },
-                            ))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::symmetric(8, 6))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    let opt_icon = match option {
-                                        kestrel_core::domain::ToolApprovalMode::AskEveryAction => {
-                                            Icon::Sliders
-                                        }
-                                        kestrel_core::domain::ToolApprovalMode::AutoApproveSafeReads => {
-                                            Icon::CircleCheck
-                                        }
-                                        kestrel_core::domain::ToolApprovalMode::FullAccess => {
-                                            Icon::CircleAlert
-                                        }
-                                    };
-                                    ui.add(opt_icon.image(title_color, 14.0));
-                                    ui.vertical(|ui| {
-                                        ui.label(
-                                            RichText::new(option.label())
-                                                .strong()
-                                                .small()
-                                                .color(title_color),
-                                        );
-                                        ui.add(
-                                            Label::new(
-                                                RichText::new(option.short_description())
-                                                    .small()
-                                                    .color(desc_color),
-                                            )
-                                            .wrap(),
-                                        );
-                                    });
+                                })
+                                .stroke(Stroke::new(
+                                    if is_selected { 1.5 } else { 1.0 },
                                     if is_selected {
-                                        ui.with_layout(
-                                            Layout::right_to_left(Align::Center),
-                                            |ui| {
-                                                ui.add(Icon::CircleCheck.image(tokens.accent_primary, 14.0));
-                                            },
-                                        );
-                                    }
-                                });
-                            })
-                            .response
-                            .interact(egui::Sense::click());
-                        row.widget_info(|| {
-                            WidgetInfo::selected(
-                                Role::MenuItem,
-                                true,
-                                is_selected,
-                                format!("Set approval mode to {}", option.label()),
-                            )
-                        });
-                        if row.clicked() {
-                            chosen_mode = Some(option);
-                            ui.close();
+                                        tokens.accent_primary
+                                    } else {
+                                        Color32::TRANSPARENT
+                                    },
+                                ))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(8, 6))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        let opt_icon = match option {
+                                            kestrel_core::domain::ToolApprovalMode::AskEveryAction => {
+                                                Icon::Sliders
+                                            }
+                                            kestrel_core::domain::ToolApprovalMode::AutoApproveSafeReads => {
+                                                Icon::CircleCheck
+                                            }
+                                            kestrel_core::domain::ToolApprovalMode::FullAccess => {
+                                                Icon::CircleAlert
+                                            }
+                                        };
+                                        ui.add(opt_icon.image(title_color, 14.0));
+                                        ui.vertical(|ui| {
+                                            ui.label(
+                                                RichText::new(option.label())
+                                                    .strong()
+                                                    .small()
+                                                    .color(title_color),
+                                            );
+                                            ui.add(
+                                                Label::new(
+                                                    RichText::new(option.short_description())
+                                                        .small()
+                                                        .color(desc_color),
+                                                )
+                                                .wrap(),
+                                            );
+                                        });
+                                        if is_selected {
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    let (dot_rect, _) = ui.allocate_exact_size(
+                                                        egui::Vec2::splat(10.0),
+                                                        egui::Sense::hover(),
+                                                    );
+                                                    ui.painter().circle_filled(
+                                                        dot_rect.center(),
+                                                        3.5,
+                                                        tokens.accent_primary,
+                                                    );
+                                                },
+                                            );
+                                        }
+                                    });
+                                })
+                                .response
+                                .interact(egui::Sense::click());
+                            row.widget_info(|| {
+                                WidgetInfo::selected(
+                                    Role::MenuItem,
+                                    true,
+                                    is_selected,
+                                    format!("Set approval mode to {}", option.label()),
+                                )
+                            });
+                            if row.clicked() {
+                                chosen_mode = Some(option);
+                                ui.close();
+                            }
+                            ui.add_space(3.0);
                         }
+                        ui.separator();
                         ui.add_space(3.0);
-                    }
-                    ui.separator();
-                    ui.add_space(3.0);
-                    ui.label(
-                        RichText::new(
-                            "Deletions, external sharing, permission changes, and sandbox boundaries always remain protected.",
-                        )
-                        .small()
-                        .color(tokens.text_muted),
-                    );
-                });
+                        ui.label(
+                            RichText::new(
+                                "Deletions, external sharing, permission changes, and sandbox boundaries always remain protected.",
+                            )
+                            .small()
+                            .color(tokens.text_muted),
+                        );
+                    });
                 if let Some(next_mode) = chosen_mode {
                     if next_mode.is_full_access() && !effective_mode.is_full_access() {
                         state.pending_full_access_confirm = Some(active_project_id);
