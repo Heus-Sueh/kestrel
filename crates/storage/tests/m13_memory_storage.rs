@@ -66,7 +66,7 @@ fn mem(
 
 #[tokio::test]
 async fn migration_v12_to_v13_and_fts5_isolation_work_end_to_end() {
-    assert_eq!(CURRENT_DB_SCHEMA_VERSION, 13);
+    const { assert!(CURRENT_DB_SCHEMA_VERSION >= 13) };
     let (_dir, store) = open_store().await;
     let p1 = seed_project(&store, "p1").await;
     let p2 = seed_project(&store, "p2").await;

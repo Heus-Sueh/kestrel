@@ -34,8 +34,13 @@ use kestrel_core::ports::storage::{
     AgentEventRepository, ArtifactVersionRepository, AssistantRepository, BackgroundJobRepository,
     ConversationRepository, GoalContractRepository, LearnRepository, McpServerRepository,
     MemoryRepository, ModelSettingsRepository, PermissionAuditRepository, PlanRepository,
-    ProjectRepository, ProviderRepository, ResourceRepository, SkillAndTemplateRepository,
-    StagedEditRepository, VectorStore, WorkingMemoryRepository,
+    ProjectRepository, ProviderRepository, ResearchRepository, ResourceRepository,
+    SkillAndTemplateRepository, StagedEditRepository, VectorStore, WorkingMemoryRepository,
+};
+use kestrel_core::research::{
+    ClaimCitation, ClaimVerificationStatus, ConfidenceLevel, ResearchBudget, ResearchClaimId,
+    ResearchClaimRecord, ResearchSessionId, ResearchSessionRecord, ResearchSessionStatus,
+    ResearchSourceId, ResearchSourceRecord, ResearchStage, ResearchSummary, RetrievalMode,
 };
 use kestrel_core::resources::{
     ArtifactAcceptanceStatus, ArtifactCategory, ArtifactLifecycleStage, ArtifactValidationStatus,
@@ -515,6 +520,59 @@ enum DbRequest {
         now: i64,
         limit: usize,
         reply: oneshot::Sender<Result<Vec<MemoryRecord>, StorageError>>,
+    },
+    UpsertResearchSession {
+        record: ResearchSessionRecord,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    GetResearchSession {
+        session_id: ResearchSessionId,
+        reply: oneshot::Sender<Result<Option<ResearchSessionRecord>, StorageError>>,
+    },
+    ListResearchSessions {
+        project_id: Option<ProjectId>,
+        limit: usize,
+        reply: oneshot::Sender<Result<Vec<ResearchSessionRecord>, StorageError>>,
+    },
+    DeleteResearchSession {
+        session_id: ResearchSessionId,
+        reply: oneshot::Sender<Result<bool, StorageError>>,
+    },
+    UpsertResearchSource {
+        record: ResearchSourceRecord,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    ListResearchSources {
+        session_id: ResearchSessionId,
+        reply: oneshot::Sender<Result<Vec<ResearchSourceRecord>, StorageError>>,
+    },
+    MarkResearchSourceClaimsExtracted {
+        source_id: ResearchSourceId,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    ReplaceResearchClaims {
+        session_id: ResearchSessionId,
+        claims: Vec<ResearchClaimRecord>,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    ListResearchClaims {
+        session_id: ResearchSessionId,
+        reply: oneshot::Sender<Result<Vec<ResearchClaimRecord>, StorageError>>,
+    },
+    ReplaceResearchSourceChunks {
+        session_id: ResearchSessionId,
+        source_id: ResearchSourceId,
+        url: String,
+        title: String,
+        chunks: Vec<String>,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    SearchResearchChunksFts {
+        session_id: ResearchSessionId,
+        query: String,
+        limit: usize,
+        reply:
+            oneshot::Sender<Result<Vec<(ResearchSourceId, String, String, String)>, StorageError>>,
     },
     DeleteMemory {
         id: MemoryId,
@@ -2530,6 +2588,81 @@ fn worker_main(
                     project_id.as_ref(),
                     &query,
                     now,
+                    limit,
+                ));
+            }
+            DbRequest::UpsertResearchSession { record, reply } => {
+                let _ = reply.send(handle_upsert_research_session(&conn, record));
+            }
+            DbRequest::GetResearchSession { session_id, reply } => {
+                let _ = reply.send(handle_get_research_session(&conn, &session_id));
+            }
+            DbRequest::ListResearchSessions {
+                project_id,
+                limit,
+                reply,
+            } => {
+                let _ = reply.send(handle_list_research_sessions(
+                    &conn,
+                    project_id.as_ref(),
+                    limit,
+                ));
+            }
+            DbRequest::DeleteResearchSession { session_id, reply } => {
+                let _ = reply.send(handle_delete_research_session(&mut conn, &session_id));
+            }
+            DbRequest::UpsertResearchSource { record, reply } => {
+                let _ = reply.send(handle_upsert_research_source(&conn, record));
+            }
+            DbRequest::ListResearchSources { session_id, reply } => {
+                let _ = reply.send(handle_list_research_sources(&conn, &session_id));
+            }
+            DbRequest::MarkResearchSourceClaimsExtracted { source_id, reply } => {
+                let _ = reply.send(handle_mark_research_source_claims_extracted(
+                    &conn, &source_id,
+                ));
+            }
+            DbRequest::ReplaceResearchClaims {
+                session_id,
+                claims,
+                reply,
+            } => {
+                let _ = reply.send(handle_replace_research_claims(
+                    &mut conn,
+                    &session_id,
+                    claims,
+                ));
+            }
+            DbRequest::ListResearchClaims { session_id, reply } => {
+                let _ = reply.send(handle_list_research_claims(&conn, &session_id));
+            }
+            DbRequest::ReplaceResearchSourceChunks {
+                session_id,
+                source_id,
+                url,
+                title,
+                chunks,
+                reply,
+            } => {
+                let _ = reply.send(handle_replace_research_source_chunks(
+                    &mut conn,
+                    &session_id,
+                    &source_id,
+                    &url,
+                    &title,
+                    chunks,
+                ));
+            }
+            DbRequest::SearchResearchChunksFts {
+                session_id,
+                query,
+                limit,
+                reply,
+            } => {
+                let _ = reply.send(handle_search_research_chunks_fts(
+                    &conn,
+                    &session_id,
+                    &query,
                     limit,
                 ));
             }
@@ -7146,6 +7279,563 @@ fn handle_list_dismissed_conflicts(conn: &Connection) -> Result<Vec<String>, Sto
         .map_err(map_db_err)?;
     let rows = stmt
         .query_map([], |r| r.get::<_, String>(0))
+        .map_err(map_db_err)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(map_db_err)
+}
+
+impl ResearchRepository for SqliteStore {
+    fn upsert_session(
+        &self,
+        record: ResearchSessionRecord,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async move {
+            self.call(|reply| DbRequest::UpsertResearchSession { record, reply })
+                .await
+        })
+    }
+
+    fn get_session<'a>(
+        &'a self,
+        session_id: &'a ResearchSessionId,
+    ) -> BoxFuture<'a, Result<Option<ResearchSessionRecord>, StorageError>> {
+        let session_id = session_id.clone();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::GetResearchSession { session_id, reply })
+                .await
+        })
+    }
+
+    fn list_sessions<'a>(
+        &'a self,
+        project_id: Option<&'a ProjectId>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<ResearchSessionRecord>, StorageError>> {
+        let project_id = project_id.cloned();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::ListResearchSessions {
+                project_id,
+                limit,
+                reply,
+            })
+            .await
+        })
+    }
+
+    fn delete_session<'a>(
+        &'a self,
+        session_id: &'a ResearchSessionId,
+    ) -> BoxFuture<'a, Result<bool, StorageError>> {
+        let session_id = session_id.clone();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::DeleteResearchSession { session_id, reply })
+                .await
+        })
+    }
+
+    fn upsert_source(
+        &self,
+        record: ResearchSourceRecord,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async move {
+            self.call(|reply| DbRequest::UpsertResearchSource { record, reply })
+                .await
+        })
+    }
+
+    fn list_sources<'a>(
+        &'a self,
+        session_id: &'a ResearchSessionId,
+    ) -> BoxFuture<'a, Result<Vec<ResearchSourceRecord>, StorageError>> {
+        let session_id = session_id.clone();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::ListResearchSources { session_id, reply })
+                .await
+        })
+    }
+
+    fn mark_source_claims_extracted<'a>(
+        &'a self,
+        source_id: &'a ResearchSourceId,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        let source_id = source_id.clone();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::MarkResearchSourceClaimsExtracted { source_id, reply })
+                .await
+        })
+    }
+
+    fn replace_claims<'a>(
+        &'a self,
+        session_id: &'a ResearchSessionId,
+        claims: Vec<ResearchClaimRecord>,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        let session_id = session_id.clone();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::ReplaceResearchClaims {
+                session_id,
+                claims,
+                reply,
+            })
+            .await
+        })
+    }
+
+    fn list_claims<'a>(
+        &'a self,
+        session_id: &'a ResearchSessionId,
+    ) -> BoxFuture<'a, Result<Vec<ResearchClaimRecord>, StorageError>> {
+        let session_id = session_id.clone();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::ListResearchClaims { session_id, reply })
+                .await
+        })
+    }
+
+    fn replace_source_chunks<'a>(
+        &'a self,
+        session_id: &'a ResearchSessionId,
+        source_id: &'a ResearchSourceId,
+        url: &'a str,
+        title: &'a str,
+        chunks: Vec<String>,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        let session_id = session_id.clone();
+        let source_id = source_id.clone();
+        let url = url.to_owned();
+        let title = title.to_owned();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::ReplaceResearchSourceChunks {
+                session_id,
+                source_id,
+                url,
+                title,
+                chunks,
+                reply,
+            })
+            .await
+        })
+    }
+
+    fn search_chunks_fts<'a>(
+        &'a self,
+        session_id: &'a ResearchSessionId,
+        query: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<(ResearchSourceId, String, String, String)>, StorageError>> {
+        let session_id = session_id.clone();
+        let query = query.to_owned();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::SearchResearchChunksFts {
+                session_id,
+                query,
+                limit,
+                reply,
+            })
+            .await
+        })
+    }
+}
+
+fn map_research_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ResearchSessionRecord> {
+    let status_s: String = row.get(7)?;
+    let stage_s: String = row.get(8)?;
+    let retrieval_s: String = row.get(9)?;
+    let sub_queries_json: String = row.get(10)?;
+    let executed_queries_json: String = row.get(11)?;
+    let pending_urls_json: String = row.get(12)?;
+    let budget_json: String = row.get(13)?;
+    let budget_used_json: String = row.get(14)?;
+    let summary_json: String = row.get(17)?;
+
+    Ok(ResearchSessionRecord {
+        id: ResearchSessionId::new(row.get::<_, String>(0)?),
+        project_id: row.get::<_, Option<String>>(1)?.map(ProjectId::new),
+        conversation_id: row.get::<_, Option<String>>(2)?.map(ConversationId::new),
+        job_id: row.get::<_, Option<String>>(3)?.map(BackgroundJobId::new),
+        provider_id: ProviderId::new(row.get::<_, String>(4)?),
+        model_id: ModelId::new(row.get::<_, String>(5)?),
+        topic: row.get(6)?,
+        status: status_s
+            .parse::<ResearchSessionStatus>()
+            .unwrap_or(ResearchSessionStatus::Failed),
+        current_stage: stage_s
+            .parse::<ResearchStage>()
+            .unwrap_or(ResearchStage::Decompose),
+        retrieval_mode: retrieval_s
+            .parse::<RetrievalMode>()
+            .unwrap_or(RetrievalMode::Fts5Only),
+        sub_queries: serde_json::from_str(&sub_queries_json).unwrap_or_default(),
+        executed_queries: serde_json::from_str(&executed_queries_json).unwrap_or_default(),
+        pending_urls: serde_json::from_str(&pending_urls_json).unwrap_or_default(),
+        budget: serde_json::from_str(&budget_json).unwrap_or_else(|_| ResearchBudget::default()),
+        budget_used: serde_json::from_str(&budget_used_json).unwrap_or_default(),
+        report_markdown: row.get(15)?,
+        report_artifact_version_id: row
+            .get::<_, Option<String>>(16)?
+            .map(ArtifactVersionId::new),
+        summary: serde_json::from_str(&summary_json).unwrap_or_else(|_| ResearchSummary::default()),
+        error_message: row.get(18)?,
+        created_at: row.get(19)?,
+        updated_at: row.get(20)?,
+        completed_at: row.get(21)?,
+    })
+}
+
+const RESEARCH_SESSION_COLS: &str = "id, project_id, conversation_id, job_id, provider_id, model_id, topic, status, current_stage, retrieval_mode, sub_queries_json, executed_queries_json, pending_urls_json, budget_json, budget_used_json, report_markdown, report_artifact_version_id, summary_json, error_message, created_at, updated_at, completed_at";
+
+fn handle_upsert_research_session(
+    conn: &Connection,
+    r: ResearchSessionRecord,
+) -> Result<(), StorageError> {
+    let sub_queries_json =
+        serde_json::to_string(&r.sub_queries).map_err(|e| StorageError::Database(e.to_string()))?;
+    let executed_queries_json = serde_json::to_string(&r.executed_queries)
+        .map_err(|e| StorageError::Database(e.to_string()))?;
+    let pending_urls_json = serde_json::to_string(&r.pending_urls)
+        .map_err(|e| StorageError::Database(e.to_string()))?;
+    let budget_json =
+        serde_json::to_string(&r.budget).map_err(|e| StorageError::Database(e.to_string()))?;
+    let budget_used_json =
+        serde_json::to_string(&r.budget_used).map_err(|e| StorageError::Database(e.to_string()))?;
+    let summary_json =
+        serde_json::to_string(&r.summary).map_err(|e| StorageError::Database(e.to_string()))?;
+
+    conn.execute(
+        "INSERT INTO research_sessions (
+            id, project_id, conversation_id, job_id, provider_id, model_id, topic, status,
+            current_stage, retrieval_mode, sub_queries_json, executed_queries_json,
+            pending_urls_json, budget_json, budget_used_json, report_markdown,
+            report_artifact_version_id, summary_json, error_message, created_at, updated_at,
+            completed_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
+         ON CONFLICT(id) DO UPDATE SET
+            project_id = excluded.project_id,
+            conversation_id = excluded.conversation_id,
+            job_id = excluded.job_id,
+            provider_id = excluded.provider_id,
+            model_id = excluded.model_id,
+            topic = excluded.topic,
+            status = excluded.status,
+            current_stage = excluded.current_stage,
+            retrieval_mode = excluded.retrieval_mode,
+            sub_queries_json = excluded.sub_queries_json,
+            executed_queries_json = excluded.executed_queries_json,
+            pending_urls_json = excluded.pending_urls_json,
+            budget_json = excluded.budget_json,
+            budget_used_json = excluded.budget_used_json,
+            report_markdown = excluded.report_markdown,
+            report_artifact_version_id = excluded.report_artifact_version_id,
+            summary_json = excluded.summary_json,
+            error_message = excluded.error_message,
+            updated_at = excluded.updated_at,
+            completed_at = excluded.completed_at",
+        params![
+            r.id.as_str(),
+            r.project_id.as_ref().map(ProjectId::as_str),
+            r.conversation_id.as_ref().map(ConversationId::as_str),
+            r.job_id.as_ref().map(BackgroundJobId::as_str),
+            r.provider_id.as_str(),
+            r.model_id.as_str(),
+            r.topic,
+            r.status.as_str(),
+            r.current_stage.as_str(),
+            r.retrieval_mode.as_str(),
+            sub_queries_json,
+            executed_queries_json,
+            pending_urls_json,
+            budget_json,
+            budget_used_json,
+            r.report_markdown,
+            r.report_artifact_version_id
+                .as_ref()
+                .map(ArtifactVersionId::as_str),
+            summary_json,
+            r.error_message,
+            r.created_at,
+            r.updated_at,
+            r.completed_at,
+        ],
+    )
+    .map_err(map_db_err)?;
+    Ok(())
+}
+
+fn handle_get_research_session(
+    conn: &Connection,
+    session_id: &ResearchSessionId,
+) -> Result<Option<ResearchSessionRecord>, StorageError> {
+    let sql = format!("SELECT {RESEARCH_SESSION_COLS} FROM research_sessions WHERE id = ?1");
+    conn.query_row(&sql, [session_id.as_str()], map_research_session_row)
+        .optional()
+        .map_err(map_db_err)
+}
+
+fn handle_list_research_sessions(
+    conn: &Connection,
+    project_id: Option<&ProjectId>,
+    limit: usize,
+) -> Result<Vec<ResearchSessionRecord>, StorageError> {
+    let limit = i64::try_from(limit.clamp(1, 200)).unwrap_or(50);
+    if let Some(pid) = project_id {
+        let sql = format!(
+            "SELECT {RESEARCH_SESSION_COLS} FROM research_sessions WHERE project_id = ?1 ORDER BY updated_at DESC LIMIT ?2"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(map_db_err)?;
+        let rows = stmt
+            .query_map(params![pid.as_str(), limit], map_research_session_row)
+            .map_err(map_db_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(map_db_err)
+    } else {
+        let sql = format!(
+            "SELECT {RESEARCH_SESSION_COLS} FROM research_sessions ORDER BY updated_at DESC LIMIT ?1"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(map_db_err)?;
+        let rows = stmt
+            .query_map(params![limit], map_research_session_row)
+            .map_err(map_db_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(map_db_err)
+    }
+}
+
+fn handle_delete_research_session(
+    conn: &mut Connection,
+    session_id: &ResearchSessionId,
+) -> Result<bool, StorageError> {
+    let tx = conn.transaction().map_err(map_db_err)?;
+    tx.execute(
+        "DELETE FROM research_chunks_fts WHERE session_id = ?1",
+        [session_id.as_str()],
+    )
+    .map_err(map_db_err)?;
+    let deleted = tx
+        .execute(
+            "DELETE FROM research_sessions WHERE id = ?1",
+            [session_id.as_str()],
+        )
+        .map_err(map_db_err)?;
+    tx.commit().map_err(map_db_err)?;
+    Ok(deleted > 0)
+}
+
+fn handle_upsert_research_source(
+    conn: &Connection,
+    s: ResearchSourceRecord,
+) -> Result<(), StorageError> {
+    conn.execute(
+        "INSERT INTO research_sources (
+            id, session_id, url, final_url, title, snippet, query, content_sha256,
+            extracted_text, truncated, claims_extracted, fetched_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+         ON CONFLICT(session_id, url) DO UPDATE SET
+            final_url = excluded.final_url,
+            title = excluded.title,
+            snippet = excluded.snippet,
+            query = excluded.query,
+            content_sha256 = excluded.content_sha256,
+            extracted_text = excluded.extracted_text,
+            truncated = excluded.truncated,
+            fetched_at = excluded.fetched_at",
+        params![
+            s.id.as_str(),
+            s.session_id.as_str(),
+            s.url,
+            s.final_url,
+            s.title,
+            s.snippet,
+            s.query,
+            s.content_sha256,
+            s.extracted_text,
+            i64::from(s.truncated),
+            i64::from(s.claims_extracted),
+            s.fetched_at,
+        ],
+    )
+    .map_err(map_db_err)?;
+    Ok(())
+}
+
+fn handle_list_research_sources(
+    conn: &Connection,
+    session_id: &ResearchSessionId,
+) -> Result<Vec<ResearchSourceRecord>, StorageError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, session_id, url, final_url, title, snippet, query, content_sha256,
+                    extracted_text, truncated, claims_extracted, fetched_at
+             FROM research_sources
+             WHERE session_id = ?1
+             ORDER BY fetched_at ASC, id ASC",
+        )
+        .map_err(map_db_err)?;
+    let rows = stmt
+        .query_map([session_id.as_str()], |row| {
+            Ok(ResearchSourceRecord {
+                id: ResearchSourceId::new(row.get::<_, String>(0)?),
+                session_id: ResearchSessionId::new(row.get::<_, String>(1)?),
+                url: row.get(2)?,
+                final_url: row.get(3)?,
+                title: row.get(4)?,
+                snippet: row.get(5)?,
+                query: row.get(6)?,
+                content_sha256: row.get(7)?,
+                extracted_text: row.get(8)?,
+                truncated: row.get::<_, i64>(9)? != 0,
+                claims_extracted: row.get::<_, i64>(10)? != 0,
+                fetched_at: row.get(11)?,
+            })
+        })
+        .map_err(map_db_err)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(map_db_err)
+}
+
+fn handle_mark_research_source_claims_extracted(
+    conn: &Connection,
+    source_id: &ResearchSourceId,
+) -> Result<(), StorageError> {
+    conn.execute(
+        "UPDATE research_sources SET claims_extracted = 1 WHERE id = ?1",
+        [source_id.as_str()],
+    )
+    .map_err(map_db_err)?;
+    Ok(())
+}
+
+fn handle_replace_research_claims(
+    conn: &mut Connection,
+    session_id: &ResearchSessionId,
+    claims: Vec<ResearchClaimRecord>,
+) -> Result<(), StorageError> {
+    let tx = conn.transaction().map_err(map_db_err)?;
+    tx.execute(
+        "DELETE FROM research_claims WHERE session_id = ?1",
+        [session_id.as_str()],
+    )
+    .map_err(map_db_err)?;
+    for c in claims {
+        let citations_json = serde_json::to_string(&c.citations)
+            .map_err(|e| StorageError::Database(e.to_string()))?;
+        let contra_json = serde_json::to_string(&c.contradicting_source_ids)
+            .map_err(|e| StorageError::Database(e.to_string()))?;
+        tx.execute(
+            "INSERT INTO research_claims (
+                id, session_id, claim_text, verification_status, confidence,
+                citations_json, contradicting_source_ids_json, notes, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                c.id.as_str(),
+                c.session_id.as_str(),
+                c.claim_text,
+                c.verification_status.as_str(),
+                c.confidence.as_str(),
+                citations_json,
+                contra_json,
+                c.notes,
+                c.created_at,
+            ],
+        )
+        .map_err(map_db_err)?;
+    }
+    tx.commit().map_err(map_db_err)?;
+    Ok(())
+}
+
+fn handle_list_research_claims(
+    conn: &Connection,
+    session_id: &ResearchSessionId,
+) -> Result<Vec<ResearchClaimRecord>, StorageError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, session_id, claim_text, verification_status, confidence,
+                    citations_json, contradicting_source_ids_json, notes, created_at
+             FROM research_claims
+             WHERE session_id = ?1
+             ORDER BY created_at ASC, id ASC",
+        )
+        .map_err(map_db_err)?;
+    let rows = stmt
+        .query_map([session_id.as_str()], |row| {
+            let status_s: String = row.get(3)?;
+            let conf_s: String = row.get(4)?;
+            let citations_json: String = row.get(5)?;
+            let contra_json: String = row.get(6)?;
+            let citations: Vec<ClaimCitation> =
+                serde_json::from_str(&citations_json).unwrap_or_default();
+            let contradicting_source_ids: Vec<ResearchSourceId> =
+                serde_json::from_str(&contra_json).unwrap_or_default();
+            Ok(ResearchClaimRecord {
+                id: ResearchClaimId::new(row.get::<_, String>(0)?),
+                session_id: ResearchSessionId::new(row.get::<_, String>(1)?),
+                claim_text: row.get(2)?,
+                verification_status: status_s
+                    .parse::<ClaimVerificationStatus>()
+                    .unwrap_or(ClaimVerificationStatus::Unsupported),
+                confidence: conf_s
+                    .parse::<ConfidenceLevel>()
+                    .unwrap_or(ConfidenceLevel::Low),
+                citations,
+                contradicting_source_ids,
+                notes: row.get(7)?,
+                created_at: row.get(8)?,
+            })
+        })
+        .map_err(map_db_err)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(map_db_err)
+}
+
+fn handle_replace_research_source_chunks(
+    conn: &mut Connection,
+    session_id: &ResearchSessionId,
+    source_id: &ResearchSourceId,
+    url: &str,
+    title: &str,
+    chunks: Vec<String>,
+) -> Result<(), StorageError> {
+    let tx = conn.transaction().map_err(map_db_err)?;
+    tx.execute(
+        "DELETE FROM research_chunks_fts WHERE session_id = ?1 AND source_id = ?2",
+        params![session_id.as_str(), source_id.as_str()],
+    )
+    .map_err(map_db_err)?;
+    for chunk in chunks {
+        tx.execute(
+            "INSERT INTO research_chunks_fts (session_id, source_id, url, title, content)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![session_id.as_str(), source_id.as_str(), url, title, chunk],
+        )
+        .map_err(map_db_err)?;
+    }
+    tx.commit().map_err(map_db_err)?;
+    Ok(())
+}
+
+fn handle_search_research_chunks_fts(
+    conn: &Connection,
+    session_id: &ResearchSessionId,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<(ResearchSourceId, String, String, String)>, StorageError> {
+    let Some(fts_q) = sanitize_fts5_query(query) else {
+        return Ok(Vec::new());
+    };
+    let limit = i64::try_from(limit.clamp(1, 50)).unwrap_or(8);
+    let mut stmt = conn
+        .prepare(
+            "SELECT source_id, url, title, content
+             FROM research_chunks_fts
+             WHERE session_id = ?1 AND research_chunks_fts MATCH ?2
+             ORDER BY rank
+             LIMIT ?3",
+        )
+        .map_err(map_db_err)?;
+    let rows = stmt
+        .query_map(params![session_id.as_str(), fts_q, limit], |row| {
+            Ok((
+                ResearchSourceId::new(row.get::<_, String>(0)?),
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })
         .map_err(map_db_err)?;
     rows.collect::<Result<Vec<_>, _>>().map_err(map_db_err)
 }

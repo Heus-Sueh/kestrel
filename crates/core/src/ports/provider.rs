@@ -13,8 +13,9 @@ use crate::domain::{
     ProviderConfig, ProviderId, ProviderKind, ProviderStatus, PullProgressEvent, PullRequest,
     SystemInfo, SystemStats, ToolDefinition, ToolExecutionResult,
 };
-use crate::error::ProviderError;
+use crate::error::{ProviderError, StorageError};
 use crate::ports::{BoxFuture, BoxStream};
+use crate::research::ResearchReport;
 use crate::web_tools::{WebFetchResult, WebSearchHit};
 
 /// Streaming event sequence returned by `AiProvider::chat_stream`.
@@ -22,6 +23,15 @@ pub type ChatEventStream = BoxStream<'static, Result<ChatStreamEvent, ProviderEr
 
 /// Streaming progress sequence returned by `ModelCatalog::pull_model`.
 pub type PullProgressStream = BoxStream<'static, Result<PullProgressEvent, ProviderError>>;
+
+/// Optional port rendering a [`ResearchReport`] into PDF bytes without coupling
+/// `kestrel-core` directly to `kestrel-tools-work`.
+pub trait ResearchPdfExporter: Send + Sync {
+    fn render_pdf<'a>(
+        &'a self,
+        report: &'a ResearchReport,
+    ) -> BoxFuture<'a, Result<Vec<u8>, StorageError>>;
+}
 
 /// Headless Model Context Protocol (MCP) client port implemented by transport adapters.
 pub trait McpClient: Send + Sync {

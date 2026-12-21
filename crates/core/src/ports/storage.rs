@@ -24,6 +24,10 @@ use crate::memory::{
 use crate::permissions::PermissionAuditEvent;
 use crate::plan_mode::{ExecutionPlan, PlanId};
 use crate::ports::BoxFuture;
+use crate::research::{
+    ResearchClaimRecord, ResearchSessionId, ResearchSessionRecord, ResearchSourceId,
+    ResearchSourceRecord,
+};
 use crate::resources::{
     ArtifactAcceptanceStatus, ArtifactLifecycleStage, ArtifactValidationStatus, ArtifactVersionId,
     ArtifactVersionRecord, MessageResourceLink, Resource, ResourceId,
@@ -682,12 +686,86 @@ pub trait StagedEditRepository: Send + Sync {
     ) -> BoxFuture<'a, Result<(), StorageError>>;
 }
 
+/// Repository port for Deep Research sessions, fetched sources, verified claims,
+/// and FTS5 lexical chunk search (`M14`, SQLite `v14`).
+pub trait ResearchRepository: Send + Sync {
+    fn upsert_session(
+        &self,
+        record: ResearchSessionRecord,
+    ) -> BoxFuture<'_, Result<(), StorageError>>;
+
+    fn get_session<'a>(
+        &'a self,
+        session_id: &'a ResearchSessionId,
+    ) -> BoxFuture<'a, Result<Option<ResearchSessionRecord>, StorageError>>;
+
+    fn list_sessions<'a>(
+        &'a self,
+        project_id: Option<&'a ProjectId>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<ResearchSessionRecord>, StorageError>>;
+
+    fn delete_session<'a>(
+        &'a self,
+        session_id: &'a ResearchSessionId,
+    ) -> BoxFuture<'a, Result<bool, StorageError>>;
+
+    fn upsert_source(
+        &self,
+        record: ResearchSourceRecord,
+    ) -> BoxFuture<'_, Result<(), StorageError>>;
+
+    fn list_sources<'a>(
+        &'a self,
+        session_id: &'a ResearchSessionId,
+    ) -> BoxFuture<'a, Result<Vec<ResearchSourceRecord>, StorageError>>;
+
+    fn mark_source_claims_extracted<'a>(
+        &'a self,
+        source_id: &'a ResearchSourceId,
+    ) -> BoxFuture<'a, Result<(), StorageError>>;
+
+    fn replace_claims<'a>(
+        &'a self,
+        session_id: &'a ResearchSessionId,
+        claims: Vec<ResearchClaimRecord>,
+    ) -> BoxFuture<'a, Result<(), StorageError>>;
+
+    fn list_claims<'a>(
+        &'a self,
+        session_id: &'a ResearchSessionId,
+    ) -> BoxFuture<'a, Result<Vec<ResearchClaimRecord>, StorageError>>;
+
+    fn replace_source_chunks<'a>(
+        &'a self,
+        session_id: &'a ResearchSessionId,
+        source_id: &'a ResearchSourceId,
+        url: &'a str,
+        title: &'a str,
+        chunks: Vec<String>,
+    ) -> BoxFuture<'a, Result<(), StorageError>>;
+
+    /// Returns `(source_id, url, title, content)` hits strictly scoped to `session_id`.
+    fn search_chunks_fts<'a>(
+        &'a self,
+        session_id: &'a ResearchSessionId,
+        query: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<(ResearchSourceId, String, String, String)>, StorageError>>;
+}
+
 /// Port for atomic UTF-8 export writes and size-bounded import reads outside `kestrel-core`.
 pub trait ExportFileStore: Send + Sync {
     fn write_utf8_atomic<'a>(
         &'a self,
         path: &'a Path,
         contents: &'a str,
+    ) -> BoxFuture<'a, Result<(), StorageError>>;
+
+    fn write_bytes_atomic<'a>(
+        &'a self,
+        path: &'a Path,
+        bytes: &'a [u8],
     ) -> BoxFuture<'a, Result<(), StorageError>>;
 
     fn read_utf8_bounded<'a>(

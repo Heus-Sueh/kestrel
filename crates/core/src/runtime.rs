@@ -201,6 +201,18 @@ impl ExportFileStore for NoopExportFileStore {
         })
     }
 
+    fn write_bytes_atomic<'a>(
+        &'a self,
+        _path: &'a Path,
+        _bytes: &'a [u8],
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async {
+            Err(StorageError::Io(
+                "export file store is not configured".to_owned(),
+            ))
+        })
+    }
+
     fn read_utf8_bounded<'a>(
         &'a self,
         _path: &'a Path,

@@ -26,9 +26,23 @@ impl ExportFileStore for LocalExportFileStore {
         contents: &'a str,
     ) -> BoxFuture<'a, Result<(), StorageError>> {
         let path = path.to_path_buf();
-        let contents = contents.to_owned();
+        let bytes = contents.as_bytes().to_vec();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || write_atomic_sync(&path, &contents))
+            tokio::task::spawn_blocking(move || write_atomic_bytes_sync(&path, &bytes))
+                .await
+                .map_err(|err| StorageError::Io(format!("export writer task failed: {err}")))?
+        })
+    }
+
+    fn write_bytes_atomic<'a>(
+        &'a self,
+        path: &'a Path,
+        bytes: &'a [u8],
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        let path = path.to_path_buf();
+        let bytes = bytes.to_vec();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || write_atomic_bytes_sync(&path, &bytes))
                 .await
                 .map_err(|err| StorageError::Io(format!("export writer task failed: {err}")))?
         })
@@ -48,7 +62,7 @@ impl ExportFileStore for LocalExportFileStore {
     }
 }
 
-fn write_atomic_sync(path: &Path, contents: &str) -> Result<(), StorageError> {
+fn write_atomic_bytes_sync(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -74,7 +88,7 @@ fn write_atomic_sync(path: &Path, contents: &str) -> Result<(), StorageError> {
 
     let write_res = (|| -> Result<(), std::io::Error> {
         let mut file = std::fs::File::create(&tmp_path)?;
-        file.write_all(contents.as_bytes())?;
+        file.write_all(bytes)?;
         file.sync_all()?;
         Ok(())
     })();

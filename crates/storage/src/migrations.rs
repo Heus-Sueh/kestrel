@@ -6,7 +6,7 @@ use kestrel_core::error::StorageError;
 use rusqlite::Connection;
 
 /// Current SQLite schema version supported by this build.
-pub const CURRENT_DB_SCHEMA_VERSION: u32 = 13;
+pub const CURRENT_DB_SCHEMA_VERSION: u32 = 14;
 
 const MIGRATION_V1_SQL: &str = r#"
 CREATE TABLE providers (
@@ -468,6 +468,75 @@ CREATE INDEX IF NOT EXISTS idx_learn_flashcards_plan_due
     ON learn_flashcards(plan_id, due_at ASC);
 "#;
 
+const MIGRATION_V14_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS research_sessions (
+    id TEXT PRIMARY KEY,
+    project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+    conversation_id TEXT REFERENCES conversations(id) ON DELETE SET NULL,
+    job_id TEXT,
+    provider_id TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    topic TEXT NOT NULL,
+    status TEXT NOT NULL,
+    current_stage TEXT NOT NULL,
+    retrieval_mode TEXT NOT NULL DEFAULT 'fts5_only',
+    sub_queries_json TEXT NOT NULL DEFAULT '[]',
+    executed_queries_json TEXT NOT NULL DEFAULT '[]',
+    pending_urls_json TEXT NOT NULL DEFAULT '[]',
+    budget_json TEXT NOT NULL DEFAULT '{}',
+    budget_used_json TEXT NOT NULL DEFAULT '{}',
+    report_markdown TEXT NOT NULL DEFAULT '',
+    report_artifact_version_id TEXT,
+    summary_json TEXT NOT NULL DEFAULT '{}',
+    error_message TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    completed_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_research_sessions_project_updated
+    ON research_sessions(project_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS research_sources (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES research_sessions(id) ON DELETE CASCADE,
+    url TEXT NOT NULL,
+    final_url TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    snippet TEXT NOT NULL DEFAULT '',
+    query TEXT NOT NULL DEFAULT '',
+    content_sha256 TEXT NOT NULL DEFAULT '',
+    extracted_text TEXT NOT NULL DEFAULT '',
+    truncated INTEGER NOT NULL DEFAULT 0,
+    claims_extracted INTEGER NOT NULL DEFAULT 0,
+    fetched_at INTEGER NOT NULL,
+    UNIQUE(session_id, url)
+);
+CREATE INDEX IF NOT EXISTS idx_research_sources_session
+    ON research_sources(session_id, fetched_at ASC);
+
+CREATE TABLE IF NOT EXISTS research_claims (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES research_sessions(id) ON DELETE CASCADE,
+    claim_text TEXT NOT NULL,
+    verification_status TEXT NOT NULL,
+    confidence TEXT NOT NULL,
+    citations_json TEXT NOT NULL DEFAULT '[]',
+    contradicting_source_ids_json TEXT NOT NULL DEFAULT '[]',
+    notes TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_research_claims_session
+    ON research_claims(session_id, verification_status);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS research_chunks_fts USING fts5(
+    session_id UNINDEXED,
+    source_id UNINDEXED,
+    url UNINDEXED,
+    title,
+    content
+);
+"#;
+
 const MIGRATION_V13_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS memories (
     id TEXT PRIMARY KEY,
@@ -755,6 +824,15 @@ fn run_migrations(conn: &mut Connection) -> Result<(), StorageError> {
         tx.execute_batch(MIGRATION_V13_SQL).map_err(map_db_err)?;
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (13, ?1)",
+            [applied_at],
+        )
+        .map_err(map_db_err)?;
+    }
+
+    if current_version < 14 {
+        tx.execute_batch(MIGRATION_V14_SQL).map_err(map_db_err)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (14, ?1)",
             [applied_at],
         )
         .map_err(map_db_err)?;
