@@ -1508,6 +1508,9 @@ pub struct UiViewState {
     pub learn_audio_show_transcript: bool,
     /// Feedback banner inside `Learn Workspace` (e.g. after clicking `Gerar Material`).
     pub learn_status_notice: Option<String>,
+    /// Set when the user creates a notebook with attached sources so the Study Pack auto-generates on open.
+    pub learn_auto_generate_on_open: bool,
+    pub learn_pending_auto_generate: bool,
     // M14 Deep Research session state (Option A inline in Chat / Project Workbench).
     pub research_sessions: Vec<kestrel_core::research::ResearchSessionRecord>,
     pub research_report_preview_id: Option<kestrel_core::research::ResearchSessionId>,
@@ -1701,6 +1704,8 @@ impl Default for UiViewState {
             learn_audio_speed: 1.0,
             learn_audio_show_transcript: false,
             learn_status_notice: None,
+            learn_auto_generate_on_open: false,
+            learn_pending_auto_generate: false,
             research_sessions: Vec::new(),
             research_report_preview_id: None,
             research_status_notice: None,
@@ -3160,6 +3165,10 @@ impl UiViewState {
                 self.learn_hint_level = None;
                 self.learn_hint_message = None;
                 self.learn_status_notice = None;
+                if self.learn_auto_generate_on_open && !notebook.scope.sources.is_empty() {
+                    self.learn_pending_auto_generate = true;
+                }
+                self.learn_auto_generate_on_open = false;
                 if let Some(existing) = self
                     .learn_notebooks
                     .iter_mut()

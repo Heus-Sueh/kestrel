@@ -243,7 +243,10 @@ pub fn render_learn_workspace(
                             "Gerar guia, mapa conceitual, flashcards e trilha",
                         )
                     });
-                    if gen_btn.clicked() {
+                    let auto_gen = std::mem::take(&mut state.learn_pending_auto_generate)
+                        && !sources.is_empty()
+                        && !state.learn_generating_material;
+                    if gen_btn.clicked() || auto_gen {
                         if state.selected_model.is_none()
                             && let Some((pid, mid)) = state
                                 .installed_chat_models()
@@ -997,14 +1000,19 @@ fn render_trilha_tab(
         .filter(|m| m.mastery_state == MasteryState::Mastered)
         .count();
     let current = (mastered + 1).min(total);
-    ui.label(
-        RichText::new(format!(
+    let progress_label = if mastered == total && total > 0 {
+        format!("Todas as {total} lições concluídas")
+    } else {
+        format!(
             "Lição {current} de {} ({mastered} concluídas)",
             pack.plan.steps.len()
-        ))
-        .small()
-        .strong()
-        .color(tokens.text_primary),
+        )
+    };
+    ui.label(
+        RichText::new(progress_label)
+            .small()
+            .strong()
+            .color(tokens.text_primary),
     );
     ui.add_space(4.0);
     ui.add(
@@ -1065,7 +1073,7 @@ fn render_trilha_tab(
                 {
                     study_prompt = Some((step.id.clone(), step.title.clone()));
                 }
-                if (mastery == MasteryState::Available || mastery == MasteryState::InProgress)
+                if mastery != MasteryState::Mastered
                     && ui
                         .add(FfButton::ghost("Marcar concluída").small())
                         .clicked()
@@ -1088,6 +1096,80 @@ fn render_trilha_tab(
             plan_id: plan_id.clone(),
             node_meta: pack.node_meta.clone(),
         });
+    }
+
+    let mastered_after = pack
+        .node_meta
+        .iter()
+        .filter(|m| m.mastery_state == MasteryState::Mastered)
+        .count();
+    let mut trigger_regenerate = false;
+    let mut deep_dive_prompt: Option<String> = None;
+    if !pack.plan.steps.is_empty() && mastered_after == pack.plan.steps.len() {
+        ui.add_space(6.0);
+        resource_card_frame(tokens).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new("Trilha concluída!")
+                    .strong()
+                    .color(tokens.status_ok),
+            );
+            ui.label(
+                RichText::new(
+                    "Você concluiu todas as lições deste caderno. Escolha como continuar:",
+                )
+                .small()
+                .color(tokens.text_secondary),
+            );
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                if ui
+                    .add(FfButton::primary("Revisar Flashcards").small())
+                    .clicked()
+                {
+                    state.learn_sidebar_tab = LearnSidebarTab::Flashcards;
+                }
+                if ui.add(FfButton::new("Fazer Quiz").small()).clicked() {
+                    state.learn_sidebar_tab = LearnSidebarTab::Quiz;
+                }
+                if ui
+                    .add(FfButton::ghost("Aprofundar no tutor").small())
+                    .clicked()
+                {
+                    deep_dive_prompt = Some(format!(
+                        "Concluí todas as lições do caderno \"{}\". Monte uma revisão integradora com os conceitos mais difíceis e um desafio prático avançado baseado nas fontes anexadas.",
+                        pack.plan.title
+                    ));
+                }
+                if ui
+                    .add(FfButton::ghost("Gerar novo material").small())
+                    .clicked()
+                {
+                    trigger_regenerate = true;
+                }
+            });
+        });
+    }
+    if trigger_regenerate {
+        let (provider_id, model_id) = match state.selected_model.clone() {
+            Some((p, m)) => (Some(p), Some(m)),
+            None => (None, None),
+        };
+        let scope = SourceScope::new(plan_id.clone(), true, sources.to_vec());
+        state.learn_generating_material = true;
+        state.learn_status_notice = Some("Gerando novo material de estudo…".to_owned());
+        on_command(AppCommand::GenerateLearnStudyPack {
+            plan_id: plan_id.clone(),
+            topic: pack.plan.title.clone(),
+            scope,
+            provider_id,
+            model_id,
+            language: state.learn_output_language,
+        });
+    }
+    if let Some(prompt) = deep_dive_prompt {
+        send_learn_tutor_prompt(state, prompt, on_command);
     }
 
     ui.add_space(8.0);

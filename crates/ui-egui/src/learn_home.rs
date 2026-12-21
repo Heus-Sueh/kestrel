@@ -361,6 +361,7 @@ fn render_create_notebook_card(
                 let topic = state.learn_create_topic.trim().to_owned();
                 let project_id = state.active_project_id.clone();
                 let source_paths = std::mem::take(&mut state.learn_create_sources);
+                let has_sources = !source_paths.is_empty();
                 let action = match mode {
                     LearnCreateMode::SourceNotebook => LearnHomeAction::CreateSourceNotebook {
                         topic,
@@ -378,6 +379,7 @@ fn render_create_notebook_card(
                             .and_then(|p| p.to_str().map(str::to_owned)),
                     },
                 };
+                state.learn_auto_generate_on_open = has_sources;
                 state.learn_create_mode = None;
                 state.learn_create_topic.clear();
                 on_command(AppCommand::DispatchLearnHomeAction(action));

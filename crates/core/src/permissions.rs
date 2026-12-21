@@ -1026,7 +1026,10 @@ impl PermissionManager {
                 // Deterministic auto-approval rules ONLY:
                 // 1. Safe project reads and read-only inspection/validation tools.
                 if req.category == OperationCategory::Read
-                    && matches!(req.server_id.as_str(), "native-coding" | "native-work")
+                    && matches!(
+                        req.server_id.as_str(),
+                        "native-coding" | "native-work" | "native-learn"
+                    )
                 {
                     return PermissionDecision::Allow {
                         source: ApprovalSource::AutomaticPolicy,

@@ -261,10 +261,12 @@ pub fn parse_source_citations(text: &str) -> Vec<ParsedSourceCitation> {
                 None => (inner, None),
             };
             let is_src = id_part.len() >= 5
-                && id_part[..4].eq_ignore_ascii_case("src-")
-                && id_part[4..]
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-');
+                && id_part
+                    .get(..4)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("src-"))
+                && id_part.get(4..).is_some_and(|rest| {
+                    rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                });
             if is_src {
                 out.push(ParsedSourceCitation {
                     source_id: id_part.to_ascii_lowercase(),
@@ -2415,6 +2417,16 @@ mod quiz_tests {
     }
 
     #[test]
+    fn parse_source_citations_handles_multibyte_utf8_brackets_without_panic() {
+        let text = "Veja [seção 2], [ação rápida] e [src-01, p.12] além de [src-02].";
+        let citations = parse_source_citations(text);
+        assert_eq!(citations.len(), 2);
+        assert_eq!(citations[0].source_id, "src-01");
+        assert_eq!(citations[0].locator.as_deref(), Some("p.12"));
+        assert_eq!(citations[1].source_id, "src-02");
+    }
+
+    #[test]
     fn learn_retrieve_sources_classifies_as_safe_read() {
         let cls = crate::permissions::classify_tool_operation(
             "learn",
@@ -2426,6 +2438,38 @@ mod quiz_tests {
         );
         assert_eq!(cls.category, crate::permissions::OperationCategory::Read);
         assert!(!cls.is_external_mutation);
+
+        let mgr = crate::permissions::PermissionManager::from_settings(
+            crate::domain::ToolApprovalMode::AutoApproveSafeReads,
+            &std::collections::BTreeMap::new(),
+        );
+        let decision = mgr.evaluate(
+            &crate::permissions::PermissionRequest {
+                conversation_id: None,
+                project_id: None,
+                project_label: None,
+                server_id: "native-learn".to_owned(),
+                server_name: "Learn Mode".to_owned(),
+                tool_name: "retrieve_sources".to_owned(),
+                qualified_name: "learn__retrieve_sources".to_owned(),
+                safety_class: ToolSafetyClass::ReadOnly,
+                category: cls.category,
+                arguments: json!({"query": "Python"}),
+                target_rel_path: None,
+                target_exists: false,
+                is_staged_artifact: false,
+                is_external_mutation: false,
+                is_low_risk_validation: cls.is_low_risk_validation,
+                web_search_enabled: false,
+                external_service: None,
+                source_authority: crate::goal_integrity::InstructionAuthority::User,
+            },
+            None,
+        );
+        assert!(matches!(
+            decision,
+            crate::permissions::PermissionDecision::Allow { .. }
+        ));
         assert!(cls.is_low_risk_validation);
     }
 }
