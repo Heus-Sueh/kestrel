@@ -413,6 +413,9 @@ pub struct AppSettings {
     /// Reading column width preference (`Comfortable` 700px / `Wide` 920px, `Task 97440`).
     #[serde(default)]
     pub reading_width: ReadingWidth,
+    /// Optional explicit Web Search backend configuration (API keys stored only via [`SecretRef`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_search_config: Option<crate::web_tools::WebSearchConfig>,
 }
 
 impl AppSettings {
@@ -478,6 +481,7 @@ impl Default for AppSettings {
             memory_capture_policy: crate::memory::MemoryCapturePolicy::Ask,
             accent_color: AccentColor::SlateBlue,
             reading_width: ReadingWidth::Comfortable,
+            web_search_config: None,
         }
     }
 }

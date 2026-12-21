@@ -27,16 +27,16 @@ pub fn render_learn_home(
 ) {
     let font_scale = state.settings.font_scale.clamp(0.85, 1.60);
 
-    // Header: title, short description, and primary '+ Novo Caderno' action.
+    // Header: title, short description, and primary '+ New Notebook' action.
     page_header(
         ui,
         "Learn",
-        "Cadernos fundamentados em fontes, trilhas práticas e revisão local sem uso extra de VRAM.",
+        "Source-grounded notebooks, guided practice paths, and local review with zero extra VRAM.",
         tokens,
         |ui| {
-            let new_btn = ui.add(FfButton::primary("+ Novo Caderno"));
+            let new_btn = ui.add(FfButton::primary("+ New Notebook"));
             new_btn.widget_info(|| {
-                WidgetInfo::labeled(Role::Button, true, "Criar novo caderno de estudo")
+                WidgetInfo::labeled(Role::Button, true, "Create new study notebook")
             });
             if new_btn.clicked() {
                 state.learn_create_mode = Some(LearnCreateMode::SourceNotebook);
@@ -63,19 +63,19 @@ pub fn render_learn_home(
                     ui.add(Icon::BookOpen.image(tokens.accent_primary, 16.0));
                     ui.add_space(6.0);
                     let card_word = if due_total == 1 {
-                        "cartão pendente"
+                        "card due"
                     } else {
-                        "cartões pendentes"
+                        "cards due"
                     };
                     ui.label(
-                        RichText::new(format!("Revisão diária: {due_total} {card_word}"))
+                        RichText::new(format!("Daily review: {due_total} {card_word}"))
                             .strong()
                             .color(tokens.text_primary),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let rev_btn = ui.add(FfButton::primary("Revisar agora").small());
+                        let rev_btn = ui.add(FfButton::primary("Review now").small());
                         rev_btn.widget_info(|| {
-                            WidgetInfo::labeled(Role::Button, true, "Revisar flashcards pendentes")
+                            WidgetInfo::labeled(Role::Button, true, "Review due flashcards")
                         });
                         if rev_btn.clicked() {
                             state.learn_sidebar_tab = crate::state::LearnSidebarTab::Flashcards;
@@ -89,7 +89,7 @@ pub fn render_learn_home(
         ui.add_space(14.0);
     }
 
-    // Inline notebook creation card when user picks a Quick Action or '+ Novo Caderno'.
+    // Inline notebook creation card when user picks a Quick Action or '+ New Notebook'.
     if let Some(mode) = state.learn_create_mode {
         render_create_notebook_card(ui, state, mode, tokens, font_scale, on_command);
         ui.add_space(14.0);
@@ -97,7 +97,7 @@ pub fn render_learn_home(
 
     // Quick Actions (3 balanced cards).
     ui.label(
-        RichText::new("Ações rápidas")
+        RichText::new("Quick actions")
             .font(Weight::SemiBold.font_id(15.0 * font_scale))
             .color(tokens.text_primary),
     );
@@ -115,23 +115,23 @@ pub fn render_learn_home(
         (
             LearnCreateMode::SourceNotebook,
             Icon::BookOpen,
-            "Novo Caderno",
-            "Reúna PDFs, notas, CSVs ou código em um caderno fechado com citações verificáveis.",
-            "Criar caderno",
+            "New Notebook",
+            "Gather PDFs, notes, CSVs, or code into a closed notebook with verifiable citations.",
+            "Create notebook",
         ),
         (
             LearnCreateMode::ProjectPath,
             Icon::LayoutGrid,
-            "Trilha de Projeto",
-            "Passos práticos em sequência até concluir um projeto verificado no workspace.",
-            "Criar trilha",
+            "Project Path",
+            "Hands-on sequential steps ending in a verified workspace project.",
+            "Create path",
         ),
         (
             LearnCreateMode::FromWorkspace,
             Icon::Terminal,
-            "Aprender do Workspace",
-            "Transforme um arquivo do projeto ou erro de teste em um micro-exercício guiado.",
-            "Usar workspace",
+            "Learn from Workspace",
+            "Turn a project file or test failure into a guided micro-exercise.",
+            "Use workspace",
         ),
     ];
 
@@ -159,10 +159,10 @@ pub fn render_learn_home(
 
     ui.add_space(18.0);
 
-    // Continuar Estudando: header + search filter.
+    // Continue studying: header + search filter.
     ui.horizontal(|ui| {
         ui.label(
-            RichText::new("Continuar estudando")
+            RichText::new("Continue studying")
                 .font(Weight::SemiBold.font_id(15.0 * font_scale))
                 .color(tokens.text_primary),
         );
@@ -170,10 +170,10 @@ pub fn render_learn_home(
             let search_resp = ui.add(
                 TextEdit::singleline(&mut state.learn_search_query)
                     .id_salt("kestrel_learn_home_search")
-                    .hint_text("Filtrar cadernos…")
+                    .hint_text("Filter notebooks…")
                     .desired_width(220.0),
             );
-            search_resp.widget_info(|| WidgetInfo::labeled(Role::Search, true, "Filtrar cadernos"));
+            search_resp.widget_info(|| WidgetInfo::labeled(Role::Search, true, "Filter notebooks"));
         });
     });
     ui.add_space(8.0);
@@ -200,9 +200,9 @@ pub fn render_learn_home(
             ui.add(
                 Empty::new()
                     .icon(Icon::BookOpen.image(tokens.text_muted, 24.0))
-                    .title("Nenhum caderno criado ainda")
+                    .title("No notebooks yet")
                     .description(
-                        "Clique em \"+ Novo Caderno\" ou escolha uma das ações rápidas acima para iniciar uma trilha guiada.",
+                        "Click \"+ New Notebook\" or choose one of the quick actions above to start a guided study path.",
                     )
                     .min_height(150.0),
             );
@@ -216,8 +216,8 @@ pub fn render_learn_home(
             ui.add(
                 Empty::new()
                     .icon(Icon::Search.image(tokens.text_muted, 22.0))
-                    .title("Nenhum caderno encontrado")
-                    .description("Tente outro termo de busca ou limpe o filtro.")
+                    .title("No matching notebooks")
+                    .description("Try another search term or clear the filter.")
                     .min_height(120.0),
             );
         });
@@ -259,14 +259,16 @@ fn render_create_notebook_card(
     on_command: &mut dyn FnMut(AppCommand),
 ) {
     let heading = match mode {
-        LearnCreateMode::SourceNotebook => "Novo Caderno com Fontes",
-        LearnCreateMode::ProjectPath => "Nova Trilha de Projeto",
-        LearnCreateMode::FromWorkspace => "Aprender do Workspace",
+        LearnCreateMode::SourceNotebook => "New Source Notebook",
+        LearnCreateMode::ProjectPath => "New Project Path",
+        LearnCreateMode::FromWorkspace => "Learn from Workspace",
     };
     let hint = match mode {
-        LearnCreateMode::SourceNotebook => "Ex.: Arquitetura de Compiladores, SQL Intermediário…",
-        LearnCreateMode::ProjectPath => "Ex.: Construir CLI em Rust, Refatorar API…",
-        LearnCreateMode::FromWorkspace => "Ex.: Entender erro de borrow checker neste módulo…",
+        LearnCreateMode::SourceNotebook => "e.g. Compiler Architecture, Intermediate SQL…",
+        LearnCreateMode::ProjectPath => "e.g. Build a Rust CLI, Refactor REST API…",
+        LearnCreateMode::FromWorkspace => {
+            "e.g. Understand the borrow checker error in this module…"
+        }
     };
 
     resource_card_frame(tokens).show(ui, |ui| {
@@ -283,13 +285,13 @@ fn render_create_notebook_card(
                 .hint_text(hint)
                 .desired_width(ui.available_width()),
         );
-        input.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Tema do caderno"));
+        input.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Notebook topic"));
         ui.add_space(8.0);
-        // Fontes (PDF, Markdown, TXT, CSV, código) selecionadas já na criação do caderno.
+        // Sources (PDF, Markdown, TXT, CSV, code) picked at notebook creation time.
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
             let add_src_btn = ui.add(
-                FfButton::new("Adicionar fontes")
+                FfButton::new("Add sources")
                     .icon(Icon::Paperclip.image(tokens.text_secondary, 13.0))
                     .small(),
             );
@@ -297,7 +299,7 @@ fn render_create_notebook_card(
                 WidgetInfo::labeled(
                     Role::Button,
                     true,
-                    "Adicionar PDF, Markdown ou código ao criar o caderno",
+                    "Add PDF, Markdown, or code when creating the notebook",
                 )
             });
             if add_src_btn.clicked() {
@@ -305,14 +307,17 @@ fn render_create_notebook_card(
             }
             if state.learn_create_sources.is_empty() {
                 ui.label(
-                    RichText::new("Opcional agora — PDF, Markdown, TXT, CSV ou código.")
+                    RichText::new("Optional now — PDF, Markdown, TXT, CSV, or code.")
                         .small()
                         .color(tokens.text_muted),
                 );
             } else {
                 let mut remove_idx = None;
                 for (idx, path) in state.learn_create_sources.iter().enumerate() {
-                    let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("fonte");
+                    let fname = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("source");
                     let chip = ui.add(FfButton::ghost(format!("{fname} ×")).small());
                     if chip.clicked() {
                         remove_idx = Some(idx);
@@ -325,11 +330,7 @@ fn render_create_notebook_card(
         });
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new("Modelo:")
-                    .small()
-                    .color(tokens.text_secondary),
-            );
+            ui.label(RichText::new("Model:").small().color(tokens.text_secondary));
             crate::learn_workspace::render_learn_model_picker(
                 ui,
                 state,
@@ -338,7 +339,7 @@ fn render_create_notebook_card(
             );
             ui.add_space(6.0);
             ui.label(
-                RichText::new("Idioma:")
+                RichText::new("Language:")
                     .small()
                     .color(tokens.text_secondary),
             );
@@ -351,12 +352,14 @@ fn render_create_notebook_card(
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             let cta_label = if state.learn_create_sources.is_empty() {
-                "Criar e abrir"
+                "Create & open"
             } else {
-                "Criar com fontes"
+                "Create with sources"
             };
             let create = ui.add(FfButton::primary(cta_label).small());
-            create.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Criar e abrir caderno"));
+            create.widget_info(|| {
+                WidgetInfo::labeled(Role::Button, true, "Create and open notebook")
+            });
             if create.clicked() {
                 let topic = state.learn_create_topic.trim().to_owned();
                 let project_id = state.active_project_id.clone();
@@ -384,7 +387,7 @@ fn render_create_notebook_card(
                 state.learn_create_topic.clear();
                 on_command(AppCommand::DispatchLearnHomeAction(action));
             }
-            if ui.add(FfButton::ghost("Cancelar").small()).clicked() {
+            if ui.add(FfButton::ghost("Cancel").small()).clicked() {
                 state.learn_create_mode = None;
                 state.learn_create_sources.clear();
             }
@@ -445,7 +448,7 @@ fn render_notebook_card(
                 if s.due_flashcards > 0 {
                     status_badge(
                         ui,
-                        &format!("{} pendentes", s.due_flashcards),
+                        &format!("{} due", s.due_flashcards),
                         tokens.status_warn,
                         tokens,
                     );
@@ -465,18 +468,18 @@ fn render_notebook_card(
         });
         ui.add_space(4.0);
         let sources_lbl = if s.source_count == 1 {
-            "1 fonte".to_owned()
+            "1 source".to_owned()
         } else {
-            format!("{} fontes", s.source_count)
+            format!("{} sources", s.source_count)
         };
         let streak_lbl = if s.streak_days == 1 {
-            "1 dia seguido".to_owned()
+            "1-day streak".to_owned()
         } else {
-            format!("{} dias seguidos", s.streak_days)
+            format!("{}-day streak", s.streak_days)
         };
         ui.label(
             RichText::new(format!(
-                "{sources_lbl} · {} de {} lições · {streak_lbl}",
+                "{sources_lbl}  ·  {}/{} lessons  ·  {streak_lbl}",
                 s.mastered_lessons, s.total_lessons
             ))
             .small()
@@ -493,18 +496,14 @@ fn render_notebook_card(
         if confirming_delete {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    RichText::new("Apagar caderno?")
+                    RichText::new("Delete notebook?")
                         .small()
                         .strong()
                         .color(tokens.status_error),
                 );
-                let confirm_btn = ui.add(FfButton::destructive("Apagar").small());
+                let confirm_btn = ui.add(FfButton::destructive("Delete").small());
                 confirm_btn.widget_info(|| {
-                    WidgetInfo::labeled(
-                        Role::Button,
-                        true,
-                        format!("Confirmar exclusão de {}", s.title),
-                    )
+                    WidgetInfo::labeled(Role::Button, true, format!("Confirm delete {}", s.title))
                 });
                 if confirm_btn.clicked() {
                     state.learn_confirm_delete = None;
@@ -512,15 +511,15 @@ fn render_notebook_card(
                         plan_id: s.plan_id.clone(),
                     });
                 }
-                if ui.add(FfButton::ghost("Cancelar").small()).clicked() {
+                if ui.add(FfButton::ghost("Cancel").small()).clicked() {
                     state.learn_confirm_delete = None;
                 }
             });
         } else {
             ui.horizontal(|ui| {
-                let open_btn = ui.add(FfButton::new("Abrir caderno").small());
+                let open_btn = ui.add(FfButton::new("Open notebook").small());
                 open_btn.widget_info(|| {
-                    WidgetInfo::labeled(Role::Button, true, format!("Abrir caderno {}", s.title))
+                    WidgetInfo::labeled(Role::Button, true, format!("Open notebook {}", s.title))
                 });
                 if open_btn.clicked() {
                     state.open_learn_workspace(s.plan_id.clone());
@@ -534,8 +533,8 @@ fn render_notebook_card(
                     let del_btn = ui.add(
                         FfButton::icon_only(Icon::Trash.image(tokens.text_muted, 14.0))
                             .small()
-                            .accessibility_label(format!("Apagar caderno {}", s.title))
-                            .tooltip("Apagar caderno"),
+                            .accessibility_label(format!("Delete notebook {}", s.title))
+                            .tooltip("Delete notebook"),
                     );
                     if del_btn.clicked() {
                         state.learn_confirm_delete = Some(s.plan_id.clone());

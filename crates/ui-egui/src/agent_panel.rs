@@ -67,7 +67,21 @@ pub fn render_agent_panel(
                 });
             });
             ui.add_space(10.0);
-            crate::learn_panel::render_learn_panel(ui, state, tokens, on_command);
+            ui.label(
+                RichText::new("Study notebooks moved to the dedicated Learn view for full guided lessons, flashcards, and quizzes.")
+                    .small()
+                    .color(tokens.text_secondary),
+            );
+            ui.add_space(8.0);
+            let open_learn = ui.add(
+                fastframe_ui::Button::primary("Open Learn")
+                    .small()
+                    .accessibility_label("Open Learn workspace"),
+            );
+            if open_learn.clicked() {
+                state.open_learn();
+                on_command(AppCommand::LoadLearnNotebooks);
+            }
             return;
         }
 

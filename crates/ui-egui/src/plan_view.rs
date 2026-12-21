@@ -1091,7 +1091,7 @@ fn render_completion_summary(
 }
 
 fn soft_tint(color: Color32, alpha: u8) -> Color32 {
-    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
+    ThemeTokens::tint(color, alpha)
 }
 
 fn plan_state_colors(state: PlanLifecycleState, tokens: &ThemeTokens) -> (Color32, Color32) {

@@ -116,12 +116,18 @@ pub fn render_chat_view(
     on_command: &mut dyn FnMut(AppCommand),
 ) {
     // Evict cached Markdown entries for messages no longer present in the active thread.
-    let active_ids: HashSet<MessageId> = state
+    let mut active_ids: HashSet<MessageId> = state
         .active_chat
         .messages
         .iter()
         .map(|entry| entry.message.id.clone())
         .collect();
+    if let Some(ref preview_id) = state.research_report_preview_id {
+        active_ids.insert(MessageId::from(format!(
+            "research-report:{}",
+            preview_id.as_str()
+        )));
+    }
     md_cache.retain_messages(&active_ids);
 
     // Handle drag-and-drop files (photos, PDFs, documents & code) anywhere over the chat view
@@ -168,7 +174,9 @@ pub fn render_chat_view(
         render_empty_chat_view(
             ui,
             state,
+            exports_dir,
             tokens,
+            md_cache,
             ime_composing,
             ime_active_this_frame,
             show_session_tabs && is_compact,
@@ -278,7 +286,14 @@ fn render_active_chat_layout(
                     ui.add_space(8.0);
                     render_message_stream(ui, state, tokens, md_cache, Some(140.0), on_command);
                     ui.add_space(8.0);
-                    render_active_research_card(ui, state, tokens, on_command);
+                    render_active_research_card(
+                        ui,
+                        state,
+                        exports_dir,
+                        tokens,
+                        md_cache,
+                        on_command,
+                    );
                     render_floating_composer(
                         ui,
                         state,
@@ -359,7 +374,7 @@ fn render_active_chat_layout(
                     });
                     ui.add_space(6.0);
                 }
-                render_active_research_card(ui, state, tokens, on_command);
+                render_active_research_card(ui, state, exports_dir, tokens, md_cache, on_command);
                 render_floating_composer(
                     ui,
                     state,
@@ -389,7 +404,9 @@ fn compact_single_line_topic(raw: &str, max_chars: usize) -> String {
 fn render_active_research_card(
     ui: &mut Ui,
     state: &mut UiViewState,
+    exports_dir: &Path,
     tokens: &ThemeTokens,
+    md_cache: &mut MarkdownBlockCache,
     on_command: &mut dyn FnMut(AppCommand),
 ) {
     let active_cid = state.active_chat.conversation.as_ref().map(|c| &c.id);
@@ -553,7 +570,7 @@ fn render_active_research_card(
                             on_command(AppCommand::ExportResearchReport {
                                 session_id: rec.id.clone(),
                                 format: fmt,
-                                destination_path: std::path::PathBuf::from(filename),
+                                destination_path: exports_dir.join(filename),
                             });
                         }
                     }
@@ -583,14 +600,26 @@ fn render_active_research_card(
             });
             if preview_open && !rec.report_markdown.is_empty() {
                 ui.add_space(6.0);
+                let report_msg_id = MessageId::from(format!("research-report:{}", rec.id.as_str()));
+                let report_rev = rec.report_markdown.len() as u64;
+                let dark_mode = ui.visuals().dark_mode;
+                let font_scale = state.settings.font_scale.clamp(0.85, 1.60);
                 egui::ScrollArea::vertical()
                     .id_salt(("research_report_preview", rec.id.as_str()))
-                    .max_height(220.0)
+                    .max_height(260.0)
                     .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(&rec.report_markdown)
-                                .small()
-                                .color(tokens.text_primary),
+                        let wrap_width = ui.available_width().max(120.0);
+                        md_cache.render_message(
+                            ui,
+                            tokens,
+                            &report_msg_id,
+                            report_rev,
+                            &rec.report_markdown,
+                            MarkdownRenderStyle {
+                                dark_mode,
+                                font_scale,
+                                wrap_width,
+                            },
                         );
                     });
             }
@@ -764,12 +793,7 @@ fn render_active_conversation_header_contents(
                             }
                             other => format!("Plan Mode · {}", other.label()),
                         };
-                        let accent_bg = Color32::from_rgba_unmultiplied(
-                            tokens.accent_primary.r(),
-                            tokens.accent_primary.g(),
-                            tokens.accent_primary.b(),
-                            36,
-                        );
+                        let accent_bg = ThemeTokens::tint(tokens.accent_primary, 36);
                         ui.add(
                             fastframe_ui::Tag::custom(
                                 plan_badge,
@@ -785,12 +809,7 @@ fn render_active_conversation_header_contents(
                         .get(&conv.id)
                         .is_some_and(|g| g.plan_mode)
                     {
-                        let accent_bg = Color32::from_rgba_unmultiplied(
-                            tokens.accent_primary.r(),
-                            tokens.accent_primary.g(),
-                            tokens.accent_primary.b(),
-                            36,
-                        );
+                        let accent_bg = ThemeTokens::tint(tokens.accent_primary, 36);
                         ui.add(
                             fastframe_ui::Tag::custom(
                                 "Plan Mode · Active",
@@ -2951,20 +2970,10 @@ fn render_floating_composer(
                             .small()
                             .color(tokens.accent_primary),
                     )
-                    .fill(Color32::from_rgba_unmultiplied(
-                        tokens.accent_primary.r(),
-                        tokens.accent_primary.g(),
-                        tokens.accent_primary.b(),
-                        32,
-                    ))
+                    .fill(ThemeTokens::tint(tokens.accent_primary, 32))
                     .stroke(Stroke::new(
                         1.0,
-                        Color32::from_rgba_unmultiplied(
-                            tokens.accent_primary.r(),
-                            tokens.accent_primary.g(),
-                            tokens.accent_primary.b(),
-                            128,
-                        ),
+                        ThemeTokens::tint(tokens.accent_primary, 128),
                     ))
                     .corner_radius(CornerRadius::same(12)),
                 );
@@ -3032,18 +3041,8 @@ fn render_floating_composer(
 
             // Native Web Search toggle pill (gates web__search & web__fetch_page tools).
             let web_enabled = state.settings.web_search_enabled;
-            let active_tint = Color32::from_rgba_unmultiplied(
-                tokens.accent_primary.r(),
-                tokens.accent_primary.g(),
-                tokens.accent_primary.b(),
-                32,
-            );
-            let active_border = Color32::from_rgba_unmultiplied(
-                tokens.accent_primary.r(),
-                tokens.accent_primary.g(),
-                tokens.accent_primary.b(),
-                128,
-            );
+            let active_tint = ThemeTokens::tint(tokens.accent_primary, 32);
+            let active_border = ThemeTokens::tint(tokens.accent_primary, 128);
             let web_fg = if web_enabled {
                 tokens.accent_primary
             } else {
@@ -3766,10 +3765,13 @@ fn render_floating_composer(
     });
 }
 
+#[expect(clippy::too_many_arguments)]
 fn render_empty_chat_view(
     ui: &mut Ui,
     state: &mut UiViewState,
+    exports_dir: &Path,
     tokens: &ThemeTokens,
+    md_cache: &mut MarkdownBlockCache,
     ime_composing: &mut bool,
     ime_active_this_frame: bool,
     show_compact_tabs: bool,
@@ -3883,7 +3885,7 @@ fn render_empty_chat_view(
 
                     ui.add_space(18.0);
 
-                    render_active_research_card(ui, state, tokens, on_command);
+                    render_active_research_card(ui, state, exports_dir, tokens, md_cache, on_command);
                     render_floating_composer(
                         ui,
                         state,

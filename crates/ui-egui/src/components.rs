@@ -53,8 +53,8 @@ pub fn info_callout(
     accent: Color32,
     tokens: &ThemeTokens,
 ) {
-    let fill = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 26);
-    let border = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 90);
+    let fill = ThemeTokens::tint(accent, 26);
+    let border = ThemeTokens::tint(accent, 90);
     Frame::NONE
         .fill(fill)
         .stroke(Stroke::new(1.0, border))
@@ -80,7 +80,7 @@ pub fn info_callout(
 
 /// Renders a standardized status pill pairing a concise text label with a semantic color tint.
 pub fn status_badge(ui: &mut Ui, label: &str, color: Color32, tokens: &ThemeTokens) {
-    let bg = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 28);
+    let bg = ThemeTokens::tint(color, 28);
     ui.add(
         Tag::custom(label, bg, color, tokens.border_subtle)
             .small()
@@ -182,12 +182,7 @@ pub fn error_state_card(
     tokens: &ThemeTokens,
 ) -> bool {
     let mut retry = false;
-    let fill = Color32::from_rgba_unmultiplied(
-        tokens.status_error.r(),
-        tokens.status_error.g(),
-        tokens.status_error.b(),
-        22,
-    );
+    let fill = ThemeTokens::tint(tokens.status_error, 22);
     Frame::NONE
         .fill(fill)
         .stroke(Stroke::new(1.0, tokens.status_error))

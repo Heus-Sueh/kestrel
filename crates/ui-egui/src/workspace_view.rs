@@ -148,7 +148,6 @@ pub fn render_workspace_overview(
             1 => state.open_knowledge(),
             2 => {
                 let mut cmds = Vec::new();
-                state.skills_view_tab = crate::state::SkillsViewTab::Skills;
                 state.open_skills(&mut cmds);
                 for cmd in cmds {
                     on_command(cmd);
@@ -338,7 +337,7 @@ pub fn render_tools_view(
         ui,
         Icon::Info,
         "Single execution authority",
-        "All tools — built-in and MCP — are checked deterministically against your active Approval Mode, WorkspacePolicy, and Goal Contract before running.",
+        "All tools — built-in and MCP — are checked deterministically against your active Approval Mode, workspace rules, and active goal scope before running.",
         tokens.accent_primary,
         tokens,
     );
@@ -365,7 +364,7 @@ pub fn render_tools_view(
         ),
         (
             "Execution State Tools (task__*)",
-            "5 atomic DAG mutations (`add`, `complete`, `fail_or_block`, `modify`, `remove`) with evidence verification.",
+            "Task planning, dependencies, and completion tracking with evidence checks.",
             "Internal State",
             tokens.text_secondary,
         ),

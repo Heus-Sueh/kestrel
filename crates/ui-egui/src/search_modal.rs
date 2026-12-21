@@ -601,7 +601,6 @@ fn execute_entry(
             QuickActionKind::OpenAssistants => state.open_assistants(),
             QuickActionKind::OpenKnowledge => state.open_knowledge(),
             QuickActionKind::OpenSkills => {
-                state.skills_view_tab = crate::state::SkillsViewTab::Skills;
                 state.open_skills(&mut cmds);
             }
             QuickActionKind::OpenPrompts => state.open_prompts(),
@@ -619,7 +618,6 @@ fn execute_entry(
         }
         QuickSearchEntry::Assistant { .. } => state.open_assistants(),
         QuickSearchEntry::Skill { .. } => {
-            state.skills_view_tab = crate::state::SkillsViewTab::Skills;
             state.open_skills(&mut cmds);
         }
         QuickSearchEntry::Prompt { .. } => state.open_prompts(),

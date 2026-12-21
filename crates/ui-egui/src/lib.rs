@@ -11,7 +11,6 @@ pub mod diff_editor;
 pub mod hardware_view;
 pub mod icons;
 pub mod learn_home;
-pub mod learn_panel;
 pub mod learn_workspace;
 pub mod markdown;
 pub mod memory_view;
@@ -42,7 +41,7 @@ pub use state::{
     ModelOptionsDrawerState, ModelPullUiState, ModelsFilterTab, PendingConfirmation, ProjectDraft,
     ProjectWorkbenchTab, PromptTemplateDraft, ProviderHealthState, ProviderPreset,
     ProviderSecretMode, ProviderUiState, QuickSearchState, QuickStreamState, QuickStreamStatus,
-    SettingsTab, SkillDraft, SkillsViewTab, TemplateApplyModalState, UiViewState,
+    SettingsTab, SkillDraft, TemplateApplyModalState, UiViewState,
 };
 pub use theme::{ThemeTokens, apply_theme, dark_visuals, light_visuals};
 pub use virtual_list::VirtualMessageListCache;

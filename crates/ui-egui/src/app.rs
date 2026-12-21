@@ -983,7 +983,6 @@ fn render_settings_pane(
             (SettingsTab::General, "General"),
             (SettingsTab::Appearance, "Appearance"),
             (SettingsTab::Inference, "Inference"),
-            (SettingsTab::Tools, "Tools"),
             (SettingsTab::Hardware, "Hardware"),
             (SettingsTab::Shortcuts, "Shortcuts"),
         ]
@@ -1357,6 +1356,10 @@ fn render_settings_general(
 
     ui.add_space(16.0);
 
+    render_settings_web_search(ui, state, tokens, on_command);
+
+    ui.add_space(16.0);
+
     card_frame.show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.label(
@@ -1551,6 +1554,230 @@ fn render_settings_general(
         if reset_btn.clicked() {
             state.request_reset_settings();
         }
+    });
+}
+
+fn render_settings_web_search(
+    ui: &mut Ui,
+    state: &mut UiViewState,
+    tokens: &ThemeTokens,
+    on_command: &mut dyn FnMut(AppCommand),
+) {
+    use crate::state::ProviderSecretMode;
+    use kestrel_core::events::ProviderSecretUpdate;
+    use kestrel_core::web_tools::{WebSearchBackendKind, WebSearchConfig};
+
+    let card_frame = standard_card_frame(tokens);
+    card_frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let summary = match &state.settings.web_search_config {
+            Some(cfg) => format!("Web search — {}", cfg.backend.label()),
+            None => "Web search — Exa (default)".to_owned(),
+        };
+        egui::CollapsingHeader::new(RichText::new(summary).strong().color(tokens.text_primary))
+            .id_salt("kestrel_settings_web_search_header")
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(
+                        "Configure the backend used by web search tools and Deep Research. API keys are kept only in your OS keyring, an environment variable, or session memory — never plaintext on disk.",
+                    )
+                    .small()
+                    .color(tokens.text_secondary),
+                );
+                ui.add_space(8.0);
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Backend").small().color(tokens.text_secondary));
+            let prev_backend = state.web_search_backend.clone();
+            egui::ComboBox::from_id_salt("kestrel_web_search_backend")
+                .selected_text(state.web_search_backend.label())
+                .show_ui(ui, |ui| {
+                    for kind in [
+                        WebSearchBackendKind::Exa,
+                        WebSearchBackendKind::Searxng,
+                        WebSearchBackendKind::Tavily,
+                        WebSearchBackendKind::DuckDuckGo,
+                    ] {
+                        ui.selectable_value(&mut state.web_search_backend, kind.clone(), kind.label());
+                    }
+                });
+            if state.web_search_backend != prev_backend {
+                let default_ep = state.web_search_backend.default_endpoint_url();
+                state.web_search_endpoint_draft = default_ep.to_owned();
+                state.web_search_allow_http = false;
+            }
+        });
+
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("Endpoint URL")
+                .small()
+                .color(tokens.text_secondary),
+        );
+        let url_edit = ui.add(
+            egui::TextEdit::singleline(&mut state.web_search_endpoint_draft)
+                .desired_width(ui.available_width().clamp(160.0, 460.0))
+                .hint_text("https://mcp.exa.ai/mcp or https://your-searxng.example"),
+        );
+        url_edit.widget_info(|| {
+            WidgetInfo::labeled(Role::TextInput, true, "Web search endpoint URL")
+        });
+
+        let allow_cb = ui.checkbox(
+            &mut state.web_search_allow_http,
+            "Allow insecure HTTP (self-hosted/local only)",
+        );
+        allow_cb.widget_info(|| {
+            WidgetInfo::selected(
+                Role::CheckBox,
+                true,
+                state.web_search_allow_http,
+                "Allow insecure HTTP for web search",
+            )
+        });
+
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("API key").small().color(tokens.text_secondary));
+            for (mode, label) in [
+                (ProviderSecretMode::None, "None"),
+                (ProviderSecretMode::Keyring, "OS Keyring"),
+                (ProviderSecretMode::EnvVar, "Env var"),
+                (ProviderSecretMode::SessionOnly, "Session only"),
+            ] {
+                let rb = ui.radio_value(&mut state.web_search_secret_mode, mode, label);
+                rb.widget_info(|| {
+                    WidgetInfo::selected(
+                        Role::RadioButton,
+                        true,
+                        state.web_search_secret_mode == mode,
+                        label,
+                    )
+                });
+            }
+        });
+
+        match state.web_search_secret_mode {
+            ProviderSecretMode::None => {}
+            ProviderSecretMode::Keyring => {
+                let hint = if matches!(
+                    state
+                        .settings
+                        .web_search_config
+                        .as_ref()
+                        .and_then(|c| c.api_key_ref.as_ref()),
+                    Some(kestrel_core::domain::SecretRef::Keyring(_))
+                ) {
+                    "Key saved in keyring (leave blank to keep)"
+                } else {
+                    "Paste API key (stored in OS keyring)"
+                };
+                let edit = ui.add(
+                    egui::TextEdit::singleline(&mut state.web_search_secret_value)
+                        .password(true)
+                        .desired_width(ui.available_width().clamp(160.0, 360.0))
+                        .hint_text(hint),
+                );
+                edit.widget_info(|| {
+                    WidgetInfo::labeled(Role::TextInput, true, "Web search API key")
+                });
+            }
+            ProviderSecretMode::EnvVar => {
+                let edit = ui.add(
+                    egui::TextEdit::singleline(&mut state.web_search_secret_value)
+                        .desired_width(ui.available_width().clamp(160.0, 280.0))
+                        .hint_text("EXA_API_KEY or TAVILY_API_KEY"),
+                );
+                edit.widget_info(|| {
+                    WidgetInfo::labeled(Role::TextInput, true, "Web search env var name")
+                });
+            }
+            ProviderSecretMode::SessionOnly => {
+                let edit = ui.add(
+                    egui::TextEdit::singleline(&mut state.web_search_secret_value)
+                        .password(true)
+                        .desired_width(ui.available_width().clamp(160.0, 360.0))
+                        .hint_text("Paste API key (kept in memory only)"),
+                );
+                edit.widget_info(|| {
+                    WidgetInfo::labeled(Role::TextInput, true, "Session-only web search API key")
+                });
+            }
+        }
+
+        if let Some(ref notice) = state.web_search_status_notice {
+            ui.add_space(4.0);
+            ui.label(RichText::new(notice).small().color(tokens.text_secondary));
+        }
+
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            let save_btn = ui.add(
+                FfButton::primary("Save web search")
+                    .small()
+                    .accessibility_label("Save web search settings"),
+            );
+            if save_btn.clicked() {
+                let keyring_key = format!(
+                    "web_search_{}",
+                    state.web_search_backend.label().to_ascii_lowercase()
+                );
+                let has_existing_keyring = matches!(
+                    state
+                        .settings
+                        .web_search_config
+                        .as_ref()
+                        .and_then(|c| c.api_key_ref.as_ref()),
+                    Some(kestrel_core::domain::SecretRef::Keyring(_))
+                );
+                let secret = match state.web_search_secret_mode {
+                    ProviderSecretMode::None => ProviderSecretUpdate::Clear,
+                    ProviderSecretMode::Keyring => {
+                        if state.web_search_secret_value.trim().is_empty() && has_existing_keyring {
+                            ProviderSecretUpdate::Unchanged
+                        } else {
+                            let val = std::mem::take(&mut state.web_search_secret_value);
+                            ProviderSecretUpdate::StoreKeyring {
+                                key: keyring_key,
+                                secret: val,
+                            }
+                        }
+                    }
+                    ProviderSecretMode::EnvVar => {
+                        ProviderSecretUpdate::SetEnvVar(state.web_search_secret_value.trim().to_owned())
+                    }
+                    ProviderSecretMode::SessionOnly => {
+                        let val = std::mem::take(&mut state.web_search_secret_value);
+                        ProviderSecretUpdate::SetSessionOnly(val)
+                    }
+                };
+                on_command(AppCommand::SaveWebSearchConfig {
+                    config: WebSearchConfig {
+                        backend: state.web_search_backend.clone(),
+                        endpoint_url: state.web_search_endpoint_draft.trim().to_owned(),
+                        api_key_ref: None,
+                        allow_insecure_http: state.web_search_allow_http,
+                        max_results: 6,
+                        timeout_secs: 15,
+                    },
+                    secret,
+                });
+                state.web_search_status_notice = Some("Saving web search settings…".to_owned());
+            }
+
+            let reset_btn = ui.add(
+                FfButton::ghost("Use default")
+                    .small()
+                    .accessibility_label("Reset web search settings to default"),
+            );
+            if reset_btn.clicked() {
+                state.web_search_secret_value.clear();
+                state.web_search_status_notice = Some("Restoring default web search backend…".to_owned());
+                on_command(AppCommand::ResetWebSearchConfig);
+            }
+        });
+            });
     });
 }
 
@@ -1917,6 +2144,34 @@ fn render_confirmation_modal(
             "Cancel Delete Project",
             "Delete",
             "Confirm Delete Project",
+        ),
+        PendingConfirmation::DeleteMemory { title, .. } => (
+            format!("Delete memory \"{title}\"?"),
+            "Permanently removes this memory from storage and search.".to_owned(),
+            "Cancel Delete Memory",
+            "Delete",
+            "Confirm Delete Memory",
+        ),
+        PendingConfirmation::DeleteDecision { title, .. } => (
+            format!("Delete decision \"{title}\"?"),
+            "Permanently removes this decision record from history.".to_owned(),
+            "Cancel Delete Decision",
+            "Delete",
+            "Confirm Delete Decision",
+        ),
+        PendingConfirmation::DeleteSkill { slug, .. } => (
+            format!("Delete skill \"{slug}\"?"),
+            "Permanently removes this custom skill from disk.".to_owned(),
+            "Cancel Delete Skill",
+            "Delete",
+            "Confirm Delete Skill",
+        ),
+        PendingConfirmation::DeletePromptTemplate { name, .. } => (
+            format!("Delete prompt template \"{name}\"?"),
+            "Permanently removes this reusable prompt template.".to_owned(),
+            "Cancel Delete Prompt Template",
+            "Delete",
+            "Confirm Delete Prompt Template",
         ),
     };
 

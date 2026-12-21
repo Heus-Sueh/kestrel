@@ -165,6 +165,17 @@ pub trait WebSearchProvider: Send + Sync {
     ) -> BoxFuture<'a, Result<WebFetchResult, ProviderError>>;
 }
 
+/// Factory port for constructing live [`WebSearchProvider`] instances from persisted settings.
+pub trait WebSearchProviderFactory: Send + Sync {
+    fn build(
+        &self,
+        config: &crate::web_tools::WebSearchConfig,
+        api_key: Option<String>,
+    ) -> Result<Arc<dyn WebSearchProvider>, ProviderError>;
+
+    fn build_default(&self) -> Result<Arc<dyn WebSearchProvider>, ProviderError>;
+}
+
 /// Port for zero-configuration lifecycle management of the local inference runtime (`M10.5`).
 pub trait ManagedRuntimeController: Send + Sync {
     /// Detects lightweight host hardware specs (RAM, GPU/VRAM, recommended backend).

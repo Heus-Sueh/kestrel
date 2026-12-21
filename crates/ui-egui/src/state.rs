@@ -146,14 +146,6 @@ pub enum LearnCreateMode {
     FromWorkspace,
 }
 
-/// Active sub-tab inside the M9 Skills & Prompt Templates view.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub enum SkillsViewTab {
-    #[default]
-    Skills,
-    Templates,
-}
-
 /// In-progress create/edit draft for an Agent Skill (`SKILL.md`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SkillDraft {
@@ -1017,6 +1009,22 @@ pub enum PendingConfirmation {
         project_id: ProjectId,
         name: String,
     },
+    DeleteMemory {
+        id: kestrel_core::memory::MemoryId,
+        title: String,
+    },
+    DeleteDecision {
+        id: kestrel_core::memory::DecisionId,
+        title: String,
+    },
+    DeleteSkill {
+        scope: SkillScope,
+        slug: String,
+    },
+    DeletePromptTemplate {
+        template_id: PromptTemplateId,
+        name: String,
+    },
 }
 
 /// Editable draft state for creating or updating a workspace [`ProjectRecord`].
@@ -1450,7 +1458,6 @@ pub struct UiViewState {
     pub context_inspector_turn_index: Option<usize>,
     pub skills: Vec<SkillRecord>,
     pub prompt_templates: Vec<PromptTemplateRecord>,
-    pub skills_view_tab: SkillsViewTab,
     pub skill_draft: Option<SkillDraft>,
     pub skill_install_path_draft: String,
     pub skill_install_to_project: bool,
@@ -1539,6 +1546,13 @@ pub struct UiViewState {
     pub supersede_draft_rationale: String,
     /// Draft `#RRGGBB` input for custom accent color in `Settings → Appearance` (`Task 97440`).
     pub accent_hex_draft: String,
+    /// Draft fields for `Settings → General → Web search` (API keys never stored on disk).
+    pub web_search_backend: kestrel_core::web_tools::WebSearchBackendKind,
+    pub web_search_endpoint_draft: String,
+    pub web_search_allow_http: bool,
+    pub web_search_secret_mode: ProviderSecretMode,
+    pub web_search_secret_value: String,
+    pub web_search_status_notice: Option<String>,
     pub learn_generating_material: bool,
     pub learn_guide_expanded: bool,
     /// Active in-session Study Pack generated from the locked `SourceScope`.
@@ -1731,6 +1745,12 @@ impl Default for UiViewState {
             supersede_draft_summary: String::new(),
             supersede_draft_rationale: String::new(),
             accent_hex_draft: String::new(),
+            web_search_backend: kestrel_core::web_tools::WebSearchBackendKind::Exa,
+            web_search_endpoint_draft: "https://mcp.exa.ai/mcp".to_owned(),
+            web_search_allow_http: false,
+            web_search_secret_mode: ProviderSecretMode::None,
+            web_search_secret_value: String::new(),
+            web_search_status_notice: None,
             learn_generating_material: false,
             learn_guide_expanded: false,
             learn_study_pack: None,
@@ -1750,7 +1770,6 @@ impl Default for UiViewState {
             context_inspector_turn_index: None,
             skills: Vec::new(),
             prompt_templates: Vec::new(),
-            skills_view_tab: SkillsViewTab::default(),
             skill_draft: None,
             skill_install_path_draft: String::new(),
             skill_install_to_project: false,
@@ -1917,6 +1936,7 @@ impl UiViewState {
             }
             ControlEvent::SettingsUpdated(settings) => {
                 self.sync_inference_drafts_from_settings(&settings);
+                self.sync_web_search_draft_from_settings(&settings);
                 self.sidebar_workspace_expanded = settings.advanced_mode;
                 self.settings = settings;
             }
@@ -3247,15 +3267,15 @@ impl UiViewState {
                     .sum();
                 let mut msg = if used_model {
                     format!(
-                        "Material gerado com o modelo ({extracted_sources} fonte(s)): {step_count} lições e {card_count} flashcards salvos."
+                        "Study pack generated with model ({extracted_sources} source(s)): {step_count} lessons and {card_count} flashcards saved."
                     )
                 } else if extracted_sources > 0 {
                     format!(
-                        "Material extraído de {extracted_sources} fonte(s): {step_count} lições e {card_count} flashcards salvos."
+                        "Study pack extracted from {extracted_sources} source(s): {step_count} lessons and {card_count} flashcards saved."
                     )
                 } else {
                     format!(
-                        "Material inicial criado: {step_count} lições e {card_count} flashcards (anexe um PDF/texto em Fontes para fundamentar o conteúdo)."
+                        "Starter study pack created: {step_count} lessons and {card_count} flashcards (attach a PDF/text under Sources to ground content)."
                     )
                 };
                 if let Some(w) = warning {
@@ -4821,6 +4841,21 @@ impl UiViewState {
             PendingConfirmation::DeleteProject { project_id, .. } => {
                 commands.push(AppCommand::DeleteProject { project_id });
             }
+            PendingConfirmation::DeleteMemory { id, .. } => {
+                commands.push(AppCommand::DeleteMemory { id });
+            }
+            PendingConfirmation::DeleteDecision { id, .. } => {
+                if self.decision_superseding_id.as_ref() == Some(&id) {
+                    self.decision_superseding_id = None;
+                }
+                commands.push(AppCommand::DeleteDecision { id });
+            }
+            PendingConfirmation::DeleteSkill { scope, slug } => {
+                commands.push(AppCommand::DeleteSkill { scope, slug });
+            }
+            PendingConfirmation::DeletePromptTemplate { template_id, .. } => {
+                commands.push(AppCommand::DeletePromptTemplate { template_id });
+            }
         }
     }
 
@@ -5640,7 +5675,6 @@ impl UiViewState {
     /// Switches to the Workspace Prompts library view.
     pub fn open_prompts(&mut self) {
         self.sidebar_workspace_expanded = true;
-        self.skills_view_tab = SkillsViewTab::Templates;
         self.active_view = ActiveView::Prompts;
     }
 
@@ -5648,6 +5682,31 @@ impl UiViewState {
     pub fn open_tools(&mut self) {
         self.sidebar_workspace_expanded = true;
         self.active_view = ActiveView::Tools;
+    }
+
+    /// Synchronizes Web Search draft controls from persisted `AppSettings` (never populating secrets).
+    pub fn sync_web_search_draft_from_settings(&mut self, settings: &AppSettings) {
+        if let Some(ref cfg) = settings.web_search_config {
+            self.web_search_backend = cfg.backend.clone();
+            self.web_search_endpoint_draft = cfg.endpoint_url.clone();
+            self.web_search_allow_http = cfg.allow_insecure_http;
+            self.web_search_secret_mode = match &cfg.api_key_ref {
+                Some(SecretRef::EnvVar(_)) => ProviderSecretMode::EnvVar,
+                Some(SecretRef::Keyring(_)) => ProviderSecretMode::Keyring,
+                Some(SecretRef::SessionOnly) => ProviderSecretMode::SessionOnly,
+                None => ProviderSecretMode::None,
+            };
+            self.web_search_secret_value = match &cfg.api_key_ref {
+                Some(SecretRef::EnvVar(var)) => var.clone(),
+                _ => String::new(),
+            };
+        } else {
+            self.web_search_backend = kestrel_core::web_tools::WebSearchBackendKind::Exa;
+            self.web_search_endpoint_draft = "https://mcp.exa.ai/mcp".to_owned();
+            self.web_search_allow_http = false;
+            self.web_search_secret_mode = ProviderSecretMode::None;
+            self.web_search_secret_value.clear();
+        }
     }
 
     /// Starts creating a new assistant profile draft.

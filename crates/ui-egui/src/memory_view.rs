@@ -416,7 +416,11 @@ fn render_memories_tab(
                             )
                         });
                         if del_btn.clicked() {
-                            on_command(AppCommand::DeleteMemory { id: mem.id.clone() });
+                            state.pending_confirmation =
+                                Some(crate::state::PendingConfirmation::DeleteMemory {
+                                    id: mem.id.clone(),
+                                    title: mem.title.clone(),
+                                });
                         }
                         let pin_label = if mem.pinned { "Unpin" } else { "Pin" };
                         if ui.button(pin_label).clicked() {
@@ -668,10 +672,11 @@ fn render_decisions_tab(
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.button("Delete").clicked() {
-                            if is_superseding {
-                                state.decision_superseding_id = None;
-                            }
-                            on_command(AppCommand::DeleteDecision { id: dec.id.clone() });
+                            state.pending_confirmation =
+                                Some(crate::state::PendingConfirmation::DeleteDecision {
+                                    id: dec.id.clone(),
+                                    title: dec.title.clone(),
+                                });
                         }
                         if dec.status == DecisionStatus::Active && ui.button("Deprecate").clicked()
                         {

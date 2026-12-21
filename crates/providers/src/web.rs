@@ -5,12 +5,13 @@
 //! SearXNG, Tavily, Exa, and compatible custom endpoints.
 
 use std::fmt;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use kestrel_core::error::ProviderError;
 use kestrel_core::ports::BoxFuture;
-use kestrel_core::ports::provider::WebSearchProvider;
+use kestrel_core::ports::provider::{WebSearchProvider, WebSearchProviderFactory};
 use kestrel_core::web_tools::{
     MAX_WEB_FETCH_CHARS, WebFetchResult, WebSearchBackendKind, WebSearchConfig, WebSearchHit,
     extract_readable_text_from_html, validate_web_url,
@@ -543,6 +544,26 @@ pub fn default_web_search_provider() -> Result<HttpWebSearchProvider, ProviderEr
         },
         None,
     )
+}
+
+/// Concrete [`WebSearchProviderFactory`] constructing `rustls`-backed [`HttpWebSearchProvider`]s.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct HttpWebSearchProviderFactory;
+
+impl WebSearchProviderFactory for HttpWebSearchProviderFactory {
+    fn build(
+        &self,
+        config: &WebSearchConfig,
+        api_key: Option<String>,
+    ) -> Result<Arc<dyn WebSearchProvider>, ProviderError> {
+        let provider = HttpWebSearchProvider::new(config.clone(), api_key)?;
+        Ok(Arc::new(provider))
+    }
+
+    fn build_default(&self) -> Result<Arc<dyn WebSearchProvider>, ProviderError> {
+        let provider = default_web_search_provider()?;
+        Ok(Arc::new(provider))
+    }
 }
 
 fn parse_exa_mcp_search_hits(

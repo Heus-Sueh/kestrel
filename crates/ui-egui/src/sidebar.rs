@@ -338,7 +338,6 @@ fn render_sidebar_contents(
             Some("Manage Agent Skills (SKILL.md) playbooks"),
             || {
                 let mut cmds = Vec::new();
-                state.skills_view_tab = crate::state::SkillsViewTab::Skills;
                 state.open_skills(&mut cmds);
                 for cmd in cmds {
                     on_command(cmd);
@@ -756,25 +755,16 @@ fn render_sidebar_contents(
     }
 
     let active_jobs = state.active_background_job_count();
-    let total_jobs = state.background_jobs.len();
 
     let mut render_footer = |ui: &mut Ui| {
-        if total_jobs > 0 {
-            let jobs_text = if active_jobs > 0 {
-                format!("Background Jobs ({active_jobs} running)")
-            } else {
-                format!("Background Jobs ({total_jobs})")
-            };
+        if active_jobs > 0 {
+            let jobs_text = format!("Background Jobs ({active_jobs} running)");
             let jobs_btn = ui.add_sized(
                 [ui.available_width(), btn_h * 0.85],
-                Button::new(RichText::new(&jobs_text).small().color(if active_jobs > 0 {
-                    tokens.status_warn
-                } else {
-                    tokens.text_secondary
-                }))
-                .fill(tokens.bg_elevated)
-                .stroke(Stroke::new(1.0, tokens.border_subtle))
-                .corner_radius(CornerRadius::same(8)),
+                Button::new(RichText::new(&jobs_text).small().color(tokens.status_warn))
+                    .fill(tokens.bg_elevated)
+                    .stroke(Stroke::new(1.0, tokens.border_subtle))
+                    .corner_radius(CornerRadius::same(8)),
             );
             jobs_btn.widget_info(|| {
                 WidgetInfo::labeled(Role::Button, true, "Toggle Background Jobs Panel")

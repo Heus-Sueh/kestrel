@@ -190,6 +190,14 @@ pub enum AppCommand {
     UpdateSettings(AppSettings),
     /// Resets `settings.toml` preferences to `AppSettings::default()`.
     ResetSettings,
+    /// Validates, stores any API key strictly in OS keyring / env ref, persists `AppSettings.web_search_config`,
+    /// and hot-swaps the active web search provider.
+    SaveWebSearchConfig {
+        config: crate::web_tools::WebSearchConfig,
+        secret: ProviderSecretUpdate,
+    },
+    /// Clears `AppSettings.web_search_config`, removes any stored keyring secret, and restores default search.
+    ResetWebSearchConfig,
     /// Probes live health and loaded-model residency for a configured provider.
     ProbeProvider { provider_id: ProviderId },
     /// Refreshes installed or catalog model entries for a configured provider.

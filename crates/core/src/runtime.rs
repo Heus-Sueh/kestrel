@@ -88,7 +88,7 @@ use crate::plan_mode::{
 use crate::ports::BoxFuture;
 use crate::ports::provider::{
     AiProvider, ManagedRuntimeController, McpClient, ProviderFactory, ProviderRegistry,
-    ResearchPdfExporter, UnsupportedProviderFactory, WebSearchProvider,
+    ResearchPdfExporter, UnsupportedProviderFactory, WebSearchProvider, WebSearchProviderFactory,
 };
 use crate::ports::storage::{
     AgentEventRepository, ArtifactVersionRepository, AssistantRepository, BackgroundJobRepository,
@@ -1127,6 +1127,8 @@ pub struct CoreDependencies {
     pub memory_repo: Arc<dyn MemoryRepository>,
     pub research_repo: Arc<dyn ResearchRepository>,
     pub web_search_provider: Option<Arc<dyn WebSearchProvider>>,
+    pub web_search_slot: Option<crate::web_tools::DynamicWebSearchProvider>,
+    pub web_search_factory: Option<Arc<dyn WebSearchProviderFactory>>,
     pub research_pdf_exporter: Option<Arc<dyn ResearchPdfExporter>>,
     pub data_dir: Option<PathBuf>,
     pub vector_store: Arc<dyn VectorStore>,
@@ -1175,6 +1177,8 @@ impl CoreDependencies {
             memory_repo: Arc::new(NoopMemoryRepository),
             research_repo: Arc::new(NoopResearchRepository),
             web_search_provider: None,
+            web_search_slot: None,
+            web_search_factory: None,
             research_pdf_exporter: None,
             data_dir: None,
             vector_store: Arc::new(NoopVectorStore),
@@ -1350,6 +1354,23 @@ impl CoreDependencies {
     #[must_use]
     pub fn with_web_search_provider(mut self, provider: Arc<dyn WebSearchProvider>) -> Self {
         self.web_search_provider = Some(provider);
+        self
+    }
+
+    /// Wires a shared live-swappable [`DynamicWebSearchProvider`] slot updated on Settings changes.
+    #[must_use]
+    pub fn with_web_search_slot(
+        mut self,
+        slot: crate::web_tools::DynamicWebSearchProvider,
+    ) -> Self {
+        self.web_search_slot = Some(slot);
+        self
+    }
+
+    /// Wires a [`WebSearchProviderFactory`] used to build/rebuild search providers from Settings.
+    #[must_use]
+    pub fn with_web_search_factory(mut self, factory: Arc<dyn WebSearchProviderFactory>) -> Self {
+        self.web_search_factory = Some(factory);
         self
     }
 
@@ -1981,6 +2002,11 @@ async fn dispatch_command(
                     .await;
                 }
                 handle_load_learn_notebooks_cmd(ctx).await;
+                if let Ok(loaded) = ctx.settings_service.load().await
+                    && let Some(cfg) = loaded.web_search_config
+                {
+                    hydrate_web_search_from_config(ctx, &cfg).await;
+                }
                 for (provider_id, reason) in startup_issues {
                     emit_ignoring_closed(
                         ctx,
@@ -2017,6 +2043,12 @@ async fn dispatch_command(
                 }
             };
             emit_ignoring_closed(ctx, event).await;
+        }
+        AppCommand::SaveWebSearchConfig { config, secret } => {
+            handle_save_web_search_config_cmd(ctx, config, secret).await;
+        }
+        AppCommand::ResetWebSearchConfig => {
+            handle_reset_web_search_config_cmd(ctx).await;
         }
         AppCommand::ProbeProvider { provider_id } => {
             ensure_registry_hydrated(ctx, registry_hydrated).await;
@@ -3290,6 +3322,238 @@ async fn request_research_run_approval(
     );
     record_and_emit_permission_audit(ctx, audit).await;
     approved
+}
+
+async fn hydrate_web_search_from_config(
+    ctx: &RuntimeCtx,
+    config: &crate::web_tools::WebSearchConfig,
+) {
+    let (Some(slot), Some(factory)) = (&ctx.deps.web_search_slot, &ctx.deps.web_search_factory)
+    else {
+        return;
+    };
+    let sentinel = ProviderId::from("web_search");
+    let api_key = match &config.api_key_ref {
+        Some(secret_ref) => match ctx.deps.secrets.resolve(&sentinel, secret_ref).await {
+            Ok(v) => v,
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to resolve web search API key");
+                emit_ignoring_closed(
+                    ctx,
+                    ControlEvent::ErrorBanner(format!(
+                        "Web search API key could not be resolved: {err}"
+                    )),
+                )
+                .await;
+                return;
+            }
+        },
+        None => None,
+    };
+    match factory.build(config, api_key) {
+        Ok(provider) => slot.swap(Some(provider)),
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to initialize configured web search backend");
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::ErrorBanner(format!(
+                    "Failed to initialize web search backend: {err}"
+                )),
+            )
+            .await;
+        }
+    }
+}
+
+async fn handle_save_web_search_config_cmd(
+    ctx: &RuntimeCtx,
+    mut config: crate::web_tools::WebSearchConfig,
+    secret: crate::events::ProviderSecretUpdate,
+) {
+    config.endpoint_url = config.endpoint_url.trim().to_owned();
+    if let Err(err) =
+        crate::web_tools::validate_web_url(&config.endpoint_url, config.allow_insecure_http)
+    {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner(format!("Invalid web search URL: {err}")),
+        )
+        .await;
+        return;
+    }
+
+    let mut next = match ctx.settings_service.load().await {
+        Ok(s) => s,
+        Err(err) => {
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+            return;
+        }
+    };
+    let prev_keyring_key = next
+        .web_search_config
+        .as_ref()
+        .and_then(|c| match &c.api_key_ref {
+            Some(SecretRef::Keyring(k)) => Some(k.clone()),
+            _ => None,
+        });
+    let sentinel = ProviderId::from("web_search");
+    let mut session_key: Option<String> = None;
+
+    match secret {
+        crate::events::ProviderSecretUpdate::Unchanged => {
+            config.api_key_ref = next
+                .web_search_config
+                .as_ref()
+                .and_then(|c| c.api_key_ref.clone());
+        }
+        crate::events::ProviderSecretUpdate::StoreKeyring { key, secret } => {
+            if secret.trim().is_empty() {
+                emit_ignoring_closed(
+                    ctx,
+                    ControlEvent::ErrorBanner(
+                        "API key cannot be empty when saving to OS keyring.".to_owned(),
+                    ),
+                )
+                .await;
+                return;
+            }
+            if let Err(err) = SecretRef::parse(&format!("keyring:{key}")) {
+                emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+                return;
+            }
+            if let Err(err) = ctx.deps.secrets.store_keyring(&key, secret.trim()).await {
+                emit_ignoring_closed(
+                    ctx,
+                    ControlEvent::ErrorBanner(format!(
+                        "OS keyring unavailable ({err}). Use env:VAR_NAME or Session Only instead — API keys are never written to disk."
+                    )),
+                )
+                .await;
+                return;
+            }
+            if let Some(old_key) = prev_keyring_key.as_deref()
+                && old_key != key
+            {
+                let _ = ctx.deps.secrets.delete_keyring(old_key).await;
+            }
+            config.api_key_ref = Some(SecretRef::Keyring(key));
+        }
+        crate::events::ProviderSecretUpdate::SetEnvVar(var_name) => {
+            let trimmed = var_name.trim();
+            let parsed = match SecretRef::parse(&format!("env:{trimmed}")) {
+                Ok(r) => r,
+                Err(err) => {
+                    emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+                    return;
+                }
+            };
+            if let Some(old_key) = prev_keyring_key.as_deref() {
+                let _ = ctx.deps.secrets.delete_keyring(old_key).await;
+            }
+            config.api_key_ref = Some(parsed);
+        }
+        crate::events::ProviderSecretUpdate::SetSessionOnly(secret) => {
+            if let Some(old_key) = prev_keyring_key.as_deref() {
+                let _ = ctx.deps.secrets.delete_keyring(old_key).await;
+            }
+            let trimmed = secret.trim().to_owned();
+            if !trimmed.is_empty() {
+                let _ = ctx
+                    .deps
+                    .secrets
+                    .set_session_secret(&sentinel, trimmed.clone())
+                    .await;
+                session_key = Some(trimmed);
+            }
+            config.api_key_ref = None;
+        }
+        crate::events::ProviderSecretUpdate::Clear => {
+            if let Some(old_key) = prev_keyring_key.as_deref() {
+                let _ = ctx.deps.secrets.delete_keyring(old_key).await;
+            }
+            let _ = ctx.deps.secrets.clear_session_secret(&sentinel).await;
+            config.api_key_ref = None;
+        }
+    }
+
+    let resolved_key = if session_key.is_some() {
+        session_key
+    } else if let Some(ref secret_ref) = config.api_key_ref {
+        match ctx.deps.secrets.resolve(&sentinel, secret_ref).await {
+            Ok(v) => v,
+            Err(err) => {
+                emit_ignoring_closed(
+                    ctx,
+                    ControlEvent::ErrorBanner(format!(
+                        "Saved web search reference, but key could not be resolved: {err}"
+                    )),
+                )
+                .await;
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    next.web_search_config = Some(config.clone());
+    match ctx.settings_service.update(next).await {
+        Ok(saved) => {
+            if let (Some(slot), Some(factory)) =
+                (&ctx.deps.web_search_slot, &ctx.deps.web_search_factory)
+            {
+                match factory.build(&config, resolved_key) {
+                    Ok(provider) => slot.swap(Some(provider)),
+                    Err(err) => {
+                        emit_ignoring_closed(
+                            ctx,
+                            ControlEvent::ErrorBanner(format!(
+                                "Settings saved, but web search backend failed to initialize: {err}"
+                            )),
+                        )
+                        .await;
+                    }
+                }
+            }
+            emit_ignoring_closed(ctx, ControlEvent::SettingsUpdated(saved)).await;
+        }
+        Err(err) => {
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        }
+    }
+}
+
+async fn handle_reset_web_search_config_cmd(ctx: &RuntimeCtx) {
+    let mut next = match ctx.settings_service.load().await {
+        Ok(s) => s,
+        Err(err) => {
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+            return;
+        }
+    };
+    if let Some(SecretRef::Keyring(old_key)) = next
+        .web_search_config
+        .as_ref()
+        .and_then(|c| c.api_key_ref.as_ref())
+    {
+        let _ = ctx.deps.secrets.delete_keyring(old_key).await;
+    }
+    let sentinel = ProviderId::from("web_search");
+    let _ = ctx.deps.secrets.clear_session_secret(&sentinel).await;
+    next.web_search_config = None;
+    match ctx.settings_service.update(next).await {
+        Ok(saved) => {
+            if let (Some(slot), Some(factory)) =
+                (&ctx.deps.web_search_slot, &ctx.deps.web_search_factory)
+            {
+                slot.swap(factory.build_default().ok());
+            }
+            emit_ignoring_closed(ctx, ControlEvent::SettingsUpdated(saved)).await;
+        }
+        Err(err) => {
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+        }
+    }
 }
 
 #[expect(clippy::too_many_arguments)]

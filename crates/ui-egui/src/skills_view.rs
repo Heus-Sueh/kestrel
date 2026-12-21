@@ -377,10 +377,11 @@ fn render_skills_tab(
                     )
                 });
                 if !is_builtin && del_btn.clicked() {
-                    on_command(AppCommand::DeleteSkill {
-                        scope: skill.scope.clone(),
-                        slug: skill.slug.clone(),
-                    });
+                    state.pending_confirmation =
+                        Some(crate::state::PendingConfirmation::DeleteSkill {
+                            scope: skill.scope.clone(),
+                            slug: skill.slug.clone(),
+                        });
                 }
             });
 
@@ -653,9 +654,11 @@ pub(crate) fn render_templates_tab(
                     WidgetInfo::labeled(Role::Button, true, format!("Delete template {}", tpl.name))
                 });
                 if del_btn.clicked() {
-                    on_command(AppCommand::DeletePromptTemplate {
-                        template_id: tpl.id.clone(),
-                    });
+                    state.pending_confirmation =
+                        Some(crate::state::PendingConfirmation::DeletePromptTemplate {
+                            template_id: tpl.id.clone(),
+                            name: tpl.name.clone(),
+                        });
                 }
             });
 

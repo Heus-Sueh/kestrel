@@ -113,52 +113,38 @@ impl ThemeTokens {
         tokens
     }
 
+    /// Applies `alpha` transparency to any semantic token color (centralized outside widgets).
+    #[must_use]
+    pub fn tint(color: Color32, alpha: u8) -> Color32 {
+        Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
+    }
+
     /// Subtle translucent tint derived from `accent_primary` (replaces hardcoded rgba literals).
     #[must_use]
     pub fn accent_tint(&self, dark_mode: bool) -> Color32 {
         let a = if dark_mode { 30 } else { 20 };
-        Color32::from_rgba_unmultiplied(
-            self.accent_primary.r(),
-            self.accent_primary.g(),
-            self.accent_primary.b(),
-            a,
-        )
+        Self::tint(self.accent_primary, a)
     }
 
     /// Subtle warning tint derived from `status_warn`.
     #[must_use]
     pub fn warn_tint(&self, dark_mode: bool) -> Color32 {
         let a = if dark_mode { 34 } else { 24 };
-        Color32::from_rgba_unmultiplied(
-            self.status_warn.r(),
-            self.status_warn.g(),
-            self.status_warn.b(),
-            a,
-        )
+        Self::tint(self.status_warn, a)
     }
 
     /// Subtle success tint derived from `status_ok`.
     #[must_use]
     pub fn ok_tint(&self, dark_mode: bool) -> Color32 {
         let a = if dark_mode { 32 } else { 22 };
-        Color32::from_rgba_unmultiplied(
-            self.status_ok.r(),
-            self.status_ok.g(),
-            self.status_ok.b(),
-            a,
-        )
+        Self::tint(self.status_ok, a)
     }
 
     /// Subtle error/conflict tint derived from `status_error`.
     #[must_use]
     pub fn error_tint(&self, dark_mode: bool) -> Color32 {
         let a = if dark_mode { 32 } else { 22 };
-        Color32::from_rgba_unmultiplied(
-            self.status_error.r(),
-            self.status_error.g(),
-            self.status_error.b(),
-            a,
-        )
+        Self::tint(self.status_error, a)
     }
 
     /// Subtle diff-add background tint centralized inside `ThemeTokens`.
@@ -733,5 +719,66 @@ pub const fn theme_label(pref: ThemePreference) -> &'static str {
         ThemePreference::System => "System",
         ThemePreference::Dark => "Dark",
         ThemePreference::Light => "Light",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn relative_luminance(c: Color32) -> f64 {
+        fn channel(v: u8) -> f64 {
+            let s = f64::from(v) / 255.0;
+            if s <= 0.03928 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
+    }
+
+    fn contrast_ratio(a: Color32, b: Color32) -> f64 {
+        let la = relative_luminance(a);
+        let lb = relative_luminance(b);
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    #[test]
+    fn accent_text_maintains_wcag_aa_for_presets_and_extreme_hexes() {
+        let cases = [
+            AccentColor::SlateBlue,
+            AccentColor::Sage,
+            AccentColor::SoftIndigo,
+            AccentColor::MutedAmber,
+            AccentColor::Graphite,
+            AccentColor::Custom("#000000".to_owned()),
+            AccentColor::Custom("#FFFFFF".to_owned()),
+            AccentColor::Custom("#FFFF00".to_owned()),
+            AccentColor::Custom("#081020".to_owned()),
+        ];
+        for dark in [true, false] {
+            for accent in &cases {
+                let settings = AppSettings {
+                    accent_color: accent.clone(),
+                    ..Default::default()
+                };
+                let tokens = ThemeTokens::for_settings(&settings, dark);
+                let ratio = contrast_ratio(tokens.accent_primary, tokens.accent_text);
+                assert!(
+                    ratio >= 4.5,
+                    "accent_text contrast {ratio:.2} below WCAG AA 4.5:1 for {accent:?} (dark={dark})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tint_preserves_rgb_and_sets_alpha() {
+        let base = Color32::from_rgb(59, 110, 201);
+        assert_eq!(
+            ThemeTokens::tint(base, 36),
+            Color32::from_rgba_unmultiplied(59, 110, 201, 36)
+        );
     }
 }

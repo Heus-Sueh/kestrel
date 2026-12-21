@@ -136,15 +136,11 @@ fn learn_home_shows_banner_quick_actions_grid_and_empty_filter_with_zero_idle_re
     let (empty_out, _) = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime);
     let empty_text = collect_text(&empty_out);
     assert!(empty_text.iter().any(|t| t == "Learn"));
-    assert!(empty_text.iter().any(|t| t == "+ Novo Caderno"));
-    assert!(empty_text.iter().any(|t| t == "Novo Caderno"));
-    assert!(empty_text.iter().any(|t| t == "Trilha de Projeto"));
-    assert!(empty_text.iter().any(|t| t == "Aprender do Workspace"));
-    assert!(
-        empty_text
-            .iter()
-            .any(|t| t.contains("Nenhum caderno criado"))
-    );
+    assert!(empty_text.iter().any(|t| t == "+ New Notebook"));
+    assert!(empty_text.iter().any(|t| t == "New Notebook"));
+    assert!(empty_text.iter().any(|t| t == "Project Path"));
+    assert!(empty_text.iter().any(|t| t == "Learn from Workspace"));
+    assert!(empty_text.iter().any(|t| t.contains("No notebooks yet")));
     assert!(!ctx.has_requested_repaint());
 
     // Hydrate notebooks with due flashcards -> Daily Review banner & 2-col cards appear.
@@ -164,10 +160,10 @@ fn learn_home_shows_banner_quick_actions_grid_and_empty_filter_with_zero_idle_re
     assert!(
         loaded_text
             .iter()
-            .any(|t| t.contains("Revisão diária") && t.contains(&due.to_string())),
+            .any(|t| t.contains("Daily review") && t.contains(&due.to_string())),
         "expected daily review banner: {loaded_text:?}"
     );
-    assert!(loaded_text.iter().any(|t| t == "Revisar agora"));
+    assert!(loaded_text.iter().any(|t| t == "Review now"));
     assert!(loaded_text.iter().any(|t| t == "Rust Ownership"));
     assert!(loaded_text.iter().any(|t| t == "SQL Analytics"));
     assert!(!ctx.has_requested_repaint());
@@ -182,7 +178,7 @@ fn learn_home_shows_banner_quick_actions_grid_and_empty_filter_with_zero_idle_re
     assert!(
         filter_text
             .iter()
-            .any(|t| t.contains("Nenhum caderno encontrado"))
+            .any(|t| t.contains("No matching notebooks"))
     );
     assert!(!ctx.has_requested_repaint());
 
@@ -194,8 +190,8 @@ fn learn_home_shows_banner_quick_actions_grid_and_empty_filter_with_zero_idle_re
     }
     let (confirm_out, _) = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime);
     let confirm_text = collect_text(&confirm_out);
-    assert!(confirm_text.iter().any(|t| t == "Apagar caderno?"));
-    assert!(confirm_text.iter().any(|t| t == "Apagar"));
+    assert!(confirm_text.iter().any(|t| t == "Delete notebook?"));
+    assert!(confirm_text.iter().any(|t| t == "Delete"));
     state.apply_control_event(ControlEvent::LearnNotebookDeleted {
         plan_id: PlanId::new("learn-1"),
     });
@@ -263,8 +259,7 @@ fn learn_workspace_renders_top_strip_citations_hint_bar_and_four_tabs_zero_idle_
         notebook: Box::new(nb),
     });
     state.learn_status_notice = Some(
-        "Material gerado e salvo: 5 lições, 5 flashcards e mapa conceitual (1 fonte(s))."
-            .to_owned(),
+        "Study pack saved: 5 lessons, 5 flashcards, and concept map (1 source(s)).".to_owned(),
     );
 
     for tab in [
@@ -278,23 +273,23 @@ fn learn_workspace_renders_top_strip_citations_hint_bar_and_four_tabs_zero_idle_
         }
         let (out, _) = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime);
         let text = collect_text(&out);
-        assert!(text.iter().any(|t| t.contains("Voltar para Learn")));
-        assert!(text.iter().any(|t| t.contains("Fontes (1)")));
-        assert!(text.iter().any(|t| t == "Gerar Material"));
-        assert!(text.iter().any(|t| t == "Modo Socrático"));
+        assert!(text.iter().any(|t| t.contains("Back to Learn")));
+        assert!(text.iter().any(|t| t.contains("Sources (1)")));
+        assert!(text.iter().any(|t| t == "Generate material"));
+        assert!(text.iter().any(|t| t == "Socratic Mode"));
         assert!(
             text.iter().any(|t| t.contains("Sintaxe básica"))
                 && !text.iter().any(|t| t.contains("**Sintaxe básica**")),
             "Learn tutor must render Markdown via MarkdownBlockCache instead of raw asterisks: {text:?}"
         );
         assert!(
-            text.iter().any(|t| t.contains("Material gerado e salvo")),
-            "expected visible Gerar Material feedback notice: {text:?}"
+            text.iter().any(|t| t.contains("Study pack")),
+            "expected visible Generate material feedback notice: {text:?}"
         );
         assert!(text.iter().any(|t| t == "[src-01, p.12]"));
         // Hint bar stays hidden until a lesson is actively selected.
-        assert!(!text.iter().any(|t| t == "Pedir dica leve"));
-        assert!(text.iter().any(|t| t == "Guia"));
+        assert!(!text.iter().any(|t| t == "Light hint"));
+        assert!(text.iter().any(|t| t == "Guide"));
         assert!(text.iter().any(|t| t == "Flashcards"));
         assert!(text.iter().any(|t| t == "Quiz"));
         // Fake/disconnected tabs must never appear.

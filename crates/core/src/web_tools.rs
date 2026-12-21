@@ -42,6 +42,81 @@ impl WebSearchBackendKind {
             Self::Custom(name) => name.as_str(),
         }
     }
+
+    /// Default HTTPS endpoint URL for each built-in search backend.
+    #[must_use]
+    pub const fn default_endpoint_url(&self) -> &'static str {
+        match self {
+            Self::Exa => "https://mcp.exa.ai/mcp",
+            Self::Tavily => "https://api.tavily.com/search",
+            Self::DuckDuckGo => "https://html.duckduckgo.com/html/",
+            Self::Searxng | Self::Custom(_) => "",
+        }
+    }
+}
+
+/// Shared, runtime-swappable [`WebSearchProvider`] slot allowing live Settings updates
+/// across both `web__*` tool calls and `DeepResearchRunner` without restart.
+#[derive(Clone, Default)]
+pub struct DynamicWebSearchProvider {
+    inner: Arc<std::sync::RwLock<Option<Arc<dyn WebSearchProvider>>>>,
+}
+
+impl DynamicWebSearchProvider {
+    #[must_use]
+    pub fn new(initial: Option<Arc<dyn WebSearchProvider>>) -> Self {
+        Self {
+            inner: Arc::new(std::sync::RwLock::new(initial)),
+        }
+    }
+
+    /// Replaces the active search backend atomically.
+    pub fn swap(&self, next: Option<Arc<dyn WebSearchProvider>>) {
+        if let Ok(mut guard) = self.inner.write() {
+            *guard = next;
+        }
+    }
+
+    fn current(&self) -> Option<Arc<dyn WebSearchProvider>> {
+        self.inner.read().ok().and_then(|g| g.clone())
+    }
+}
+
+impl WebSearchProvider for DynamicWebSearchProvider {
+    fn search<'a>(
+        &'a self,
+        query: &'a str,
+        max_results: usize,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<Vec<WebSearchHit>, ProviderError>> {
+        let active = self.current();
+        Box::pin(async move {
+            let Some(provider) = active else {
+                return Err(ProviderError::ProtocolError {
+                    status: None,
+                    message: "Web search provider is not configured. Configure one in Settings → General.".to_owned(),
+                });
+            };
+            provider.search(query, max_results, cancel).await
+        })
+    }
+
+    fn fetch_page<'a>(
+        &'a self,
+        url: &'a str,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<WebFetchResult, ProviderError>> {
+        let active = self.current();
+        Box::pin(async move {
+            let Some(provider) = active else {
+                return Err(ProviderError::ProtocolError {
+                    status: None,
+                    message: "Web search provider is not configured. Configure one in Settings → General.".to_owned(),
+                });
+            };
+            provider.fetch_page(url, cancel).await
+        })
+    }
 }
 
 /// Configuration for a [`WebSearchProvider`] adapter (API keys use [`SecretRef`], never plaintext).

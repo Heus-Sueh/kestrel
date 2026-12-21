@@ -8,9 +8,8 @@
 
 use egui::accesskit::Role;
 use egui::{
-    Align, Align2, Button, Color32, CornerRadius, FontId, Frame, Key, Layout, Margin, Pos2,
-    ProgressBar, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Ui, Vec2,
-    WidgetInfo,
+    Align, Align2, Button, CornerRadius, FontId, Frame, Key, Layout, Margin, Pos2, ProgressBar,
+    Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Ui, Vec2, WidgetInfo,
 };
 use fastframe_fonts::Weight;
 use fastframe_ui::{
@@ -92,7 +91,7 @@ pub(crate) fn render_learn_model_picker(
         })
         .unwrap_or_else(|| {
             if entries.is_empty() {
-                "Nenhum modelo instalado".to_owned()
+                "No models installed".to_owned()
             } else {
                 "Selecionar modelo…".to_owned()
             }
@@ -180,9 +179,9 @@ pub fn render_learn_workspace(
                 Some(state.learn_topic_draft.trim().to_owned())
             }
         })
-        .unwrap_or_else(|| "Caderno de Estudo".to_owned());
+        .unwrap_or_else(|| "Study Notebook".to_owned());
 
-    // 1. Top strip: '← Voltar para Learn', notebook title, 'Fontes (N)', 'Gerar Material'.
+    // 1. Top strip: '← Back to Learn', notebook title, 'Sources (N)', 'Generate material'.
     Frame::NONE
         .fill(tokens.bg_sidebar)
         .stroke(Stroke::new(1.0, tokens.border_subtle))
@@ -191,13 +190,12 @@ pub fn render_learn_workspace(
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 let back_btn = ui.add(
-                    FfButton::ghost("Voltar para Learn")
+                    FfButton::ghost("Back to Learn")
                         .icon(Icon::ChevronLeft.image(tokens.text_secondary, 14.0))
                         .small(),
                 );
-                back_btn.widget_info(|| {
-                    WidgetInfo::labeled(Role::Button, true, "Voltar para Learn Home")
-                });
+                back_btn
+                    .widget_info(|| WidgetInfo::labeled(Role::Button, true, "Back to Learn Home"));
                 if back_btn.clicked() {
                     state.open_learn();
                     on_command(AppCommand::LoadLearnNotebooks);
@@ -220,17 +218,17 @@ pub fn render_learn_workspace(
                     let del_btn = ui.add(
                         FfButton::icon_only(Icon::Trash.image(tokens.text_muted, 14.0))
                             .small()
-                            .accessibility_label("Apagar caderno")
-                            .tooltip("Apagar caderno"),
+                            .accessibility_label("Delete notebook")
+                            .tooltip("Delete notebook"),
                     );
                     if del_btn.clicked() {
                         state.learn_confirm_delete = Some(plan_id.clone());
                     }
 
                     let gen_label = if state.learn_generating_material {
-                        "Gerando…"
+                        "Generating…"
                     } else {
-                        "Gerar Material"
+                        "Generate material"
                     };
                     let gen_btn = ui.add_enabled(
                         !state.learn_generating_material,
@@ -240,7 +238,7 @@ pub fn render_learn_workspace(
                         WidgetInfo::labeled(
                             Role::Button,
                             !state.learn_generating_material,
-                            "Gerar guia, mapa conceitual, flashcards e trilha",
+                            "Generate study guide, concept map, flashcards, and path",
                         )
                     });
                     let auto_gen = std::mem::take(&mut state.learn_pending_auto_generate)
@@ -262,10 +260,10 @@ pub fn render_learn_workspace(
                         let scope = SourceScope::new(plan_id.clone(), true, sources.clone());
                         state.learn_generating_material = true;
                         state.learn_status_notice = Some(if sources.is_empty() {
-                            "Gerando material de estudo…".to_owned()
+                            "Generating study material…".to_owned()
                         } else {
                             format!(
-                                "Extraindo texto de {} fonte(s) e gerando material de estudo…",
+                                "Extracting text from {} source(s) and generating study material…",
                                 sources.len()
                             )
                         });
@@ -280,7 +278,7 @@ pub fn render_learn_workspace(
                     }
 
                     let src_btn = ui.add(
-                        FfButton::new(format!("Fontes ({})", sources.len()))
+                        FfButton::new(format!("Sources ({})", sources.len()))
                             .small()
                             .selected(state.learn_sources_drawer_open),
                     );
@@ -289,7 +287,7 @@ pub fn render_learn_workspace(
                             Role::Button,
                             true,
                             state.learn_sources_drawer_open,
-                            format!("Fontes ({})", sources.len()),
+                            format!("Sources ({})", sources.len()),
                         )
                     });
                     if src_btn.clicked() {
@@ -304,12 +302,7 @@ pub fn render_learn_workspace(
 
     if state.learn_confirm_delete.as_ref() == Some(plan_id) {
         Frame::NONE
-            .fill(Color32::from_rgba_unmultiplied(
-                tokens.status_error.r(),
-                tokens.status_error.g(),
-                tokens.status_error.b(),
-                24,
-            ))
+            .fill(ThemeTokens::tint(tokens.status_error, 24))
             .stroke(Stroke::new(1.0, tokens.status_error))
             .inner_margin(Margin::symmetric(14, 8))
             .show(ui, |ui| {
@@ -317,18 +310,18 @@ pub fn render_learn_workspace(
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new(format!(
-                            "Apagar o caderno \"{notebook_title}\" e todos os flashcards/progresso?"
+                            "Delete notebook \"{notebook_title}\" and all flashcards/progress?"
                         ))
                         .small()
                         .strong()
                         .color(tokens.text_primary),
                     );
-                    let confirm = ui.add(FfButton::destructive("Apagar permanentemente").small());
+                    let confirm = ui.add(FfButton::destructive("Delete permanently").small());
                     confirm.widget_info(|| {
                         WidgetInfo::labeled(
                             Role::Button,
                             true,
-                            "Confirmar exclusão permanente do caderno",
+                            "Confirm permanent deletion of notebook",
                         )
                     });
                     if confirm.clicked() {
@@ -337,7 +330,7 @@ pub fn render_learn_workspace(
                             plan_id: plan_id.clone(),
                         });
                     }
-                    if ui.add(FfButton::ghost("Cancelar").small()).clicked() {
+                    if ui.add(FfButton::ghost("Cancel").small()).clicked() {
                         state.learn_confirm_delete = None;
                     }
                 });
@@ -346,12 +339,7 @@ pub fn render_learn_workspace(
 
     if let Some(notice) = state.learn_status_notice.clone() {
         Frame::NONE
-            .fill(Color32::from_rgba_unmultiplied(
-                tokens.status_ok.r(),
-                tokens.status_ok.g(),
-                tokens.status_ok.b(),
-                22,
-            ))
+            .fill(ThemeTokens::tint(tokens.status_ok, 22))
             .stroke(Stroke::new(1.0, tokens.status_ok))
             .inner_margin(Margin::symmetric(14, 7))
             .show(ui, |ui| {
@@ -371,7 +359,7 @@ pub fn render_learn_workspace(
                         let dismiss = ui.add(
                             FfButton::icon_only(Icon::Close.image(tokens.text_secondary, 12.0))
                                 .small()
-                                .accessibility_label("Fechar aviso"),
+                                .accessibility_label("Dismiss notice"),
                         );
                         if dismiss.clicked() {
                             state.learn_status_notice = None;
@@ -391,18 +379,18 @@ pub fn render_learn_workspace(
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        RichText::new("Fontes bloqueadas (SourceScope)")
+                        RichText::new("Locked sources (SourceScope)")
                             .small()
                             .strong()
                             .color(tokens.text_primary),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let add_btn = ui.add(FfButton::new("Adicionar arquivo").small());
+                        let add_btn = ui.add(FfButton::new("Add file").small());
                         add_btn.widget_info(|| {
                             WidgetInfo::labeled(
                                 Role::Button,
                                 true,
-                                "Adicionar fonte ao caderno de estudo",
+                                "Add source file to study notebook",
                             )
                         });
                         if add_btn.clicked() {
@@ -416,7 +404,7 @@ pub fn render_learn_workspace(
                 if sources.is_empty() {
                     ui.label(
                         RichText::new(
-                            "Nenhuma fonte anexada ainda. Adicione PDFs, Markdown, CSVs ou código para fundamentar as citações [src-01].",
+                            "No sources attached yet. Add PDFs, Markdown, CSVs, or code to ground [src-01] citations.",
                         )
                         .small()
                         .color(tokens.text_secondary),
@@ -552,13 +540,13 @@ fn render_socratic_tutor_pane(
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.add(Icon::BookOpen.image(tokens.accent_primary, 15.0));
-                        status_badge(ui, "Modo Socrático", tokens.accent_primary, tokens);
+                        status_badge(ui, "Socratic Mode", tokens.accent_primary, tokens);
                     });
                     ui.add_space(6.0);
                     let intro = if sources.is_empty() {
-                        "Comece adicionando suas fontes (botão Fontes acima) e clique em Gerar Material para montar o guia, flashcards e quiz — ou pergunte algo direto ao tutor."
+                        "Start by adding sources (Sources button above) and clicking Generate material to build the guide, flashcards, and quiz — or ask the tutor directly."
                     } else {
-                        "Este tutor guia com dicas progressivas e responde com base nas fontes anexadas. Edições autônomas de arquivo permanecem desativadas aqui."
+                        "This tutor guides with progressive hints grounded in your attached sources. Autonomous file edits remain disabled here."
                     };
                     ui.label(RichText::new(intro).color(tokens.text_secondary));
                     ui.add_space(10.0);
@@ -566,16 +554,16 @@ fn render_socratic_tutor_pane(
                         ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                         for (chip_lbl, prompt_text) in [
                             (
-                                "Explique o essencial",
-                                "Explique de forma clara e direta os conceitos essenciais deste assunto.",
+                                "Explain the essentials",
+                                "Explain the essential concepts of this topic clearly and concisely.",
                             ),
                             (
-                                "Me faça 3 perguntas",
-                                "Me faça 3 perguntas curtas para testar meu entendimento, uma de cada vez, sem dar a resposta.",
+                                "Quiz me (3 questions)",
+                                "Ask me 3 short questions to test my understanding, one at a time, without giving the answer.",
                             ),
                             (
-                                "Compare os conceitos",
-                                "Compare os principais conceitos e aponte diferenças e armadilhas comuns.",
+                                "Compare concepts",
+                                "Compare the core concepts and highlight differences and common pitfalls.",
                             ),
                         ] {
                             let chip = ui.add(FfButton::new(chip_lbl).small());
@@ -594,13 +582,13 @@ fn render_socratic_tutor_pane(
                         let wrap_w = ui.available_width().max(160.0);
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new(if is_tutor { "Tutor" } else { "Você" })
+                                RichText::new(if is_tutor { "Tutor" } else { "You" })
                                     .small()
                                     .strong()
                                     .color(tokens.text_primary),
                             );
                             if is_tutor {
-                                status_badge(ui, "Modo Socrático", tokens.accent_primary, tokens);
+                                status_badge(ui, "Socratic Mode", tokens.accent_primary, tokens);
                             }
                         });
                         ui.add_space(4.0);
@@ -628,10 +616,10 @@ fn render_socratic_tutor_pane(
                 resource_card_frame(tokens).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     let lbl = match state.learn_hint_level {
-                        Some(HintLevel::L1Nudge) => "Dica leve (L1)",
-                        Some(HintLevel::L2Concept) => "Conceito (L2)",
-                        Some(HintLevel::L3PartialSnippet) => "Trecho parcial (L3)",
-                        None => "Verificação",
+                        Some(HintLevel::L1Nudge) => "Light hint (L1)",
+                        Some(HintLevel::L2Concept) => "Concept (L2)",
+                        Some(HintLevel::L3PartialSnippet) => "Partial snippet (L3)",
+                        None => "Check",
                     };
                     status_badge(ui, lbl, tokens.status_warn, tokens);
                     ui.add_space(4.0);
@@ -649,36 +637,36 @@ fn render_socratic_tutor_pane(
     if active_exercise {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-            let nudge = ui.add(FfButton::new("Pedir dica leve").small());
+            let nudge = ui.add(FfButton::new("Light hint").small());
             nudge.widget_info(|| {
-                WidgetInfo::labeled(Role::Button, true, "Pedir dica leve (L1 Nudge)")
+                WidgetInfo::labeled(Role::Button, true, "Ask for a light hint (L1 Nudge)")
             });
             if nudge.clicked() {
                 state.learn_hint_level = Some(HintLevel::L1Nudge);
                 state.learn_hint_message = Some(
-                    "L1 Nudge: Releia o trecho citado em [src-01] e identifique qual pré-requisito muda primeiro."
+                    "L1 Nudge: Re-read the passage cited in [src-01] and identify which prerequisite changes first."
                         .to_owned(),
                 );
             }
 
-            let concept = ui.add(FfButton::new("Ver conceito").small());
+            let concept = ui.add(FfButton::new("Show concept").small());
             concept.widget_info(|| {
-                WidgetInfo::labeled(Role::Button, true, "Ver conceito (L2 Concept)")
+                WidgetInfo::labeled(Role::Button, true, "Show concept (L2 Concept)")
             });
             if concept.clicked() {
                 state.learn_hint_level = Some(HintLevel::L2Concept);
                 state.learn_hint_message = Some(
-                    "L2 Concept: Divida o problema em entrada, regra de transformação e critério de verificação determinística."
+                    "L2 Concept: Break the problem into input, transformation rule, and deterministic verification check."
                         .to_owned(),
                 );
             }
 
-            let check = ui.add(FfButton::primary("Testar minha resposta").small());
+            let check = ui.add(FfButton::primary("Check my answer").small());
             check.widget_info(|| {
                 WidgetInfo::labeled(
                     Role::Button,
                     true,
-                    "Testar minha resposta deterministicamente",
+                    "Check my answer deterministically",
                 )
             });
             if check.clicked() {
@@ -752,13 +740,13 @@ fn render_socratic_tutor_pane(
         let input = ui.add(
             TextEdit::singleline(&mut state.learn_tutor_draft)
                 .id_salt("kestrel_learn_tutor_input")
-                .hint_text("Pergunte ao tutor ou descreva seu raciocínio…")
+                .hint_text("Ask the tutor or describe your reasoning…")
                 .desired_width((ui.available_width() - 88.0).max(120.0)),
         );
         input.widget_info(|| {
-            WidgetInfo::labeled(Role::TextInput, true, "Mensagem para o tutor socrático")
+            WidgetInfo::labeled(Role::TextInput, true, "Message to Socratic tutor")
         });
-        let send_clicked = ui.add(FfButton::primary("Enviar").small()).clicked();
+        let send_clicked = ui.add(FfButton::primary("Send").small()).clicked();
         let enter_send = input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
         if (send_clicked || enter_send) && !state.learn_tutor_draft.trim().is_empty() {
             let prompt = state.learn_tutor_draft.trim().to_owned();
@@ -791,8 +779,7 @@ fn send_learn_tutor_prompt(
             .is_none()
     {
         state.learn_hint_message = Some(
-            "Nenhum modelo de chat instalado. Baixe ou selecione um modelo em Models para conversar."
-                .to_owned(),
+            "No chat models installed. Download or select a model in Models to chat.".to_owned(),
         );
         return false;
     }
@@ -835,17 +822,12 @@ fn render_citation_chips(ui: &mut Ui, state: &mut UiViewState, text: &str, token
                         .small()
                         .color(tokens.accent_primary),
                 )
-                .fill(Color32::from_rgba_unmultiplied(
-                    tokens.accent_primary.r(),
-                    tokens.accent_primary.g(),
-                    tokens.accent_primary.b(),
-                    24,
-                ))
+                .fill(ThemeTokens::tint(tokens.accent_primary, 24))
                 .stroke(Stroke::new(1.0, tokens.accent_primary))
                 .corner_radius(CornerRadius::same(10)),
             );
             chip.widget_info(|| {
-                WidgetInfo::labeled(Role::Button, true, format!("Abrir fonte {}", cite.raw))
+                WidgetInfo::labeled(Role::Button, true, format!("Open source {}", cite.raw))
             });
             if chip.clicked() {
                 state.learn_sources_drawer_open = true;
@@ -874,7 +856,7 @@ fn render_study_sidebar(
         .style(&tab_bar_styles::Segmented)
         .small()
         .fill()
-        .tab(Tab::new("Guia"))
+        .tab(Tab::new("Guide"))
         .tab(Tab::new("Flashcards"))
         .tab(Tab::new("Quiz"))
         .show(ui);
@@ -920,7 +902,7 @@ fn render_trilha_tab(
         resource_card_frame(tokens).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(
-                RichText::new("Como começar")
+                RichText::new("Getting started")
                     .small()
                     .strong()
                     .color(tokens.text_primary),
@@ -928,14 +910,14 @@ fn render_trilha_tab(
             ui.add_space(4.0);
             ui.label(
                 RichText::new(
-                    "1. Adicione fontes (PDF, MD, TXT ou código).\n2. Clique em Gerar Material.\n3. Estude no chat, revise nos Flashcards e teste no Quiz.",
+                    "1. Add sources (PDF, MD, TXT, or code).\n2. Click Generate material.\n3. Study in chat, review Flashcards, and test yourself in Quiz.",
                 )
                 .small()
                 .color(tokens.text_secondary),
             );
             ui.add_space(8.0);
             if ui
-                .add(FfButton::primary("Adicionar fontes").small())
+                .add(FfButton::primary("Add sources").small())
                 .clicked()
             {
                 on_command(AppCommand::OpenLearnSourcePicker {
@@ -948,9 +930,11 @@ fn render_trilha_tab(
 
     let Some(ref mut pack) = state.learn_study_pack else {
         ui.label(
-            RichText::new("Clique em \"Gerar Material\" no topo para montar o guia e as lições.")
-                .small()
-                .color(tokens.text_secondary),
+            RichText::new(
+                "Click \"Generate material\" at the top to build the study guide and lessons.",
+            )
+            .small()
+            .color(tokens.text_secondary),
         );
         return;
     };
@@ -961,7 +945,7 @@ fn render_trilha_tab(
             kestrel_core::domain::MessageId::new(format!("learn-guide-{}", plan_id.as_str()));
         let guide_rev = u64::from(pack.plan.revision.max(1));
         let header_resp = egui::CollapsingHeader::new(
-            RichText::new("Guia de estudo")
+            RichText::new("Study guide")
                 .small()
                 .strong()
                 .color(tokens.text_primary),
@@ -1001,10 +985,10 @@ fn render_trilha_tab(
         .count();
     let current = (mastered + 1).min(total);
     let progress_label = if mastered == total && total > 0 {
-        format!("Todas as {total} lições concluídas")
+        format!("All {total} lessons completed")
     } else {
         format!(
-            "Lição {current} de {} ({mastered} concluídas)",
+            "Lesson {current} of {} ({mastered} completed)",
             pack.plan.steps.len()
         )
     };
@@ -1067,16 +1051,11 @@ fn render_trilha_tab(
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-                if ui
-                    .add(FfButton::new("Estudar esta lição").small())
-                    .clicked()
-                {
+                if ui.add(FfButton::new("Study this lesson").small()).clicked() {
                     study_prompt = Some((step.id.clone(), step.title.clone()));
                 }
                 if mastery != MasteryState::Mastered
-                    && ui
-                        .add(FfButton::ghost("Marcar concluída").small())
-                        .clicked()
+                    && ui.add(FfButton::ghost("Mark complete").small()).clicked()
                 {
                     mark_done_id = Some(step.id.clone());
                 }
@@ -1110,13 +1089,13 @@ fn render_trilha_tab(
         resource_card_frame(tokens).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(
-                RichText::new("Trilha concluída!")
+                RichText::new("Path complete!")
                     .strong()
                     .color(tokens.status_ok),
             );
             ui.label(
                 RichText::new(
-                    "Você concluiu todas as lições deste caderno. Escolha como continuar:",
+                    "You completed all lessons in this notebook. Choose how to continue:",
                 )
                 .small()
                 .color(tokens.text_secondary),
@@ -1125,25 +1104,25 @@ fn render_trilha_tab(
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
                 if ui
-                    .add(FfButton::primary("Revisar Flashcards").small())
+                    .add(FfButton::primary("Review Flashcards").small())
                     .clicked()
                 {
                     state.learn_sidebar_tab = LearnSidebarTab::Flashcards;
                 }
-                if ui.add(FfButton::new("Fazer Quiz").small()).clicked() {
+                if ui.add(FfButton::new("Take Quiz").small()).clicked() {
                     state.learn_sidebar_tab = LearnSidebarTab::Quiz;
                 }
                 if ui
-                    .add(FfButton::ghost("Aprofundar no tutor").small())
+                    .add(FfButton::ghost("Deep dive with tutor").small())
                     .clicked()
                 {
                     deep_dive_prompt = Some(format!(
-                        "Concluí todas as lições do caderno \"{}\". Monte uma revisão integradora com os conceitos mais difíceis e um desafio prático avançado baseado nas fontes anexadas.",
+                        "I completed all lessons in the notebook \"{}\". Create an integrative review covering the hardest concepts and an advanced practical challenge grounded in the attached sources.",
                         pack.plan.title
                     ));
                 }
                 if ui
-                    .add(FfButton::ghost("Gerar novo material").small())
+                    .add(FfButton::ghost("Generate new material").small())
                     .clicked()
                 {
                     trigger_regenerate = true;
@@ -1158,7 +1137,7 @@ fn render_trilha_tab(
         };
         let scope = SourceScope::new(plan_id.clone(), true, sources.to_vec());
         state.learn_generating_material = true;
-        state.learn_status_notice = Some("Gerando novo material de estudo…".to_owned());
+        state.learn_status_notice = Some("Generating new study material…".to_owned());
         on_command(AppCommand::GenerateLearnStudyPack {
             plan_id: plan_id.clone(),
             topic: pack.plan.title.clone(),
@@ -1174,7 +1153,7 @@ fn render_trilha_tab(
 
     ui.add_space(8.0);
     egui::CollapsingHeader::new(
-        RichText::new("Mapa conceitual")
+        RichText::new("Concept map")
             .small()
             .color(tokens.text_secondary),
     )
@@ -1187,7 +1166,7 @@ fn render_trilha_tab(
     if let Some((lesson_id, lesson_title)) = study_prompt {
         state.learn_selected_lesson_id = Some(lesson_id);
         let prompt = format!(
-            "Quero estudar a lição \"{lesson_title}\". Explique de forma guiada e me faça uma pergunta rápida para verificar se entendi."
+            "I want to study the lesson \"{lesson_title}\". Explain it step by step and ask a quick check question to verify my understanding."
         );
         send_learn_tutor_prompt(state, prompt, on_command);
     }
@@ -1277,22 +1256,11 @@ fn render_mapa_tab(
                     ThemeTokens::surface_selected(ui.visuals().dark_mode),
                     tokens.accent_primary,
                 ),
-                (_, MasteryState::Mastered) => (
-                    Color32::from_rgba_unmultiplied(
-                        tokens.status_ok.r(),
-                        tokens.status_ok.g(),
-                        tokens.status_ok.b(),
-                        28,
-                    ),
-                    tokens.status_ok,
-                ),
+                (_, MasteryState::Mastered) => {
+                    (ThemeTokens::tint(tokens.status_ok, 28), tokens.status_ok)
+                }
                 (_, MasteryState::Available) => (
-                    Color32::from_rgba_unmultiplied(
-                        tokens.accent_primary.r(),
-                        tokens.accent_primary.g(),
-                        tokens.accent_primary.b(),
-                        28,
-                    ),
+                    ThemeTokens::tint(tokens.accent_primary, 28),
                     tokens.accent_primary,
                 ),
                 _ => (tokens.bg_input, tokens.border_subtle),
@@ -1328,7 +1296,7 @@ fn render_mapa_tab(
         ui.add_space(6.0);
         ui.label(
             RichText::new(format!(
-                "Fontes: {}",
+                "Sources: {}",
                 sources
                     .iter()
                     .map(|s| s.label.as_str())
@@ -1342,7 +1310,7 @@ fn render_mapa_tab(
 
     ui.add_space(6.0);
     egui::CollapsingHeader::new(
-        RichText::new("Mostrar código Mermaid")
+        RichText::new("Show Mermaid code")
             .small()
             .color(tokens.text_muted),
     )
@@ -1365,7 +1333,7 @@ fn render_flashcards_tab(
 ) {
     let Some(ref mut pack) = state.learn_study_pack else {
         ui.label(
-            RichText::new("Gere o material para revisar flashcards.")
+            RichText::new("Generate material to review flashcards.")
                 .small()
                 .color(tokens.text_secondary),
         );
@@ -1373,7 +1341,7 @@ fn render_flashcards_tab(
     };
     if pack.flashcards.is_empty() {
         ui.label(
-            RichText::new("Sem flashcards neste caderno.")
+            RichText::new("No flashcards in this notebook.")
                 .small()
                 .color(tokens.text_muted),
         );
@@ -1390,7 +1358,7 @@ fn render_flashcards_tab(
         ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
             ui.label(
-                RichText::new(format!("Cartão {} de {total}", idx + 1))
+                RichText::new(format!("Card {} of {total}", idx + 1))
                     .strong()
                     .color(tokens.text_primary),
             );
@@ -1413,9 +1381,9 @@ fn render_flashcards_tab(
             if ui
                 .add(
                     FfButton::new(if state.learn_flashcard_flipped {
-                        "Ver pergunta"
+                        "Show question"
                     } else {
-                        "Ver resposta (Espaço)"
+                        "Show answer (Space)"
                     })
                     .small(),
                 )
@@ -1456,14 +1424,14 @@ fn render_quiz_tab(ui: &mut Ui, state: &mut UiViewState, tokens: &ThemeTokens) {
         resource_card_frame(tokens).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(
-                RichText::new("Quiz ainda não disponível")
+                RichText::new("Quiz not available yet")
                     .strong()
                     .color(tokens.text_primary),
             );
             ui.add_space(4.0);
             ui.label(
                 RichText::new(
-                    "Adicione suas fontes e clique em \"Gerar Material\" para criar perguntas reais a partir do conteúdo do caderno.",
+                    "Add sources and click \"Generate material\" to build real questions from the notebook content.",
                 )
                 .small()
                 .color(tokens.text_secondary),
@@ -1480,7 +1448,7 @@ fn render_quiz_tab(ui: &mut Ui, state: &mut UiViewState, tokens: &ThemeTokens) {
         ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
             ui.label(
-                RichText::new(format!("Pergunta {} de {total}", idx + 1))
+                RichText::new(format!("Question {} of {total}", idx + 1))
                     .small()
                     .strong()
                     .color(tokens.text_secondary),
@@ -1490,7 +1458,7 @@ fn render_quiz_tab(ui: &mut Ui, state: &mut UiViewState, tokens: &ThemeTokens) {
             }
             if state.learn_quiz_score > 0 {
                 ui.label(
-                    RichText::new(format!("Acertos: {}", state.learn_quiz_score))
+                    RichText::new(format!("Score: {}", state.learn_quiz_score))
                         .small()
                         .color(tokens.status_ok),
                 );
@@ -1513,7 +1481,7 @@ fn render_quiz_tab(ui: &mut Ui, state: &mut UiViewState, tokens: &ThemeTokens) {
             if state.learn_quiz_feedback.is_none() {
                 let verify = ui.add_enabled(
                     state.learn_quiz_selected.is_some(),
-                    FfButton::primary("Verificar").small(),
+                    FfButton::primary("Check").small(),
                 );
                 if verify.clicked()
                     && let Some(sel) = state.learn_quiz_selected
@@ -1526,9 +1494,9 @@ fn render_quiz_tab(ui: &mut Ui, state: &mut UiViewState, tokens: &ThemeTokens) {
                 }
             } else {
                 let next_lbl = if idx + 1 < total {
-                    "Próxima pergunta"
+                    "Next question"
                 } else {
-                    "Refazer quiz"
+                    "Retake quiz"
                 };
                 if ui.add(FfButton::primary(next_lbl).small()).clicked() {
                     if idx + 1 < total {

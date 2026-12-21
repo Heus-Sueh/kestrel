@@ -315,18 +315,18 @@ async fn bootstrap(paths: &AppPaths) -> Result<BootstrapContext, BootstrapError>
         .with_blobs(Arc::new(LocalBlobStore::new(paths.blobs_dir.clone())))
         .with_file_picker(Arc::new(DesktopFilePicker::new()))
         .with_provider_factory(Arc::new(DesktopProviderFactory));
-    let deps = match default_web_search_provider() {
-        Ok(web_provider) => {
-            let web_arc: Arc<dyn kestrel_core::ports::provider::WebSearchProvider> =
-                Arc::new(web_provider);
-            deps.with_web_search_provider(Arc::clone(&web_arc))
-                .with_native_tool_provider(Arc::new(WebToolProvider::new(web_arc)))
-        }
-        Err(err) => {
-            tracing::warn!(error = %err, "default web search provider unavailable; web tools disabled");
-            deps
-        }
-    };
+    let web_slot = kestrel_core::web_tools::DynamicWebSearchProvider::new(
+        default_web_search_provider()
+            .ok()
+            .map(|p| Arc::new(p) as Arc<dyn kestrel_core::ports::provider::WebSearchProvider>),
+    );
+    let web_arc: Arc<dyn kestrel_core::ports::provider::WebSearchProvider> =
+        Arc::new(web_slot.clone());
+    let deps = deps
+        .with_web_search_provider(Arc::clone(&web_arc))
+        .with_web_search_slot(web_slot)
+        .with_web_search_factory(Arc::new(kestrel_providers::HttpWebSearchProviderFactory))
+        .with_native_tool_provider(Arc::new(WebToolProvider::new(web_arc)));
 
     Ok(BootstrapContext {
         sqlite,
