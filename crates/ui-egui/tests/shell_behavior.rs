@@ -991,7 +991,7 @@ fn compact_viewport_with_large_font_scale_scrolls_vertically_without_idle_repain
     // Verify Settings -> General and Settings -> Appearance also scroll cleanly and stay at 0 idle repaints.
     for (tab, target_label) in [
         (SettingsTab::General, "Reset Settings"),
-        (SettingsTab::Appearance, "Reset Font Scale"),
+        (SettingsTab::Appearance, "Reading width: Wide"),
     ] {
         state.open_settings(tab);
         settle_compact_frames(&ctx, &mut state, &info, &mut time_secs, 4)

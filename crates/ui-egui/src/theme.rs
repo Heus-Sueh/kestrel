@@ -224,21 +224,36 @@ impl ThemeTokens {
             Visuals::light()
         };
 
+        let mix = |a: Color32, b: Color32, t: f32| -> Color32 {
+            let inv = 1.0 - t;
+            Color32::from_rgb(
+                (f32::from(a.r()) * inv + f32::from(b.r()) * t)
+                    .round()
+                    .clamp(0.0, 255.0) as u8,
+                (f32::from(a.g()) * inv + f32::from(b.g()) * t)
+                    .round()
+                    .clamp(0.0, 255.0) as u8,
+                (f32::from(a.b()) * inv + f32::from(b.b()) * t)
+                    .round()
+                    .clamp(0.0, 255.0) as u8,
+            )
+        };
+
         let (hover_bg, active_bg, open_bg, selection_bg, hyperlink) = if dark_mode {
             (
-                Color32::from_rgb(37, 37, 37),
-                Color32::from_rgb(48, 48, 48),
-                Color32::from_rgb(34, 34, 34),
-                Color32::from_rgb(92, 43, 32),
-                Color32::from_rgb(235, 134, 108),
+                Color32::from_rgb(35, 39, 48),
+                Color32::from_rgb(44, 49, 60),
+                Color32::from_rgb(30, 34, 42),
+                mix(self.bg_elevated, self.accent_primary, 0.28),
+                mix(self.accent_primary, Color32::WHITE, 0.35),
             )
         } else {
             (
-                Color32::from_rgb(238, 238, 236),
-                Color32::from_rgb(228, 228, 225),
-                Color32::from_rgb(242, 242, 240),
-                Color32::from_rgb(250, 226, 219),
-                Color32::from_rgb(166, 60, 35),
+                Color32::from_rgb(235, 238, 244),
+                Color32::from_rgb(225, 230, 238),
+                Color32::from_rgb(239, 242, 246),
+                mix(self.bg_elevated, self.accent_primary, 0.14),
+                mix(self.accent_primary, Color32::from_rgb(24, 28, 35), 0.22),
             )
         };
 

@@ -1561,14 +1561,92 @@ fn render_settings_appearance(
     on_command: &mut dyn FnMut(AppCommand),
 ) {
     use kestrel_core::domain::{AccentColor, ReadingWidth};
+    let dark_mode = ui.visuals().dark_mode;
     let card_frame = standard_card_frame(tokens);
+
+    let option_pill = |ui: &mut Ui,
+                       selected: bool,
+                       label: &str,
+                       access_label: String,
+                       swatch: Option<egui::Color32>| {
+        let bg = if selected {
+            tokens.accent_tint(dark_mode)
+        } else {
+            tokens.bg_input
+        };
+        let border = if selected {
+            Stroke::new(1.5, tokens.accent_primary)
+        } else {
+            Stroke::new(1.0, tokens.border_subtle)
+        };
+        let text_color = if selected {
+            tokens.text_primary
+        } else {
+            tokens.text_secondary
+        };
+        let resp = if let Some(dot) = swatch {
+            let text_w = ui.fonts_mut(|f| {
+                f.layout_no_wrap(
+                    label.to_owned(),
+                    egui::TextStyle::Button.resolve(ui.style()),
+                    text_color,
+                )
+                .size()
+                .x
+            });
+            let (rect, resp) =
+                ui.allocate_exact_size(egui::vec2(text_w + 42.0, 32.0), egui::Sense::click());
+            ui.painter().rect(
+                rect,
+                CornerRadius::same(8),
+                bg,
+                border,
+                egui::StrokeKind::Inside,
+            );
+            let dot_center = egui::pos2(rect.left() + 14.0, rect.center().y);
+            ui.painter().circle_filled(dot_center, 5.0, dot);
+            let text_pos = egui::pos2(rect.left() + 26.0, rect.center().y);
+            ui.painter().text(
+                text_pos,
+                egui::Align2::LEFT_CENTER,
+                label,
+                egui::TextStyle::Button.resolve(ui.style()),
+                text_color,
+            );
+            resp
+        } else {
+            ui.add(
+                Button::new(RichText::new(label).color(text_color))
+                    .fill(bg)
+                    .stroke(border)
+                    .corner_radius(CornerRadius::same(8))
+                    .min_size(egui::vec2(0.0, 32.0)),
+            )
+        };
+        resp.widget_info(|| {
+            WidgetInfo::selected(Role::RadioButton, true, selected, access_label.clone())
+        });
+        resp
+    };
 
     card_frame.show(ui, |ui| {
         ui.set_width(ui.available_width());
+
         // 1. Theme (System / Dark / Light).
-        ui.label(RichText::new("Theme").strong().color(tokens.text_primary));
-        ui.add_space(6.0);
+        ui.label(
+            RichText::new("Theme")
+                .font(fastframe_fonts::Weight::SemiBold.font_id(14.5))
+                .color(tokens.text_primary),
+        );
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new("Follow your desktop palette or pin Graphite dark / Paper light.")
+                .small()
+                .color(tokens.text_secondary),
+        );
+        ui.add_space(10.0);
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
             for pref in [
                 ThemePreference::System,
                 ThemePreference::Dark,
@@ -1576,15 +1654,7 @@ fn render_settings_appearance(
             ] {
                 let label = theme_label(pref);
                 let selected = state.settings.theme == pref;
-                let resp = ui.add(Button::selectable(selected, label));
-                resp.widget_info(|| {
-                    WidgetInfo::selected(
-                        Role::RadioButton,
-                        true,
-                        selected,
-                        format!("Theme: {label}"),
-                    )
-                });
+                let resp = option_pill(ui, selected, label, format!("Theme: {label}"), None);
                 if resp.clicked()
                     && let Some(cmd) = state.set_theme(pref)
                 {
@@ -1594,14 +1664,24 @@ fn render_settings_appearance(
         });
 
         ui.add_space(16.0);
-        // 2. Accent color (5 WCAG-verified presets + optional #RRGGBB hex).
+        ui.separator();
+        ui.add_space(16.0);
+
+        // 2. Accent color (5 WCAG-verified swatch pills on row 1; clean custom hex row 2).
         ui.label(
             RichText::new("Accent color")
-                .strong()
+                .font(fastframe_fonts::Weight::SemiBold.font_id(14.5))
                 .color(tokens.text_primary),
         );
-        ui.add_space(6.0);
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new("Applied to primary actions, active selections, and focus highlights.")
+                .small()
+                .color(tokens.text_secondary),
+        );
+        ui.add_space(10.0);
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
             for preset in [
                 AccentColor::SlateBlue,
                 AccentColor::Sage,
@@ -1609,35 +1689,49 @@ fn render_settings_appearance(
                 AccentColor::MutedAmber,
                 AccentColor::Graphite,
             ] {
-                let (swatch, _) =
-                    crate::theme::resolve_accent_pair(&preset, ui.visuals().dark_mode);
+                let (swatch, _) = crate::theme::resolve_accent_pair(&preset, dark_mode);
                 let selected = state.settings.accent_color == preset;
-                let resp = ui.add(Button::selectable(selected, preset.label()));
-                resp.widget_info(|| {
-                    WidgetInfo::selected(
-                        Role::RadioButton,
-                        true,
-                        selected,
-                        format!("Accent: {}", preset.label()),
-                    )
-                });
-                let (dot_rect, _) =
-                    ui.allocate_exact_size(egui::Vec2::splat(10.0), egui::Sense::hover());
-                ui.painter().circle_filled(dot_rect.center(), 4.5, swatch);
+                let resp = option_pill(
+                    ui,
+                    selected,
+                    preset.label(),
+                    format!("Accent: {}", preset.label()),
+                    Some(swatch),
+                );
                 if resp.clicked()
                     && let Some(cmd) = state.set_accent_color(preset)
                 {
                     on_command(cmd);
                 }
             }
+        });
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.label(
+                RichText::new("Custom hex")
+                    .small()
+                    .color(tokens.text_secondary),
+            );
             let hex_edit = ui.add(
                 TextEdit::singleline(&mut state.accent_hex_draft)
                     .hint_text("#3B6EC9")
-                    .desired_width(86.0),
+                    .desired_width(108.0),
             );
             hex_edit
                 .widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Custom accent hex"));
-            let valid_hex = crate::theme::parse_hex_color(&state.accent_hex_draft).is_some();
+            let parsed_hex = crate::theme::parse_hex_color(&state.accent_hex_draft);
+            if let Some(preview) = parsed_hex {
+                let (dot_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+                ui.painter().circle_filled(dot_rect.center(), 7.0, preview);
+                ui.painter().circle_stroke(
+                    dot_rect.center(),
+                    7.0,
+                    Stroke::new(1.0, tokens.border_subtle),
+                );
+            }
+            let valid_hex = parsed_hex.is_some();
             let apply_hex = ui.add_enabled(valid_hex, FfButton::new("Apply").small());
             if (apply_hex.clicked()
                 || (valid_hex
@@ -1652,29 +1746,25 @@ fn render_settings_appearance(
         });
 
         ui.add_space(16.0);
-        // 3. Font size (Small / Default / Large presets + fine slider).
+        ui.separator();
+        ui.add_space(16.0);
+
+        // 3. Font size (Small / Default / Large pills + fine adjustment slider).
         ui.label(
             RichText::new("Font size")
-                .strong()
+                .font(fastframe_fonts::Weight::SemiBold.font_id(14.5))
                 .color(tokens.text_primary),
         );
-        ui.add_space(6.0);
+        ui.add_space(10.0);
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
             for (label, target) in [
                 ("Small", 0.90_f32),
                 ("Default", 1.00_f32),
                 ("Large", 1.15_f32),
             ] {
                 let selected = (state.settings.font_scale - target).abs() <= 0.02;
-                let resp = ui.add(Button::selectable(selected, label));
-                resp.widget_info(|| {
-                    WidgetInfo::selected(
-                        Role::RadioButton,
-                        true,
-                        selected,
-                        format!("Font size: {label}"),
-                    )
-                });
+                let resp = option_pill(ui, selected, label, format!("Font size: {label}"), None);
                 if resp.clicked()
                     && let Some(cmd) = state.set_font_scale(target)
                 {
@@ -1682,11 +1772,12 @@ fn render_settings_appearance(
                 }
             }
         });
-        ui.add_space(6.0);
+        ui.add_space(10.0);
 
         let mut scale = clamp_font_scale(state.settings.font_scale);
         ui.horizontal_wrapped(|ui| {
-            let slider_len = ui.available_width().clamp(100.0, 220.0);
+            ui.spacing_mut().item_spacing = egui::vec2(10.0, 8.0);
+            let slider_len = ui.available_width().clamp(120.0, 220.0);
             let slider_resp = ui.add(
                 FfSlider::new(&mut scale, MIN_FONT_SCALE..=MAX_FONT_SCALE)
                     .step(0.05)
@@ -1705,7 +1796,7 @@ fn render_settings_appearance(
 
             let is_default_scale = (state.settings.font_scale - 1.0).abs() <= 1e-3;
             let reset_scale = ui
-                .add(FfButton::new("Reset (1.00×)").disabled(is_default_scale))
+                .add(FfButton::new("Reset").small().disabled(is_default_scale))
                 .on_disabled_hover_text("Already at 1.00× default scale");
             reset_scale.widget_info(|| {
                 WidgetInfo::labeled(Role::Button, !is_default_scale, "Reset Font Scale")
@@ -1718,25 +1809,36 @@ fn render_settings_appearance(
         });
 
         ui.add_space(16.0);
+        ui.separator();
+        ui.add_space(16.0);
+
         // 4. Reading width (Comfortable / Wide).
         ui.label(
             RichText::new("Reading width")
-                .strong()
+                .font(fastframe_fonts::Weight::SemiBold.font_id(14.5))
                 .color(tokens.text_primary),
         );
-        ui.add_space(6.0);
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new("Adjust line length across chat, studies, and settings.")
+                .small()
+                .color(tokens.text_secondary),
+        );
+        ui.add_space(10.0);
         ui.horizontal_wrapped(|ui| {
-            for width in [ReadingWidth::Comfortable, ReadingWidth::Wide] {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+            for (width, hint) in [
+                (ReadingWidth::Comfortable, "Comfortable (700 px)"),
+                (ReadingWidth::Wide, "Wide (920 px)"),
+            ] {
                 let selected = state.settings.reading_width == width;
-                let resp = ui.add(Button::selectable(selected, width.label()));
-                resp.widget_info(|| {
-                    WidgetInfo::selected(
-                        Role::RadioButton,
-                        true,
-                        selected,
-                        format!("Reading width: {}", width.label()),
-                    )
-                });
+                let resp = option_pill(
+                    ui,
+                    selected,
+                    hint,
+                    format!("Reading width: {}", width.label()),
+                    None,
+                );
                 if resp.clicked()
                     && let Some(cmd) = state.set_reading_width(width)
                 {
