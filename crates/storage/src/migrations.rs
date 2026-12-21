@@ -6,7 +6,7 @@ use kestrel_core::error::StorageError;
 use rusqlite::Connection;
 
 /// Current SQLite schema version supported by this build.
-pub const CURRENT_DB_SCHEMA_VERSION: u32 = 12;
+pub const CURRENT_DB_SCHEMA_VERSION: u32 = 13;
 
 const MIGRATION_V1_SQL: &str = r#"
 CREATE TABLE providers (
@@ -468,6 +468,97 @@ CREATE INDEX IF NOT EXISTS idx_learn_flashcards_plan_due
     ON learn_flashcards(plan_id, due_at ASC);
 "#;
 
+const MIGRATION_V13_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS memories (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    content TEXT NOT NULL,
+    content_sha256 TEXT NOT NULL,
+    source_ref TEXT NOT NULL,
+    evidence_ref_json TEXT,
+    pinned INTEGER NOT NULL DEFAULT 0,
+    conflict_group_id TEXT,
+    expires_at INTEGER,
+    access_count INTEGER NOT NULL DEFAULT 0,
+    last_used_at INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_memories_scope_pinned_updated
+    ON memories(project_id, kind, pinned, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_memories_sha256
+    ON memories(content_sha256);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+    id UNINDEXED,
+    title,
+    content,
+    source_ref,
+    content='memories',
+    content_rowid='rowid'
+);
+CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
+    INSERT INTO memories_fts(rowid, id, title, content, source_ref)
+    VALUES (new.rowid, new.id, new.title, new.content, new.source_ref);
+END;
+CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
+    INSERT INTO memories_fts(memories_fts, rowid, id, title, content, source_ref)
+    VALUES ('delete', old.rowid, old.id, old.title, old.content, old.source_ref);
+END;
+CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN
+    INSERT INTO memories_fts(memories_fts, rowid, id, title, content, source_ref)
+    VALUES ('delete', old.rowid, old.id, old.title, old.content, old.source_ref);
+    INSERT INTO memories_fts(rowid, id, title, content, source_ref)
+    VALUES (new.rowid, new.id, new.title, new.content, new.source_ref);
+END;
+
+CREATE TABLE IF NOT EXISTS decision_history (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    rationale TEXT NOT NULL,
+    status TEXT NOT NULL,
+    superseded_by TEXT,
+    source_ref TEXT NOT NULL,
+    evidence_ref_json TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_decision_history_project_status
+    ON decision_history(project_id, status, updated_at DESC);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS decision_history_fts USING fts5(
+    id UNINDEXED,
+    title,
+    summary,
+    rationale,
+    content='decision_history',
+    content_rowid='rowid'
+);
+CREATE TRIGGER IF NOT EXISTS decision_history_ai AFTER INSERT ON decision_history BEGIN
+    INSERT INTO decision_history_fts(rowid, id, title, summary, rationale)
+    VALUES (new.rowid, new.id, new.title, new.summary, new.rationale);
+END;
+CREATE TRIGGER IF NOT EXISTS decision_history_ad AFTER DELETE ON decision_history BEGIN
+    INSERT INTO decision_history_fts(decision_history_fts, rowid, id, title, summary, rationale)
+    VALUES ('delete', old.rowid, old.id, old.title, old.summary, old.rationale);
+END;
+CREATE TRIGGER IF NOT EXISTS decision_history_au AFTER UPDATE ON decision_history BEGIN
+    INSERT INTO decision_history_fts(decision_history_fts, rowid, id, title, summary, rationale)
+    VALUES ('delete', old.rowid, old.id, old.title, old.summary, old.rationale);
+    INSERT INTO decision_history_fts(rowid, id, title, summary, rationale)
+    VALUES (new.rowid, new.id, new.title, new.summary, new.rationale);
+END;
+
+CREATE TABLE IF NOT EXISTS dismissed_memory_conflicts (
+    pair_key TEXT PRIMARY KEY,
+    dismissed_at INTEGER NOT NULL
+);
+"#;
+
 pub(crate) fn map_db_err(err: rusqlite::Error) -> StorageError {
     StorageError::Database(err.to_string())
 }
@@ -655,6 +746,15 @@ fn run_migrations(conn: &mut Connection) -> Result<(), StorageError> {
         tx.execute_batch(MIGRATION_V12_SQL).map_err(map_db_err)?;
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (12, ?1)",
+            [applied_at],
+        )
+        .map_err(map_db_err)?;
+    }
+
+    if current_version < 13 {
+        tx.execute_batch(MIGRATION_V13_SQL).map_err(map_db_err)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (13, ?1)",
             [applied_at],
         )
         .map_err(map_db_err)?;

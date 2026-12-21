@@ -18,6 +18,9 @@ use crate::domain::{
 use crate::error::StorageError;
 use crate::goal_integrity::{GoalContract, GoalContractId};
 use crate::learn::{Flashcard, LearnNodeMeta, SourceScope};
+use crate::memory::{
+    DecisionId, DecisionRecord, DecisionStatus, MemoryId, MemoryRecord, MemoryScopeFilter,
+};
 use crate::permissions::PermissionAuditEvent;
 use crate::plan_mode::{ExecutionPlan, PlanId};
 use crate::ports::BoxFuture;
@@ -522,6 +525,12 @@ pub trait PlanRepository: Send + Sync {
 pub trait VectorStore: Send + Sync {
     fn upsert_vector(&self, entry: VectorEntry) -> BoxFuture<'_, Result<(), StorageError>>;
 
+    fn delete_vector<'a>(
+        &'a self,
+        id: &'a str,
+        scope_key: &'a str,
+    ) -> BoxFuture<'a, Result<bool, StorageError>>;
+
     fn delete_vectors_for_scope<'a>(
         &'a self,
         scope_key: &'a str,
@@ -794,4 +803,93 @@ pub trait LearnRepository: Send + Sync {
         &'a self,
         plan_id: &'a PlanId,
     ) -> BoxFuture<'a, Result<Vec<Flashcard>, StorageError>>;
+}
+
+/// Repository port for M13 Persistent & Episodic Memory (`memories`, `memories_fts`,
+/// `decision_history`, `decision_history_fts`, and `dismissed_memory_conflicts` in SQLite v13).
+pub trait MemoryRepository: Send + Sync {
+    fn upsert_memory(&self, record: MemoryRecord) -> BoxFuture<'_, Result<(), StorageError>>;
+
+    fn get_memory<'a>(
+        &'a self,
+        id: &'a MemoryId,
+    ) -> BoxFuture<'a, Result<Option<MemoryRecord>, StorageError>>;
+
+    fn list_memories<'a>(
+        &'a self,
+        scope: &'a MemoryScopeFilter,
+        query: Option<&'a str>,
+        include_expired: bool,
+        now: i64,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<MemoryRecord>, StorageError>>;
+
+    fn search_memories_fts<'a>(
+        &'a self,
+        project_id: Option<&'a ProjectId>,
+        query: &'a str,
+        now: i64,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<MemoryRecord>, StorageError>>;
+
+    fn delete_memory<'a>(&'a self, id: &'a MemoryId) -> BoxFuture<'a, Result<bool, StorageError>>;
+
+    fn upsert_decision(&self, record: DecisionRecord) -> BoxFuture<'_, Result<(), StorageError>>;
+
+    fn get_decision<'a>(
+        &'a self,
+        id: &'a DecisionId,
+    ) -> BoxFuture<'a, Result<Option<DecisionRecord>, StorageError>>;
+
+    fn list_decisions<'a>(
+        &'a self,
+        project_id: &'a ProjectId,
+        status_filter: Option<DecisionStatus>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<DecisionRecord>, StorageError>>;
+
+    fn search_decisions_fts<'a>(
+        &'a self,
+        project_id: &'a ProjectId,
+        query: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<DecisionRecord>, StorageError>>;
+
+    fn supersede_decision<'a>(
+        &'a self,
+        old_id: &'a DecisionId,
+        new_decision: DecisionRecord,
+    ) -> BoxFuture<'a, Result<(), StorageError>>;
+
+    fn delete_decision<'a>(
+        &'a self,
+        id: &'a DecisionId,
+    ) -> BoxFuture<'a, Result<bool, StorageError>>;
+
+    fn record_memory_access(
+        &self,
+        ids: Vec<MemoryId>,
+        now: i64,
+    ) -> BoxFuture<'_, Result<(), StorageError>>;
+
+    fn purge_expired_memories(&self, now: i64) -> BoxFuture<'_, Result<usize, StorageError>>;
+
+    fn mark_conflict_group(
+        &self,
+        ids: Vec<MemoryId>,
+        group_id: String,
+    ) -> BoxFuture<'_, Result<(), StorageError>>;
+
+    fn clear_conflict_group<'a>(
+        &'a self,
+        group_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), StorageError>>;
+
+    fn dismiss_conflict_pair<'a>(
+        &'a self,
+        pair_key: &'a str,
+        now: i64,
+    ) -> BoxFuture<'a, Result<(), StorageError>>;
+
+    fn list_dismissed_conflicts(&self) -> BoxFuture<'_, Result<Vec<String>, StorageError>>;
 }

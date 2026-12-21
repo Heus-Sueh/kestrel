@@ -135,6 +135,7 @@ impl HeadlessSession {
         .with_resources(sqlite.clone())
         .with_plans(sqlite.clone())
         .with_learn(sqlite.clone())
+        .with_memory_repo(sqlite.clone())
         .with_vector_store(sqlite.clone())
         .with_working_memory(sqlite.clone())
         .with_artifact_versions(sqlite.clone())

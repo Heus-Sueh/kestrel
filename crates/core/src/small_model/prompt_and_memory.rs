@@ -214,6 +214,9 @@ pub struct AdaptivePromptInput<'a> {
     pub workspace_root_label: Option<&'a str>,
     pub prompt_token_budget: usize,
     pub tokenizer: TokenizerProfile,
+    /// Optional bounded M13 memory/decision context placed strictly in `task_volatile_block`
+    /// so `persistent_prefix` and KV-cache remain byte-for-byte stable.
+    pub memory_context_block: Option<&'a str>,
 }
 
 /// Returns a compact, KV-cache-stable Tool-First instruction block tailored to the model's
@@ -439,6 +442,20 @@ pub fn compose_adaptive_prompt(input: &AdaptivePromptInput<'_>) -> AdaptivePromp
             estimated_tokens: tokens,
         });
         volatile_parts.push(block);
+    }
+
+    // 8. Optional M13 memory context (strictly volatile to preserve KV-cache prefix).
+    if let Some(mem_block) = input.memory_context_block.filter(|s| !s.trim().is_empty()) {
+        let tokens = estimate_tokens_for_model(mem_block, input.tokenizer);
+        used_tokens = used_tokens.saturating_add(tokens);
+        provenance.push(PromptSectionProvenance {
+            id: "memory_context".into(),
+            label: "Memory context".into(),
+            persistent_prefix: false,
+            mandatory: false,
+            estimated_tokens: tokens,
+        });
+        volatile_parts.push(mem_block.to_owned());
     }
 
     AdaptivePromptBundle {

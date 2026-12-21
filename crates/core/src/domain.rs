@@ -350,6 +350,9 @@ pub struct AppSettings {
     /// Strategy used when `auto_model_routing` is enabled (`local_first`, `local_only`, `fastest_cascade`, `best_quality`).
     #[serde(default)]
     pub auto_routing_strategy: crate::routing::RoutingStrategy,
+    /// Capture policy for M13 durable memories (`ask` default, `auto_with_badge`, `off`).
+    #[serde(default)]
+    pub memory_capture_policy: crate::memory::MemoryCapturePolicy,
 }
 
 impl AppSettings {
@@ -412,6 +415,7 @@ impl Default for AppSettings {
             pinned_skills: Vec::new(),
             auto_model_routing: false,
             auto_routing_strategy: crate::routing::RoutingStrategy::LocalFirst,
+            memory_capture_policy: crate::memory::MemoryCapturePolicy::Ask,
         }
     }
 }

@@ -50,6 +50,25 @@ impl VectorStore for InMemoryVectorStore {
         })
     }
 
+    fn delete_vector<'a>(
+        &'a self,
+        id: &'a str,
+        scope_key: &'a str,
+    ) -> BoxFuture<'a, Result<bool, StorageError>> {
+        let id = id.to_owned();
+        let scope_key = scope_key.to_owned();
+        Box::pin(async move {
+            let mut map = self.entries.lock().await;
+            let matches = map.get(&id).is_some_and(|e| e.scope_key == scope_key);
+            if matches {
+                map.remove(&id);
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        })
+    }
+
     fn delete_vectors_for_scope<'a>(
         &'a self,
         scope_key: &'a str,

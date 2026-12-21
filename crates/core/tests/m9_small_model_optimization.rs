@@ -514,6 +514,7 @@ fn part_e_and_f_adaptive_prompt_construction_and_structured_working_memory() {
         workspace_root_label: Some("/workspace"),
         prompt_token_budget: 2_000,
         tokenizer: TokenizerProfile::GemmaSentencePiece,
+        memory_context_block: None,
     });
     assert!(bundle.persistent_prefix.contains("Fix JWT expiry check"));
     assert!(bundle.persistent_prefix.contains("Preserve public API"));

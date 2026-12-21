@@ -1,0 +1,268 @@
+use kestrel_core::domain::{ProjectId, ProjectRecord};
+use kestrel_core::memory::{
+    DecisionId, DecisionRecord, DecisionStatus, MemoryId, MemoryKind, MemoryRecord,
+    MemoryScopeFilter, conflict_pair_key, decision_vector_id, memory_scope_key, memory_vector_id,
+    normalize_content_sha256,
+};
+use kestrel_core::ports::storage::{MemoryRepository, ProjectRepository, VectorStore};
+use kestrel_core::retrieval::VectorEntry;
+use kestrel_core::state_store::EvidenceRef;
+use kestrel_storage::migrations::CURRENT_DB_SCHEMA_VERSION;
+use kestrel_storage::sqlite::SqliteStore;
+use tempfile::TempDir;
+
+async fn open_store() -> (TempDir, SqliteStore) {
+    let dir = TempDir::new().unwrap();
+    let store = SqliteStore::open(dir.path().join("kestrel.db")).unwrap();
+    (dir, store)
+}
+
+async fn seed_project(store: &SqliteStore, id: &str) -> ProjectId {
+    let pid = ProjectId::new(id);
+    store
+        .upsert_project(ProjectRecord {
+            id: pid.clone(),
+            name: format!("Project {id}"),
+            goal: "Test".into(),
+            instructions: String::new(),
+            root_dir: None,
+            default_provider_id: None,
+            default_model_id: None,
+            archived: false,
+            created_at: 100,
+            updated_at: 100,
+        })
+        .await
+        .unwrap();
+    pid
+}
+
+fn mem(
+    id: &str,
+    kind: MemoryKind,
+    project_id: Option<ProjectId>,
+    title: &str,
+    content: &str,
+    evidence: Option<EvidenceRef>,
+) -> MemoryRecord {
+    MemoryRecord {
+        id: MemoryId::new(id),
+        kind,
+        project_id,
+        title: title.into(),
+        content: content.into(),
+        content_sha256: normalize_content_sha256(content),
+        source_ref: "user:manual".into(),
+        evidence_ref: evidence,
+        pinned: false,
+        conflict_group_id: None,
+        expires_at: None,
+        access_count: 0,
+        last_used_at: None,
+        created_at: 100,
+        updated_at: 100,
+    }
+}
+
+#[tokio::test]
+async fn migration_v12_to_v13_and_fts5_isolation_work_end_to_end() {
+    assert_eq!(CURRENT_DB_SCHEMA_VERSION, 13);
+    let (_dir, store) = open_store().await;
+    let p1 = seed_project(&store, "p1").await;
+    let p2 = seed_project(&store, "p2").await;
+
+    let g = mem(
+        "g1",
+        MemoryKind::Global,
+        None,
+        "GPU limit",
+        "RX 7600 8GB VRAM serialize local inference",
+        None,
+    );
+    let m1 = mem(
+        "m1",
+        MemoryKind::Project,
+        Some(p1.clone()),
+        "TLS crate",
+        "Use rustls exclusively without OpenSSL",
+        None,
+    );
+    let m2 = mem(
+        "m2",
+        MemoryKind::Project,
+        Some(p2.clone()),
+        "Secret p2",
+        "Project two private rustls token rule",
+        None,
+    );
+    store.upsert_memory(g).await.unwrap();
+    store.upsert_memory(m1).await.unwrap();
+    store.upsert_memory(m2).await.unwrap();
+
+    // Repository rejects unverified Episodic note.
+    let bad = mem(
+        "bad",
+        MemoryKind::Episodic,
+        Some(p1.clone()),
+        "Guess",
+        "Probably fixed",
+        Some(EvidenceRef::Note {
+            text: "unverified".into(),
+        }),
+    );
+    assert!(store.upsert_memory(bad).await.is_err());
+
+    // Project 1 FTS sees Global + P1, never P2.
+    let hits = store
+        .search_memories_fts(Some(&p1), "rustls", 200, 10)
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id.as_str(), "m1");
+
+    // Global-only FTS never sees P1 or P2.
+    let global_hits = store
+        .search_memories_fts(None, "rustls", 200, 10)
+        .await
+        .unwrap();
+    assert!(global_hits.is_empty());
+
+    // FTS5 sanitizer handles special chars & unmatched quotes without crashing.
+    assert!(
+        store
+            .search_memories_fts(Some(&p1), "c++ \"unclosed:quote*", 200, 10)
+            .await
+            .is_ok()
+    );
+
+    // Scope list check.
+    let p1_all = store
+        .list_memories(
+            &MemoryScopeFilter::GlobalAndProject(p1.clone()),
+            None,
+            false,
+            200,
+            20,
+        )
+        .await
+        .unwrap();
+    assert_eq!(p1_all.len(), 2);
+}
+
+#[tokio::test]
+async fn delete_purge_and_supersede_keep_fts5_and_vectors_consistent() {
+    let (_dir, store) = open_store().await;
+    let p1 = seed_project(&store, "p1").await;
+
+    let mut m = mem(
+        "m-exp",
+        MemoryKind::Episodic,
+        Some(p1.clone()),
+        "Clippy fix",
+        "Use cargo clippy offline flag",
+        Some(EvidenceRef::CommandSuccess {
+            command_id: "cmd-1".into(),
+            exit_code: 0,
+        }),
+    );
+    m.expires_at = Some(50);
+    store.upsert_memory(m.clone()).await.unwrap();
+    let scope = memory_scope_key(Some(&p1));
+    store
+        .upsert_vector(VectorEntry {
+            id: memory_vector_id(&m.id),
+            scope_key: scope.clone(),
+            content_sha256: m.content_sha256.clone(),
+            model_id: "embed-1".into(),
+            embedding: vec![1.0, 0.0],
+            metadata_json: "{}".into(),
+            updated_at: 100,
+        })
+        .await
+        .unwrap();
+    assert_eq!(store.purge_expired_memories(100).await.unwrap(), 1);
+    assert!(store.get_memory(&m.id).await.unwrap().is_none());
+    assert!(
+        store
+            .list_scope_vectors(&scope, "embed-1")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Supersede decision atomically removes old decision vector & marks status Superseded.
+    let d_old = DecisionRecord {
+        id: DecisionId::new("d-old"),
+        project_id: p1.clone(),
+        title: "Zip crate v2".into(),
+        summary: "Stay on zip 2.x".into(),
+        rationale: "Initial choice".into(),
+        status: DecisionStatus::Active,
+        superseded_by: None,
+        source_ref: "user:manual".into(),
+        evidence_ref: Some(EvidenceRef::UserConfirmed),
+        created_at: 100,
+        updated_at: 100,
+    };
+    store.upsert_decision(d_old.clone()).await.unwrap();
+    store
+        .upsert_vector(VectorEntry {
+            id: decision_vector_id(&d_old.id),
+            scope_key: scope.clone(),
+            content_sha256: "abc".into(),
+            model_id: "embed-1".into(),
+            embedding: vec![0.0, 1.0],
+            metadata_json: "{}".into(),
+            updated_at: 100,
+        })
+        .await
+        .unwrap();
+
+    let d_new = DecisionRecord {
+        id: DecisionId::new("d-new"),
+        project_id: p1.clone(),
+        title: "Zip crate v9".into(),
+        summary: "Upgrade to zip 9.x for RUSTSEC fixes".into(),
+        rationale: "Patches CVE advisories".into(),
+        status: DecisionStatus::Active,
+        superseded_by: None,
+        source_ref: "user:manual".into(),
+        evidence_ref: Some(EvidenceRef::UserConfirmed),
+        created_at: 200,
+        updated_at: 200,
+    };
+    store
+        .supersede_decision(&d_old.id, d_new.clone())
+        .await
+        .unwrap();
+
+    let fetched_old = store.get_decision(&d_old.id).await.unwrap().unwrap();
+    assert_eq!(fetched_old.status, DecisionStatus::Superseded);
+    assert_eq!(fetched_old.superseded_by, Some(d_new.id.clone()));
+    let fts_dec = store.search_decisions_fts(&p1, "Zip", 10).await.unwrap();
+    assert_eq!(fts_dec.len(), 1);
+    assert_eq!(fts_dec[0].id, d_new.id);
+    assert!(
+        store
+            .list_scope_vectors(&scope, "embed-1")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn dismissed_conflict_pair_persists_across_reopen() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("reopen.db");
+    let pair = conflict_pair_key(&MemoryId::new("b"), &MemoryId::new("a"));
+    {
+        let store = SqliteStore::open(db_path.clone()).unwrap();
+        store.dismiss_conflict_pair(&pair, 123).await.unwrap();
+    }
+    let reopened = SqliteStore::open(db_path).unwrap();
+    assert_eq!(
+        reopened.list_dismissed_conflicts().await.unwrap(),
+        vec![pair]
+    );
+}

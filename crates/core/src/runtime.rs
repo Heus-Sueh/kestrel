@@ -69,6 +69,13 @@ use crate::harness::{
     HarnessId, HarnessProfile, filter_tools_for_harness, select_harness_deterministic,
 };
 use crate::learn::{LearnNotebookStore, LearnToolProvider};
+use crate::memory::{
+    DecisionId, DecisionRecord, DecisionStatus, MAX_INJECTED_MEMORIES, MEMORY_PROMPT_TOKEN_BUDGET,
+    MemoryCandidate, MemoryCapturePolicy, MemoryConsolidationReport, MemoryId, MemoryKind,
+    MemoryRecord, MemoryScopeFilter, decision_vector_id, format_memory_context_block,
+    fuse_and_select_memories, memory_scope_key, memory_vector_id, normalize_content_sha256,
+    plan_consolidation,
+};
 use crate::model_service::{ModelEnsureOutcome, ModelService, ModelSwitchError};
 use crate::permissions::{
     ApprovalMode, ApprovalSource, DeniedOperationLedger, OperationCategory, PermissionAuditEvent,
@@ -86,10 +93,10 @@ use crate::ports::provider::{
 use crate::ports::storage::{
     AgentEventRepository, ArtifactVersionRepository, AssistantRepository, BackgroundJobRepository,
     BlobStore, ConversationRepository, ExportFileStore, FilePicker, GoalContractRepository,
-    LearnRepository, McpServerRepository, ModelSettingsRepository, PermissionAuditRepository,
-    PlanRepository, ProjectRepository, ProviderRepository, ResourceRepository, SecretStore,
-    SettingsStore, SkillAndTemplateRepository, SkillStore, StagedEditRepository, VectorStore,
-    WorkingMemoryRepository,
+    LearnRepository, McpServerRepository, MemoryRepository, ModelSettingsRepository,
+    PermissionAuditRepository, PlanRepository, ProjectRepository, ProviderRepository,
+    ResourceRepository, SecretStore, SettingsStore, SkillAndTemplateRepository, SkillStore,
+    StagedEditRepository, VectorStore, WorkingMemoryRepository,
 };
 use crate::protocol::{ModelCompatibilityProfileRegistry, normalize_assistant_output};
 use crate::resources::{
@@ -682,11 +689,126 @@ impl LearnRepository for NoopLearnRepository {
     }
 }
 
+struct NoopMemoryRepository;
+
+impl MemoryRepository for NoopMemoryRepository {
+    fn upsert_memory(&self, _record: MemoryRecord) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn get_memory<'a>(
+        &'a self,
+        _id: &'a MemoryId,
+    ) -> BoxFuture<'a, Result<Option<MemoryRecord>, StorageError>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn list_memories<'a>(
+        &'a self,
+        _scope: &'a MemoryScopeFilter,
+        _query: Option<&'a str>,
+        _include_expired: bool,
+        _now: i64,
+        _limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<MemoryRecord>, StorageError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    fn search_memories_fts<'a>(
+        &'a self,
+        _project_id: Option<&'a ProjectId>,
+        _query: &'a str,
+        _now: i64,
+        _limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<MemoryRecord>, StorageError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    fn delete_memory<'a>(&'a self, _id: &'a MemoryId) -> BoxFuture<'a, Result<bool, StorageError>> {
+        Box::pin(async { Ok(false) })
+    }
+    fn upsert_decision(&self, _record: DecisionRecord) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn get_decision<'a>(
+        &'a self,
+        _id: &'a DecisionId,
+    ) -> BoxFuture<'a, Result<Option<DecisionRecord>, StorageError>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn list_decisions<'a>(
+        &'a self,
+        _project_id: &'a ProjectId,
+        _status_filter: Option<DecisionStatus>,
+        _limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<DecisionRecord>, StorageError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    fn search_decisions_fts<'a>(
+        &'a self,
+        _project_id: &'a ProjectId,
+        _query: &'a str,
+        _limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<DecisionRecord>, StorageError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    fn supersede_decision<'a>(
+        &'a self,
+        _old_id: &'a DecisionId,
+        _new_decision: DecisionRecord,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn delete_decision<'a>(
+        &'a self,
+        _id: &'a DecisionId,
+    ) -> BoxFuture<'a, Result<bool, StorageError>> {
+        Box::pin(async { Ok(false) })
+    }
+    fn record_memory_access(
+        &self,
+        _ids: Vec<MemoryId>,
+        _now: i64,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn purge_expired_memories(&self, _now: i64) -> BoxFuture<'_, Result<usize, StorageError>> {
+        Box::pin(async { Ok(0) })
+    }
+    fn mark_conflict_group(
+        &self,
+        _ids: Vec<MemoryId>,
+        _group_id: String,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn clear_conflict_group<'a>(
+        &'a self,
+        _group_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn dismiss_conflict_pair<'a>(
+        &'a self,
+        _pair_key: &'a str,
+        _now: i64,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn list_dismissed_conflicts(&self) -> BoxFuture<'_, Result<Vec<String>, StorageError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
 struct NoopVectorStore;
 
 impl VectorStore for NoopVectorStore {
     fn upsert_vector(&self, _entry: VectorEntry) -> BoxFuture<'_, Result<(), StorageError>> {
         Box::pin(async { Ok(()) })
+    }
+
+    fn delete_vector<'a>(
+        &'a self,
+        _id: &'a str,
+        _scope_key: &'a str,
+    ) -> BoxFuture<'a, Result<bool, StorageError>> {
+        Box::pin(async { Ok(false) })
     }
 
     fn delete_vectors_for_scope<'a>(
@@ -905,6 +1027,7 @@ pub struct CoreDependencies {
     pub resources: Arc<dyn ResourceRepository>,
     pub plans: Arc<dyn PlanRepository>,
     pub learn: Arc<dyn LearnRepository>,
+    pub memory_repo: Arc<dyn MemoryRepository>,
     pub vector_store: Arc<dyn VectorStore>,
     pub working_memory: Arc<dyn WorkingMemoryRepository>,
     pub artifact_versions: Arc<dyn ArtifactVersionRepository>,
@@ -948,6 +1071,7 @@ impl CoreDependencies {
             resources: Arc::new(NoopResourceRepository),
             plans: Arc::new(NoopPlanRepository),
             learn: Arc::new(NoopLearnRepository),
+            memory_repo: Arc::new(NoopMemoryRepository),
             vector_store: Arc::new(NoopVectorStore),
             working_memory: Arc::new(NoopWorkingMemoryRepository),
             artifact_versions: Arc::new(NoopArtifactVersionRepository),
@@ -1049,6 +1173,13 @@ impl CoreDependencies {
     #[must_use]
     pub fn with_learn(mut self, learn: Arc<dyn LearnRepository>) -> Self {
         self.learn = learn;
+        self
+    }
+
+    /// Replaces the [`MemoryRepository`] used for persistent M13 Global/Project/Episodic memories & decisions.
+    #[must_use]
+    pub fn with_memory_repo(mut self, memory_repo: Arc<dyn MemoryRepository>) -> Self {
+        self.memory_repo = memory_repo;
         self
     }
 
@@ -1446,6 +1577,12 @@ struct RuntimeCtx {
     event_bus: AgentEventBroadcastBus,
     /// Verified session evidence ledger backing `task.complete` checks (Task 96410 §3C).
     evidence_ledger: Arc<SessionEvidenceLedger>,
+    /// M13: In-memory `Ask`-mode candidate queue tagged with `(project_id, conversation_id)`.
+    /// Never persisted to SQLite and dropped cleanly on restart.
+    pending_memory_candidates: Arc<StdMutex<Vec<MemoryCandidate>>>,
+    /// M13: Last failed tool call per conversation (`(qualified_name, short_error)`) for
+    /// deterministic `erro -> correção` verified episodic capture.
+    last_failed_tool_by_conv: Arc<StdMutex<HashMap<ConversationId, (String, String)>>>,
     /// Explicit per-conversation execution harness mode overrides (`None` = deterministic auto-routing).
     harness_overrides: Arc<StdMutex<HashMap<ConversationId, HarnessId>>>,
     /// Compiled-in + optional disk-overridden model compatibility profiles (`config/model_profiles/*.toml`).
@@ -1499,6 +1636,8 @@ async fn run_event_loop(
         gpu_inference_lock: Arc::new(tokio::sync::Mutex::new(())),
         event_bus: AgentEventBroadcastBus::default(),
         evidence_ledger,
+        pending_memory_candidates: Arc::new(StdMutex::new(Vec::new())),
+        last_failed_tool_by_conv: Arc::new(StdMutex::new(HashMap::new())),
         harness_overrides: Arc::new(StdMutex::new(HashMap::new())),
         model_compat_registry: Arc::new({
             let mut reg = ModelCompatibilityProfileRegistry::with_builtin_profiles();
@@ -2759,6 +2898,78 @@ async fn dispatch_command(
                     .await;
                 }
             });
+        }
+        AppCommand::ListMemories {
+            scope,
+            query,
+            include_expired,
+        } => {
+            handle_list_memories_cmd(ctx, scope, query, include_expired).await;
+        }
+        AppCommand::SaveMemory { record } => {
+            handle_save_memory_cmd(ctx, record).await;
+        }
+        AppCommand::DeleteMemory { id } => {
+            handle_delete_memory_cmd(ctx, id).await;
+        }
+        AppCommand::TogglePinMemory { id, pinned } => {
+            handle_toggle_pin_memory_cmd(ctx, id, pinned).await;
+        }
+        AppCommand::ListDecisions {
+            project_id,
+            status_filter,
+        } => {
+            handle_list_decisions_cmd(ctx, project_id, status_filter).await;
+        }
+        AppCommand::SaveDecision { record } => {
+            handle_save_decision_cmd(ctx, record).await;
+        }
+        AppCommand::SupersedeDecision {
+            old_id,
+            new_decision,
+        } => {
+            handle_supersede_decision_cmd(ctx, old_id, new_decision).await;
+        }
+        AppCommand::DeleteDecision { id } => {
+            handle_delete_decision_cmd(ctx, id).await;
+        }
+        AppCommand::ApproveMemoryCandidate {
+            candidate_id,
+            active_project_id,
+        } => {
+            handle_approve_memory_candidate_cmd(ctx, candidate_id, active_project_id).await;
+        }
+        AppCommand::DismissMemoryCandidate { candidate_id } => {
+            if let Ok(mut queue) = ctx.pending_memory_candidates.lock() {
+                queue.retain(|c| c.id != candidate_id);
+            }
+            emit_ignoring_closed(ctx, ControlEvent::MemoryCandidateResolved { candidate_id }).await;
+        }
+        AppCommand::DismissMemoryConflict { group_id, pair_key } => {
+            handle_dismiss_memory_conflict_cmd(ctx, group_id, pair_key).await;
+        }
+        AppCommand::ConsolidateMemories { scope } => {
+            handle_consolidate_memories_cmd(ctx, scope).await;
+        }
+        AppCommand::SetMemoryCapturePolicy { policy } => {
+            handle_set_memory_capture_policy_cmd(ctx, policy).await;
+        }
+        AppCommand::SaveMessageToMemory {
+            project_id,
+            conversation_id,
+            title,
+            content,
+            source_ref,
+        } => {
+            handle_save_message_to_memory_cmd(
+                ctx,
+                project_id,
+                conversation_id,
+                title,
+                content,
+                source_ref,
+            )
+            .await;
         }
         AppCommand::Shutdown => {}
     }
@@ -8369,6 +8580,75 @@ async fn run_persisted_chat_turn(
                                 ctx.evidence_ledger
                                     .record_command_result(&call.id, exit_code);
                             }
+                            // M13: Deterministic `erro -> correção` episodic candidate hook.
+                            // Only fires when a previously failing tool recovers AND passes real
+                            // `EvidenceVerifier::verify` against the workspace/ledger.
+                            if !was_denied {
+                                if !tool_succeeded {
+                                    let short_err: String = exec_res
+                                        .content
+                                        .lines()
+                                        .next()
+                                        .unwrap_or("tool error")
+                                        .chars()
+                                        .take(160)
+                                        .collect();
+                                    if let Ok(mut map) = ctx.last_failed_tool_by_conv.lock() {
+                                        map.insert(
+                                            conversation_id.clone(),
+                                            (tool_def.qualified_name.clone(), short_err),
+                                        );
+                                    }
+                                } else {
+                                    let prev_failure = ctx
+                                        .last_failed_tool_by_conv
+                                        .lock()
+                                        .ok()
+                                        .and_then(|mut map| map.remove(&conversation_id));
+                                    if let Some((failed_tool, failed_err)) = prev_failure {
+                                        let evidence = if tool_def.name == "run_command" {
+                                            crate::state_store::EvidenceRef::CommandSuccess {
+                                                command_id: call.id.clone(),
+                                                exit_code: 0,
+                                            }
+                                        } else {
+                                            crate::state_store::EvidenceRef::ToolOutput {
+                                                tool_call_id: call.id.clone(),
+                                            }
+                                        };
+                                        let verify_ctx =
+                                            crate::state_store::EvidenceVerificationContext {
+                                                project_root: tool_ctx.project_root.as_deref(),
+                                                ledger: Some(ctx.evidence_ledger.as_ref()),
+                                                task_id: conversation_id.as_str(),
+                                            };
+                                        if crate::state_store::EvidenceVerifier::verify(
+                                            &evidence,
+                                            &verify_ctx,
+                                        )
+                                        .is_ok()
+                                        {
+                                            let settings = ctx
+                                                .settings_service
+                                                .load()
+                                                .await
+                                                .unwrap_or_default();
+                                            maybe_capture_verified_episodic(
+                                                &ctx,
+                                                settings.memory_capture_policy,
+                                                plan.conversation.project_id.clone(),
+                                                Some(conversation_id.clone()),
+                                                &failed_tool,
+                                                &failed_err,
+                                                &tool_def.qualified_name,
+                                                &call.id,
+                                                evidence,
+                                            )
+                                            .await;
+                                        }
+                                    }
+                                }
+                            }
                             // Task 96410 §3E: Unify Work Agent artifact outputs into the same content-hashed
                             // staging/changes pipeline used by Coding Agent.
                             if tool_succeeded
@@ -9179,6 +9459,70 @@ async fn run_persisted_chat_turn_inner(
         .project_root
         .as_ref()
         .map(|p| p.display().to_string());
+    // M13: Recall bounded durable memories & active decisions (never called in TemporaryChat).
+    // Uses FTS5-only when no non-evicting embedding provider is configured (zero VRAM swap).
+    let memory_context_block = {
+        let now_mem = unix_timestamp_secs();
+        let mem_hits = ctx
+            .deps
+            .memory_repo
+            .search_memories_fts(
+                bound_project.as_ref().map(|p| &p.id),
+                latest_user_query,
+                now_mem,
+                20,
+            )
+            .await
+            .unwrap_or_default();
+        let dec_hits = if let Some(ref proj) = bound_project {
+            ctx.deps
+                .memory_repo
+                .search_decisions_fts(&proj.id, latest_user_query, 10)
+                .await
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if mem_hits.is_empty() && dec_hits.is_empty() {
+            None
+        } else {
+            let mut lex_order: Vec<String> =
+                mem_hits.iter().map(|m| memory_vector_id(&m.id)).collect();
+            lex_order.extend(dec_hits.iter().map(|d| decision_vector_id(&d.id)));
+            let selected = fuse_and_select_memories(
+                mem_hits,
+                dec_hits,
+                &lex_order,
+                &[],
+                now_mem,
+                MAX_INJECTED_MEMORIES,
+            );
+            let rendered = format_memory_context_block(
+                &selected,
+                MEMORY_PROMPT_TOKEN_BUDGET,
+                context_cfg.tokenizer_profile,
+            );
+            if rendered.is_empty() {
+                None
+            } else {
+                let used_ids: Vec<MemoryId> = selected
+                    .iter()
+                    .filter_map(|it| match it {
+                        crate::memory::MemoryRetrievalItem::Memory { record, .. } => {
+                            Some(record.id.clone())
+                        }
+                        crate::memory::MemoryRetrievalItem::Decision { .. } => None,
+                    })
+                    .collect();
+                let _ = ctx
+                    .deps
+                    .memory_repo
+                    .record_memory_access(used_ids, now_mem)
+                    .await;
+                Some(rendered)
+            }
+        }
+    };
     let prompt_bundle = compose_adaptive_prompt(&AdaptivePromptInput {
         base_system_prompt: effective_system,
         goal_contract: active_goal.as_ref(),
@@ -9197,6 +9541,7 @@ async fn run_persisted_chat_turn_inner(
         workspace_root_label: workspace_root_str.as_deref(),
         prompt_token_budget: (context_cfg.input_budget_tokens() / 2).max(1_024),
         tokenizer: context_cfg.tokenizer_profile,
+        memory_context_block: memory_context_block.as_deref(),
     });
 
     let is_agentic_or_structured_turn = has_coding_tools
@@ -9204,7 +9549,8 @@ async fn run_persisted_chat_turn_inner(
         || active_goal.is_some()
         || active_working_memory.is_some()
         || bound_project.is_some()
-        || !skill_selection.selected.is_empty();
+        || !skill_selection.selected.is_empty()
+        || memory_context_block.is_some();
     let mut effective_system_final =
         if !is_agentic_or_structured_turn || prompt_bundle.task_volatile_block.is_empty() {
             prompt_bundle.persistent_prefix.clone()
@@ -11411,8 +11757,535 @@ async fn handle_delete_project_cmd(ctx: &RuntimeCtx, project_id: ProjectId) {
         emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
         return;
     }
+    let proj_mem_scope = memory_scope_key(Some(&project_id));
+    let _ = ctx
+        .deps
+        .vector_store
+        .delete_vectors_for_scope(&proj_mem_scope)
+        .await;
+    if let Ok(mut queue) = ctx.pending_memory_candidates.lock() {
+        queue.retain(|c| c.project_id.as_ref() != Some(&project_id));
+    }
     emit_projects_list(ctx).await;
     emit_conversations_list(ctx).await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn maybe_capture_verified_episodic(
+    ctx: &RuntimeCtx,
+    policy: MemoryCapturePolicy,
+    project_id: Option<ProjectId>,
+    conversation_id: Option<ConversationId>,
+    failed_tool: &str,
+    failed_err: &str,
+    fixed_tool: &str,
+    fixed_call_id: &str,
+    evidence: crate::state_store::EvidenceRef,
+) {
+    if policy == MemoryCapturePolicy::Off {
+        return;
+    }
+    let now = unix_timestamp_secs();
+    let title = format!("Fix after {failed_tool} error");
+    let content: String = format!(
+        "After `{failed_tool}` failed ({failed_err}), `{fixed_tool}` succeeded cleanly (verified call {fixed_call_id})."
+    )
+    .chars()
+    .take(crate::memory::MEMORY_CONTENT_MAX_CHARS)
+    .collect();
+    let source_ref = match &conversation_id {
+        Some(cid) => format!("conv:{cid}:tool:{fixed_call_id}"),
+        None => format!("tool:{fixed_call_id}"),
+    };
+    match policy {
+        MemoryCapturePolicy::Off => {}
+        MemoryCapturePolicy::Ask => {
+            let candidate = MemoryCandidate {
+                id: crate::domain::new_ulid(),
+                kind: MemoryKind::Episodic,
+                project_id,
+                conversation_id,
+                title,
+                content,
+                source_ref,
+                evidence_ref: Some(evidence),
+                created_at: now,
+            };
+            if let Ok(mut q) = ctx.pending_memory_candidates.lock() {
+                q.push(candidate.clone());
+            }
+            emit_ignoring_closed(ctx, ControlEvent::MemoryCandidateSuggested { candidate }).await;
+        }
+        MemoryCapturePolicy::AutoWithBadge => {
+            let record = MemoryRecord {
+                id: MemoryId::new_ulid(),
+                kind: MemoryKind::Episodic,
+                project_id,
+                title,
+                content_sha256: normalize_content_sha256(&content),
+                content,
+                source_ref,
+                evidence_ref: Some(evidence),
+                pinned: false,
+                conflict_group_id: None,
+                expires_at: None,
+                access_count: 0,
+                last_used_at: None,
+                created_at: now,
+                updated_at: now,
+            };
+            match ctx.deps.memory_repo.upsert_memory(record.clone()).await {
+                Ok(()) => {
+                    emit_ignoring_closed(ctx, ControlEvent::MemoryAutoSaved { record }).await;
+                }
+                Err(err) => {
+                    emit_ignoring_closed(
+                        ctx,
+                        ControlEvent::MemoryOperationFailed {
+                            message: err.to_string(),
+                        },
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+}
+
+async fn handle_list_memories_cmd(
+    ctx: &RuntimeCtx,
+    scope: MemoryScopeFilter,
+    query: Option<String>,
+    include_expired: bool,
+) {
+    let now = unix_timestamp_secs();
+    match ctx
+        .deps
+        .memory_repo
+        .list_memories(&scope, query.as_deref(), include_expired, now, 200)
+        .await
+    {
+        Ok(memories) => {
+            emit_ignoring_closed(ctx, ControlEvent::MemoriesLoaded { scope, memories }).await;
+        }
+        Err(err) => {
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::MemoryOperationFailed {
+                    message: err.to_string(),
+                },
+            )
+            .await;
+        }
+    }
+}
+
+async fn handle_save_memory_cmd(ctx: &RuntimeCtx, mut record: MemoryRecord) {
+    let now = unix_timestamp_secs();
+    record.content_sha256 = normalize_content_sha256(&record.content);
+    record.updated_at = now;
+    if record.created_at == 0 {
+        record.created_at = now;
+    }
+    let scope_key = record.scope_key();
+    let vec_id = memory_vector_id(&record.id);
+    // Remove any stale vector before persisting edited content so outdated embeddings are never recalled.
+    let _ = ctx
+        .deps
+        .vector_store
+        .delete_vector(&vec_id, &scope_key)
+        .await;
+    let scope = match &record.project_id {
+        Some(pid) => MemoryScopeFilter::GlobalAndProject(pid.clone()),
+        None => MemoryScopeFilter::GlobalOnly,
+    };
+    if let Err(err) = ctx.deps.memory_repo.upsert_memory(record).await {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::MemoryOperationFailed {
+                message: err.to_string(),
+            },
+        )
+        .await;
+        return;
+    }
+    handle_list_memories_cmd(ctx, scope, None, false).await;
+}
+
+async fn handle_delete_memory_cmd(ctx: &RuntimeCtx, id: MemoryId) {
+    let existing = ctx.deps.memory_repo.get_memory(&id).await.ok().flatten();
+    if let Err(err) = ctx.deps.memory_repo.delete_memory(&id).await {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::MemoryOperationFailed {
+                message: err.to_string(),
+            },
+        )
+        .await;
+        return;
+    }
+    let scope = match existing.and_then(|m| m.project_id) {
+        Some(pid) => MemoryScopeFilter::GlobalAndProject(pid),
+        None => MemoryScopeFilter::GlobalOnly,
+    };
+    handle_list_memories_cmd(ctx, scope, None, false).await;
+}
+
+async fn handle_toggle_pin_memory_cmd(ctx: &RuntimeCtx, id: MemoryId, pinned: bool) {
+    match ctx.deps.memory_repo.get_memory(&id).await {
+        Ok(Some(mut rec)) => {
+            rec.pinned = pinned;
+            rec.updated_at = unix_timestamp_secs();
+            handle_save_memory_cmd(ctx, rec).await;
+        }
+        Ok(None) => {
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::MemoryOperationFailed {
+                    message: format!("Memory '{id}' not found."),
+                },
+            )
+            .await;
+        }
+        Err(err) => {
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::MemoryOperationFailed {
+                    message: err.to_string(),
+                },
+            )
+            .await;
+        }
+    }
+}
+
+async fn handle_list_decisions_cmd(
+    ctx: &RuntimeCtx,
+    project_id: ProjectId,
+    status_filter: Option<DecisionStatus>,
+) {
+    match ctx
+        .deps
+        .memory_repo
+        .list_decisions(&project_id, status_filter, 200)
+        .await
+    {
+        Ok(decisions) => {
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::DecisionsLoaded {
+                    project_id,
+                    decisions,
+                },
+            )
+            .await;
+        }
+        Err(err) => {
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::MemoryOperationFailed {
+                    message: err.to_string(),
+                },
+            )
+            .await;
+        }
+    }
+}
+
+async fn handle_save_decision_cmd(ctx: &RuntimeCtx, mut record: DecisionRecord) {
+    let now = unix_timestamp_secs();
+    record.updated_at = now;
+    if record.created_at == 0 {
+        record.created_at = now;
+    }
+    let scope_key = memory_scope_key(Some(&record.project_id));
+    let _ = ctx
+        .deps
+        .vector_store
+        .delete_vector(&decision_vector_id(&record.id), &scope_key)
+        .await;
+    let pid = record.project_id.clone();
+    if let Err(err) = ctx.deps.memory_repo.upsert_decision(record).await {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::MemoryOperationFailed {
+                message: err.to_string(),
+            },
+        )
+        .await;
+        return;
+    }
+    handle_list_decisions_cmd(ctx, pid, None).await;
+}
+
+async fn handle_supersede_decision_cmd(
+    ctx: &RuntimeCtx,
+    old_id: DecisionId,
+    mut new_decision: DecisionRecord,
+) {
+    let now = unix_timestamp_secs();
+    new_decision.created_at = now;
+    new_decision.updated_at = now;
+    new_decision.status = DecisionStatus::Active;
+    let pid = new_decision.project_id.clone();
+    if let Err(err) = ctx
+        .deps
+        .memory_repo
+        .supersede_decision(&old_id, new_decision)
+        .await
+    {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::MemoryOperationFailed {
+                message: err.to_string(),
+            },
+        )
+        .await;
+        return;
+    }
+    handle_list_decisions_cmd(ctx, pid, None).await;
+}
+
+async fn handle_delete_decision_cmd(ctx: &RuntimeCtx, id: DecisionId) {
+    let existing = ctx.deps.memory_repo.get_decision(&id).await.ok().flatten();
+    if let Err(err) = ctx.deps.memory_repo.delete_decision(&id).await {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::MemoryOperationFailed {
+                message: err.to_string(),
+            },
+        )
+        .await;
+        return;
+    }
+    if let Some(dec) = existing {
+        handle_list_decisions_cmd(ctx, dec.project_id, None).await;
+    }
+}
+
+async fn handle_approve_memory_candidate_cmd(
+    ctx: &RuntimeCtx,
+    candidate_id: String,
+    active_project_id: Option<ProjectId>,
+) {
+    let candidate = ctx.pending_memory_candidates.lock().ok().and_then(|mut q| {
+        let idx = q.iter().position(|c| c.id == candidate_id)?;
+        // Strict scope check: never approve a Project A candidate while Project B is active.
+        if q[idx].project_id != active_project_id {
+            return None;
+        }
+        Some(q.remove(idx))
+    });
+    let Some(cand) = candidate else {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::MemoryOperationFailed {
+                message: "Memory candidate missing or does not match active project scope."
+                    .to_owned(),
+            },
+        )
+        .await;
+        return;
+    };
+    let now = unix_timestamp_secs();
+    let record = MemoryRecord {
+        id: MemoryId::new_ulid(),
+        kind: cand.kind,
+        project_id: cand.project_id.clone(),
+        title: cand.title,
+        content_sha256: normalize_content_sha256(&cand.content),
+        content: cand.content,
+        source_ref: cand.source_ref,
+        evidence_ref: cand.evidence_ref,
+        pinned: false,
+        conflict_group_id: None,
+        expires_at: None,
+        access_count: 0,
+        last_used_at: None,
+        created_at: now,
+        updated_at: now,
+    };
+    if let Err(err) = ctx.deps.memory_repo.upsert_memory(record).await {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::MemoryOperationFailed {
+                message: err.to_string(),
+            },
+        )
+        .await;
+        return;
+    }
+    emit_ignoring_closed(ctx, ControlEvent::MemoryCandidateResolved { candidate_id }).await;
+    let scope = match cand.project_id {
+        Some(pid) => MemoryScopeFilter::GlobalAndProject(pid),
+        None => MemoryScopeFilter::GlobalOnly,
+    };
+    handle_list_memories_cmd(ctx, scope, None, false).await;
+}
+
+async fn handle_dismiss_memory_conflict_cmd(ctx: &RuntimeCtx, group_id: String, pair_key: String) {
+    let now = unix_timestamp_secs();
+    if let Err(err) = ctx
+        .deps
+        .memory_repo
+        .dismiss_conflict_pair(&pair_key, now)
+        .await
+    {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::MemoryOperationFailed {
+                message: err.to_string(),
+            },
+        )
+        .await;
+        return;
+    }
+    let _ = ctx.deps.memory_repo.clear_conflict_group(&group_id).await;
+}
+
+async fn handle_consolidate_memories_cmd(ctx: &RuntimeCtx, scope: MemoryScopeFilter) {
+    let now = unix_timestamp_secs();
+    let purged_expired = ctx
+        .deps
+        .memory_repo
+        .purge_expired_memories(now)
+        .await
+        .unwrap_or(0);
+    let records = match ctx
+        .deps
+        .memory_repo
+        .list_memories(&scope, None, true, now, 500)
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::MemoryOperationFailed {
+                    message: err.to_string(),
+                },
+            )
+            .await;
+            return;
+        }
+    };
+    let dismissed: std::collections::HashSet<String> = ctx
+        .deps
+        .memory_repo
+        .list_dismissed_conflicts()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    let plan = plan_consolidation(&records, &dismissed, now);
+    let mut deduplicated = 0usize;
+    for (dup_id, _scope_key) in plan.duplicate_deletes {
+        if ctx
+            .deps
+            .memory_repo
+            .delete_memory(&dup_id)
+            .await
+            .unwrap_or(false)
+        {
+            deduplicated += 1;
+        }
+    }
+    for keeper in plan.keeper_updates {
+        let _ = ctx.deps.memory_repo.upsert_memory(keeper).await;
+    }
+    let mut conflicts_flagged = 0usize;
+    for (gid, ids) in plan.conflict_groups {
+        if ctx
+            .deps
+            .memory_repo
+            .mark_conflict_group(ids, gid)
+            .await
+            .is_ok()
+        {
+            conflicts_flagged += 1;
+        }
+    }
+    emit_ignoring_closed(
+        ctx,
+        ControlEvent::MemoryConsolidationCompleted {
+            report: MemoryConsolidationReport {
+                purged_expired,
+                deduplicated,
+                conflicts_flagged,
+                vectors_cleaned: purged_expired + deduplicated,
+            },
+        },
+    )
+    .await;
+    handle_list_memories_cmd(ctx, scope, None, false).await;
+}
+
+async fn handle_set_memory_capture_policy_cmd(ctx: &RuntimeCtx, policy: MemoryCapturePolicy) {
+    let mut settings = ctx.settings_service.load().await.unwrap_or_default();
+    settings.memory_capture_policy = policy;
+    if let Err(err) = ctx.deps.settings.save(&settings).await {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::MemoryOperationFailed {
+                message: err.to_string(),
+            },
+        )
+        .await;
+    }
+}
+
+async fn handle_save_message_to_memory_cmd(
+    ctx: &RuntimeCtx,
+    project_id: Option<ProjectId>,
+    _conversation_id: Option<ConversationId>,
+    title: String,
+    content: String,
+    source_ref: String,
+) {
+    let now = unix_timestamp_secs();
+    let trimmed_content: String = content
+        .trim()
+        .chars()
+        .take(crate::memory::MEMORY_CONTENT_MAX_CHARS)
+        .collect();
+    let trimmed_title: String = if title.trim().is_empty() {
+        trimmed_content
+            .lines()
+            .next()
+            .unwrap_or("Saved memory")
+            .chars()
+            .take(crate::memory::MEMORY_TITLE_MAX_CHARS)
+            .collect()
+    } else {
+        title
+            .trim()
+            .chars()
+            .take(crate::memory::MEMORY_TITLE_MAX_CHARS)
+            .collect()
+    };
+    let kind = if project_id.is_some() {
+        MemoryKind::Project
+    } else {
+        MemoryKind::Global
+    };
+    let record = MemoryRecord {
+        id: MemoryId::new_ulid(),
+        kind,
+        project_id,
+        title: trimmed_title,
+        content_sha256: normalize_content_sha256(&trimmed_content),
+        content: trimmed_content,
+        source_ref,
+        evidence_ref: Some(crate::state_store::EvidenceRef::UserConfirmed),
+        pinned: false,
+        conflict_group_id: None,
+        expires_at: None,
+        access_count: 0,
+        last_used_at: None,
+        created_at: now,
+        updated_at: now,
+    };
+    handle_save_memory_cmd(ctx, record).await;
 }
 
 async fn handle_create_conversation_in_project_cmd(

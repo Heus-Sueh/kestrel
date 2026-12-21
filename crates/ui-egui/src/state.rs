@@ -72,12 +72,30 @@ pub enum ActiveView {
     Workspace,
     Assistants,
     Knowledge,
+    Memory,
     Skills,
     Prompts,
     Tools,
     Models,
     Providers,
     Settings(SettingsTab),
+}
+
+/// Active sub-tab inside the M13 Memory Inspector view.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum MemoryViewTab {
+    #[default]
+    Memories,
+    Decisions,
+}
+
+/// Active scope filter tab inside the M13 Memory Inspector view.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum MemoryScopeTab {
+    Global,
+    Project,
+    #[default]
+    All,
 }
 
 /// Active sub-tab inside the unified `Assistants & Models` Workspace view.
@@ -1502,6 +1520,23 @@ pub struct UiViewState {
     pub learn_audio_show_transcript: bool,
     /// Feedback banner inside `Learn Workspace` (e.g. after clicking `Gerar Material`).
     pub learn_status_notice: Option<String>,
+    // M13 Persistent & Episodic Memory inspector state.
+    pub memory_view_tab: MemoryViewTab,
+    pub memory_scope_tab: MemoryScopeTab,
+    pub memory_search_query: String,
+    pub memory_loaded_once: bool,
+    pub memories: Vec<kestrel_core::memory::MemoryRecord>,
+    pub decisions: Vec<kestrel_core::memory::DecisionRecord>,
+    pub pending_memory_candidates: Vec<kestrel_core::memory::MemoryCandidate>,
+    pub last_auto_saved_memory: Option<kestrel_core::memory::MemoryRecord>,
+    pub memory_status_notice: Option<String>,
+    pub memory_draft_title: String,
+    pub memory_draft_content: String,
+    pub memory_draft_global: bool,
+    pub memory_draft_pinned: bool,
+    pub decision_draft_title: String,
+    pub decision_draft_summary: String,
+    pub decision_draft_rationale: String,
     pub learn_generating_material: bool,
     pub learn_guide_expanded: bool,
     /// Active in-session Study Pack generated from the locked `SourceScope`.
@@ -1667,6 +1702,22 @@ impl Default for UiViewState {
             learn_audio_speed: 1.0,
             learn_audio_show_transcript: false,
             learn_status_notice: None,
+            memory_view_tab: MemoryViewTab::Memories,
+            memory_scope_tab: MemoryScopeTab::All,
+            memory_search_query: String::new(),
+            memory_loaded_once: false,
+            memories: Vec::new(),
+            decisions: Vec::new(),
+            pending_memory_candidates: Vec::new(),
+            last_auto_saved_memory: None,
+            memory_status_notice: None,
+            memory_draft_title: String::new(),
+            memory_draft_content: String::new(),
+            memory_draft_global: true,
+            memory_draft_pinned: false,
+            decision_draft_title: String::new(),
+            decision_draft_summary: String::new(),
+            decision_draft_rationale: String::new(),
             learn_generating_material: false,
             learn_guide_expanded: false,
             learn_study_pack: None,
@@ -3189,6 +3240,31 @@ impl UiViewState {
                 }
                 self.learn_audio_overview = Some(result);
             }
+            ControlEvent::MemoriesLoaded { memories, .. } => {
+                self.memories = memories;
+            }
+            ControlEvent::DecisionsLoaded { decisions, .. } => {
+                self.decisions = decisions;
+            }
+            ControlEvent::MemoryCandidateSuggested { candidate } => {
+                self.pending_memory_candidates.push(candidate);
+            }
+            ControlEvent::MemoryAutoSaved { record } => {
+                self.last_auto_saved_memory = Some(record);
+            }
+            ControlEvent::MemoryCandidateResolved { candidate_id } => {
+                self.pending_memory_candidates
+                    .retain(|c| c.id != candidate_id);
+            }
+            ControlEvent::MemoryConsolidationCompleted { report } => {
+                self.memory_status_notice = Some(format!(
+                    "Consolidated: {} expired purged, {} duplicates merged, {} conflicts flagged.",
+                    report.purged_expired, report.deduplicated, report.conflicts_flagged
+                ));
+            }
+            ControlEvent::MemoryOperationFailed { message } => {
+                self.memory_status_notice = Some(format!("Memory error: {message}"));
+            }
             ControlEvent::ErrorBanner(message) => {
                 if let Some(provider) = self.active_provider_mut() {
                     provider.probing = false;
@@ -4114,6 +4190,32 @@ impl UiViewState {
                 }
                 kestrel_core::slash_commands::SlashCommand::Trace => {
                     self.active_view = ActiveView::Activity;
+                    return;
+                }
+                kestrel_core::slash_commands::SlashCommand::Remember => {
+                    if self.active_chat.ephemeral {
+                        self.error_banner =
+                            Some("Memory cannot be saved from a Temporary Chat.".to_owned());
+                        return;
+                    }
+                    let text = parsed.args.trim().to_owned();
+                    if text.is_empty() {
+                        self.open_memory();
+                        return;
+                    }
+                    let pid = self.active_project().map(|p| p.id.clone());
+                    let source_ref = match &active_cid {
+                        Some(cid) => format!("conv:{cid}:slash:remember"),
+                        None => "user:slash:remember".to_owned(),
+                    };
+                    commands.push(AppCommand::SaveMessageToMemory {
+                        project_id: pid,
+                        conversation_id: active_cid,
+                        title: String::new(),
+                        content: text,
+                        source_ref,
+                    });
+                    self.memory_status_notice = Some("Saved note to memory.".to_owned());
                     return;
                 }
                 kestrel_core::slash_commands::SlashCommand::Plan => {
@@ -5399,6 +5501,13 @@ impl UiViewState {
     pub fn open_knowledge(&mut self) {
         self.sidebar_workspace_expanded = true;
         self.active_view = ActiveView::Knowledge;
+    }
+
+    /// Switches to the M13 Memory Inspector view.
+    pub fn open_memory(&mut self) {
+        self.sidebar_workspace_expanded = true;
+        self.memory_loaded_once = false;
+        self.active_view = ActiveView::Memory;
     }
 
     /// Switches to the Workspace Prompts library view.

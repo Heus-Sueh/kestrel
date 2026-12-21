@@ -675,6 +675,62 @@ pub enum AppCommand {
         topic: String,
         scope: crate::learn::SourceScope,
     },
+    /// M13: Loads durable memories scoped strictly to `scope` (never leaks across projects).
+    ListMemories {
+        scope: crate::memory::MemoryScopeFilter,
+        query: Option<String>,
+        include_expired: bool,
+    },
+    /// M13: Creates or updates a durable memory (enforces `Episodic` evidence guard).
+    SaveMemory { record: crate::memory::MemoryRecord },
+    /// M13: Permanently deletes a memory and its matching vector entry.
+    DeleteMemory { id: crate::memory::MemoryId },
+    /// M13: Toggles `pinned` on a persisted memory.
+    TogglePinMemory {
+        id: crate::memory::MemoryId,
+        pinned: bool,
+    },
+    /// M13: Loads project-scoped decision history entries.
+    ListDecisions {
+        project_id: ProjectId,
+        status_filter: Option<crate::memory::DecisionStatus>,
+    },
+    /// M13: Creates or updates a project decision record.
+    SaveDecision {
+        record: crate::memory::DecisionRecord,
+    },
+    /// M13: Atomically supersedes `old_id` with `new_decision`.
+    SupersedeDecision {
+        old_id: crate::memory::DecisionId,
+        new_decision: crate::memory::DecisionRecord,
+    },
+    /// M13: Permanently deletes a decision record and its vector entry.
+    DeleteDecision { id: crate::memory::DecisionId },
+    /// M13: Approves a pending `Ask`-mode memory candidate for the active scope.
+    ApproveMemoryCandidate {
+        candidate_id: String,
+        active_project_id: Option<ProjectId>,
+    },
+    /// M13: Dismisses a pending `Ask`-mode memory candidate without saving.
+    DismissMemoryCandidate { candidate_id: String },
+    /// M13: Dismisses a conflict pair so consolidation will not re-flag it.
+    DismissMemoryConflict { group_id: String, pair_key: String },
+    /// M13: Runs deterministic consolidation (TTL purge, dedup, conflict flagging) for `scope`.
+    ConsolidateMemories {
+        scope: crate::memory::MemoryScopeFilter,
+    },
+    /// M13: Updates `AppSettings::memory_capture_policy`.
+    SetMemoryCapturePolicy {
+        policy: crate::memory::MemoryCapturePolicy,
+    },
+    /// M13: Explicitly saves a chat message or `/remember` text as a `UserConfirmed` memory.
+    SaveMessageToMemory {
+        project_id: Option<ProjectId>,
+        conversation_id: Option<ConversationId>,
+        title: String,
+        content: String,
+        source_ref: String,
+    },
     /// Cancels active background work and cleanly shuts down the core runtime.
     Shutdown,
 }
@@ -1017,6 +1073,30 @@ pub enum ControlEvent {
         plan_id: crate::plan_mode::PlanId,
         result: crate::learn::AudioOverviewResult,
     },
+    /// M13: Hydrated memory list for the requested scope.
+    MemoriesLoaded {
+        scope: crate::memory::MemoryScopeFilter,
+        memories: Vec<crate::memory::MemoryRecord>,
+    },
+    /// M13: Hydrated project decision history list.
+    DecisionsLoaded {
+        project_id: ProjectId,
+        decisions: Vec<crate::memory::DecisionRecord>,
+    },
+    /// M13: Pending `Ask`-mode memory candidates visible for the active scope.
+    MemoryCandidateSuggested {
+        candidate: crate::memory::MemoryCandidate,
+    },
+    /// M13: Candidate was auto-saved under `AutoWithBadge` (includes undo/delete id).
+    MemoryAutoSaved { record: crate::memory::MemoryRecord },
+    /// M13: Candidate was dismissed or approved and removed from the in-memory queue.
+    MemoryCandidateResolved { candidate_id: String },
+    /// M13: Deterministic consolidation completed for the requested scope.
+    MemoryConsolidationCompleted {
+        report: crate::memory::MemoryConsolidationReport,
+    },
+    /// M13: Memory operation validation or storage failure surfaced cleanly.
+    MemoryOperationFailed { message: String },
     /// Non-fatal operational or validation error banner surfaced to the UI.
     ErrorBanner(String),
     /// Core runtime loop has cancelled child tasks and is ready to join.

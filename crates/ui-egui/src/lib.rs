@@ -14,6 +14,7 @@ pub mod learn_home;
 pub mod learn_panel;
 pub mod learn_workspace;
 pub mod markdown;
+pub mod memory_view;
 pub mod models_view;
 pub mod plan_view;
 pub mod projects_view;
@@ -37,11 +38,11 @@ pub use repaint::EguiRepaintSignal;
 pub use state::{
     ActiveConversationState, ActiveView, AgentPanelTab, ArtifactDiffViewState, AssistantDraft,
     AssistantsViewTab, DiffViewMode, HardwareUiState, LearnCreateMode, LearnPracticeKind,
-    LearnSidebarTab, LearnViewMode, McpServerDraft, MessageUiEntry, ModelOptionsDrawerState,
-    ModelPullUiState, ModelsFilterTab, PendingConfirmation, ProjectDraft, ProjectWorkbenchTab,
-    PromptTemplateDraft, ProviderHealthState, ProviderPreset, ProviderSecretMode, ProviderUiState,
-    QuickSearchState, QuickStreamState, QuickStreamStatus, SettingsTab, SkillDraft, SkillsViewTab,
-    TemplateApplyModalState, UiViewState,
+    LearnSidebarTab, LearnViewMode, McpServerDraft, MemoryScopeTab, MemoryViewTab, MessageUiEntry,
+    ModelOptionsDrawerState, ModelPullUiState, ModelsFilterTab, PendingConfirmation, ProjectDraft,
+    ProjectWorkbenchTab, PromptTemplateDraft, ProviderHealthState, ProviderPreset,
+    ProviderSecretMode, ProviderUiState, QuickSearchState, QuickStreamState, QuickStreamStatus,
+    SettingsTab, SkillDraft, SkillsViewTab, TemplateApplyModalState, UiViewState,
 };
 pub use theme::{ThemeTokens, apply_theme, dark_visuals, light_visuals};
 pub use virtual_list::VirtualMessageListCache;

@@ -725,6 +725,7 @@ fn tool_first_prompting_preserves_ordinary_chat_and_model_profiles_calibrate_by_
         workspace_root_label: None,
         prompt_token_budget: 2048,
         tokenizer: TokenizerProfile::default(),
+        memory_context_block: None,
     });
     assert!(plain_bundle.persistent_prefix.is_empty());
 
@@ -743,6 +744,7 @@ fn tool_first_prompting_preserves_ordinary_chat_and_model_profiles_calibrate_by_
         workspace_root_label: None,
         prompt_token_budget: 2048,
         tokenizer: TokenizerProfile::default(),
+        memory_context_block: None,
     });
     assert!(tool_bundle.persistent_prefix.contains("Tool Rules:"));
     assert!(

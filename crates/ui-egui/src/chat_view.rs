@@ -890,6 +890,8 @@ fn render_message_stream(
     let mut cancel_edit = false;
     let mut request_delete: Option<(kestrel_core::domain::ConversationId, MessageId)> = None;
     let mut request_fork: Option<(kestrel_core::domain::ConversationId, MessageId)> = None;
+    let mut request_save_memory: Option<(kestrel_core::domain::ConversationId, MessageId, String)> =
+        None;
     let mut request_regen: Option<MessageId> = None;
     let mut request_continue: Option<MessageId> = None;
     let mut request_branch_switch: Option<MessageId> = None;
@@ -1792,6 +1794,21 @@ fn render_message_stream(
                                                     if ui
                                                         .add_enabled(
                                                             !is_streaming,
+                                                            Button::new("Save to memory")
+                                                                .frame(false),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        request_save_memory = Some((
+                                                            cid.clone(),
+                                                            msg_id.clone(),
+                                                            content.clone(),
+                                                        ));
+                                                        ui.close();
+                                                    }
+                                                    if ui
+                                                        .add_enabled(
+                                                            !is_streaming,
                                                             Button::new("Delete").frame(false),
                                                         )
                                                         .clicked()
@@ -1960,6 +1977,17 @@ fn render_message_stream(
     }
     if let Some((cid, mid)) = request_fork {
         state.fork_from_message(cid, mid, &mut pending_cmds);
+    }
+    if let Some((cid, mid, text)) = request_save_memory {
+        let pid = state.active_project().map(|p| p.id.clone());
+        pending_cmds.push(AppCommand::SaveMessageToMemory {
+            project_id: pid,
+            conversation_id: Some(cid.clone()),
+            title: String::new(),
+            content: text,
+            source_ref: format!("conv:{cid}:msg:{mid}"),
+        });
+        state.memory_status_notice = Some("Saved message to memory.".to_owned());
     }
     if let Some((cid, mid)) = request_delete {
         state.request_delete_message(cid, mid);
@@ -2221,6 +2249,78 @@ fn render_floating_composer(
         .stroke(composer_stroke)
         .corner_radius(CornerRadius::same(18))
         .inner_margin(Margin::symmetric(16, 12));
+
+    // M13: Non-blocking Ask-mode memory candidate card & AutoWithBadge chip.
+    // Strictly hidden in TemporaryChat (zero memory read/write isolation).
+    if !state.active_chat.ephemeral {
+        let active_pid = state.active_project().map(|p| p.id.clone());
+        if let Some(cand) = state
+            .pending_memory_candidates
+            .iter()
+            .find(|c| c.project_id == active_pid)
+            .cloned()
+        {
+            Frame::NONE
+                .fill(tokens.bg_elevated)
+                .stroke(Stroke::new(1.0, tokens.accent_primary.gamma_multiply(0.55)))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(12, 7))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("Save verified memory? {}", cand.title))
+                                .size(12.0)
+                                .color(tokens.text_primary),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button("Dismiss").clicked() {
+                                on_command(AppCommand::DismissMemoryCandidate {
+                                    candidate_id: cand.id.clone(),
+                                });
+                            }
+                            if ui.button("Save").clicked() {
+                                on_command(AppCommand::ApproveMemoryCandidate {
+                                    candidate_id: cand.id.clone(),
+                                    active_project_id: active_pid.clone(),
+                                });
+                            }
+                        });
+                    });
+                });
+            ui.add_space(6.0);
+        } else if let Some(saved) = state.last_auto_saved_memory.clone() {
+            Frame::NONE
+                .fill(tokens.bg_elevated)
+                .stroke(Stroke::new(1.0, tokens.border_subtle))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(12, 6))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("Saved to memory: {}", saved.title))
+                                .size(12.0)
+                                .color(tokens.text_secondary),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button("Dismiss").clicked() {
+                                state.last_auto_saved_memory = None;
+                            }
+                            if ui.button("Undo").clicked() {
+                                state.last_auto_saved_memory = None;
+                                on_command(AppCommand::DeleteMemory { id: saved.id });
+                            }
+                            if ui.button("Inspect").clicked() {
+                                state.last_auto_saved_memory = None;
+                                state.open_memory();
+                            }
+                        });
+                    });
+                });
+            ui.add_space(6.0);
+        }
+    }
 
     let pending_diff_count = state.pending_staged_edit_count();
     if pending_diff_count > 0 && !is_empty_home {

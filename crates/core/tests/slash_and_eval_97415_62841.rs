@@ -14,7 +14,7 @@ use std::path::PathBuf;
 
 #[test]
 fn slash_commands_parse_all_nine_and_ignore_plain_paths_or_unknown() {
-    assert_eq!(SLASH_COMMAND_SPECS.len(), 9);
+    assert_eq!(SLASH_COMMAND_SPECS.len(), 10);
     for (raw, expected_cmd, expected_args) in [
         ("/plan build auth", SlashCommand::Plan, "build auth"),
         ("/status", SlashCommand::Status, ""),
@@ -25,6 +25,7 @@ fn slash_commands_parse_all_nine_and_ignore_plain_paths_or_unknown() {
         ("/sql top 5 rows", SlashCommand::Sql, "top 5 rows"),
         ("/study", SlashCommand::Study, ""),
         ("/trace", SlashCommand::Trace, ""),
+        ("/remember use rustls", SlashCommand::Remember, "use rustls"),
     ] {
         let parsed = parse_slash_command(raw).expect("command must parse");
         assert_eq!(parsed.command, expected_cmd);

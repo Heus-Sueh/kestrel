@@ -32,6 +32,7 @@ use crate::chat_view::render_chat_view;
 use crate::hardware_view::render_hardware_settings;
 use crate::icons::Icon;
 use crate::markdown::MarkdownBlockCache;
+use crate::memory_view::render_memory_view;
 use crate::models_view::render_models_view;
 use crate::projects_view::render_projects_view;
 use crate::providers_view::render_providers_view;
@@ -851,6 +852,7 @@ fn render_central_workspace(
         | ActiveView::Workspace
         | ActiveView::Assistants
         | ActiveView::Knowledge
+        | ActiveView::Memory
         | ActiveView::Skills
         | ActiveView::Prompts
         | ActiveView::Tools
@@ -922,6 +924,9 @@ fn render_central_workspace(
                                     }
                                     ActiveView::Knowledge => {
                                         render_knowledge_view(ui, state, tokens, on_command);
+                                    }
+                                    ActiveView::Memory => {
+                                        render_memory_view(ui, state, tokens, on_command);
                                     }
                                     ActiveView::Skills => {
                                         render_skills_view(ui, state, tokens, on_command);

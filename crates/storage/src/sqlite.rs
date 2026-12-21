@@ -22,15 +22,20 @@ use kestrel_core::domain::{
 use kestrel_core::error::StorageError;
 use kestrel_core::goal_integrity::{GoalContract, GoalContractId};
 use kestrel_core::learn::{Flashcard, LearnNodeKind, LearnNodeMeta, MasteryState, SourceScope};
+use kestrel_core::memory::{
+    DecisionId, DecisionRecord, DecisionStatus, MemoryId, MemoryKind, MemoryRecord,
+    MemoryScopeFilter, decision_vector_id, memory_scope_key, memory_vector_id,
+    validate_decision_record, validate_memory_record,
+};
 use kestrel_core::permissions::PermissionAuditEvent;
 use kestrel_core::plan_mode::{ExecutionPlan, PlanId};
 use kestrel_core::ports::BoxFuture;
 use kestrel_core::ports::storage::{
     AgentEventRepository, ArtifactVersionRepository, AssistantRepository, BackgroundJobRepository,
     ConversationRepository, GoalContractRepository, LearnRepository, McpServerRepository,
-    ModelSettingsRepository, PermissionAuditRepository, PlanRepository, ProjectRepository,
-    ProviderRepository, ResourceRepository, SkillAndTemplateRepository, StagedEditRepository,
-    VectorStore, WorkingMemoryRepository,
+    MemoryRepository, ModelSettingsRepository, PermissionAuditRepository, PlanRepository,
+    ProjectRepository, ProviderRepository, ResourceRepository, SkillAndTemplateRepository,
+    StagedEditRepository, VectorStore, WorkingMemoryRepository,
 };
 use kestrel_core::resources::{
     ArtifactAcceptanceStatus, ArtifactCategory, ArtifactLifecycleStage, ArtifactValidationStatus,
@@ -312,6 +317,11 @@ enum DbRequest {
         entry: VectorEntry,
         reply: oneshot::Sender<Result<(), StorageError>>,
     },
+    DeleteVector {
+        id: String,
+        scope_key: String,
+        reply: oneshot::Sender<Result<bool, StorageError>>,
+    },
     DeleteVectorsForScope {
         scope_key: String,
         reply: oneshot::Sender<Result<usize, StorageError>>,
@@ -482,6 +492,88 @@ enum DbRequest {
     ListLearnFlashcards {
         plan_id: PlanId,
         reply: oneshot::Sender<Result<Vec<Flashcard>, StorageError>>,
+    },
+    UpsertMemory {
+        record: MemoryRecord,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    GetMemory {
+        id: MemoryId,
+        reply: oneshot::Sender<Result<Option<MemoryRecord>, StorageError>>,
+    },
+    ListMemories {
+        scope: MemoryScopeFilter,
+        query: Option<String>,
+        include_expired: bool,
+        now: i64,
+        limit: usize,
+        reply: oneshot::Sender<Result<Vec<MemoryRecord>, StorageError>>,
+    },
+    SearchMemoriesFts {
+        project_id: Option<ProjectId>,
+        query: String,
+        now: i64,
+        limit: usize,
+        reply: oneshot::Sender<Result<Vec<MemoryRecord>, StorageError>>,
+    },
+    DeleteMemory {
+        id: MemoryId,
+        reply: oneshot::Sender<Result<bool, StorageError>>,
+    },
+    UpsertDecision {
+        record: DecisionRecord,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    GetDecision {
+        id: DecisionId,
+        reply: oneshot::Sender<Result<Option<DecisionRecord>, StorageError>>,
+    },
+    ListDecisions {
+        project_id: ProjectId,
+        status_filter: Option<DecisionStatus>,
+        limit: usize,
+        reply: oneshot::Sender<Result<Vec<DecisionRecord>, StorageError>>,
+    },
+    SearchDecisionsFts {
+        project_id: ProjectId,
+        query: String,
+        limit: usize,
+        reply: oneshot::Sender<Result<Vec<DecisionRecord>, StorageError>>,
+    },
+    SupersedeDecision {
+        old_id: DecisionId,
+        new_decision: DecisionRecord,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    DeleteDecision {
+        id: DecisionId,
+        reply: oneshot::Sender<Result<bool, StorageError>>,
+    },
+    RecordMemoryAccess {
+        ids: Vec<MemoryId>,
+        now: i64,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    PurgeExpiredMemories {
+        now: i64,
+        reply: oneshot::Sender<Result<usize, StorageError>>,
+    },
+    MarkConflictGroup {
+        ids: Vec<MemoryId>,
+        group_id: String,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    ClearConflictGroup {
+        group_id: String,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    DismissConflictPair {
+        pair_key: String,
+        now: i64,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    ListDismissedConflicts {
+        reply: oneshot::Sender<Result<Vec<String>, StorageError>>,
     },
     Shutdown {
         reply: oneshot::Sender<Result<(), StorageError>>,
@@ -1344,6 +1436,23 @@ impl VectorStore for SqliteStore {
         })
     }
 
+    fn delete_vector<'a>(
+        &'a self,
+        id: &'a str,
+        scope_key: &'a str,
+    ) -> BoxFuture<'a, Result<bool, StorageError>> {
+        let id = id.to_owned();
+        let scope_key = scope_key.to_owned();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::DeleteVector {
+                id,
+                scope_key,
+                reply,
+            })
+            .await
+        })
+    }
+
     fn delete_vectors_for_scope<'a>(
         &'a self,
         scope_key: &'a str,
@@ -2158,6 +2267,20 @@ fn worker_main(
             DbRequest::UpsertVector { entry, reply } => {
                 let _ = reply.send(handle_upsert_vector(&conn, entry));
             }
+            DbRequest::DeleteVector {
+                id,
+                scope_key,
+                reply,
+            } => {
+                let res = conn
+                    .execute(
+                        "DELETE FROM vector_entries WHERE id = ?1 AND scope_key = ?2",
+                        params![id, scope_key],
+                    )
+                    .map(|n| n > 0)
+                    .map_err(map_db_err);
+                let _ = reply.send(res);
+            }
             DbRequest::DeleteVectorsForScope { scope_key, reply } => {
                 let _ = reply.send(handle_delete_vectors_for_scope(&conn, &scope_key));
             }
@@ -2371,6 +2494,115 @@ fn worker_main(
             }
             DbRequest::ListLearnFlashcards { plan_id, reply } => {
                 let _ = reply.send(handle_list_learn_flashcards(&conn, &plan_id));
+            }
+            DbRequest::UpsertMemory { record, reply } => {
+                let _ = reply.send(handle_upsert_memory(&conn, record));
+            }
+            DbRequest::GetMemory { id, reply } => {
+                let _ = reply.send(handle_get_memory(&conn, &id));
+            }
+            DbRequest::ListMemories {
+                scope,
+                query,
+                include_expired,
+                now,
+                limit,
+                reply,
+            } => {
+                let _ = reply.send(handle_list_memories(
+                    &conn,
+                    &scope,
+                    query.as_deref(),
+                    include_expired,
+                    now,
+                    limit,
+                ));
+            }
+            DbRequest::SearchMemoriesFts {
+                project_id,
+                query,
+                now,
+                limit,
+                reply,
+            } => {
+                let _ = reply.send(handle_search_memories_fts(
+                    &conn,
+                    project_id.as_ref(),
+                    &query,
+                    now,
+                    limit,
+                ));
+            }
+            DbRequest::DeleteMemory { id, reply } => {
+                let _ = reply.send(handle_delete_memory(&mut conn, &id));
+            }
+            DbRequest::UpsertDecision { record, reply } => {
+                let _ = reply.send(handle_upsert_decision(&conn, record));
+            }
+            DbRequest::GetDecision { id, reply } => {
+                let _ = reply.send(handle_get_decision(&conn, &id));
+            }
+            DbRequest::ListDecisions {
+                project_id,
+                status_filter,
+                limit,
+                reply,
+            } => {
+                let _ = reply.send(handle_list_decisions(
+                    &conn,
+                    &project_id,
+                    status_filter,
+                    limit,
+                ));
+            }
+            DbRequest::SearchDecisionsFts {
+                project_id,
+                query,
+                limit,
+                reply,
+            } => {
+                let _ = reply.send(handle_search_decisions_fts(
+                    &conn,
+                    &project_id,
+                    &query,
+                    limit,
+                ));
+            }
+            DbRequest::SupersedeDecision {
+                old_id,
+                new_decision,
+                reply,
+            } => {
+                let _ = reply.send(handle_supersede_decision(&mut conn, &old_id, new_decision));
+            }
+            DbRequest::DeleteDecision { id, reply } => {
+                let _ = reply.send(handle_delete_decision(&mut conn, &id));
+            }
+            DbRequest::RecordMemoryAccess { ids, now, reply } => {
+                let _ = reply.send(handle_record_memory_access(&mut conn, &ids, now));
+            }
+            DbRequest::PurgeExpiredMemories { now, reply } => {
+                let _ = reply.send(handle_purge_expired_memories(&mut conn, now));
+            }
+            DbRequest::MarkConflictGroup {
+                ids,
+                group_id,
+                reply,
+            } => {
+                let _ = reply.send(handle_mark_conflict_group(&mut conn, &ids, &group_id));
+            }
+            DbRequest::ClearConflictGroup { group_id, reply } => {
+                let _ = reply.send(handle_clear_conflict_group(&conn, &group_id));
+            }
+            DbRequest::DismissConflictPair {
+                pair_key,
+                now,
+                reply,
+            } => {
+                let _ = reply.send(handle_dismiss_conflict_pair(&conn, &pair_key, now));
+            }
+            DbRequest::ListDismissedConflicts { reply } => {
+                let _ = reply.send(handle_list_dismissed_conflicts(&conn));
             }
             DbRequest::Shutdown { reply } => {
                 let _ = reply.send(run_wal_checkpoint(&conn));
@@ -6110,4 +6342,804 @@ fn handle_list_learn_flashcards(
         out.push(deserialize_json(&raw.map_err(map_db_err)?)?);
     }
     Ok(out)
+}
+
+impl MemoryRepository for SqliteStore {
+    fn upsert_memory(&self, record: MemoryRecord) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async move {
+            self.call(|reply| DbRequest::UpsertMemory { record, reply })
+                .await
+        })
+    }
+
+    fn get_memory<'a>(
+        &'a self,
+        id: &'a MemoryId,
+    ) -> BoxFuture<'a, Result<Option<MemoryRecord>, StorageError>> {
+        let id = id.clone();
+        Box::pin(async move { self.call(|reply| DbRequest::GetMemory { id, reply }).await })
+    }
+
+    fn list_memories<'a>(
+        &'a self,
+        scope: &'a MemoryScopeFilter,
+        query: Option<&'a str>,
+        include_expired: bool,
+        now: i64,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<MemoryRecord>, StorageError>> {
+        let scope = scope.clone();
+        let query = query.map(str::to_owned);
+        Box::pin(async move {
+            self.call(|reply| DbRequest::ListMemories {
+                scope,
+                query,
+                include_expired,
+                now,
+                limit,
+                reply,
+            })
+            .await
+        })
+    }
+
+    fn search_memories_fts<'a>(
+        &'a self,
+        project_id: Option<&'a ProjectId>,
+        query: &'a str,
+        now: i64,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<MemoryRecord>, StorageError>> {
+        let project_id = project_id.cloned();
+        let query = query.to_owned();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::SearchMemoriesFts {
+                project_id,
+                query,
+                now,
+                limit,
+                reply,
+            })
+            .await
+        })
+    }
+
+    fn delete_memory<'a>(&'a self, id: &'a MemoryId) -> BoxFuture<'a, Result<bool, StorageError>> {
+        let id = id.clone();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::DeleteMemory { id, reply })
+                .await
+        })
+    }
+
+    fn upsert_decision(&self, record: DecisionRecord) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async move {
+            self.call(|reply| DbRequest::UpsertDecision { record, reply })
+                .await
+        })
+    }
+
+    fn get_decision<'a>(
+        &'a self,
+        id: &'a DecisionId,
+    ) -> BoxFuture<'a, Result<Option<DecisionRecord>, StorageError>> {
+        let id = id.clone();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::GetDecision { id, reply })
+                .await
+        })
+    }
+
+    fn list_decisions<'a>(
+        &'a self,
+        project_id: &'a ProjectId,
+        status_filter: Option<DecisionStatus>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<DecisionRecord>, StorageError>> {
+        let project_id = project_id.clone();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::ListDecisions {
+                project_id,
+                status_filter,
+                limit,
+                reply,
+            })
+            .await
+        })
+    }
+
+    fn search_decisions_fts<'a>(
+        &'a self,
+        project_id: &'a ProjectId,
+        query: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<DecisionRecord>, StorageError>> {
+        let project_id = project_id.clone();
+        let query = query.to_owned();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::SearchDecisionsFts {
+                project_id,
+                query,
+                limit,
+                reply,
+            })
+            .await
+        })
+    }
+
+    fn supersede_decision<'a>(
+        &'a self,
+        old_id: &'a DecisionId,
+        new_decision: DecisionRecord,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        let old_id = old_id.clone();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::SupersedeDecision {
+                old_id,
+                new_decision,
+                reply,
+            })
+            .await
+        })
+    }
+
+    fn delete_decision<'a>(
+        &'a self,
+        id: &'a DecisionId,
+    ) -> BoxFuture<'a, Result<bool, StorageError>> {
+        let id = id.clone();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::DeleteDecision { id, reply })
+                .await
+        })
+    }
+
+    fn record_memory_access(
+        &self,
+        ids: Vec<MemoryId>,
+        now: i64,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async move {
+            self.call(|reply| DbRequest::RecordMemoryAccess { ids, now, reply })
+                .await
+        })
+    }
+
+    fn purge_expired_memories(&self, now: i64) -> BoxFuture<'_, Result<usize, StorageError>> {
+        Box::pin(async move {
+            self.call(|reply| DbRequest::PurgeExpiredMemories { now, reply })
+                .await
+        })
+    }
+
+    fn mark_conflict_group(
+        &self,
+        ids: Vec<MemoryId>,
+        group_id: String,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async move {
+            self.call(|reply| DbRequest::MarkConflictGroup {
+                ids,
+                group_id,
+                reply,
+            })
+            .await
+        })
+    }
+
+    fn clear_conflict_group<'a>(
+        &'a self,
+        group_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        let group_id = group_id.to_owned();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::ClearConflictGroup { group_id, reply })
+                .await
+        })
+    }
+
+    fn dismiss_conflict_pair<'a>(
+        &'a self,
+        pair_key: &'a str,
+        now: i64,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        let pair_key = pair_key.to_owned();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::DismissConflictPair {
+                pair_key,
+                now,
+                reply,
+            })
+            .await
+        })
+    }
+
+    fn list_dismissed_conflicts(&self) -> BoxFuture<'_, Result<Vec<String>, StorageError>> {
+        Box::pin(async move {
+            self.call(|reply| DbRequest::ListDismissedConflicts { reply })
+                .await
+        })
+    }
+}
+
+fn sanitize_fts5_query(raw: &str) -> Option<String> {
+    let tokens: Vec<String> = raw
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .map(str::trim)
+        .filter(|t| t.len() >= 2)
+        .take(12)
+        .map(|t| format!("\"{}\"", t.replace('"', "")))
+        .collect();
+    if tokens.is_empty() {
+        None
+    } else {
+        Some(tokens.join(" OR "))
+    }
+}
+
+fn row_to_memory_record(row: &rusqlite::Row<'_>) -> Result<MemoryRecord, StorageError> {
+    let id: String = row.get(0).map_err(map_db_err)?;
+    let kind_raw: String = row.get(1).map_err(map_db_err)?;
+    let project_id: Option<String> = row.get(2).map_err(map_db_err)?;
+    let title: String = row.get(3).map_err(map_db_err)?;
+    let content: String = row.get(4).map_err(map_db_err)?;
+    let content_sha256: String = row.get(5).map_err(map_db_err)?;
+    let source_ref: String = row.get(6).map_err(map_db_err)?;
+    let evidence_json: Option<String> = row.get(7).map_err(map_db_err)?;
+    let pinned: i64 = row.get(8).map_err(map_db_err)?;
+    let conflict_group_id: Option<String> = row.get(9).map_err(map_db_err)?;
+    let expires_at: Option<i64> = row.get(10).map_err(map_db_err)?;
+    let access_count: i64 = row.get(11).map_err(map_db_err)?;
+    let last_used_at: Option<i64> = row.get(12).map_err(map_db_err)?;
+    let created_at: i64 = row.get(13).map_err(map_db_err)?;
+    let updated_at: i64 = row.get(14).map_err(map_db_err)?;
+    let evidence_ref = match evidence_json {
+        Some(raw) if !raw.trim().is_empty() => Some(deserialize_json(&raw)?),
+        _ => None,
+    };
+    Ok(MemoryRecord {
+        id: MemoryId::new(id),
+        kind: MemoryKind::parse_db(&kind_raw),
+        project_id: project_id.map(ProjectId::new),
+        title,
+        content,
+        content_sha256,
+        source_ref,
+        evidence_ref,
+        pinned: pinned != 0,
+        conflict_group_id,
+        expires_at,
+        access_count: u32::try_from(access_count.max(0)).unwrap_or(u32::MAX),
+        last_used_at,
+        created_at,
+        updated_at,
+    })
+}
+
+fn row_to_decision_record(row: &rusqlite::Row<'_>) -> Result<DecisionRecord, StorageError> {
+    let id: String = row.get(0).map_err(map_db_err)?;
+    let project_id: String = row.get(1).map_err(map_db_err)?;
+    let title: String = row.get(2).map_err(map_db_err)?;
+    let summary: String = row.get(3).map_err(map_db_err)?;
+    let rationale: String = row.get(4).map_err(map_db_err)?;
+    let status_raw: String = row.get(5).map_err(map_db_err)?;
+    let superseded_by: Option<String> = row.get(6).map_err(map_db_err)?;
+    let source_ref: String = row.get(7).map_err(map_db_err)?;
+    let evidence_json: Option<String> = row.get(8).map_err(map_db_err)?;
+    let created_at: i64 = row.get(9).map_err(map_db_err)?;
+    let updated_at: i64 = row.get(10).map_err(map_db_err)?;
+    let evidence_ref = match evidence_json {
+        Some(raw) if !raw.trim().is_empty() => Some(deserialize_json(&raw)?),
+        _ => None,
+    };
+    Ok(DecisionRecord {
+        id: DecisionId::new(id),
+        project_id: ProjectId::new(project_id),
+        title,
+        summary,
+        rationale,
+        status: DecisionStatus::parse_db(&status_raw),
+        superseded_by: superseded_by.map(DecisionId::new),
+        source_ref,
+        evidence_ref,
+        created_at,
+        updated_at,
+    })
+}
+
+fn handle_upsert_memory(conn: &Connection, record: MemoryRecord) -> Result<(), StorageError> {
+    validate_memory_record(&record).map_err(|e| StorageError::InvalidConfig(e.to_string()))?;
+    let evidence_json = match &record.evidence_ref {
+        Some(ev) => Some(serialize_json(ev)?),
+        None => None,
+    };
+    conn.execute(
+        "INSERT INTO memories (
+            id, kind, project_id, title, content, content_sha256, source_ref,
+            evidence_ref_json, pinned, conflict_group_id, expires_at,
+            access_count, last_used_at, created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+        ON CONFLICT(id) DO UPDATE SET
+            kind = excluded.kind,
+            project_id = excluded.project_id,
+            title = excluded.title,
+            content = excluded.content,
+            content_sha256 = excluded.content_sha256,
+            source_ref = excluded.source_ref,
+            evidence_ref_json = excluded.evidence_ref_json,
+            pinned = excluded.pinned,
+            conflict_group_id = excluded.conflict_group_id,
+            expires_at = excluded.expires_at,
+            access_count = excluded.access_count,
+            last_used_at = excluded.last_used_at,
+            updated_at = excluded.updated_at",
+        params![
+            record.id.as_str(),
+            record.kind.as_str(),
+            record.project_id.as_ref().map(ProjectId::as_str),
+            record.title,
+            record.content,
+            record.content_sha256,
+            record.source_ref,
+            evidence_json,
+            i64::from(record.pinned),
+            record.conflict_group_id,
+            record.expires_at,
+            i64::from(record.access_count),
+            record.last_used_at,
+            record.created_at,
+            record.updated_at,
+        ],
+    )
+    .map_err(map_db_err)?;
+    Ok(())
+}
+
+fn handle_get_memory(
+    conn: &Connection,
+    id: &MemoryId,
+) -> Result<Option<MemoryRecord>, StorageError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, kind, project_id, title, content, content_sha256, source_ref,
+                    evidence_ref_json, pinned, conflict_group_id, expires_at,
+                    access_count, last_used_at, created_at, updated_at
+             FROM memories WHERE id = ?1",
+        )
+        .map_err(map_db_err)?;
+    let mut rows = stmt.query([id.as_str()]).map_err(map_db_err)?;
+    if let Some(row) = rows.next().map_err(map_db_err)? {
+        Ok(Some(row_to_memory_record(row)?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn handle_list_memories(
+    conn: &Connection,
+    scope: &MemoryScopeFilter,
+    query: Option<&str>,
+    include_expired: bool,
+    now: i64,
+    limit: usize,
+) -> Result<Vec<MemoryRecord>, StorageError> {
+    let limit_i64 = i64::try_from(limit.max(1)).unwrap_or(500);
+    let fts = query.and_then(sanitize_fts5_query);
+    let mut out = Vec::new();
+    let base_select = "SELECT m.id, m.kind, m.project_id, m.title, m.content, m.content_sha256, m.source_ref, \
+        m.evidence_ref_json, m.pinned, m.conflict_group_id, m.expires_at, \
+        m.access_count, m.last_used_at, m.created_at, m.updated_at";
+    let (scope_where, scope_pid): (&str, Option<&str>) = match scope {
+        MemoryScopeFilter::GlobalOnly => ("m.project_id IS NULL", None),
+        MemoryScopeFilter::ProjectOnly(pid) => ("m.project_id = ?1", Some(pid.as_str())),
+        MemoryScopeFilter::GlobalAndProject(pid) => (
+            "(m.project_id IS NULL OR m.project_id = ?1)",
+            Some(pid.as_str()),
+        ),
+    };
+    // Build strictly matched positional params (?1, ?2, ...) to avoid unused-bind errors.
+    let mut bind_vals: Vec<rusqlite::types::Value> = Vec::new();
+    let mut where_parts: Vec<String> = Vec::new();
+    if let Some(pid) = scope_pid {
+        bind_vals.push(rusqlite::types::Value::Text(pid.to_owned()));
+        where_parts.push(scope_where.to_owned());
+    } else {
+        where_parts.push(scope_where.to_owned());
+    }
+    let join_clause = if let Some(ref q) = fts {
+        bind_vals.push(rusqlite::types::Value::Text(q.clone()));
+        let idx = bind_vals.len();
+        where_parts.push(format!("memories_fts MATCH ?{idx}"));
+        "JOIN memories_fts f ON f.rowid = m.rowid"
+    } else {
+        ""
+    };
+    if !include_expired {
+        bind_vals.push(rusqlite::types::Value::Integer(now));
+        let idx = bind_vals.len();
+        where_parts.push(format!(
+            "(m.pinned = 1 OR m.expires_at IS NULL OR m.expires_at > ?{idx})"
+        ));
+    }
+    bind_vals.push(rusqlite::types::Value::Integer(limit_i64));
+    let limit_idx = bind_vals.len();
+    let order_by = if fts.is_some() {
+        "m.pinned DESC, bm25(memories_fts), m.updated_at DESC"
+    } else {
+        "m.pinned DESC, m.updated_at DESC"
+    };
+    let sql = format!(
+        "{base_select} FROM memories m {join_clause} WHERE {} ORDER BY {order_by} LIMIT ?{limit_idx}",
+        where_parts.join(" AND ")
+    );
+    let mut stmt = conn.prepare(&sql).map_err(map_db_err)?;
+    let mut rows = stmt
+        .query(rusqlite::params_from_iter(bind_vals))
+        .map_err(map_db_err)?;
+    while let Some(row) = rows.next().map_err(map_db_err)? {
+        out.push(row_to_memory_record(row)?);
+    }
+    Ok(out)
+}
+
+fn handle_search_memories_fts(
+    conn: &Connection,
+    project_id: Option<&ProjectId>,
+    query: &str,
+    now: i64,
+    limit: usize,
+) -> Result<Vec<MemoryRecord>, StorageError> {
+    if sanitize_fts5_query(query).is_none() {
+        return Ok(Vec::new());
+    }
+    let scope = match project_id {
+        Some(pid) => MemoryScopeFilter::GlobalAndProject(pid.clone()),
+        None => MemoryScopeFilter::GlobalOnly,
+    };
+    handle_list_memories(conn, &scope, Some(query), false, now, limit)
+}
+
+fn handle_delete_memory(conn: &mut Connection, id: &MemoryId) -> Result<bool, StorageError> {
+    let tx = conn.transaction().map_err(map_db_err)?;
+    let scope_opt: Option<Option<String>> = tx
+        .query_row(
+            "SELECT project_id FROM memories WHERE id = ?1",
+            [id.as_str()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(map_db_err)?;
+    let Some(project_id_raw) = scope_opt else {
+        return Ok(false);
+    };
+    let scope_key = memory_scope_key(project_id_raw.map(ProjectId::new).as_ref());
+    let vec_id = memory_vector_id(id);
+    tx.execute("DELETE FROM memories WHERE id = ?1", [id.as_str()])
+        .map_err(map_db_err)?;
+    tx.execute(
+        "DELETE FROM vector_entries WHERE id = ?1 AND scope_key = ?2",
+        params![vec_id, scope_key],
+    )
+    .map_err(map_db_err)?;
+    tx.commit().map_err(map_db_err)?;
+    Ok(true)
+}
+
+fn handle_upsert_decision(conn: &Connection, record: DecisionRecord) -> Result<(), StorageError> {
+    validate_decision_record(&record).map_err(|e| StorageError::InvalidConfig(e.to_string()))?;
+    let evidence_json = match &record.evidence_ref {
+        Some(ev) => Some(serialize_json(ev)?),
+        None => None,
+    };
+    conn.execute(
+        "INSERT INTO decision_history (
+            id, project_id, title, summary, rationale, status, superseded_by,
+            source_ref, evidence_ref_json, created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+        ON CONFLICT(id) DO UPDATE SET
+            project_id = excluded.project_id,
+            title = excluded.title,
+            summary = excluded.summary,
+            rationale = excluded.rationale,
+            status = excluded.status,
+            superseded_by = excluded.superseded_by,
+            source_ref = excluded.source_ref,
+            evidence_ref_json = excluded.evidence_ref_json,
+            updated_at = excluded.updated_at",
+        params![
+            record.id.as_str(),
+            record.project_id.as_str(),
+            record.title,
+            record.summary,
+            record.rationale,
+            record.status.as_str(),
+            record.superseded_by.as_ref().map(DecisionId::as_str),
+            record.source_ref,
+            evidence_json,
+            record.created_at,
+            record.updated_at,
+        ],
+    )
+    .map_err(map_db_err)?;
+    Ok(())
+}
+
+fn handle_get_decision(
+    conn: &Connection,
+    id: &DecisionId,
+) -> Result<Option<DecisionRecord>, StorageError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, project_id, title, summary, rationale, status, superseded_by,
+                    source_ref, evidence_ref_json, created_at, updated_at
+             FROM decision_history WHERE id = ?1",
+        )
+        .map_err(map_db_err)?;
+    let mut rows = stmt.query([id.as_str()]).map_err(map_db_err)?;
+    if let Some(row) = rows.next().map_err(map_db_err)? {
+        Ok(Some(row_to_decision_record(row)?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn handle_list_decisions(
+    conn: &Connection,
+    project_id: &ProjectId,
+    status_filter: Option<DecisionStatus>,
+    limit: usize,
+) -> Result<Vec<DecisionRecord>, StorageError> {
+    let limit_i64 = i64::try_from(limit.max(1)).unwrap_or(200);
+    let mut out = Vec::new();
+    if let Some(status) = status_filter {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, project_id, title, summary, rationale, status, superseded_by,
+                        source_ref, evidence_ref_json, created_at, updated_at
+                 FROM decision_history
+                 WHERE project_id = ?1 AND status = ?2
+                 ORDER BY updated_at DESC
+                 LIMIT ?3",
+            )
+            .map_err(map_db_err)?;
+        let mut rows = stmt
+            .query(params![project_id.as_str(), status.as_str(), limit_i64])
+            .map_err(map_db_err)?;
+        while let Some(row) = rows.next().map_err(map_db_err)? {
+            out.push(row_to_decision_record(row)?);
+        }
+    } else {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, project_id, title, summary, rationale, status, superseded_by,
+                        source_ref, evidence_ref_json, created_at, updated_at
+                 FROM decision_history
+                 WHERE project_id = ?1
+                 ORDER BY updated_at DESC
+                 LIMIT ?2",
+            )
+            .map_err(map_db_err)?;
+        let mut rows = stmt
+            .query(params![project_id.as_str(), limit_i64])
+            .map_err(map_db_err)?;
+        while let Some(row) = rows.next().map_err(map_db_err)? {
+            out.push(row_to_decision_record(row)?);
+        }
+    }
+    Ok(out)
+}
+
+fn handle_search_decisions_fts(
+    conn: &Connection,
+    project_id: &ProjectId,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<DecisionRecord>, StorageError> {
+    let Some(fts_q) = sanitize_fts5_query(query) else {
+        return Ok(Vec::new());
+    };
+    let limit_i64 = i64::try_from(limit.max(1)).unwrap_or(50);
+    let mut stmt = conn
+        .prepare(
+            "SELECT d.id, d.project_id, d.title, d.summary, d.rationale, d.status, d.superseded_by,
+                    d.source_ref, d.evidence_ref_json, d.created_at, d.updated_at
+             FROM decision_history d
+             JOIN decision_history_fts f ON f.rowid = d.rowid
+             WHERE d.project_id = ?1 AND d.status = 'active' AND decision_history_fts MATCH ?2
+             ORDER BY bm25(decision_history_fts), d.updated_at DESC
+             LIMIT ?3",
+        )
+        .map_err(map_db_err)?;
+    let mut rows = stmt
+        .query(params![project_id.as_str(), fts_q, limit_i64])
+        .map_err(map_db_err)?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().map_err(map_db_err)? {
+        out.push(row_to_decision_record(row)?);
+    }
+    Ok(out)
+}
+
+fn handle_supersede_decision(
+    conn: &mut Connection,
+    old_id: &DecisionId,
+    new_decision: DecisionRecord,
+) -> Result<(), StorageError> {
+    validate_decision_record(&new_decision)
+        .map_err(|e| StorageError::InvalidConfig(e.to_string()))?;
+    let tx = conn.transaction().map_err(map_db_err)?;
+    let evidence_json = match &new_decision.evidence_ref {
+        Some(ev) => Some(serialize_json(ev)?),
+        None => None,
+    };
+    tx.execute(
+        "INSERT INTO decision_history (
+            id, project_id, title, summary, rationale, status, superseded_by,
+            source_ref, evidence_ref_json, created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, 'active', NULL, ?6, ?7, ?8, ?9)",
+        params![
+            new_decision.id.as_str(),
+            new_decision.project_id.as_str(),
+            new_decision.title,
+            new_decision.summary,
+            new_decision.rationale,
+            new_decision.source_ref,
+            evidence_json,
+            new_decision.created_at,
+            new_decision.updated_at,
+        ],
+    )
+    .map_err(map_db_err)?;
+    let updated = tx
+        .execute(
+            "UPDATE decision_history
+             SET status = 'superseded', superseded_by = ?1, updated_at = ?2
+             WHERE id = ?3 AND project_id = ?4",
+            params![
+                new_decision.id.as_str(),
+                new_decision.updated_at,
+                old_id.as_str(),
+                new_decision.project_id.as_str(),
+            ],
+        )
+        .map_err(map_db_err)?;
+    if updated == 0 {
+        return Err(StorageError::InvalidConfig(format!(
+            "decision '{old_id}' not found in project '{}'",
+            new_decision.project_id
+        )));
+    }
+    let scope_key = memory_scope_key(Some(&new_decision.project_id));
+    tx.execute(
+        "DELETE FROM vector_entries WHERE id = ?1 AND scope_key = ?2",
+        params![decision_vector_id(old_id), scope_key],
+    )
+    .map_err(map_db_err)?;
+    tx.commit().map_err(map_db_err)?;
+    Ok(())
+}
+
+fn handle_delete_decision(conn: &mut Connection, id: &DecisionId) -> Result<bool, StorageError> {
+    let tx = conn.transaction().map_err(map_db_err)?;
+    let proj_opt: Option<String> = tx
+        .query_row(
+            "SELECT project_id FROM decision_history WHERE id = ?1",
+            [id.as_str()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(map_db_err)?;
+    let Some(project_id_raw) = proj_opt else {
+        return Ok(false);
+    };
+    let scope_key = memory_scope_key(Some(&ProjectId::new(project_id_raw)));
+    tx.execute("DELETE FROM decision_history WHERE id = ?1", [id.as_str()])
+        .map_err(map_db_err)?;
+    tx.execute(
+        "DELETE FROM vector_entries WHERE id = ?1 AND scope_key = ?2",
+        params![decision_vector_id(id), scope_key],
+    )
+    .map_err(map_db_err)?;
+    tx.commit().map_err(map_db_err)?;
+    Ok(true)
+}
+
+fn handle_record_memory_access(
+    conn: &mut Connection,
+    ids: &[MemoryId],
+    now: i64,
+) -> Result<(), StorageError> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let tx = conn.transaction().map_err(map_db_err)?;
+    for id in ids {
+        tx.execute(
+            "UPDATE memories SET access_count = access_count + 1, last_used_at = ?1 WHERE id = ?2",
+            params![now, id.as_str()],
+        )
+        .map_err(map_db_err)?;
+    }
+    tx.commit().map_err(map_db_err)?;
+    Ok(())
+}
+
+fn handle_purge_expired_memories(conn: &mut Connection, now: i64) -> Result<usize, StorageError> {
+    let tx = conn.transaction().map_err(map_db_err)?;
+    let expired: Vec<(String, Option<String>)> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT id, project_id FROM memories
+                 WHERE pinned = 0 AND expires_at IS NOT NULL AND expires_at <= ?1",
+            )
+            .map_err(map_db_err)?;
+        let rows = stmt
+            .query_map([now], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(map_db_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(map_db_err)?
+    };
+    let count = expired.len();
+    for (id, project_id_raw) in expired {
+        let scope_key = memory_scope_key(project_id_raw.map(ProjectId::new).as_ref());
+        tx.execute("DELETE FROM memories WHERE id = ?1", [id.as_str()])
+            .map_err(map_db_err)?;
+        tx.execute(
+            "DELETE FROM vector_entries WHERE id = ?1 AND scope_key = ?2",
+            params![memory_vector_id(&MemoryId::new(id)), scope_key],
+        )
+        .map_err(map_db_err)?;
+    }
+    tx.commit().map_err(map_db_err)?;
+    Ok(count)
+}
+
+fn handle_mark_conflict_group(
+    conn: &mut Connection,
+    ids: &[MemoryId],
+    group_id: &str,
+) -> Result<(), StorageError> {
+    let tx = conn.transaction().map_err(map_db_err)?;
+    for id in ids {
+        tx.execute(
+            "UPDATE memories SET conflict_group_id = ?1 WHERE id = ?2",
+            params![group_id, id.as_str()],
+        )
+        .map_err(map_db_err)?;
+    }
+    tx.commit().map_err(map_db_err)?;
+    Ok(())
+}
+
+fn handle_clear_conflict_group(conn: &Connection, group_id: &str) -> Result<(), StorageError> {
+    conn.execute(
+        "UPDATE memories SET conflict_group_id = NULL WHERE conflict_group_id = ?1",
+        [group_id],
+    )
+    .map_err(map_db_err)?;
+    Ok(())
+}
+
+fn handle_dismiss_conflict_pair(
+    conn: &Connection,
+    pair_key: &str,
+    now: i64,
+) -> Result<(), StorageError> {
+    conn.execute(
+        "INSERT INTO dismissed_memory_conflicts (pair_key, dismissed_at)
+         VALUES (?1, ?2)
+         ON CONFLICT(pair_key) DO UPDATE SET dismissed_at = excluded.dismissed_at",
+        params![pair_key, now],
+    )
+    .map_err(map_db_err)?;
+    Ok(())
+}
+
+fn handle_list_dismissed_conflicts(conn: &Connection) -> Result<Vec<String>, StorageError> {
+    let mut stmt = conn
+        .prepare("SELECT pair_key FROM dismissed_memory_conflicts ORDER BY pair_key ASC")
+        .map_err(map_db_err)?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(map_db_err)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(map_db_err)
 }

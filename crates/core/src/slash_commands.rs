@@ -22,6 +22,7 @@ pub enum SlashCommand {
     Sql,
     Study,
     Trace,
+    Remember,
 }
 
 /// Metadata used for composer autocomplete and help rendering.
@@ -105,6 +106,13 @@ pub const SLASH_COMMAND_SPECS: &[SlashCommandSpec] = &[
         description: "Open the full Activity & execution trace page.",
         target_harness: None,
         accepts_args: false,
+    },
+    SlashCommandSpec {
+        command: SlashCommand::Remember,
+        trigger: "/remember",
+        description: "Save a durable note or decision to memory (UserConfirmed).",
+        target_harness: None,
+        accepts_args: true,
     },
 ];
 
