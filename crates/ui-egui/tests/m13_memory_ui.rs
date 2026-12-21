@@ -188,6 +188,20 @@ fn memory_inspector_renders_dark_light_zero_idle_repaints_and_accesskit() {
             dec_out = Some(out);
         }
         let dec_settled = dec_out.expect("decisions settled frame");
+        let dec_texts: Vec<String> = dec_settled
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) => Some(t.galley.job.text.clone()),
+                _ => None,
+            })
+            .collect();
+        for expected in ["Project:", "Kestrel", "Supersede", "Deprecate", "Delete"] {
+            assert!(
+                dec_texts.iter().any(|t| t.contains(expected)),
+                "{name}: Decisions tab missing '{expected}' (got: {dec_texts:?})"
+            );
+        }
         assert!(
             !dec_settled
                 .viewport_output

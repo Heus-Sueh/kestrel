@@ -106,15 +106,15 @@ pub fn render_workspace_overview(
         ),
     ];
 
-    egui::Grid::new("kestrel_workspace_overview_grid")
-        .num_columns(2)
-        .spacing([14.0, 14.0])
-        .show(ui, |ui| {
-            for (idx, (icon, title, meta, desc, action)) in tiles.iter().enumerate() {
-                let card_w = (ui.available_width() / if idx % 2 == 0 { 2.0 } else { 1.0 } - 8.0)
-                    .clamp(220.0, 480.0);
-                let inner = resource_card_frame(tokens).show(ui, |ui| {
-                    ui.set_width(card_w - 32.0);
+    let cols = if ui.available_width() >= 560.0 { 2 } else { 1 };
+    let mut deferred_action: Option<u8> = None;
+
+    for row in tiles.chunks(cols) {
+        ui.columns(cols, |columns| {
+            for (col_idx, (icon, title, meta, desc, action)) in row.iter().enumerate() {
+                let col_ui = &mut columns[col_idx];
+                resource_card_frame(tokens).show(col_ui, |ui| {
+                    ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.add(icon.image(tokens.accent_primary, 17.0));
                         ui.label(
@@ -124,42 +124,47 @@ pub fn render_workspace_overview(
                         );
                     });
                     ui.add_space(4.0);
-                    ui.label(RichText::new(*desc).small().color(tokens.text_secondary));
-                    ui.add_space(8.0);
+                    ui.add(
+                        egui::Label::new(RichText::new(*desc).small().color(tokens.text_secondary))
+                            .wrap(),
+                    );
+                    ui.add_space(10.0);
                     ui.horizontal_wrapped(|ui| {
                         status_badge(ui, meta, tokens.text_secondary, tokens);
                         let open = ui.add(FfButton::ghost("Open").small());
                         if open.clicked() {
-                            match action {
-                                0 => state.open_assistants(),
-                                1 => state.open_knowledge(),
-                                2 => {
-                                    let mut cmds = Vec::new();
-                                    state.skills_view_tab = crate::state::SkillsViewTab::Skills;
-                                    state.open_skills(&mut cmds);
-                                    for cmd in cmds {
-                                        on_command(cmd);
-                                    }
-                                }
-                                3 => state.open_prompts(),
-                                4 => state.open_tools(),
-                                _ => {
-                                    let mut cmds = Vec::new();
-                                    state.open_models(&mut cmds);
-                                    for cmd in cmds {
-                                        on_command(cmd);
-                                    }
-                                }
-                            }
+                            deferred_action = Some(*action);
                         }
                     });
                 });
-                let _ = inner;
-                if idx % 2 == 1 {
-                    ui.end_row();
-                }
             }
         });
+        ui.add_space(12.0);
+    }
+
+    if let Some(action) = deferred_action {
+        match action {
+            0 => state.open_assistants(),
+            1 => state.open_knowledge(),
+            2 => {
+                let mut cmds = Vec::new();
+                state.skills_view_tab = crate::state::SkillsViewTab::Skills;
+                state.open_skills(&mut cmds);
+                for cmd in cmds {
+                    on_command(cmd);
+                }
+            }
+            3 => state.open_prompts(),
+            4 => state.open_tools(),
+            _ => {
+                let mut cmds = Vec::new();
+                state.open_models(&mut cmds);
+                for cmd in cmds {
+                    on_command(cmd);
+                }
+            }
+        }
+    }
 }
 
 /// Renders the unified `Workspace → Knowledge` library over existing project files & resources.

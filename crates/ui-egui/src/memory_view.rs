@@ -14,7 +14,7 @@ use kestrel_core::memory::{
 };
 use kestrel_core::state_store::EvidenceRef;
 
-use crate::state::{MemoryScopeTab, MemoryViewTab, UiViewState};
+use crate::state::{ActiveView, MemoryScopeTab, MemoryViewTab, UiViewState};
 use crate::theme::ThemeTokens;
 
 fn draw_focus_ring(ui: &Ui, rect: egui::Rect, radius: u8, tokens: &ThemeTokens) {
@@ -473,9 +473,84 @@ fn render_decisions_tab(
     font_scale: f32,
     on_command: &mut dyn FnMut(AppCommand),
 ) {
-    let Some(pid) = active_project else {
+    // Compact project selector right inside Decisions so users never have to bounce back to Projects.
+    let available_projects: Vec<(ProjectId, String)> = state
+        .projects
+        .iter()
+        .filter(|p| !p.archived)
+        .map(|p| (p.id.clone(), p.name.clone()))
+        .collect();
+    if available_projects.is_empty() {
+        Frame::new()
+            .fill(tokens.bg_elevated)
+            .stroke(Stroke::new(1.0, tokens.border_subtle))
+            .corner_radius(8)
+            .inner_margin(14.0)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new("No projects yet. Decisions are scoped per project.")
+                        .color(tokens.text_secondary),
+                );
+                ui.add_space(6.0);
+                if ui.button("Open Projects").clicked() {
+                    state.active_view = ActiveView::Projects;
+                }
+            });
+        return;
+    }
+
+    let mut selected_pid: Option<ProjectId> = active_project.cloned();
+    let selected_label = selected_pid
+        .as_ref()
+        .and_then(|id| available_projects.iter().find(|(pid, _)| pid == id))
+        .map(|(_, name)| name.as_str())
+        .unwrap_or("Select project...");
+    let mut project_changed_to: Option<ProjectId> = None;
+
+    ui.horizontal_wrapped(|ui| {
         ui.label(
-            RichText::new("Select or open a project to manage its decision history.")
+            RichText::new("Project:")
+                .font(fastframe_fonts::Weight::Medium.font_id(12.5 * font_scale))
+                .color(tokens.text_secondary),
+        );
+        let combo = egui::ComboBox::from_id_salt("memory_decisions_project_picker")
+            .selected_text(selected_label)
+            .show_ui(ui, |ui| {
+                for (pid, name) in &available_projects {
+                    let is_sel = selected_pid.as_ref() == Some(pid);
+                    if ui.selectable_label(is_sel, name).clicked() && !is_sel {
+                        selected_pid = Some(pid.clone());
+                        project_changed_to = Some(pid.clone());
+                    }
+                }
+            });
+        combo
+            .response
+            .widget_info(|| WidgetInfo::labeled(Role::ComboBox, true, "Decision project selector"));
+    });
+    if let Some(new_pid) = project_changed_to {
+        state.active_project_id = Some(new_pid.clone());
+        state.decision_superseding_id = None;
+        state.supersede_draft_title.clear();
+        state.supersede_draft_summary.clear();
+        state.supersede_draft_rationale.clear();
+        on_command(AppCommand::ListDecisions {
+            project_id: new_pid.clone(),
+            status_filter: None,
+        });
+        let scope = resolve_scope_filter(state.memory_scope_tab, Some(&new_pid));
+        on_command(AppCommand::ListMemories {
+            scope,
+            query: non_empty_opt(&state.memory_search_query),
+            include_expired: false,
+        });
+    }
+    ui.add_space(8.0);
+
+    let Some(pid) = selected_pid else {
+        ui.label(
+            RichText::new("Choose a project above to view or record its decisions.")
                 .color(tokens.text_secondary),
         );
         return;
@@ -551,6 +626,7 @@ fn render_decisions_tab(
 
     let snapshot = state.decisions.clone();
     for dec in snapshot {
+        let is_superseding = state.decision_superseding_id.as_ref() == Some(&dec.id);
         Frame::new()
             .fill(tokens.bg_elevated)
             .stroke(Stroke::new(1.0, tokens.border_subtle))
@@ -570,15 +646,59 @@ fn render_decisions_tab(
                             .size(11.0 * font_scale)
                             .color(status_color),
                     );
+                    if dec.status == DecisionStatus::Superseded {
+                        let replaced_note = if state.settings.advanced_mode {
+                            dec.superseded_by
+                                .as_ref()
+                                .map(|id| {
+                                    let s = id.as_str();
+                                    format!("(superseded_by={})", &s[..s.len().min(8)])
+                                })
+                                .unwrap_or_default()
+                        } else {
+                            "(replaced by newer decision)".to_owned()
+                        };
+                        if !replaced_note.is_empty() {
+                            ui.label(
+                                RichText::new(replaced_note)
+                                    .size(10.5 * font_scale)
+                                    .color(tokens.text_muted),
+                            );
+                        }
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.button("Delete").clicked() {
+                            if is_superseding {
+                                state.decision_superseding_id = None;
+                            }
                             on_command(AppCommand::DeleteDecision { id: dec.id.clone() });
                         }
                         if dec.status == DecisionStatus::Active && ui.button("Deprecate").clicked()
                         {
+                            if is_superseding {
+                                state.decision_superseding_id = None;
+                            }
                             let mut updated = dec.clone();
                             updated.status = DecisionStatus::Deprecated;
                             on_command(AppCommand::SaveDecision { record: updated });
+                        }
+                        if dec.status == DecisionStatus::Active
+                            && ui
+                                .button(if is_superseding {
+                                    "Cancel supersede"
+                                } else {
+                                    "Supersede"
+                                })
+                                .clicked()
+                        {
+                            if is_superseding {
+                                state.decision_superseding_id = None;
+                            } else {
+                                state.decision_superseding_id = Some(dec.id.clone());
+                                state.supersede_draft_title = dec.title.clone();
+                                state.supersede_draft_summary.clear();
+                                state.supersede_draft_rationale.clear();
+                            }
                         }
                     });
                 });
@@ -598,6 +718,63 @@ fn render_decisions_tab(
                             .size(11.5 * font_scale)
                             .color(tokens.text_secondary),
                     );
+                }
+                if is_superseding {
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Replace with newer decision")
+                            .font(fastframe_fonts::Weight::Medium.font_id(12.0 * font_scale))
+                            .color(tokens.text_primary),
+                    );
+                    ui.add(
+                        TextEdit::singleline(&mut state.supersede_draft_title)
+                            .hint_text("New decision title")
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.add_space(4.0);
+                    ui.add(
+                        TextEdit::multiline(&mut state.supersede_draft_summary)
+                            .hint_text("New decision summary")
+                            .desired_rows(2)
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.add_space(4.0);
+                    ui.add(
+                        TextEdit::singleline(&mut state.supersede_draft_rationale)
+                            .hint_text("Rationale for replacing (optional)")
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.add_space(6.0);
+                    let can_confirm = !state.supersede_draft_title.trim().is_empty()
+                        && !state.supersede_draft_summary.trim().is_empty();
+                    if ui
+                        .add_enabled(can_confirm, Button::new("Confirm supersede"))
+                        .clicked()
+                    {
+                        let new_decision = DecisionRecord {
+                            id: DecisionId::new_ulid(),
+                            project_id: pid.clone(),
+                            title: state.supersede_draft_title.trim().to_owned(),
+                            summary: state.supersede_draft_summary.trim().to_owned(),
+                            rationale: state.supersede_draft_rationale.trim().to_owned(),
+                            status: DecisionStatus::Active,
+                            superseded_by: None,
+                            source_ref: "user:manual".to_owned(),
+                            evidence_ref: Some(EvidenceRef::UserConfirmed),
+                            created_at: 0,
+                            updated_at: 0,
+                        };
+                        state.decision_superseding_id = None;
+                        state.supersede_draft_title.clear();
+                        state.supersede_draft_summary.clear();
+                        state.supersede_draft_rationale.clear();
+                        on_command(AppCommand::SupersedeDecision {
+                            old_id: dec.id.clone(),
+                            new_decision,
+                        });
+                    }
                 }
             });
         ui.add_space(6.0);

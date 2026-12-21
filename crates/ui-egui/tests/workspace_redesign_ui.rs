@@ -147,6 +147,31 @@ fn grouped_sidebar_workspace_views_and_preset_disclaimer_settle_zero_idle_repain
         }
         let (v_out, _) = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime);
         let text = collect_text(&v_out);
+        if view == ActiveView::Workspace {
+            for tile in [
+                "Assistants & Models",
+                "Knowledge",
+                "Skills",
+                "Prompts",
+                "Tools",
+                "Base Models",
+            ] {
+                assert!(
+                    text.iter().any(|t| t.contains(tile)),
+                    "Workspace overview must display tile '{tile}': {text:?}"
+                );
+            }
+            let max_x = v_out
+                .shapes
+                .iter()
+                .filter(|c| matches!(c.shape, egui::Shape::Text(_)))
+                .map(|c| c.shape.visual_bounding_rect().right())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_x <= 1360.0,
+                "Workspace overview must not overflow past right edge (max_x={max_x})"
+            );
+        }
         if view == ActiveView::Assistants {
             assert!(
                 text.iter().any(|t| t.contains("Preset, not fine-tuning")),
