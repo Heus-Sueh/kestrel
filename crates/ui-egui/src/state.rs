@@ -1508,6 +1508,10 @@ pub struct UiViewState {
     pub learn_audio_show_transcript: bool,
     /// Feedback banner inside `Learn Workspace` (e.g. after clicking `Gerar Material`).
     pub learn_status_notice: Option<String>,
+    // M14 Deep Research session state (Option A inline in Chat / Project Workbench).
+    pub research_sessions: Vec<kestrel_core::research::ResearchSessionRecord>,
+    pub research_report_preview_id: Option<kestrel_core::research::ResearchSessionId>,
+    pub research_status_notice: Option<String>,
     // M13 Persistent & Episodic Memory inspector state.
     pub memory_view_tab: MemoryViewTab,
     pub memory_scope_tab: MemoryScopeTab,
@@ -1696,6 +1700,9 @@ impl Default for UiViewState {
             learn_audio_speed: 1.0,
             learn_audio_show_transcript: false,
             learn_status_notice: None,
+            research_sessions: Vec::new(),
+            research_report_preview_id: None,
+            research_status_notice: None,
             memory_view_tab: MemoryViewTab::Memories,
             memory_scope_tab: MemoryScopeTab::All,
             memory_search_query: String::new(),
@@ -3280,6 +3287,30 @@ impl UiViewState {
             ControlEvent::MemoryOperationFailed { message } => {
                 self.memory_status_notice = Some(format!("Memory error: {message}"));
             }
+            ControlEvent::ResearchSessionsLoaded(sessions) => {
+                self.research_sessions = sessions;
+            }
+            ControlEvent::ResearchSessionUpdated(record) => {
+                if let Some(pos) = self
+                    .research_sessions
+                    .iter()
+                    .position(|s| s.id == record.id)
+                {
+                    self.research_sessions[pos] = record;
+                } else {
+                    self.research_sessions.insert(0, record);
+                }
+            }
+            ControlEvent::ResearchReportExported {
+                format,
+                destination_path,
+                ..
+            } => {
+                self.research_status_notice = Some(format!(
+                    "Exported {} report to {destination_path}",
+                    format.as_str().to_uppercase()
+                ));
+            }
             ControlEvent::ErrorBanner(message) => {
                 if let Some(provider) = self.active_provider_mut() {
                     provider.probing = false;
@@ -4265,6 +4296,34 @@ impl UiViewState {
                         return;
                     }
                     self.active_chat.composer_text = parsed.args;
+                }
+                kestrel_core::slash_commands::SlashCommand::Research => {
+                    if parsed.args.is_empty() {
+                        if let Some(cid) = active_cid {
+                            self.active_harnesses
+                                .insert(cid.clone(), kestrel_core::harness::HarnessId::Research);
+                            self.harness_explicit.insert(cid.clone(), true);
+                            commands.push(AppCommand::SetHarnessMode {
+                                conversation_id: cid,
+                                harness: Some(kestrel_core::harness::HarnessId::Research),
+                            });
+                        }
+                        return;
+                    }
+                    let Some((provider_id, model_id)) = self.selected_model.clone() else {
+                        self.error_banner =
+                            Some("Select a model before starting Deep Research.".to_owned());
+                        return;
+                    };
+                    commands.push(AppCommand::StartDeepResearch {
+                        conversation_id: active_cid,
+                        project_id: self.active_project_id.clone(),
+                        provider_id,
+                        model_id,
+                        topic: parsed.args,
+                        budget: kestrel_core::research::ResearchBudget::default(),
+                    });
+                    return;
                 }
                 kestrel_core::slash_commands::SlashCommand::Code
                 | kestrel_core::slash_commands::SlashCommand::Doc

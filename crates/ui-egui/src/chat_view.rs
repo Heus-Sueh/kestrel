@@ -278,6 +278,7 @@ fn render_active_chat_layout(
                     ui.add_space(8.0);
                     render_message_stream(ui, state, tokens, md_cache, Some(140.0), on_command);
                     ui.add_space(8.0);
+                    render_active_research_card(ui, state, tokens, on_command);
                     render_floating_composer(
                         ui,
                         state,
@@ -358,6 +359,7 @@ fn render_active_chat_layout(
                     });
                     ui.add_space(6.0);
                 }
+                render_active_research_card(ui, state, tokens, on_command);
                 render_floating_composer(
                     ui,
                     state,
@@ -372,6 +374,166 @@ fn render_active_chat_layout(
 
     // 4. Middle message stream fills 100% of remaining vertical space between header and composer.
     render_message_stream(ui, state, tokens, md_cache, None, on_command);
+}
+
+fn render_active_research_card(
+    ui: &mut Ui,
+    state: &mut UiViewState,
+    tokens: &ThemeTokens,
+    on_command: &mut dyn FnMut(AppCommand),
+) {
+    let active_cid = state.active_chat.conversation.as_ref().map(|c| &c.id);
+    let active_pid = state.active_project_id.as_ref();
+    let Some(idx) = state.research_sessions.iter().position(|s| {
+        if let Some(cid) = active_cid
+            && s.conversation_id.as_ref() == Some(cid)
+        {
+            return true;
+        }
+        if let Some(pid) = active_pid
+            && s.project_id.as_ref() == Some(pid)
+        {
+            return true;
+        }
+        active_cid.is_none() && s.conversation_id.is_none() && active_pid.is_none()
+    }) else {
+        return;
+    };
+    let rec = state.research_sessions[idx].clone();
+    let preview_open = state.research_report_preview_id.as_ref() == Some(&rec.id);
+
+    card_frame(tokens)
+        .inner_margin(Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("Deep Research")
+                        .strong()
+                        .color(tokens.text_primary),
+                );
+                ui.label(RichText::new(rec.status.label()).color(tokens.accent_primary));
+                ui.label(RichText::new(&rec.topic).color(tokens.text_secondary));
+            });
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{} — {} sources, {} verified, {} contradicted, {} unsupported",
+                        rec.current_stage.label(),
+                        rec.summary.total_sources,
+                        rec.summary.supported_claims,
+                        rec.summary.contradicted_claims,
+                        rec.summary.unsupported_claims,
+                    ))
+                    .small()
+                    .color(tokens.text_secondary),
+                );
+            });
+            if state.settings.advanced_mode {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Retrieval: {} | Budget: {}/{} searches, {}/{} pages | Sub-queries: {}",
+                        rec.retrieval_mode.as_str(),
+                        rec.budget_used.searches,
+                        rec.budget.max_searches,
+                        rec.budget_used.pages,
+                        rec.budget.max_pages,
+                        if rec.sub_queries.is_empty() {
+                            "none".to_owned()
+                        } else {
+                            rec.sub_queries.join(", ")
+                        },
+                    ))
+                    .small()
+                    .color(tokens.text_muted),
+                );
+            }
+            if let Some(ref notice) = state.research_status_notice {
+                ui.add_space(2.0);
+                ui.label(RichText::new(notice).small().color(tokens.accent_primary));
+            }
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if !rec.report_markdown.is_empty() {
+                    let toggle_lbl = if preview_open {
+                        "Hide report"
+                    } else {
+                        "Open report"
+                    };
+                    if ui
+                        .add(fastframe_ui::Button::new(toggle_lbl).small())
+                        .clicked()
+                    {
+                        state.research_report_preview_id = if preview_open {
+                            None
+                        } else {
+                            Some(rec.id.clone())
+                        };
+                    }
+                    for (label, fmt) in [
+                        (
+                            "Export MD",
+                            kestrel_core::research::ResearchExportFormat::Markdown,
+                        ),
+                        (
+                            "Export JSON",
+                            kestrel_core::research::ResearchExportFormat::Json,
+                        ),
+                        (
+                            "Export PDF",
+                            kestrel_core::research::ResearchExportFormat::Pdf,
+                        ),
+                    ] {
+                        if ui.add(fastframe_ui::Button::ghost(label).small()).clicked() {
+                            let filename =
+                                format!("research-{}.{}", rec.id.as_str(), fmt.extension());
+                            on_command(AppCommand::ExportResearchReport {
+                                session_id: rec.id.clone(),
+                                format: fmt,
+                                destination_path: std::path::PathBuf::from(filename),
+                            });
+                        }
+                    }
+                }
+                if rec.status == kestrel_core::research::ResearchSessionStatus::Running
+                    && let Some(job_id) = rec.job_id.clone()
+                    && ui
+                        .add(fastframe_ui::Button::new("Cancel").small())
+                        .clicked()
+                {
+                    on_command(AppCommand::CancelBackgroundJob { job_id });
+                }
+                if matches!(
+                    rec.status,
+                    kestrel_core::research::ResearchSessionStatus::Cancelled
+                        | kestrel_core::research::ResearchSessionStatus::Failed
+                ) && ui
+                    .add(fastframe_ui::Button::new("Resume").small())
+                    .clicked()
+                {
+                    on_command(AppCommand::ResumeDeepResearch {
+                        session_id: rec.id.clone(),
+                        additional_query: None,
+                        extra_budget: None,
+                    });
+                }
+            });
+            if preview_open && !rec.report_markdown.is_empty() {
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical()
+                    .id_salt(("research_report_preview", rec.id.as_str()))
+                    .max_height(220.0)
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(&rec.report_markdown)
+                                .small()
+                                .color(tokens.text_primary),
+                        );
+                    });
+            }
+        });
+    ui.add_space(6.0);
 }
 
 fn render_centered_column(
@@ -3659,6 +3821,7 @@ fn render_empty_chat_view(
 
                     ui.add_space(18.0);
 
+                    render_active_research_card(ui, state, tokens, on_command);
                     render_floating_composer(
                         ui,
                         state,
