@@ -2212,7 +2212,7 @@ fn render_inline_message_editor(
     }
     ui.add_space(6.0);
     ui.horizontal(|ui| {
-        let cancel_btn = ui.small_button("Cancel");
+        let cancel_btn = ui.add(fastframe_ui::Button::new("Cancel").small());
         cancel_btn.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Cancel message edit"));
         if cancel_btn.clicked() {
             *cancel_edit = true;
@@ -3794,7 +3794,7 @@ fn render_first_run_starter_onboarding(
                     );
                 }
                 if !rt.state.is_ready() && rt.can_restart {
-                    let restart_btn = ui.small_button("Restart Engine");
+                    let restart_btn = ui.add(fastframe_ui::Button::new("Restart Engine").small());
                     restart_btn.widget_info(|| {
                         WidgetInfo::labeled(Role::Button, true, "Restart local AI engine")
                     });
@@ -3877,7 +3877,7 @@ fn render_first_run_starter_onboarding(
                                 .color(tokens.accent_primary),
                         );
                     } else {
-                        let btn = ui.small_button("Download & Chat");
+                        let btn = ui.add(fastframe_ui::Button::primary("Download & Chat").small());
                         btn.widget_info(|| {
                             WidgetInfo::labeled(
                                 Role::Button,
@@ -3904,7 +3904,7 @@ fn render_first_run_starter_onboarding(
         if state.settings.advanced_mode {
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
-                let providers_btn = ui.small_button("Open Providers");
+                let providers_btn = ui.add(fastframe_ui::Button::new("Open Providers").small());
                 providers_btn.widget_info(|| {
                     WidgetInfo::labeled(Role::Button, true, "Open Providers from Home")
                 });
@@ -3964,11 +3964,14 @@ fn render_legacy_quick_stream_card(ui: &mut Ui, state: &mut UiViewState, tokens:
         }
         if !state.quick_stream.reasoning.is_empty() {
             let expanded = state.quick_stream.reasoning_expanded;
-            let toggle = ui.small_button(if expanded {
-                "Hide Reasoning"
-            } else {
-                "Show Reasoning"
-            });
+            let toggle = ui.add(
+                fastframe_ui::Button::new(if expanded {
+                    "Hide Reasoning"
+                } else {
+                    "Show Reasoning"
+                })
+                .small(),
+            );
             toggle.widget_info(|| {
                 WidgetInfo::selected(Role::Button, true, expanded, "Toggle reasoning")
             });

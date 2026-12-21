@@ -353,7 +353,9 @@ fn render_skills_tab(
                     .pinned_skills
                     .iter()
                     .any(|s| s.eq_ignore_ascii_case(&skill.slug));
-                let pin_btn = ui.small_button(if is_pinned { "Pinned" } else { "Pin" });
+                let pin_btn = ui.add(
+                    fastframe_ui::Button::new(if is_pinned { "Pinned" } else { "Pin" }).small(),
+                );
                 pin_btn.widget_info(|| {
                     WidgetInfo::selected(
                         Role::CheckBox,
@@ -374,7 +376,7 @@ fn render_skills_tab(
                     on_command(AppCommand::UpdateSettings(state.settings.clone()));
                 }
 
-                let use_btn = ui.small_button("Use in Chat");
+                let use_btn = ui.add(fastframe_ui::Button::new("Use in Chat").small());
                 use_btn.widget_info(|| {
                     WidgetInfo::labeled(Role::Button, true, format!("Use skill @{}", skill.slug))
                 });
@@ -434,7 +436,7 @@ fn render_skills_tab(
                             .color(tokens.text_muted),
                     );
                     for rf in &skill.references {
-                        let ref_btn = ui.small_button(&rf.rel_path);
+                        let ref_btn = ui.add(fastframe_ui::Button::new(&rf.rel_path).small());
                         ref_btn.widget_info(|| {
                             WidgetInfo::labeled(
                                 Role::Button,
@@ -464,7 +466,7 @@ fn render_skills_tab(
                         .strong()
                         .color(tokens.text_primary),
                 );
-                let close_btn = ui.small_button("Close");
+                let close_btn = ui.add(fastframe_ui::Button::new("Close").small());
                 close_btn.widget_info(|| {
                     WidgetInfo::labeled(Role::Button, true, "Close reference preview")
                 });
@@ -653,7 +655,7 @@ pub(crate) fn render_templates_tab(
                     );
                 }
 
-                let use_btn = ui.small_button("Apply in Chat");
+                let use_btn = ui.add(fastframe_ui::Button::new("Apply in Chat").small());
                 use_btn.widget_info(|| {
                     WidgetInfo::labeled(Role::Button, true, format!("Apply template {}", tpl.name))
                 });
@@ -661,7 +663,7 @@ pub(crate) fn render_templates_tab(
                     state.open_apply_template(tpl.id.clone());
                 }
 
-                let edit_btn = ui.small_button("Edit");
+                let edit_btn = ui.add(fastframe_ui::Button::new("Edit").small());
                 edit_btn.widget_info(|| {
                     WidgetInfo::labeled(Role::Button, true, format!("Edit template {}", tpl.name))
                 });
@@ -669,7 +671,13 @@ pub(crate) fn render_templates_tab(
                     state.begin_edit_template(tpl);
                 }
 
-                let del_btn = ui.small_button("Delete");
+                let del_btn = ui.add(
+                    egui::Button::new(RichText::new("Delete").small().color(tokens.status_error))
+                        .fill(egui::Color32::TRANSPARENT)
+                        .stroke(egui::Stroke::new(1.0, tokens.border_subtle))
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .min_size(egui::vec2(0.0, 26.0)),
+                );
                 del_btn.widget_info(|| {
                     WidgetInfo::labeled(Role::Button, true, format!("Delete template {}", tpl.name))
                 });

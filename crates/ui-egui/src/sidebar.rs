@@ -536,7 +536,8 @@ fn render_sidebar_contents(
                                 if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                                     deferred_commit_rename = true;
                                 }
-                                let save_btn = ui.small_button("Save");
+                                let save_btn =
+                                    ui.add(fastframe_ui::Button::primary("Save").small());
                                 save_btn.widget_info(|| {
                                     WidgetInfo::labeled(
                                         Role::Button,
@@ -547,7 +548,8 @@ fn render_sidebar_contents(
                                 if save_btn.clicked() {
                                     deferred_commit_rename = true;
                                 }
-                                let cancel_btn = ui.small_button("Cancel");
+                                let cancel_btn =
+                                    ui.add(fastframe_ui::Button::new("Cancel").small());
                                 cancel_btn.widget_info(|| {
                                     WidgetInfo::labeled(
                                         Role::Button,

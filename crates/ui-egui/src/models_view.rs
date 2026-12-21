@@ -350,7 +350,7 @@ pub fn render_models_view(
                 );
                 if has_active_filter {
                     ui.add_space(8.0);
-                    let clear_btn = ui.small_button("Clear filters");
+                    let clear_btn = ui.add(fastframe_ui::Button::new("Clear filters").small());
                     clear_btn.widget_info(|| {
                         WidgetInfo::labeled(Role::Button, true, "Clear model search and filters")
                     });
@@ -402,7 +402,7 @@ fn render_huggingface_install_card(
                         .color(tokens.text_primary),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.small_button("Close").clicked() {
+                    if ui.add(fastframe_ui::Button::new("Close").small()).clicked() {
                         state.hf_install_open = false;
                         state.hf_install_error = None;
                     }
@@ -681,7 +681,7 @@ fn render_custom_pull_progress_card(
                         .color(tokens.text_primary),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let cancel_btn = ui.small_button("Cancel");
+                    let cancel_btn = ui.add(fastframe_ui::Button::new("Cancel").small());
                     if cancel_btn.clicked() {
                         on_command(AppCommand::CancelPull {
                             provider_id: provider_id.clone(),
@@ -1205,7 +1205,7 @@ fn render_model_options_drawer(
                             .color(tokens.text_primary),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let close_btn = ui.small_button("Close");
+                        let close_btn = ui.add(fastframe_ui::Button::new("Close").small());
                         close_btn.widget_info(|| {
                             WidgetInfo::labeled(Role::Button, true, "Close model options drawer")
                         });

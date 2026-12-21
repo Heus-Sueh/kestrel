@@ -27,7 +27,7 @@ pub fn render_hardware_settings(
                 .color(tokens.text_primary),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let refresh_btn = ui.small_button("Refresh");
+            let refresh_btn = ui.add(fastframe_ui::Button::new("Refresh").small());
             refresh_btn.widget_info(|| {
                 WidgetInfo::labeled(Role::Button, true, "Refresh hardware information")
             });

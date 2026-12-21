@@ -398,7 +398,7 @@ fn render_new_provider_card(
                         (ProviderPreset::Groq, "Groq"),
                         (ProviderPreset::OllamaLocal, "Ollama Local"),
                     ] {
-                        let btn = ui.small_button(label);
+                        let btn = ui.add(fastframe_ui::Button::new(label).small());
                         btn.widget_info(|| {
                             WidgetInfo::labeled(Role::Button, true, format!("Preset {label}"))
                         });
@@ -795,7 +795,7 @@ fn render_provider_form_fields(ui: &mut Ui, provider: &mut ProviderUiState, toke
                     if k.changed() || v.changed() {
                         provider.validation_error = None;
                     }
-                    let rm = ui.small_button("Remove");
+                    let rm = ui.add(fastframe_ui::Button::new("Remove").small());
                     rm.widget_info(|| {
                         WidgetInfo::labeled(Role::Button, true, format!("Remove header {idx}"))
                     });
@@ -1083,7 +1083,7 @@ fn render_remote_models_summary_card(
                         );
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let cfg_btn = ui.small_button("Options");
+                        let cfg_btn = ui.add(fastframe_ui::Button::new("Options").small());
                         cfg_btn.widget_info(|| {
                             WidgetInfo::labeled(
                                 Role::Button,

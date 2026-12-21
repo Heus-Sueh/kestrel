@@ -1339,7 +1339,7 @@ fn render_settings_general(
                     .color(status_color),
                 );
                 if rt.can_restart {
-                    let restart_btn = ui.small_button("Restart Engine");
+                    let restart_btn = ui.add(fastframe_ui::Button::new("Restart Engine").small());
                     restart_btn.widget_info(|| {
                         WidgetInfo::labeled(Role::Button, true, "Restart local AI engine")
                     });
@@ -2345,7 +2345,8 @@ fn render_background_jobs_modal(
                                         .color(status_color),
                                     );
                                     if job.status.is_active() {
-                                        let cancel_btn = ui.small_button("Cancel");
+                                        let cancel_btn =
+                                            ui.add(fastframe_ui::Button::new("Cancel").small());
                                         cancel_btn.widget_info(|| {
                                             WidgetInfo::labeled(
                                                 Role::Button,

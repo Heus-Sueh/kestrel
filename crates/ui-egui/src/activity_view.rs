@@ -344,7 +344,9 @@ pub fn render_activity_card(
                                             artifact.artifact_kind,
                                             kestrel_core::activity::ArtifactKind::StagedEdit
                                         ) {
-                                            let review_btn = ui.small_button("Review diff");
+                                            let review_btn = ui.add(
+                                                fastframe_ui::Button::new("Review diff").small(),
+                                            );
                                             review_btn.widget_info(|| {
                                                 WidgetInfo::labeled(
                                                     Role::Button,
@@ -641,7 +643,7 @@ fn render_partial_results_strip(
                             pr.kind,
                             kestrel_core::activity::PartialResultKind::GeneratedFile
                                 | kestrel_core::activity::PartialResultKind::ModifiedFile
-                        ) && ui.small_button("Diff").clicked()
+                        ) && ui.add(fastframe_ui::Button::new("Diff").small()).clicked()
                         {
                             actions.open_staged_diffs = true;
                         }
@@ -1123,7 +1125,9 @@ pub fn render_tool_activity_group(
                                     if matches!(
                                         art.artifact_kind,
                                         kestrel_core::activity::ArtifactKind::StagedEdit
-                                    ) && ui.small_button("Review diff").clicked()
+                                    ) && ui
+                                        .add(fastframe_ui::Button::new("Review diff").small())
+                                        .clicked()
                                     {
                                         actions.open_staged_diffs = true;
                                     }
@@ -1340,7 +1344,10 @@ pub fn render_execution_error_card(
                 if retry_btn.clicked() {
                     action.retry = true;
                 }
-                if mode == VisibilityMode::Advanced && ui.small_button("Copy Diagnostics").clicked()
+                if mode == VisibilityMode::Advanced
+                    && ui
+                        .add(fastframe_ui::Button::new("Copy Diagnostics").small())
+                        .clicked()
                 {
                     action.copy_diagnostics = true;
                 }

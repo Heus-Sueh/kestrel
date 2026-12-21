@@ -349,7 +349,8 @@ fn render_project_workbench(
                                     }
                                     ui.add_space(4.0);
                                     ui.horizontal_wrapped(|ui| {
-                                        let preview_btn = ui.small_button("Preview");
+                                        let preview_btn =
+                                            ui.add(FfButton::new("Preview").small());
                                         preview_btn.widget_info(|| {
                                             WidgetInfo::labeled(
                                                 Role::Button,
@@ -366,7 +367,8 @@ fn render_project_workbench(
                                         if item.acceptance_status
                                             != ArtifactAcceptanceStatus::Accepted
                                         {
-                                            let accept_btn = ui.small_button("Accept");
+                                            let accept_btn =
+                                                ui.add(FfButton::new("Accept").small());
                                             if accept_btn.clicked() {
                                                 on_command(AppCommand::AcceptArtifactVersion {
                                                     version_id: item.version_id.clone(),
@@ -376,7 +378,8 @@ fn render_project_workbench(
                                         if item.acceptance_status
                                             != ArtifactAcceptanceStatus::Rejected
                                         {
-                                            let reject_btn = ui.small_button("Reject");
+                                            let reject_btn =
+                                                ui.add(FfButton::new("Reject").small());
                                             if reject_btn.clicked() {
                                                 on_command(AppCommand::RejectArtifactVersion {
                                                     version_id: item.version_id.clone(),
@@ -384,7 +387,8 @@ fn render_project_workbench(
                                             }
                                         }
                                         if let Some(ref parent_id) = item.parent_version_id {
-                                            let diff_btn = ui.small_button("Compare with previous");
+                                            let diff_btn = ui
+                                                .add(FfButton::new("Compare with previous").small());
                                             if diff_btn.clicked() {
                                                 on_command(AppCommand::CompareArtifactVersions {
                                                     project_id: project.id.clone(),
@@ -393,7 +397,8 @@ fn render_project_workbench(
                                                 });
                                             }
                                         }
-                                        let export_btn = ui.small_button("Export PDF");
+                                        let export_btn =
+                                            ui.add(FfButton::new("Export PDF").small());
                                         if export_btn.clicked() {
                                             let stem = item
                                                 .original_filename
@@ -435,7 +440,7 @@ fn render_project_workbench(
                                     .color(tokens.text_primary),
                                 );
                                 if let Some(ref parent_id) = item.parent_version_id {
-                                    let cmp = ui.small_button("Diff vs parent");
+                                    let cmp = ui.add(FfButton::new("Diff vs parent").small());
                                     if cmp.clicked() {
                                         on_command(AppCommand::CompareArtifactVersions {
                                             project_id: project.id.clone(),
@@ -509,7 +514,7 @@ fn render_project_workbench(
                         );
                     } else {
                         for chat in &project_chats {
-                            let btn = ui.small_button(&chat.title);
+                            let btn = ui.add(FfButton::new(&chat.title).small());
                             if btn.clicked() {
                                 let mut cmds = Vec::new();
                                 state.select_conversation(chat.id.clone(), &mut cmds);
@@ -1125,7 +1130,7 @@ fn render_project_card(
                                     .small()
                                     .color(tokens.text_muted),
                             );
-                            let rm_btn = ui.small_button("Remove");
+                            let rm_btn = ui.add(FfButton::new("Remove").small());
                             rm_btn.widget_info(|| {
                                 WidgetInfo::labeled(
                                     Role::Button,
