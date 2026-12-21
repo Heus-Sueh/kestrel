@@ -317,7 +317,7 @@ Architectural invariants preserved across every milestone below:
 
 ---
 
-## M13 — Persistent & Episodic Memory (Global & Project-Scoped)
+## M13 — Persistent & Episodic Memory (Global & Project-Scoped) *(Implemented)*
 
 - **Goal:** Maintain durable, transparent, scope-isolated memory across conversations with episodic learning, decision history, consolidation, and optional knowledge graph.
 - **Deliverables:**
