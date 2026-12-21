@@ -8,7 +8,7 @@ use kestrel_core::domain::{
 use kestrel_core::events::{AppCommand, ControlEvent};
 use kestrel_ui::app::{UiLaunchInfo, render_shell_with_cache};
 use kestrel_ui::markdown::MarkdownBlockCache;
-use kestrel_ui::state::{ActiveView, SkillsViewTab, UiViewState};
+use kestrel_ui::state::{ActiveView, UiViewState};
 
 fn launch_info() -> UiLaunchInfo {
     UiLaunchInfo {
@@ -130,8 +130,8 @@ fn m9_ui_skills_view_templates_modal_and_composer_settle_zero_idle_repaints() {
         ctx.repaint_causes()
     );
 
-    // 2. Templates tab + Template variable-fill modal -> inserts rendered prompt + @skill into Home composer.
-    state.skills_view_tab = SkillsViewTab::Templates;
+    // 2. Dedicated Prompts view + Template variable-fill modal -> inserts rendered prompt + @skill into Home composer.
+    state.open_prompts();
     state.open_apply_template(PromptTemplateId::new("tpl-review"));
     assert!(state.template_apply_modal.is_some());
     if let Some(m) = state.template_apply_modal.as_mut() {

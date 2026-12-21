@@ -9,10 +9,10 @@ use kestrel_core::domain::SkillScope;
 use kestrel_core::events::AppCommand;
 use kestrel_core::skills::extract_template_variables;
 
-use crate::state::{ActiveView, SkillsViewTab, UiViewState};
+use crate::state::{ActiveView, UiViewState};
 use crate::theme::ThemeTokens;
 
-/// Renders the full Skills & Prompt Templates workspace view.
+/// Renders the dedicated Skills view (Prompt Templates live under `ActiveView::Prompts`).
 pub fn render_skills_view(
     ui: &mut Ui,
     state: &mut UiViewState,
@@ -21,58 +21,29 @@ pub fn render_skills_view(
 ) {
     ui.horizontal_wrapped(|ui| {
         ui.label(
-            RichText::new("Skills & Prompt Templates")
+            RichText::new("Skills")
                 .heading()
                 .strong()
                 .color(tokens.text_primary),
         );
-        ui.add_space(12.0);
-        let skills_tab = ui.selectable_label(
-            state.skills_view_tab == SkillsViewTab::Skills,
-            format!("Agent Skills ({})", state.skills.len()),
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(format!("{} loaded", state.skills.len()))
+                .small()
+                .color(tokens.text_muted),
         );
-        skills_tab.widget_info(|| {
-            WidgetInfo::selected(
-                Role::Tab,
-                true,
-                state.skills_view_tab == SkillsViewTab::Skills,
-                "Agent Skills tab",
-            )
-        });
-        if skills_tab.clicked() {
-            state.skills_view_tab = SkillsViewTab::Skills;
-        }
-
-        let templates_tab = ui.selectable_label(
-            state.skills_view_tab == SkillsViewTab::Templates,
-            format!("Prompt Templates ({})", state.prompt_templates.len()),
-        );
-        templates_tab.widget_info(|| {
-            WidgetInfo::selected(
-                Role::Tab,
-                true,
-                state.skills_view_tab == SkillsViewTab::Templates,
-                "Prompt Templates tab",
-            )
-        });
-        if templates_tab.clicked() {
-            state.skills_view_tab = SkillsViewTab::Templates;
-        }
     });
 
     ui.label(
         RichText::new(
-            "Load open Agent Skills (SKILL.md + references/scripts/assets) globally or per-project, invoke via @slug or auto-match, and reuse parameterized {{variable}} templates.",
+            "Load open Agent Skills (SKILL.md + references/scripts/assets) globally or per-project and invoke via @slug or auto-match.",
         )
         .small()
         .color(tokens.text_secondary),
     );
     ui.add_space(10.0);
 
-    match state.skills_view_tab {
-        SkillsViewTab::Skills => render_skills_tab(ui, state, tokens, on_command),
-        SkillsViewTab::Templates => render_templates_tab(ui, state, tokens, on_command),
-    }
+    render_skills_tab(ui, state, tokens, on_command);
 }
 
 fn render_skills_tab(

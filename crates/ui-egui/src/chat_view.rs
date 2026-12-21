@@ -376,6 +376,16 @@ fn render_active_chat_layout(
     render_message_stream(ui, state, tokens, md_cache, None, on_command);
 }
 
+fn compact_single_line_topic(raw: &str, max_chars: usize) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= max_chars {
+        collapsed
+    } else {
+        let head: String = collapsed.chars().take(max_chars).collect();
+        format!("{head}…")
+    }
+}
+
 fn render_active_research_card(
     ui: &mut Ui,
     state: &mut UiViewState,
@@ -385,6 +395,9 @@ fn render_active_research_card(
     let active_cid = state.active_chat.conversation.as_ref().map(|c| &c.id);
     let active_pid = state.active_project_id.as_ref();
     let Some(idx) = state.research_sessions.iter().position(|s| {
+        if state.dismissed_research_ids.contains(&s.id) {
+            return false;
+        }
         if let Some(cid) = active_cid
             && s.conversation_id.as_ref() == Some(cid)
         {
@@ -401,34 +414,83 @@ fn render_active_research_card(
     };
     let rec = state.research_sessions[idx].clone();
     let preview_open = state.research_report_preview_id.as_ref() == Some(&rec.id);
+    let topic_summary = compact_single_line_topic(&rec.topic, 96);
+    let status_color = match rec.status {
+        kestrel_core::research::ResearchSessionStatus::Failed => tokens.status_error,
+        kestrel_core::research::ResearchSessionStatus::Completed
+            if rec.summary.total_sources > 0 =>
+        {
+            tokens.status_ok
+        }
+        _ => tokens.accent_primary,
+    };
+    let status_line = if rec.status.is_terminal() {
+        if rec.summary.total_sources == 0 {
+            match rec.status {
+                kestrel_core::research::ResearchSessionStatus::Failed => {
+                    "No sources retrieved — check search provider or rate limit".to_owned()
+                }
+                _ => "0 sources found".to_owned(),
+            }
+        } else {
+            format!(
+                "{} sources, {} verified, {} contradicted, {} unsupported",
+                rec.summary.total_sources,
+                rec.summary.supported_claims,
+                rec.summary.contradicted_claims,
+                rec.summary.unsupported_claims,
+            )
+        }
+    } else {
+        format!(
+            "{} — {} sources, {} verified, {} contradicted, {} unsupported",
+            rec.current_stage.label(),
+            rec.summary.total_sources,
+            rec.summary.supported_claims,
+            rec.summary.contradicted_claims,
+            rec.summary.unsupported_claims,
+        )
+    };
 
     card_frame(tokens)
         .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
+            ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("Deep Research")
                         .strong()
                         .color(tokens.text_primary),
                 );
-                ui.label(RichText::new(rec.status.label()).color(tokens.accent_primary));
-                ui.label(RichText::new(&rec.topic).color(tokens.text_secondary));
+                ui.label(RichText::new(rec.status.label()).color(status_color));
+                if rec.status.is_terminal() {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let dismiss = ui
+                            .add(fastframe_ui::Button::ghost("Dismiss").small())
+                            .on_hover_text("Hide this research card");
+                        if dismiss.clicked() {
+                            state.dismissed_research_ids.insert(rec.id.clone());
+                            if preview_open {
+                                state.research_report_preview_id = None;
+                            }
+                        }
+                    });
+                }
             });
+            ui.add_space(2.0);
+            ui.label(RichText::new(&topic_summary).color(tokens.text_secondary))
+                .on_hover_text(&rec.topic);
             ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "{} — {} sources, {} verified, {} contradicted, {} unsupported",
-                        rec.current_stage.label(),
-                        rec.summary.total_sources,
-                        rec.summary.supported_claims,
-                        rec.summary.contradicted_claims,
-                        rec.summary.unsupported_claims,
-                    ))
+            ui.label(
+                RichText::new(&status_line)
                     .small()
                     .color(tokens.text_secondary),
-                );
-            });
+            );
+            if let Some(ref err_msg) = rec.error_message
+                && !err_msg.trim().is_empty()
+            {
+                ui.add_space(2.0);
+                ui.label(RichText::new(err_msg).small().color(tokens.status_error));
+            }
             if state.settings.advanced_mode {
                 ui.add_space(4.0);
                 ui.label(
@@ -455,7 +517,7 @@ fn render_active_research_card(
             }
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
-                if !rec.report_markdown.is_empty() {
+                if !rec.report_markdown.is_empty() && rec.summary.total_sources > 0 {
                     let toggle_lbl = if preview_open {
                         "Hide report"
                     } else {

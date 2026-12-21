@@ -580,11 +580,27 @@ fn parse_exa_mcp_search_hits(
         });
     }
 
-    let Some(content_arr) = json_payload
-        .get("result")
+    let result_obj = json_payload.get("result");
+    let is_error = result_obj
+        .and_then(|r| r.get("isError"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let is_rate_limited = result_obj
+        .and_then(|r| r.get("_meta"))
+        .and_then(|m| m.get("ai.exa/rateLimited"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let Some(content_arr) = result_obj
         .and_then(|r| r.get("content"))
         .and_then(Value::as_array)
     else {
+        if is_error {
+            return Err(ProviderError::ProtocolError {
+                status: is_rate_limited.then_some(429),
+                message: "Exa MCP search returned an error".to_owned(),
+            });
+        }
         return Ok(Vec::new());
     };
 
@@ -596,6 +612,25 @@ fn parse_exa_mcp_search_hits(
             }
             combined_text.push_str(text);
         }
+    }
+    if is_error {
+        let detail = combined_text
+            .lines()
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Exa MCP search returned an error");
+        let message = if is_rate_limited {
+            format!(
+                "Web search rate-limited by Exa free tier ({detail}). Set EXA_API_KEY, TAVILY_API_KEY, or KESTREL_SEARXNG_URL."
+            )
+        } else {
+            detail.to_owned()
+        };
+        return Err(ProviderError::ProtocolError {
+            status: is_rate_limited.then_some(429),
+            message,
+        });
     }
     if combined_text.trim().is_empty() {
         return Ok(Vec::new());
@@ -763,4 +798,21 @@ fn resolve_duckduckgo_href(href: &str) -> String {
         }
     }
     normalized
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_exa_mcp_search_hits;
+    use kestrel_core::error::ProviderError;
+
+    #[test]
+    fn exa_mcp_rate_limit_is_error_surfaces_429_instead_of_empty_hits() {
+        let sse = b"event: message\ndata: {\"result\":{\"_meta\":{\"ai.exa/rateLimited\":true},\"content\":[{\"type\":\"text\",\"text\":\"You've hit Exa's free MCP rate limit.\"}],\"isError\":true},\"jsonrpc\":\"2.0\",\"id\":1}\n\n";
+        let err = parse_exa_mcp_search_hits(sse, 5).expect_err("must surface rate limit error");
+        assert!(matches!(
+            err,
+            ProviderError::ProtocolError { status: Some(429), ref message }
+                if message.contains("rate-limited") && message.contains("EXA_API_KEY")
+        ));
+    }
 }

@@ -1512,6 +1512,7 @@ pub struct UiViewState {
     pub research_sessions: Vec<kestrel_core::research::ResearchSessionRecord>,
     pub research_report_preview_id: Option<kestrel_core::research::ResearchSessionId>,
     pub research_status_notice: Option<String>,
+    pub dismissed_research_ids: HashSet<kestrel_core::research::ResearchSessionId>,
     // M13 Persistent & Episodic Memory inspector state.
     pub memory_view_tab: MemoryViewTab,
     pub memory_scope_tab: MemoryScopeTab,
@@ -1703,6 +1704,7 @@ impl Default for UiViewState {
             research_sessions: Vec::new(),
             research_report_preview_id: None,
             research_status_notice: None,
+            dismissed_research_ids: HashSet::new(),
             memory_view_tab: MemoryViewTab::Memories,
             memory_scope_tab: MemoryScopeTab::All,
             memory_search_query: String::new(),

@@ -177,3 +177,53 @@ fn research_card_simple_vs_advanced_and_zero_idle_repaints() {
         "expected zero idle repaint loop, got {repaint_after:?}"
     );
 }
+
+#[test]
+fn failed_or_multiline_research_card_truncates_shows_error_hides_exports_and_dismisses() {
+    let ctx = Context::default();
+    let info = launch_info();
+    let mut cache = MarkdownBlockCache::default();
+    let mut ime = false;
+    let mut state = UiViewState::default();
+    state.settings = AppSettings {
+        advanced_mode: false,
+        ..AppSettings::default()
+    };
+    let sid = ResearchSessionId::new("rs-fail");
+    state.research_sessions.push(ResearchSessionRecord {
+        id: sid.clone(),
+        project_id: None,
+        conversation_id: None,
+        job_id: None,
+        provider_id: ProviderId::new("lemonade"),
+        model_id: ModelId::new("m1"),
+        topic: "First line of a very long multi-line prompt\n\nSecond paragraph that must not expand the card forever and ever and ever".to_owned(),
+        status: ResearchSessionStatus::Failed,
+        current_stage: ResearchStage::Index,
+        retrieval_mode: RetrievalMode::Fts5Only,
+        sub_queries: Vec::new(),
+        executed_queries: Vec::new(),
+        pending_urls: Vec::new(),
+        budget: ResearchBudget::default(),
+        budget_used: ResearchBudgetUsed::default(),
+        report_markdown: String::new(),
+        report_artifact_version_id: None,
+        summary: ResearchSummary::default(),
+        error_message: Some("Web search rate-limited by Exa free tier".to_owned()),
+        created_at: 100,
+        updated_at: 101,
+        completed_at: Some(101),
+    });
+
+    let (out, _) = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime);
+    let txt = collect_text(&out);
+    assert!(txt.contains("Web search rate-limited by Exa free tier"));
+    assert!(txt.contains("Dismiss"));
+    assert!(!txt.contains("Saving report"));
+    assert!(!txt.contains("Export PDF"));
+    assert!(!txt.contains("forever and ever"));
+
+    state.dismissed_research_ids.insert(sid);
+    let (out_after, _) = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime);
+    assert!(!collect_text(&out_after).contains("Deep Research"));
+}

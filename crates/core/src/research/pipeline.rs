@@ -267,6 +267,7 @@ impl DeepResearchRunner {
 
         // Keep URL snippets from search hits for provenance.
         let mut hit_meta: HashMap<String, (String, String, String)> = HashMap::new();
+        let mut search_errors: Vec<String> = Vec::new();
         for query in session.sub_queries.clone() {
             if cancel.is_cancelled() {
                 return self
@@ -311,7 +312,11 @@ impl DeepResearchRunner {
                             .finish_cancelled(&mut session, &task_id, "Cancelled during web search")
                             .await;
                     }
-                    tracing::warn!(query = %query, error = %err, "deep research search query failed");
+                    let msg = err.to_string();
+                    tracing::warn!(query = %query, error = %msg, "deep research search query failed");
+                    if !search_errors.contains(&msg) {
+                        search_errors.push(msg);
+                    }
                 }
             }
             let msg = format!(
@@ -447,6 +452,40 @@ impl DeepResearchRunner {
             .list_sources(&session.id)
             .await
             .unwrap_or_default();
+        if all_sources.is_empty() && !search_errors.is_empty() {
+            let reason = search_errors[0].clone();
+            session.status = ResearchSessionStatus::Failed;
+            session.error_message = Some(reason.clone());
+            session.updated_at = unix_timestamp_secs();
+            session.completed_at = Some(session.updated_at);
+            let _ = self
+                .deps
+                .research_repo
+                .upsert_session(session.clone())
+                .await;
+            self.persist_job_record(
+                &session,
+                BackgroundJobStatus::Failed,
+                session.current_stage.progress_fraction(),
+                reason.clone(),
+                Some(reason.clone()),
+            )
+            .await;
+            if let Some(ref hook) = self.deps.on_session_update {
+                hook(session.clone());
+            }
+            self.emit_activity(
+                &task_id,
+                session.conversation_id.as_ref(),
+                AgentEventPayload::AgentFailed {
+                    error_code: Some("search_failed".to_owned()),
+                    error: reason.clone(),
+                    recoverable: true,
+                },
+            )
+            .await;
+            return Err(reason);
+        }
         let retrieval_mode = self
             .stage_index(&session.id, &all_sources, cancel.clone())
             .await;
@@ -1247,7 +1286,10 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 }
 
 fn strip_code_fence(raw: &str) -> &str {
-    let trimmed = raw.trim();
+    let mut trimmed = raw.trim();
+    if let Some(end_think) = trimmed.find("</think>") {
+        trimmed = trimmed[end_think + "</think>".len()..].trim();
+    }
     if let Some(after) = trimmed.strip_prefix("```") {
         let body = after.find('\n').map_or(after, |nl| &after[nl + 1..]);
         return body.trim_end().strip_suffix("```").unwrap_or(body).trim();

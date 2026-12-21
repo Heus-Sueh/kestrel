@@ -904,3 +904,72 @@ async fn pipeline_cancels_mid_fetch_and_resumes_without_refetching() {
         "already-fetched URL must not be fetched again on resume"
     );
 }
+
+struct FailingWeb;
+impl WebSearchProvider for FailingWeb {
+    fn search<'a>(
+        &'a self,
+        _: &'a str,
+        _: usize,
+        _: CancellationToken,
+    ) -> BoxFuture<'a, Result<Vec<WebSearchHit>, ProviderError>> {
+        Box::pin(async {
+            Err(ProviderError::ProtocolError {
+                status: Some(429),
+                message: "Web search rate-limited by Exa free tier".to_owned(),
+            })
+        })
+    }
+    fn fetch_page<'a>(
+        &'a self,
+        _: &'a str,
+        _: CancellationToken,
+    ) -> BoxFuture<'a, Result<WebFetchResult, ProviderError>> {
+        Box::pin(async {
+            Err(ProviderError::ProtocolError {
+                status: Some(429),
+                message: "rate limited".to_owned(),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn pipeline_marks_session_failed_when_all_searches_error_and_zero_sources() {
+    let repo = Arc::new(MemResearchRepo::default());
+    let runner = DeepResearchRunner::new(DeepResearchDeps {
+        ai_provider: Arc::new(FakeAi {
+            calls: Arc::new(Mutex::new(Vec::new())),
+            mode: FakeAiMode::Malformed,
+        }),
+        web_search: Arc::new(FailingWeb),
+        research_repo: repo.clone(),
+        jobs_repo: Arc::new(MemJobs::default()),
+        artifact_versions: None,
+        export_files: Arc::new(MemExports::default()),
+        vector_store: None,
+        embedder: None,
+        embedding_model: None,
+        pdf_exporter: None,
+        activity: None,
+        gpu_inference_lock: None,
+        on_session_update: None,
+    });
+    let sid = ResearchSessionId::new_ulid();
+    let err = runner
+        .run(
+            base_req(sid.clone(), "ROCm vs Vulkan"),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("all searches failing must fail honestly");
+    assert!(err.contains("rate-limited"));
+    let saved = repo.get_session(&sid).await.unwrap().unwrap();
+    assert_eq!(saved.status, ResearchSessionStatus::Failed);
+    assert!(
+        saved
+            .error_message
+            .unwrap_or_default()
+            .contains("rate-limited")
+    );
+}
