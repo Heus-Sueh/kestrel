@@ -566,46 +566,9 @@ pub fn generate_study_pack(topic: &str, scope: &SourceScope, now_secs: i64) -> S
         ));
     }
 
-    // 3. >= 5 structured flashcards (spaced-repetition ready, zero LLM on flip/grade).
-    let mut flashcards = Vec::with_capacity(5);
-    let mut templates = extract_flashcard_templates_from_scope(scope, 3);
-    let defaults = [
-        (
-            format!("What is the primary goal covered in {clean_topic}?"),
-            format!("Review the executive summary and main objective anchored in [{primary_ref}]."),
-            1u8,
-        ),
-        (
-            format!("Which source in this notebook anchors key definitions for {clean_topic}?"),
-            format!("Primary reference: [{primary_ref}]."),
-            1u8,
-        ),
-        (
-            "How should Learn Mode handle a question whose answer is missing from SourceScope?"
-                .to_owned(),
-            "State explicitly that the fact is absent from the active notebook sources instead of guessing."
-                .to_owned(),
-            2u8,
-        ),
-        (
-            "What hint progression does the Socratic tutor follow?".to_owned(),
-            "L1 Nudge -> L2 Concept -> L3 Partial Snippet (never handing over the full solution directly)."
-                .to_owned(),
-            2u8,
-        ),
-        (
-            format!("How do you prove mastery of the capstone in {clean_topic}?"),
-            "Pass deterministic verification (`learn__verify_submission` / `CommandSuccess` or quiz check)."
-                .to_owned(),
-            3u8,
-        ),
-    ];
-    for item in defaults {
-        if templates.len() >= 5 {
-            break;
-        }
-        templates.push(item);
-    }
+    // 3. Structured flashcards extracted strictly from real source content (no Kestrel meta-trivia).
+    let mut flashcards = Vec::new();
+    let templates = extract_flashcard_templates_from_scope(scope, 8);
     for (idx, (front, back, difficulty)) in templates.into_iter().enumerate() {
         let src = scope
             .sources
@@ -1045,12 +1008,48 @@ pub struct LearnNotebookStore {
     scopes: Mutex<HashMap<PlanId, SourceScope>>,
     node_meta: Mutex<HashMap<PlanId, Vec<LearnNodeMeta>>>,
     flashcards: Mutex<HashMap<PlanId, Vec<Flashcard>>>,
+    active_plan_id: Mutex<Option<PlanId>>,
+    extracted_texts: Mutex<HashMap<(PlanId, String), String>>,
 }
 
 impl LearnNotebookStore {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn set_active_plan_id(&self, plan_id: Option<PlanId>) {
+        *self
+            .active_plan_id
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = plan_id;
+    }
+
+    #[must_use]
+    pub fn get_active_plan_id(&self) -> Option<PlanId> {
+        self.active_plan_id
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn set_extracted_docs(&self, plan_id: &PlanId, docs: &[ExtractedSourceDoc]) {
+        let mut guard = self
+            .extracted_texts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for doc in docs {
+            guard.insert((plan_id.clone(), doc.source_id.clone()), doc.text.clone());
+        }
+    }
+
+    #[must_use]
+    pub fn get_extracted_text(&self, plan_id: &PlanId, source_id: &str) -> Option<String> {
+        self.extracted_texts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(plan_id.clone(), source_id.to_owned()))
+            .cloned()
     }
 
     pub fn set_scope(&self, scope: SourceScope) {
@@ -1241,9 +1240,12 @@ impl NativeToolProvider for LearnToolProvider {
                     .ok()
                     .flatten()
                     .map(|p| p.id)
+                    .or_else(|| self.store.get_active_plan_id())
                     .unwrap_or_else(|| PlanId::new(format!("learn-{}", cid.as_str())))
             } else {
-                PlanId::new("learn-default")
+                self.store
+                    .get_active_plan_id()
+                    .unwrap_or_else(|| PlanId::new("learn-default"))
             };
 
             let (content, is_error) = match short {
@@ -1260,8 +1262,23 @@ impl NativeToolProvider for LearnToolProvider {
                             let mut excerpts: Vec<String> = Vec::new();
                             let mut matched_meta: Vec<String> = Vec::new();
                             for src in &scope.sources {
-                                let hits = read_source_excerpts(src, query, 4, 128 * 1024);
-                                excerpts.extend(hits);
+                                if let Some(cached_text) =
+                                    self.store.get_extracted_text(&plan_id, &src.id)
+                                {
+                                    excerpts.extend(extract_excerpts_from_text(
+                                        &src.id,
+                                        &cached_text,
+                                        query,
+                                        4,
+                                    ));
+                                } else {
+                                    excerpts.extend(read_source_excerpts(
+                                        src,
+                                        query,
+                                        4,
+                                        128 * 1024,
+                                    ));
+                                }
                                 let q_low = query.to_ascii_lowercase();
                                 if query.is_empty()
                                     || src.label.to_ascii_lowercase().contains(&q_low)
@@ -1459,15 +1476,12 @@ fn query_keywords(query: &str) -> Vec<String> {
 }
 
 /// Reads grounded line-numbered excerpts (`[src-xx, l.N] ...`) strictly from one `SourceRef`.
-fn read_source_excerpts(
-    source: &SourceRef,
+fn extract_excerpts_from_text(
+    source_id: &str,
+    text: &str,
     query: &str,
     max_excerpts: usize,
-    max_bytes: usize,
 ) -> Vec<String> {
-    let Some(text) = read_source_text_bounded(&source.path, max_bytes) else {
-        return Vec::new();
-    };
     let lines: Vec<&str> = text.lines().collect();
     if query.trim().is_empty() {
         return lines
@@ -1475,7 +1489,7 @@ fn read_source_excerpts(
             .enumerate()
             .filter(|(_, l)| !l.trim().is_empty())
             .take(max_excerpts)
-            .map(|(i, l)| format!("[{}, l.{}] {}", source.id, i + 1, l.trim()))
+            .map(|(i, l)| format!("[{}, l.{}] {}", source_id, i + 1, l.trim()))
             .collect();
     }
 
@@ -1505,9 +1519,21 @@ fn read_source_excerpts(
         .take(max_excerpts)
         .map(|(_, idx, line)| {
             let short: String = line.chars().take(240).collect();
-            format!("[{}, l.{}] {short}", source.id, idx + 1)
+            format!("[{}, l.{}] {short}", source_id, idx + 1)
         })
         .collect()
+}
+
+fn read_source_excerpts(
+    source: &SourceRef,
+    query: &str,
+    max_excerpts: usize,
+    max_bytes: usize,
+) -> Vec<String> {
+    let Some(text) = read_source_text_bounded(&source.path, max_bytes) else {
+        return Vec::new();
+    };
+    extract_excerpts_from_text(&source.id, &text, query, max_excerpts)
 }
 
 fn extract_key_lines_from_scope(scope: &SourceScope, limit: usize) -> Vec<String> {
@@ -1638,24 +1664,43 @@ pub struct QuizQuestion {
 /// Builds grounded multiple-choice questions strictly from the notebook's flashcards
 /// (zero extra LLM calls, zero hardcoded trivia). Returns an empty vector when fewer than
 /// 2 distinct cards exist.
+fn is_boilerplate_meta_flashcard(card: &Flashcard) -> bool {
+    let f = card.front.to_ascii_lowercase();
+    let b = card.back.to_ascii_lowercase();
+    f.contains("which source in this notebook anchors key definitions")
+        || f.contains("what is the primary goal covered in")
+        || f.contains("how should learn mode handle a question")
+        || f.contains("what hint progression does the socratic tutor follow")
+        || f.contains("how do you prove mastery of the capstone")
+        || b.contains("l1 nudge -> l2 concept")
+        || b.contains("learn__verify_submission")
+        || b.contains("primary reference: [")
+        || b.contains("review the executive summary and main objective")
+        || b.contains("state explicitly that the fact is absent from the active notebook sources")
+}
+
 #[must_use]
 pub fn build_quiz_from_flashcards(flashcards: &[Flashcard]) -> Vec<QuizQuestion> {
-    if flashcards.len() < 2 {
+    let filtered: Vec<&Flashcard> = flashcards
+        .iter()
+        .filter(|c| !is_boilerplate_meta_flashcard(c))
+        .collect();
+    if filtered.len() < 2 {
         return Vec::new();
     }
-    let mut questions = Vec::with_capacity(flashcards.len());
-    for (idx, card) in flashcards.iter().enumerate() {
+    let mut questions = Vec::with_capacity(filtered.len());
+    for (idx, card) in filtered.iter().enumerate() {
         let correct = card.back.trim();
         let prompt = card.front.trim();
         if prompt.is_empty() || correct.is_empty() {
             continue;
         }
         let mut options = vec![correct.to_owned()];
-        for offset in 1..flashcards.len() {
+        for offset in 1..filtered.len() {
             if options.len() >= 4 {
                 break;
             }
-            let cand = flashcards[(idx + offset) % flashcards.len()].back.trim();
+            let cand = filtered[(idx + offset) % filtered.len()].back.trim();
             if !cand.is_empty() && !options.iter().any(|existing| existing == cand) {
                 options.push(cand.to_owned());
             }
@@ -2334,5 +2379,53 @@ mod quiz_tests {
         let pt = build_study_pack_prompt_with_language("Python", &[], LearnLanguage::PtBr);
         assert!(pt.contains("CRITICAL LANGUAGE REQUIREMENT"));
         assert!(pt.contains("Português do Brasil"));
+    }
+
+    #[test]
+    fn quiz_filters_legacy_boilerplate_meta_flashcards() {
+        let cards = vec![
+            Flashcard {
+                id: "meta-1".into(),
+                plan_id: PlanId::new("p1"),
+                front: "Which source in this notebook anchors key definitions for Python?".into(),
+                back: "Primary reference: [src-01].".into(),
+                difficulty: 1,
+                source_ref: "src-01".into(),
+                ease_factor: 2.5,
+                interval_days: 1,
+                repetitions: 0,
+                due_at: 0,
+                last_correct: None,
+            },
+            Flashcard {
+                id: "meta-2".into(),
+                plan_id: PlanId::new("p1"),
+                front: "What hint progression does the Socratic tutor follow?".into(),
+                back: "L1 Nudge -> L2 Concept -> L3 Partial Snippet".into(),
+                difficulty: 2,
+                source_ref: "src-01".into(),
+                ease_factor: 2.5,
+                interval_days: 1,
+                repetitions: 0,
+                due_at: 0,
+                last_correct: None,
+            },
+        ];
+        assert!(build_quiz_from_flashcards(&cards).is_empty());
+    }
+
+    #[test]
+    fn learn_retrieve_sources_classifies_as_safe_read() {
+        let cls = crate::permissions::classify_tool_operation(
+            "learn",
+            "retrieve_sources",
+            "learn__retrieve_sources",
+            ToolSafetyClass::ReadOnly,
+            &json!({"query": "Python"}),
+            false,
+        );
+        assert_eq!(cls.category, crate::permissions::OperationCategory::Read);
+        assert!(!cls.is_external_mutation);
+        assert!(cls.is_low_risk_validation);
     }
 }

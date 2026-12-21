@@ -75,7 +75,35 @@ fn sample_notebook(id: &str, title: &str) -> LearnNotebookSnapshot {
             label: "rust_ownership.md".into(),
         }],
     );
-    let pack = generate_study_pack(title, &scope, 100);
+    let mut pack = generate_study_pack(title, &scope, 100);
+    pack.flashcards = vec![
+        kestrel_core::learn::Flashcard {
+            id: format!("fc-{plan_id}-1"),
+            plan_id: plan_id.clone(),
+            front: format!("Conceito 1 de {title}?"),
+            back: "Definição ancorada na fonte [src-01].".into(),
+            difficulty: 1,
+            source_ref: "src-01".into(),
+            ease_factor: 2.5,
+            interval_days: 1,
+            repetitions: 0,
+            due_at: 100,
+            last_correct: None,
+        },
+        kestrel_core::learn::Flashcard {
+            id: format!("fc-{plan_id}-2"),
+            plan_id,
+            front: format!("Conceito 2 de {title}?"),
+            back: "Regra prática extraída da fonte [src-01].".into(),
+            difficulty: 2,
+            source_ref: "src-01".into(),
+            ease_factor: 2.5,
+            interval_days: 1,
+            repetitions: 0,
+            due_at: 100,
+            last_correct: None,
+        },
+    ];
     let summary = derive_notebook_summary(&scope, &pack, None, None, 200);
     LearnNotebookSnapshot {
         summary,

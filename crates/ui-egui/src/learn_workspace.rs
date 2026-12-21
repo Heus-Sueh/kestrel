@@ -530,6 +530,10 @@ fn render_socratic_tutor_pane(
                 .active_chat
                 .messages
                 .iter()
+                .filter(|m| {
+                    matches!(m.message.role, MessageRole::User | MessageRole::Assistant)
+                        && !m.message.content.trim().is_empty()
+                })
                 .map(|m| {
                     (
                         m.message.id.clone(),

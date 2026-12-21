@@ -202,12 +202,24 @@ async fn m12_phase1_learn_harness_policy_grounding_and_hints() {
 
 #[test]
 fn m12_phase2_and_phase3_study_pack_sm2_widgets_audio_and_metrics() {
+    let dir = std::env::temp_dir().join(format!("kestrel-m12-pack-{}", ulid::Ulid::new()));
+    let _ = std::fs::create_dir_all(&dir);
+    let md_path = dir.join("rust_book.md");
+    std::fs::write(
+        &md_path,
+        "- Ownership: Every value in Rust has a single owner.\n\
+         - Borrowing: References allow accessing data without taking ownership.\n\
+         - Lifetimes: Annotations ensure references stay valid as long as needed.\n\
+         - Move Semantics: Assigning a non-Copy value transfers ownership.\n\
+         - Slice: A contiguous view into a sequence without owning it.\n",
+    )
+    .expect("write fixture md");
     let scope = SourceScope::new(
         PlanId::new("learn-pack"),
         true,
         vec![SourceRef {
             id: "src-01".into(),
-            path: PathBuf::from("rust_book.md"),
+            path: md_path,
             content_hash: "deadbeef".into(),
             label: "rust_book.md".into(),
         }],
@@ -216,8 +228,14 @@ fn m12_phase2_and_phase3_study_pack_sm2_widgets_audio_and_metrics() {
     let mut pack = generate_study_pack("Rust Ownership", &scope, 1_000);
     assert!(pack.study_guide_markdown.contains("[src-01]"));
     assert!(pack.concept_map_mermaid.starts_with("flowchart TD"));
-    assert!(pack.flashcards.len() >= 5);
+    assert_eq!(pack.flashcards.len(), 5);
     assert!(pack.flashcards.iter().all(|c| !c.source_ref.is_empty()));
+    assert!(
+        pack.flashcards
+            .iter()
+            .all(|c| !c.back.contains("L1 Nudge -> L2 Concept"))
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 
     // Deterministic grading & SM-2 spaced repetition (zero LLM calls).
     assert!(grade_multiple_choice(2, 2).passed);

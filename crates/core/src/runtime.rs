@@ -1577,6 +1577,7 @@ struct RuntimeCtx {
     event_bus: AgentEventBroadcastBus,
     /// Verified session evidence ledger backing `task.complete` checks (Task 96410 §3C).
     evidence_ledger: Arc<SessionEvidenceLedger>,
+    learn_store: Arc<LearnNotebookStore>,
     /// M13: In-memory `Ask`-mode candidate queue tagged with `(project_id, conversation_id)`.
     /// Never persisted to SQLite and dropped cleanly on restart.
     pending_memory_candidates: Arc<StdMutex<Vec<MemoryCandidate>>>,
@@ -1636,6 +1637,7 @@ async fn run_event_loop(
         gpu_inference_lock: Arc::new(tokio::sync::Mutex::new(())),
         event_bus: AgentEventBroadcastBus::default(),
         evidence_ledger,
+        learn_store,
         pending_memory_candidates: Arc::new(StdMutex::new(Vec::new())),
         last_failed_tool_by_conv: Arc::new(StdMutex::new(HashMap::new())),
         harness_overrides: Arc::new(StdMutex::new(HashMap::new())),
@@ -3375,6 +3377,10 @@ async fn handle_generate_learn_study_pack_cmd(
     }
 
     let extracted_sources = extracted_docs.len();
+    ctx.learn_store.set_active_plan_id(Some(plan_id.clone()));
+    ctx.learn_store.set_scope(scope.clone());
+    ctx.learn_store
+        .set_extracted_docs(&plan_id, &extracted_docs);
     let mut generated_pack: Option<crate::learn::StudyPack> = None;
     let mut used_model = false;
 
@@ -3655,6 +3661,9 @@ async fn handle_dispatch_learn_home_action_cmd(
                     },
                 )
                 .await;
+                ctx.learn_store
+                    .set_active_plan_id(Some(nb.summary.plan_id.clone()));
+                ctx.learn_store.set_scope(nb.scope.clone());
                 emit_learn_notebook_conversation(ctx, &nb).await;
             }
         }
@@ -3817,6 +3826,9 @@ async fn create_learn_notebook_cmd(
         audio_overview: None,
     };
     handle_load_learn_notebooks_cmd(ctx).await;
+    ctx.learn_store
+        .set_active_plan_id(Some(snapshot.summary.plan_id.clone()));
+    ctx.learn_store.set_scope(snapshot.scope.clone());
     emit_ignoring_closed(
         ctx,
         ControlEvent::LearnNotebookOpened {

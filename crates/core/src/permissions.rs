@@ -500,6 +500,8 @@ pub fn classify_tool_operation(
     let is_native_coding = server_id == "native-coding" || lower_q.starts_with("coding__");
     let is_native_work = server_id == "native-work" || lower_q.starts_with("work__");
     let is_native_web = server_id == "native-web" || lower_q.starts_with("web__");
+    let is_native_learn =
+        server_id == "learn" || server_id == "native-learn" || lower_q.starts_with("learn__");
 
     // 1. Permission-changing tools or commands always classify as Permission.
     if lower_t.contains("permission")
@@ -606,12 +608,22 @@ pub fn classify_tool_operation(
     }
 
     // 5. External MCP connectors (non-native).
-    if !is_native_coding && !is_native_work {
+    if !is_native_coding && !is_native_work && !is_native_learn {
         return ToolOperationClassification {
             category: OperationCategory::External,
             is_staged_artifact: false,
             is_external_mutation: true,
             is_low_risk_validation: false,
+        };
+    }
+
+    // Native Learn tools operate strictly inside the learner's locked local SourceScope.
+    if is_native_learn {
+        return ToolOperationClassification {
+            category: OperationCategory::Read,
+            is_staged_artifact: false,
+            is_external_mutation: false,
+            is_low_risk_validation: true,
         };
     }
 
