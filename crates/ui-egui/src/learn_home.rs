@@ -336,6 +336,17 @@ fn render_create_notebook_card(
                 tokens,
                 "kestrel_learn_create_model_picker",
             );
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("Idioma:")
+                    .small()
+                    .color(tokens.text_secondary),
+            );
+            crate::learn_workspace::render_learn_language_picker(
+                ui,
+                state,
+                "kestrel_learn_create_lang_picker",
+            );
         });
         ui.add_space(10.0);
         ui.horizontal(|ui| {

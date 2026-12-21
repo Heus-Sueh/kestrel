@@ -2890,6 +2890,7 @@ async fn dispatch_command(
             scope,
             provider_id,
             model_id,
+            language,
         } => {
             let task_ctx = ctx.clone();
             let cancel = ctx.shutdown_token.child_token();
@@ -2901,6 +2902,7 @@ async fn dispatch_command(
                     scope,
                     provider_id,
                     model_id,
+                    language,
                     cancel,
                 )
                 .await;
@@ -3320,6 +3322,7 @@ async fn handle_load_learn_notebooks_cmd(ctx: &RuntimeCtx) {
     }
 }
 
+#[expect(clippy::too_many_arguments)]
 async fn handle_generate_learn_study_pack_cmd(
     ctx: &RuntimeCtx,
     plan_id: PlanId,
@@ -3327,6 +3330,7 @@ async fn handle_generate_learn_study_pack_cmd(
     scope: crate::learn::SourceScope,
     provider_id: Option<ProviderId>,
     model_id: Option<ModelId>,
+    language: crate::learn::LearnLanguage,
     cancel: CancellationToken,
 ) {
     const MAX_SOURCE_READ_BYTES: usize = 32 * 1024 * 1024;
@@ -3403,7 +3407,11 @@ async fn handle_generate_learn_study_pack_cmd(
 
         if load_ok {
             let clean_topic = crate::learn::strip_learn_prefix(&topic).to_owned();
-            let prompt = crate::learn::build_study_pack_prompt(&clean_topic, &extracted_docs);
+            let prompt = crate::learn::build_study_pack_prompt_with_language(
+                &clean_topic,
+                &extracted_docs,
+                language,
+            );
             let schema_fmt = crate::domain::ResponseFormat::JsonSchema {
                 name: "kestrel_study_pack".to_owned(),
                 description: Some("Structured Study Pack grounded in notebook sources".to_owned()),

@@ -670,6 +670,7 @@ pub enum AppCommand {
         scope: crate::learn::SourceScope,
         provider_id: Option<ProviderId>,
         model_id: Option<ModelId>,
+        language: crate::learn::LearnLanguage,
     },
     /// Runs optional CPU Audio Overview script/TTS planning off the UI thread.
     GenerateLearnAudioOverview {

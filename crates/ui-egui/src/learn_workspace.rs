@@ -31,6 +31,23 @@ use crate::markdown::{MarkdownBlockCache, MarkdownRenderStyle};
 use crate::state::{LearnSidebarTab, UiViewState};
 use crate::theme::ThemeTokens;
 
+/// Renders a compact language selector controlling the output language of generated Study Packs
+/// and guided tutor replies (`Auto`, `Português (BR)`, `English`, `Español`, `Français`).
+pub(crate) fn render_learn_language_picker(ui: &mut Ui, state: &mut UiViewState, id_salt: &str) {
+    use kestrel_core::learn::LearnLanguage;
+    egui::ComboBox::from_id_salt(id_salt)
+        .selected_text(state.learn_output_language.label())
+        .width(126.0)
+        .show_ui(ui, |ui| {
+            for lang in LearnLanguage::ALL {
+                let selected = state.learn_output_language == lang;
+                if ui.selectable_label(selected, lang.label()).clicked() {
+                    state.learn_output_language = lang;
+                }
+            }
+        });
+}
+
 /// Renders a compact model picker listing installed chat/text-generation models.
 /// Selection is lazy: the chosen model loads automatically on the first message sent.
 pub(crate) fn render_learn_model_picker(
@@ -255,6 +272,7 @@ pub fn render_learn_workspace(
                             scope,
                             provider_id,
                             model_id,
+                            language: state.learn_output_language,
                         });
                     }
 
@@ -275,6 +293,7 @@ pub fn render_learn_workspace(
                         state.learn_sources_drawer_open = !state.learn_sources_drawer_open;
                     }
 
+                    render_learn_language_picker(ui, state, "kestrel_learn_ws_lang_picker");
                     render_learn_model_picker(ui, state, tokens, "kestrel_learn_ws_model_picker");
                 });
             });
@@ -781,8 +800,12 @@ fn send_learn_tutor_prompt(
             harness: Some(kestrel_core::harness::HarnessId::Learn),
         });
     }
+    let full_prompt = match state.learn_output_language.tutor_directive() {
+        Some(dir) => format!("{prompt}\n\n{dir}"),
+        None => prompt,
+    };
     let mut cmds = Vec::new();
-    state.active_chat.composer_text = prompt;
+    state.active_chat.composer_text = full_prompt;
     state.submit_composer(&mut cmds);
     for cmd in cmds {
         on_command(cmd);

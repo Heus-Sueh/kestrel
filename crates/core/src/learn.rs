@@ -1802,9 +1802,80 @@ pub fn study_pack_json_schema() -> serde_json::Value {
     })
 }
 
+/// Target output language for generated Learn Study Packs and guided tutor prompts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LearnLanguage {
+    #[default]
+    Auto,
+    PtBr,
+    En,
+    Es,
+    Fr,
+}
+
+impl LearnLanguage {
+    pub const ALL: [Self; 5] = [Self::Auto, Self::PtBr, Self::En, Self::Es, Self::Fr];
+
+    /// User-facing selector label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::PtBr => "Português (BR)",
+            Self::En => "English",
+            Self::Es => "Español",
+            Self::Fr => "Français",
+        }
+    }
+
+    /// Explicit instruction injected into generation prompts when a language is pinned.
+    #[must_use]
+    pub const fn prompt_instruction(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => None,
+            Self::PtBr => Some(
+                "CRITICAL LANGUAGE REQUIREMENT: Write ALL titles, summaries, study_guide_markdown, flashcard fronts, and flashcard backs strictly in Brazilian Portuguese (Português do Brasil), even if the sources or schema examples are in another language.",
+            ),
+            Self::En => Some(
+                "CRITICAL LANGUAGE REQUIREMENT: Write ALL titles, summaries, study_guide_markdown, flashcard fronts, and flashcard backs strictly in English, even if the sources are in another language.",
+            ),
+            Self::Es => Some(
+                "CRITICAL LANGUAGE REQUIREMENT: Write ALL titles, summaries, study_guide_markdown, flashcard fronts, and flashcard backs strictly in Spanish (Español), even if the sources or schema examples are in another language.",
+            ),
+            Self::Fr => Some(
+                "CRITICAL LANGUAGE REQUIREMENT: Write ALL titles, summaries, study_guide_markdown, flashcard fronts, and flashcard backs strictly in French (Français), even if the sources or schema examples are in another language.",
+            ),
+        }
+    }
+
+    /// Short suffix for interactive tutor prompts when a language is pinned.
+    #[must_use]
+    pub const fn tutor_directive(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => None,
+            Self::PtBr => Some("(Responda em Português do Brasil.)"),
+            Self::En => Some("(Respond in English.)"),
+            Self::Es => Some("(Responde en Español.)"),
+            Self::Fr => Some("(Réponds en Français.)"),
+        }
+    }
+}
+
 /// Builds a concise, small-model-friendly JSON prompt grounded strictly in `docs`.
 #[must_use]
 pub fn build_study_pack_prompt(topic: &str, docs: &[ExtractedSourceDoc]) -> String {
+    build_study_pack_prompt_with_language(topic, docs, LearnLanguage::Auto)
+}
+
+/// Builds a concise, small-model-friendly JSON prompt grounded strictly in `docs`
+/// with an explicit output language override when `language` is not [`LearnLanguage::Auto`].
+#[must_use]
+pub fn build_study_pack_prompt_with_language(
+    topic: &str,
+    docs: &[ExtractedSourceDoc],
+    language: LearnLanguage,
+) -> String {
     let clean_topic = strip_learn_prefix(topic);
     let mut remaining = MAX_TOTAL_PROMPT_SOURCE_CHARS;
     let mut excerpts = String::new();
@@ -1830,9 +1901,13 @@ pub fn build_study_pack_prompt(topic: &str, docs: &[ExtractedSourceDoc]) -> Stri
     } else {
         excerpts
     };
+    let lang_block = language
+        .prompt_instruction()
+        .map(|s| format!("{s}\n"))
+        .unwrap_or_default();
 
     format!(
-        "Create a Study Pack for the topic: \"{clean_topic}\".\n\
+        "{lang_block}Create a Study Pack for the topic: \"{clean_topic}\".\n\
          Example valid JSON shape:\n\
          {{\"study_guide_markdown\":\"# Intro\\n- Concept [src-01]\",\"lessons\":[{{\"title\":\"Basics\",\"kind\":\"study_guide\",\"summary\":\"Understand fundamentals\"}}],\"flashcards\":[{{\"front\":\"What is X?\",\"back\":\"X is ... [src-01]\",\"source_ref\":\"[src-01]\"}}]}}\n\
          \nSource Excerpts:{source_block}"
@@ -2249,5 +2324,15 @@ mod quiz_tests {
             assert_eq!(q.source_ref, cards[i].source_ref);
         }
         assert!(build_quiz_from_flashcards(&cards[..1]).is_empty());
+    }
+
+    #[test]
+    fn study_pack_prompt_injects_language_directive_when_pinned() {
+        let auto = build_study_pack_prompt_with_language("Python", &[], LearnLanguage::Auto);
+        assert!(!auto.contains("CRITICAL LANGUAGE REQUIREMENT"));
+
+        let pt = build_study_pack_prompt_with_language("Python", &[], LearnLanguage::PtBr);
+        assert!(pt.contains("CRITICAL LANGUAGE REQUIREMENT"));
+        assert!(pt.contains("Português do Brasil"));
     }
 }
