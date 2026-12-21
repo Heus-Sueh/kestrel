@@ -1028,7 +1028,7 @@ impl PermissionManager {
                 if req.category == OperationCategory::Read
                     && matches!(
                         req.server_id.as_str(),
-                        "native-coding" | "native-work" | "native-learn"
+                        "native-coding" | "native-work" | "native-learn" | "learn"
                     )
                 {
                     return PermissionDecision::Allow {

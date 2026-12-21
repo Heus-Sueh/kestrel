@@ -2448,7 +2448,7 @@ mod quiz_tests {
                 conversation_id: None,
                 project_id: None,
                 project_label: None,
-                server_id: "native-learn".to_owned(),
+                server_id: "learn".to_owned(),
                 server_name: "Learn Mode".to_owned(),
                 tool_name: "retrieve_sources".to_owned(),
                 qualified_name: "learn__retrieve_sources".to_owned(),
