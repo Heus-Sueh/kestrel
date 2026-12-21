@@ -333,7 +333,7 @@ Architectural invariants preserved across every milestone below:
 
 ---
 
-## M14 — Deep Research Agent *(Active — In Design)*
+## M14 — Deep Research Agent *(Implemented)*
 
 - **Goal:** Support thorough multi-source web research inside projects with evidence-backed verification, contradiction detection, and resumable reports.
 - **Deliverables:**

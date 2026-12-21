@@ -1030,8 +1030,8 @@ mod tests {
 
             // Stalled Core task must have been aborted (dropping its CoreDependencies Arc clones)
             // and SqliteStore must already be shut down and WAL-checkpointed without manual cleanup.
-            // Remaining 20 refs: ctx.sqlite + ctx.deps.{conversations, providers, model_settings, assistants, projects, goal_contracts, agent_events, resources, plans, learn, memory_repo, vector_store, working_memory, artifact_versions, permission_audit, staged_edits_repo, jobs, skills_repo, mcp_servers}.
-            assert_eq!(Arc::strong_count(&ctx.sqlite), 20);
+            // Remaining 21 refs: ctx.sqlite + ctx.deps.{conversations, providers, model_settings, assistants, projects, goal_contracts, agent_events, resources, plans, learn, memory_repo, vector_store, working_memory, artifact_versions, permission_audit, staged_edits_repo, jobs, research_repo, skills_repo, mcp_servers}.
+            assert_eq!(Arc::strong_count(&ctx.sqlite), 21);
             assert!(matches!(
                 ctx.sqlite.list_conversations().await,
                 Err(StorageError::WorkerUnavailable)

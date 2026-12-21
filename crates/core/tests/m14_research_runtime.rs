@@ -432,8 +432,10 @@ fn slash_research_parses_with_and_without_args() {
 
 #[tokio::test]
 async fn start_requires_approval_even_when_web_disabled_and_exports_all_formats() {
-    let mut settings = AppSettings::default();
-    settings.web_search_enabled = false;
+    let settings = AppSettings {
+        web_search_enabled: false,
+        ..AppSettings::default()
+    };
     let provider_id = ProviderId::new("remote-ok");
     let provider_cfg = ProviderConfig {
         id: provider_id.clone(),

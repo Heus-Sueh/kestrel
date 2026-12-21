@@ -34,8 +34,9 @@ use kestrel_core::ports::storage::{
     AgentEventRepository, ArtifactVersionRepository, AssistantRepository, BackgroundJobRepository,
     ConversationRepository, GoalContractRepository, LearnRepository, McpServerRepository,
     MemoryRepository, ModelSettingsRepository, PermissionAuditRepository, PlanRepository,
-    ProjectRepository, ProviderRepository, ResearchRepository, ResourceRepository,
-    SkillAndTemplateRepository, StagedEditRepository, VectorStore, WorkingMemoryRepository,
+    ProjectRepository, ProviderRepository, ResearchChunkHit, ResearchRepository,
+    ResourceRepository, SkillAndTemplateRepository, StagedEditRepository, VectorStore,
+    WorkingMemoryRepository,
 };
 use kestrel_core::research::{
     ClaimCitation, ClaimVerificationStatus, ConfidenceLevel, ResearchBudget, ResearchClaimId,
@@ -571,8 +572,7 @@ enum DbRequest {
         session_id: ResearchSessionId,
         query: String,
         limit: usize,
-        reply:
-            oneshot::Sender<Result<Vec<(ResearchSourceId, String, String, String)>, StorageError>>,
+        reply: oneshot::Sender<Result<Vec<ResearchChunkHit>, StorageError>>,
     },
     DeleteMemory {
         id: MemoryId,

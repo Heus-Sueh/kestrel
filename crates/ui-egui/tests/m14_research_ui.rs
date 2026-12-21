@@ -106,8 +106,10 @@ fn research_card_simple_vs_advanced_and_zero_idle_repaints() {
     let mut cache = MarkdownBlockCache::default();
     let mut ime = false;
     let mut state = UiViewState::default();
-    state.settings = AppSettings::default();
-    state.settings.advanced_mode = false;
+    state.settings = AppSettings {
+        advanced_mode: false,
+        ..AppSettings::default()
+    };
     state.research_sessions.push(ResearchSessionRecord {
         id: ResearchSessionId::new("rs-1"),
         project_id: None,

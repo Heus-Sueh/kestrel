@@ -831,7 +831,7 @@ impl DeepResearchRunner {
                 self.deps.embedding_model.as_ref(),
             )
             && let Ok(q_vecs) = embedder
-                .embed(model_id, &[session.topic.clone()], cancel)
+                .embed(model_id, std::slice::from_ref(&session.topic), cancel)
                 .await
             && let Some(q_vec) = q_vecs.first()
         {

@@ -198,12 +198,14 @@ impl WebSearchProvider for FakeWeb {
     }
 }
 
+type StoredChunk = (String, ResearchSourceId, String, String, String);
+
 #[derive(Default)]
 struct MemResearchRepo {
     sessions: Mutex<HashMap<String, ResearchSessionRecord>>,
     sources: Mutex<HashMap<String, Vec<ResearchSourceRecord>>>,
     claims: Mutex<HashMap<String, Vec<ResearchClaimRecord>>>,
-    chunks: Mutex<Vec<(String, ResearchSourceId, String, String, String)>>,
+    chunks: Mutex<Vec<StoredChunk>>,
 }
 
 impl ResearchRepository for MemResearchRepo {

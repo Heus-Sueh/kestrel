@@ -686,6 +686,9 @@ pub trait StagedEditRepository: Send + Sync {
     ) -> BoxFuture<'a, Result<(), StorageError>>;
 }
 
+/// `(source_id, url, title, content)` hit returned by `ResearchRepository::search_chunks_fts`.
+pub type ResearchChunkHit = (ResearchSourceId, String, String, String);
+
 /// Repository port for Deep Research sessions, fetched sources, verified claims,
 /// and FTS5 lexical chunk search (`M14`, SQLite `v14`).
 pub trait ResearchRepository: Send + Sync {
@@ -751,7 +754,7 @@ pub trait ResearchRepository: Send + Sync {
         session_id: &'a ResearchSessionId,
         query: &'a str,
         limit: usize,
-    ) -> BoxFuture<'a, Result<Vec<(ResearchSourceId, String, String, String)>, StorageError>>;
+    ) -> BoxFuture<'a, Result<Vec<ResearchChunkHit>, StorageError>>;
 }
 
 /// Port for atomic UTF-8 export writes and size-bounded import reads outside `kestrel-core`.
