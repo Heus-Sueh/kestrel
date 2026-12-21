@@ -2330,7 +2330,11 @@ impl UiViewState {
                 conversation,
                 messages,
             } => {
-                if !self.open_session_tabs.contains(&conversation.id) {
+                let is_learn_conv = self
+                    .learn_notebooks
+                    .iter()
+                    .any(|n| n.summary.conversation_id.as_ref() == Some(&conversation.id));
+                if !is_learn_conv && !self.open_session_tabs.contains(&conversation.id) {
                     self.open_session_tabs.push(conversation.id.clone());
                     if self.open_session_tabs.len() > 12 {
                         self.open_session_tabs.remove(0);
@@ -5305,6 +5309,12 @@ impl UiViewState {
         self.conversations
             .iter()
             .filter(|c| self.show_archived_conversations || !c.archived)
+            .filter(|c| {
+                !self
+                    .learn_notebooks
+                    .iter()
+                    .any(|n| n.summary.conversation_id.as_ref() == Some(&c.id))
+            })
             .filter(|c| match &self.active_project_id {
                 Some(pid) => c.project_id.as_ref() == Some(pid),
                 None => true,

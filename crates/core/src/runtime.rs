@@ -1840,6 +1840,7 @@ async fn dispatch_command(
                     )
                     .await;
                 }
+                handle_load_learn_notebooks_cmd(ctx).await;
                 for (provider_id, reason) in startup_issues {
                     emit_ignoring_closed(
                         ctx,
@@ -2839,6 +2840,14 @@ async fn dispatch_command(
             });
         }
         AppCommand::DeleteLearnNotebook { plan_id } => {
+            let linked_conv_id = ctx
+                .deps
+                .plans
+                .get_plan(&plan_id)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|p| p.session_id);
             if let Err(err) = ctx.deps.learn.delete_source_scope(&plan_id).await {
                 emit_ignoring_closed(
                     ctx,
@@ -2849,6 +2858,9 @@ async fn dispatch_command(
                 )
                 .await;
             } else {
+                if let Some(conv_id) = linked_conv_id {
+                    let _ = ctx.deps.conversations.delete_conversation(&conv_id).await;
+                }
                 emit_ignoring_closed(ctx, ControlEvent::LearnNotebookDeleted { plan_id }).await;
                 handle_load_learn_notebooks_cmd(ctx).await;
             }
@@ -3612,10 +3624,11 @@ async fn handle_dispatch_learn_home_action_cmd(
                 emit_ignoring_closed(
                     ctx,
                     ControlEvent::LearnNotebookOpened {
-                        notebook: Box::new(nb),
+                        notebook: Box::new(nb.clone()),
                     },
                 )
                 .await;
+                emit_learn_notebook_conversation(ctx, &nb).await;
             }
         }
         crate::learn::LearnHomeAction::StartDailyReview => {
@@ -3638,10 +3651,11 @@ async fn handle_dispatch_learn_home_action_cmd(
                     emit_ignoring_closed(
                         ctx,
                         ControlEvent::LearnNotebookOpened {
-                            notebook: Box::new(nb),
+                            notebook: Box::new(nb.clone()),
                         },
                     )
                     .await;
+                    emit_learn_notebook_conversation(ctx, &nb).await;
                 }
             }
         }
@@ -3673,6 +3687,33 @@ async fn handle_dispatch_learn_home_action_cmd(
             let mut pack = crate::learn::generate_study_pack(&clean_topic, &scope, now);
             pack.plan.id = plan_id.clone();
             pack.plan.project_id = project_id.clone();
+            let learn_conv = ConversationRecord {
+                id: ConversationId::new_ulid(),
+                title: clean_topic.clone(),
+                project_id: project_id.clone(),
+                provider_id: None,
+                model_id: None,
+                assistant_id: None,
+                active_leaf_message_id: None,
+                system_prompt: String::new(),
+                params: SamplingParams::default(),
+                archived: false,
+                created_at: now,
+                updated_at: now,
+            };
+            if ctx
+                .deps
+                .conversations
+                .create_conversation(learn_conv.clone())
+                .await
+                .is_ok()
+            {
+                pack.plan.session_id = Some(learn_conv.id.clone());
+                ctx.harness_overrides
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(learn_conv.id, crate::harness::HarnessId::Learn);
+            }
             let summary = crate::learn::derive_notebook_summary(
                 &scope,
                 &pack,
@@ -3702,11 +3743,46 @@ async fn handle_dispatch_learn_home_action_cmd(
             emit_ignoring_closed(
                 ctx,
                 ControlEvent::LearnNotebookOpened {
-                    notebook: Box::new(snapshot),
+                    notebook: Box::new(snapshot.clone()),
                 },
             )
             .await;
+            emit_learn_notebook_conversation(ctx, &snapshot).await;
         }
+    }
+}
+
+async fn emit_learn_notebook_conversation(
+    ctx: &RuntimeCtx,
+    notebook: &crate::learn::LearnNotebookSnapshot,
+) {
+    let Some(conv_id) = notebook.summary.conversation_id.as_ref().or(notebook
+        .pack
+        .plan
+        .session_id
+        .as_ref())
+    else {
+        return;
+    };
+    ctx.harness_overrides
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(conv_id.clone(), crate::harness::HarnessId::Learn);
+    if let Ok(Some(conversation)) = ctx.deps.conversations.get_conversation(conv_id).await {
+        let messages = ctx
+            .deps
+            .conversations
+            .list_all_messages(conv_id)
+            .await
+            .unwrap_or_default();
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ConversationLoaded {
+                conversation,
+                messages,
+            },
+        )
+        .await;
     }
 }
 

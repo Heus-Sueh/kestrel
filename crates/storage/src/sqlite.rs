@@ -3046,6 +3046,12 @@ fn handle_list_conversations(conn: &Connection) -> Result<Vec<ConversationSummar
         .prepare(
             "SELECT id, title, project_id, provider_id, model_id, active_leaf_message_id, archived, created_at, updated_at
              FROM conversations
+             WHERE id NOT IN (
+                 SELECT ep.session_id
+                 FROM execution_plans ep
+                 INNER JOIN learn_source_scopes lss ON lss.plan_id = ep.id
+                 WHERE ep.session_id IS NOT NULL
+             )
              ORDER BY updated_at DESC, created_at DESC, rowid DESC",
         )
         .map_err(map_db_err)?;

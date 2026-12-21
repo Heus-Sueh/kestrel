@@ -278,3 +278,74 @@ fn learn_workspace_renders_top_strip_citations_hint_bar_and_four_tabs_zero_idle_
         );
     }
 }
+
+#[test]
+fn learn_notebook_conversations_stay_hidden_from_sidebar_and_tabs() {
+    let mut state = UiViewState::default();
+    let regular_id = ConversationId::new("c-regular");
+    let learn_conv_id = ConversationId::new("c-learn-hidden");
+
+    let mut nb = sample_notebook("learn-hidden-1", "Álgebra Linear");
+    nb.summary.conversation_id = Some(learn_conv_id.clone());
+    nb.pack.plan.session_id = Some(learn_conv_id.clone());
+
+    state.apply_control_event(ControlEvent::InitialStateLoaded {
+        settings: AppSettings::default(),
+        conversations: vec![
+            kestrel_core::domain::ConversationSummary {
+                id: regular_id.clone(),
+                title: "Chat normal".into(),
+                project_id: None,
+                provider_id: None,
+                model_id: None,
+                active_leaf_message_id: None,
+                archived: false,
+                created_at: 1,
+                updated_at: 1,
+            },
+            kestrel_core::domain::ConversationSummary {
+                id: learn_conv_id.clone(),
+                title: "Álgebra Linear".into(),
+                project_id: None,
+                provider_id: None,
+                model_id: None,
+                active_leaf_message_id: None,
+                archived: false,
+                created_at: 2,
+                updated_at: 2,
+            },
+        ],
+        providers: Vec::new(),
+    });
+    state.apply_control_event(ControlEvent::LearnNotebookOpened {
+        notebook: Box::new(nb),
+    });
+    state.apply_control_event(ControlEvent::ConversationLoaded {
+        conversation: ConversationRecord {
+            id: learn_conv_id.clone(),
+            title: "Álgebra Linear".into(),
+            project_id: None,
+            provider_id: None,
+            model_id: None,
+            assistant_id: None,
+            active_leaf_message_id: None,
+            system_prompt: String::new(),
+            params: SamplingParams::default(),
+            archived: false,
+            created_at: 2,
+            updated_at: 2,
+        },
+        messages: Vec::new(),
+    });
+
+    let visible: Vec<&str> = state
+        .visible_conversations_for_sidebar()
+        .into_iter()
+        .map(|c| c.id.as_str())
+        .collect();
+    assert_eq!(visible, vec![regular_id.as_str()]);
+    assert!(
+        !state.open_session_tabs.contains(&learn_conv_id),
+        "Learn notebook conversation must not appear in global session tabs"
+    );
+}
