@@ -4107,15 +4107,17 @@ async fn handle_generate_learn_study_pack_cmd(
         crate::learn::generate_study_pack_from_extracted_docs(&topic, &scope, &extracted_docs, now)
     });
     pack.plan.id = plan_id.clone();
-    let prev_rev = ctx
-        .deps
-        .plans
-        .get_plan(&plan_id)
-        .await
-        .ok()
-        .flatten()
-        .map_or(0, |p| p.revision);
+    let prev_plan = ctx.deps.plans.get_plan(&plan_id).await.ok().flatten();
+    let prev_rev = prev_plan.as_ref().map_or(0, |p| p.revision);
     pack.plan.revision = prev_rev.saturating_add(1);
+    if let Some(prev) = prev_plan {
+        if pack.plan.session_id.is_none() {
+            pack.plan.session_id = prev.session_id;
+        }
+        if pack.plan.project_id.is_none() {
+            pack.plan.project_id = prev.project_id;
+        }
+    }
 
     let _ = ctx.deps.plans.upsert_plan(pack.plan.clone()).await;
     let _ = ctx.deps.learn.save_source_scope(scope.clone()).await;
@@ -4148,13 +4150,14 @@ async fn handle_generate_learn_study_pack_cmd(
         ctx,
         ControlEvent::LearnStudyPackGenerated {
             plan_id,
-            notebook: Box::new(notebook),
+            notebook: Box::new(notebook.clone()),
             used_model,
             extracted_sources,
             warning,
         },
     )
     .await;
+    emit_learn_notebook_conversation(ctx, &notebook).await;
     handle_load_learn_notebooks_cmd(ctx).await;
 }
 
@@ -4202,9 +4205,19 @@ async fn handle_save_learn_notebook_cmd(
     scope: crate::learn::SourceScope,
     node_meta: Vec<crate::learn::LearnNodeMeta>,
     flashcards: Vec<crate::learn::Flashcard>,
-    plan: ExecutionPlan,
+    mut plan: ExecutionPlan,
 ) {
     let plan_id = scope.plan_id.clone();
+    if (plan.session_id.is_none() || plan.project_id.is_none())
+        && let Ok(Some(prev)) = ctx.deps.plans.get_plan(&plan_id).await
+    {
+        if plan.session_id.is_none() {
+            plan.session_id = prev.session_id;
+        }
+        if plan.project_id.is_none() {
+            plan.project_id = prev.project_id;
+        }
+    }
     if let Err(err) = ctx.deps.plans.upsert_plan(plan).await {
         emit_ignoring_closed(
             ctx,

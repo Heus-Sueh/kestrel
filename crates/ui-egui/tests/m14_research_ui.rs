@@ -226,4 +226,36 @@ fn failed_or_multiline_research_card_truncates_shows_error_hides_exports_and_dis
     state.dismissed_research_ids.insert(sid);
     let (out_after, _) = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime);
     assert!(!collect_text(&out_after).contains("Deep Research"));
+
+    // Terminal orphan sessions loaded from SQLite on restart stay hidden on New Chat.
+    let mut restarted = UiViewState::default();
+    let old_orphan = ResearchSessionRecord {
+        id: ResearchSessionId::new("rs-old-orphan"),
+        project_id: None,
+        conversation_id: None,
+        job_id: None,
+        provider_id: ProviderId::new("lemonade"),
+        model_id: ModelId::new("m1"),
+        topic: "Old finished run".to_owned(),
+        status: ResearchSessionStatus::Completed,
+        current_stage: ResearchStage::PersistArtifacts,
+        retrieval_mode: RetrievalMode::Fts5Only,
+        sub_queries: Vec::new(),
+        executed_queries: Vec::new(),
+        pending_urls: Vec::new(),
+        budget: ResearchBudget::default(),
+        budget_used: ResearchBudgetUsed::default(),
+        report_markdown: String::new(),
+        report_artifact_version_id: None,
+        summary: ResearchSummary::default(),
+        error_message: None,
+        created_at: 100,
+        updated_at: 101,
+        completed_at: Some(101),
+    };
+    restarted.apply_control_event(kestrel_core::events::ControlEvent::ResearchSessionsLoaded(
+        vec![old_orphan],
+    ));
+    let (out_restart, _) = run_frame(&ctx, &mut restarted, &info, &mut cache, &mut ime);
+    assert!(!collect_text(&out_restart).contains("Old finished run"));
 }

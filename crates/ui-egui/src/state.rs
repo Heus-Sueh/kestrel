@@ -3299,6 +3299,16 @@ impl UiViewState {
                 self.memory_status_notice = Some(format!("Memory error: {message}"));
             }
             ControlEvent::ResearchSessionsLoaded(sessions) => {
+                // Hide finished/failed/cancelled orphan sessions from prior app runs on New Chat
+                // while still keeping active runs visible and project/chat-linked reports accessible.
+                for s in &sessions {
+                    if s.status.is_terminal()
+                        && s.conversation_id.is_none()
+                        && s.project_id.is_none()
+                    {
+                        self.dismissed_research_ids.insert(s.id.clone());
+                    }
+                }
                 self.research_sessions = sessions;
             }
             ControlEvent::ResearchSessionUpdated(record) => {
