@@ -734,6 +734,27 @@ pub enum AppCommand {
         content: String,
         source_ref: String,
     },
+    /// M14: Starts a budgeted Deep Research run gated by a single runtime-driven approval modal.
+    StartDeepResearch {
+        conversation_id: Option<ConversationId>,
+        project_id: Option<ProjectId>,
+        provider_id: ProviderId,
+        model_id: ModelId,
+        topic: String,
+        budget: crate::research::ResearchBudget,
+    },
+    /// M14: Resumes a saved Deep Research session (prompts only when extending scope/budget).
+    ResumeDeepResearch {
+        session_id: crate::research::ResearchSessionId,
+        additional_query: Option<String>,
+        extra_budget: Option<crate::research::ResearchBudget>,
+    },
+    /// M14: Exports a persisted Deep Research report atomically (Markdown, JSON, or PDF).
+    ExportResearchReport {
+        session_id: crate::research::ResearchSessionId,
+        format: crate::research::ResearchExportFormat,
+        destination_path: PathBuf,
+    },
     /// Cancels active background work and cleanly shuts down the core runtime.
     Shutdown,
 }
@@ -1102,6 +1123,16 @@ pub enum ControlEvent {
     },
     /// M13: Memory operation validation or storage failure surfaced cleanly.
     MemoryOperationFailed { message: String },
+    /// M14: Recent persisted Deep Research sessions loaded at startup.
+    ResearchSessionsLoaded(Vec<crate::research::ResearchSessionRecord>),
+    /// M14: Updated checkpoint snapshot for a Deep Research session.
+    ResearchSessionUpdated(crate::research::ResearchSessionRecord),
+    /// M14: Report export succeeded atomically.
+    ResearchReportExported {
+        session_id: crate::research::ResearchSessionId,
+        format: crate::research::ResearchExportFormat,
+        destination_path: String,
+    },
     /// Non-fatal operational or validation error banner surfaced to the UI.
     ErrorBanner(String),
     /// Core runtime loop has cancelled child tasks and is ready to join.

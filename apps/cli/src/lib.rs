@@ -8,7 +8,7 @@ pub mod runtime;
 
 pub use args::{
     ChatArgs, CliCommand, CliParseError, EvalArgs, GlobalOptions, HELP_TEXT, ParsedCli,
-    ToolApprovalPolicy, parse_args,
+    ResearchArgs, ToolApprovalPolicy, parse_args,
 };
 pub use paths::AppPaths;
 pub use runtime::{CliIo, CliRunError, run_cli};

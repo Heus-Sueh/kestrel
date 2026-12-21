@@ -88,17 +88,23 @@ use crate::plan_mode::{
 use crate::ports::BoxFuture;
 use crate::ports::provider::{
     AiProvider, ManagedRuntimeController, McpClient, ProviderFactory, ProviderRegistry,
-    UnsupportedProviderFactory,
+    ResearchPdfExporter, UnsupportedProviderFactory, WebSearchProvider,
 };
 use crate::ports::storage::{
     AgentEventRepository, ArtifactVersionRepository, AssistantRepository, BackgroundJobRepository,
     BlobStore, ConversationRepository, ExportFileStore, FilePicker, GoalContractRepository,
     LearnRepository, McpServerRepository, MemoryRepository, ModelSettingsRepository,
     PermissionAuditRepository, PlanRepository, ProjectRepository, ProviderRepository,
-    ResourceRepository, SecretStore, SettingsStore, SkillAndTemplateRepository, SkillStore,
-    StagedEditRepository, VectorStore, WorkingMemoryRepository,
+    ResearchRepository, ResourceRepository, SecretStore, SettingsStore, SkillAndTemplateRepository,
+    SkillStore, StagedEditRepository, VectorStore, WorkingMemoryRepository,
 };
 use crate::protocol::{ModelCompatibilityProfileRegistry, normalize_assistant_output};
+use crate::research::{
+    DeepResearchDeps, DeepResearchRequest, DeepResearchRunner, ResearchBudget,
+    ResearchExportFormat, ResearchReport, ResearchSessionId, ResearchSessionRecord,
+    ResearchSessionStatus, ResearchSourceId, ResearchSourceRecord, ResearchStage, ResearchSummary,
+    RetrievalMode, export_research_report,
+};
 use crate::resources::{
     ArtifactAcceptanceStatus, ArtifactLifecycleStage, ArtifactValidationStatus, ArtifactVersionId,
     ArtifactVersionRecord, FilePresentation, MAX_RESOURCE_PREVIEW_BYTES, MessageBlock,
@@ -701,6 +707,85 @@ impl LearnRepository for NoopLearnRepository {
     }
 }
 
+struct NoopResearchRepository;
+
+impl ResearchRepository for NoopResearchRepository {
+    fn upsert_session(
+        &self,
+        _record: ResearchSessionRecord,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn get_session<'a>(
+        &'a self,
+        _session_id: &'a ResearchSessionId,
+    ) -> BoxFuture<'a, Result<Option<ResearchSessionRecord>, StorageError>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn list_sessions<'a>(
+        &'a self,
+        _project_id: Option<&'a ProjectId>,
+        _limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<ResearchSessionRecord>, StorageError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    fn delete_session<'a>(
+        &'a self,
+        _session_id: &'a ResearchSessionId,
+    ) -> BoxFuture<'a, Result<bool, StorageError>> {
+        Box::pin(async { Ok(false) })
+    }
+    fn upsert_source(
+        &self,
+        _record: ResearchSourceRecord,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn list_sources<'a>(
+        &'a self,
+        _session_id: &'a ResearchSessionId,
+    ) -> BoxFuture<'a, Result<Vec<ResearchSourceRecord>, StorageError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    fn mark_source_claims_extracted<'a>(
+        &'a self,
+        _source_id: &'a ResearchSourceId,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn replace_claims<'a>(
+        &'a self,
+        _session_id: &'a ResearchSessionId,
+        _claims: Vec<crate::research::ResearchClaimRecord>,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn list_claims<'a>(
+        &'a self,
+        _session_id: &'a ResearchSessionId,
+    ) -> BoxFuture<'a, Result<Vec<crate::research::ResearchClaimRecord>, StorageError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    fn replace_source_chunks<'a>(
+        &'a self,
+        _session_id: &'a ResearchSessionId,
+        _source_id: &'a ResearchSourceId,
+        _url: &'a str,
+        _title: &'a str,
+        _chunks: Vec<String>,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn search_chunks_fts<'a>(
+        &'a self,
+        _session_id: &'a ResearchSessionId,
+        _query: &'a str,
+        _limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<(ResearchSourceId, String, String, String)>, StorageError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
 struct NoopMemoryRepository;
 
 impl MemoryRepository for NoopMemoryRepository {
@@ -1040,6 +1125,10 @@ pub struct CoreDependencies {
     pub plans: Arc<dyn PlanRepository>,
     pub learn: Arc<dyn LearnRepository>,
     pub memory_repo: Arc<dyn MemoryRepository>,
+    pub research_repo: Arc<dyn ResearchRepository>,
+    pub web_search_provider: Option<Arc<dyn WebSearchProvider>>,
+    pub research_pdf_exporter: Option<Arc<dyn ResearchPdfExporter>>,
+    pub data_dir: Option<PathBuf>,
     pub vector_store: Arc<dyn VectorStore>,
     pub working_memory: Arc<dyn WorkingMemoryRepository>,
     pub artifact_versions: Arc<dyn ArtifactVersionRepository>,
@@ -1084,6 +1173,10 @@ impl CoreDependencies {
             plans: Arc::new(NoopPlanRepository),
             learn: Arc::new(NoopLearnRepository),
             memory_repo: Arc::new(NoopMemoryRepository),
+            research_repo: Arc::new(NoopResearchRepository),
+            web_search_provider: None,
+            research_pdf_exporter: None,
+            data_dir: None,
             vector_store: Arc::new(NoopVectorStore),
             working_memory: Arc::new(NoopWorkingMemoryRepository),
             artifact_versions: Arc::new(NoopArtifactVersionRepository),
@@ -1243,6 +1336,34 @@ impl CoreDependencies {
     #[must_use]
     pub fn with_jobs(mut self, jobs: Arc<dyn BackgroundJobRepository>) -> Self {
         self.jobs = jobs;
+        self
+    }
+
+    /// Replaces the [`ResearchRepository`] used for `M14 — Deep Research Agent` persistence.
+    #[must_use]
+    pub fn with_research_repo(mut self, repo: Arc<dyn ResearchRepository>) -> Self {
+        self.research_repo = repo;
+        self
+    }
+
+    /// Wires a structured [`WebSearchProvider`] directly for `M14 — Deep Research Agent`.
+    #[must_use]
+    pub fn with_web_search_provider(mut self, provider: Arc<dyn WebSearchProvider>) -> Self {
+        self.web_search_provider = Some(provider);
+        self
+    }
+
+    /// Wires an optional [`ResearchPdfExporter`] (backed by `kestrel-tools-work` in desktop/CLI).
+    #[must_use]
+    pub fn with_research_pdf_exporter(mut self, exporter: Arc<dyn ResearchPdfExporter>) -> Self {
+        self.research_pdf_exporter = Some(exporter);
+        self
+    }
+
+    /// Configures the app data directory used to store reports when no project `root_dir` is set.
+    #[must_use]
+    pub fn with_data_dir(mut self, dir: PathBuf) -> Self {
+        self.data_dir = Some(dir);
         self
     }
 
@@ -1814,6 +1935,11 @@ async fn dispatch_command(
                     && !jobs.is_empty()
                 {
                     emit_ignoring_closed(ctx, ControlEvent::BackgroundJobsUpdated(jobs)).await;
+                }
+                if let Ok(sessions) = ctx.deps.research_repo.list_sessions(None, 32).await
+                    && !sessions.is_empty()
+                {
+                    emit_ignoring_closed(ctx, ControlEvent::ResearchSessionsLoaded(sessions)).await;
                 }
                 if let Ok(skills) = load_resolved_skills(ctx, None).await
                     && !skills.is_empty()
@@ -3018,6 +3144,39 @@ async fn dispatch_command(
             )
             .await;
         }
+        AppCommand::StartDeepResearch {
+            conversation_id,
+            project_id,
+            provider_id,
+            model_id,
+            topic,
+            budget,
+        } => {
+            handle_start_deep_research_cmd(
+                ctx,
+                conversation_id,
+                project_id,
+                provider_id,
+                model_id,
+                topic,
+                budget,
+            )
+            .await;
+        }
+        AppCommand::ResumeDeepResearch {
+            session_id,
+            additional_query,
+            extra_budget,
+        } => {
+            handle_resume_deep_research_cmd(ctx, session_id, additional_query, extra_budget).await;
+        }
+        AppCommand::ExportResearchReport {
+            session_id,
+            format,
+            destination_path,
+        } => {
+            handle_export_research_report_cmd(ctx, session_id, format, destination_path).await;
+        }
         AppCommand::Shutdown => {}
     }
 }
@@ -3028,6 +3187,443 @@ async fn emit_ignoring_closed(ctx: &RuntimeCtx, event: ControlEvent) {
         .is_err()
     {
         tracing::debug!("ControlEvent receiver closed before delivery");
+    }
+}
+
+fn is_loopback_endpoint_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("http://")
+        .or_else(|| lower.strip_prefix("https://"))
+        .unwrap_or(&lower);
+    let auth = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = if auth.starts_with('[') {
+        auth.split(']').next().unwrap_or("").trim_start_matches('[')
+    } else {
+        auth.split(':').next().unwrap_or("")
+    };
+    host == "localhost" || host == "127.0.0.1" || host == "::1"
+}
+
+async fn request_research_run_approval(
+    ctx: &RuntimeCtx,
+    conversation_id: Option<&ConversationId>,
+    project_id: Option<&ProjectId>,
+    topic: &str,
+    budget: &ResearchBudget,
+    reason_label: &str,
+) -> bool {
+    let approval_id = format!("research-{}", crate::domain::new_ulid());
+    let binding_hash = format!(
+        "research:{}:{}:{}",
+        budget.max_sub_queries, budget.max_searches, budget.max_pages
+    );
+    let args_pretty = serde_json::to_string_pretty(&serde_json::json!({
+        "topic": topic,
+        "max_sub_queries": budget.max_sub_queries,
+        "max_searches": budget.max_searches,
+        "max_pages": budget.max_pages,
+        "max_concurrency_http": budget.max_concurrency_http,
+        "network_policy": "read-only HTTPS (SSRF blocked)",
+    }))
+    .unwrap_or_else(|_| budget.summary_label());
+
+    let (tx, rx) = oneshot::channel();
+    ctx.pending_approvals
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(approval_id.clone(), tx);
+
+    let conv_id = conversation_id
+        .cloned()
+        .unwrap_or_else(|| ConversationId::new("deep-research"));
+    emit_ignoring_closed(
+        ctx,
+        ControlEvent::ToolApprovalRequested(PendingToolApproval {
+            approval_id: approval_id.clone(),
+            conversation_id: conv_id.clone(),
+            tool_call_id: approval_id.clone(),
+            server_id: McpServerId::new("native-research"),
+            server_name: "Deep Research".to_owned(),
+            tool_name: "deep_research".to_owned(),
+            qualified_name: "research__run".to_owned(),
+            arguments_pretty: args_pretty,
+            operation_category: Some("external".to_owned()),
+            target_resource: Some(topic.to_owned()),
+            project_label: project_id.map(|p| p.as_str().to_owned()),
+            risk_level: Some("medium".to_owned()),
+            reversible: Some(true),
+            binding_hash: Some(binding_hash.clone()),
+            preview_excerpt: Some(format!("{reason_label}\n{}", budget.summary_label())),
+        }),
+    )
+    .await;
+
+    let decision = tokio::select! {
+        biased;
+        () = ctx.shutdown_token.cancelled() => None,
+        res = rx => res.ok(),
+    };
+    ctx.pending_approvals
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&approval_id);
+    emit_ignoring_closed(ctx, ControlEvent::ToolApprovalResolved { approval_id }).await;
+
+    let approved = matches!(decision, Some(ToolApprovalDecision::Approve));
+    let audit = PermissionAuditEvent::new(
+        project_id.cloned(),
+        conversation_id.cloned(),
+        ApprovalMode::AskForApproval,
+        OperationCategory::External,
+        "research__run".to_owned(),
+        Some(topic.to_owned()),
+        if approved { "allow" } else { "deny" },
+        ApprovalSource::UserExplicit,
+        crate::permissions::RiskLevel::Medium,
+        binding_hash,
+        if approved {
+            "User approved Deep Research web budget for this run."
+        } else {
+            "User denied Deep Research run."
+        },
+    );
+    record_and_emit_permission_audit(ctx, audit).await;
+    approved
+}
+
+#[expect(clippy::too_many_arguments)]
+async fn spawn_deep_research_run(
+    ctx: &RuntimeCtx,
+    session_id: ResearchSessionId,
+    project_id: Option<ProjectId>,
+    conversation_id: Option<ConversationId>,
+    provider_id: ProviderId,
+    model_id: ModelId,
+    topic: String,
+    budget: ResearchBudget,
+    additional_query: Option<String>,
+    extra_budget: Option<ResearchBudget>,
+) {
+    let Some(web_search) = ctx.deps.web_search_provider.clone() else {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner(
+                "Web search provider is not configured for Deep Research.".to_owned(),
+            ),
+        )
+        .await;
+        return;
+    };
+    let ai_provider = ctx.registry.read().await.get(&provider_id).cloned();
+    let Some(ai_provider) = ai_provider else {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner(format!(
+                "Provider '{provider_id}' is not available for Deep Research."
+            )),
+        )
+        .await;
+        return;
+    };
+
+    // Serialize local providers behind gpu_inference_lock to protect <= 8 GiB VRAM.
+    let needs_gpu_lock = match ai_provider.kind() {
+        ProviderKind::Lemonade => true,
+        ProviderKind::OpenAiCompatible => ctx
+            .deps
+            .providers
+            .list_providers()
+            .await
+            .ok()
+            .and_then(|list| {
+                list.into_iter()
+                    .find(|p| p.id == provider_id)
+                    .map(|p| is_loopback_endpoint_url(&p.base_url))
+            })
+            .unwrap_or(false),
+    };
+    let project_root = if let Some(ref pid) = project_id {
+        ctx.deps
+            .projects
+            .list_projects(true)
+            .await
+            .ok()
+            .and_then(|list| list.into_iter().find(|p| &p.id == pid))
+            .and_then(|p| p.root_dir)
+    } else {
+        None
+    };
+
+    let job_id = BackgroundJobId::new_ulid();
+    let cancel = ctx.shutdown_token.child_token();
+    ctx.active_jobs
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(job_id.clone(), cancel.clone());
+
+    let ctx_bg = ctx.clone();
+    let job_id_bg = job_id.clone();
+    let update_tx = ctx.control_tx.clone();
+    let update_repaint = Arc::clone(&ctx.repaint);
+    let on_session_update: crate::research::SessionUpdateHook = Arc::new(move |rec| {
+        let tx = update_tx.clone();
+        let rep = Arc::clone(&update_repaint);
+        tokio::spawn(async move {
+            let _ =
+                emit_control_event(&tx, rep.as_ref(), ControlEvent::ResearchSessionUpdated(rec))
+                    .await;
+        });
+    });
+
+    tokio::spawn(async move {
+        let deps = DeepResearchDeps {
+            ai_provider,
+            web_search,
+            research_repo: Arc::clone(&ctx_bg.deps.research_repo),
+            jobs_repo: Arc::clone(&ctx_bg.deps.jobs),
+            artifact_versions: Some(Arc::clone(&ctx_bg.deps.artifact_versions)),
+            export_files: Arc::clone(&ctx_bg.deps.export_files),
+            vector_store: Some(Arc::clone(&ctx_bg.deps.vector_store)),
+            embedder: None,
+            embedding_model: None,
+            pdf_exporter: ctx_bg.deps.research_pdf_exporter.clone(),
+            activity: Some(Arc::new(ctx_bg.activity.clone())),
+            gpu_inference_lock: needs_gpu_lock.then(|| Arc::clone(&ctx_bg.gpu_inference_lock)),
+            on_session_update: Some(on_session_update),
+        };
+        let runner = DeepResearchRunner::new(deps);
+        let req = DeepResearchRequest {
+            session_id,
+            job_id: job_id_bg.clone(),
+            project_id,
+            project_root: project_root.map(PathBuf::from),
+            conversation_id,
+            provider_id,
+            model_id,
+            topic,
+            budget: budget.for_production(),
+            data_dir: ctx_bg.deps.data_dir.clone(),
+            additional_query,
+            extra_budget: extra_budget.map(ResearchBudget::for_production),
+        };
+        if let Err(err) = runner.run(req, cancel).await {
+            tracing::info!(error = %err, "deep research run ended without completion");
+        }
+        ctx_bg
+            .active_jobs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&job_id_bg);
+        if let Ok(jobs) = ctx_bg.deps.jobs.list_jobs(32).await {
+            emit_ignoring_closed(&ctx_bg, ControlEvent::BackgroundJobsUpdated(jobs)).await;
+        }
+    });
+}
+
+async fn handle_start_deep_research_cmd(
+    ctx: &RuntimeCtx,
+    conversation_id: Option<ConversationId>,
+    project_id: Option<ProjectId>,
+    provider_id: ProviderId,
+    model_id: ModelId,
+    topic: String,
+    budget: ResearchBudget,
+) {
+    let trimmed = topic.trim().to_owned();
+    if trimmed.is_empty() {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner("Enter a topic for Deep Research.".to_owned()),
+        )
+        .await;
+        return;
+    }
+    let prod_budget = budget.for_production();
+    let session_id = ResearchSessionId::new_ulid();
+    let now = crate::chat_service::unix_timestamp_secs();
+    let mut initial = ResearchSessionRecord {
+        id: session_id.clone(),
+        project_id: project_id.clone(),
+        conversation_id: conversation_id.clone(),
+        job_id: None,
+        provider_id: provider_id.clone(),
+        model_id: model_id.clone(),
+        topic: trimmed.clone(),
+        status: ResearchSessionStatus::PendingApproval,
+        current_stage: ResearchStage::Decompose,
+        retrieval_mode: RetrievalMode::Fts5Only,
+        sub_queries: Vec::new(),
+        executed_queries: Vec::new(),
+        pending_urls: Vec::new(),
+        budget: prod_budget,
+        budget_used: Default::default(),
+        report_markdown: String::new(),
+        report_artifact_version_id: None,
+        summary: ResearchSummary::default(),
+        error_message: None,
+        created_at: now,
+        updated_at: now,
+        completed_at: None,
+    };
+    let _ = ctx.deps.research_repo.upsert_session(initial.clone()).await;
+    emit_ignoring_closed(ctx, ControlEvent::ResearchSessionUpdated(initial.clone())).await;
+
+    let ctx_bg = ctx.clone();
+    tokio::spawn(async move {
+        let approved = request_research_run_approval(
+            &ctx_bg,
+            conversation_id.as_ref(),
+            project_id.as_ref(),
+            &trimmed,
+            &prod_budget,
+            "Approve read-only web research budget for this run:",
+        )
+        .await;
+        if !approved {
+            initial.status = ResearchSessionStatus::Cancelled;
+            initial.error_message = Some("Denied by user".to_owned());
+            initial.updated_at = crate::chat_service::unix_timestamp_secs();
+            let _ = ctx_bg
+                .deps
+                .research_repo
+                .upsert_session(initial.clone())
+                .await;
+            emit_ignoring_closed(&ctx_bg, ControlEvent::ResearchSessionUpdated(initial)).await;
+            return;
+        }
+
+        spawn_deep_research_run(
+            &ctx_bg,
+            session_id,
+            project_id,
+            conversation_id,
+            provider_id,
+            model_id,
+            trimmed,
+            prod_budget,
+            None,
+            None,
+        )
+        .await;
+    });
+}
+
+async fn handle_resume_deep_research_cmd(
+    ctx: &RuntimeCtx,
+    session_id: ResearchSessionId,
+    additional_query: Option<String>,
+    extra_budget: Option<ResearchBudget>,
+) {
+    let Ok(Some(session)) = ctx.deps.research_repo.get_session(&session_id).await else {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner("Research session not found.".to_owned()),
+        )
+        .await;
+        return;
+    };
+    let expands_scope = additional_query
+        .as_deref()
+        .is_some_and(|q| !q.trim().is_empty())
+        || extra_budget.is_some();
+    let effective_budget = match extra_budget {
+        Some(ref extra) => session.budget.for_production().extended_by(extra),
+        None => session.budget.for_production(),
+    };
+    let ctx_bg = ctx.clone();
+    tokio::spawn(async move {
+        if expands_scope {
+            let approved = request_research_run_approval(
+                &ctx_bg,
+                session.conversation_id.as_ref(),
+                session.project_id.as_ref(),
+                &session.topic,
+                &effective_budget,
+                "Approve expanded Deep Research scope/budget:",
+            )
+            .await;
+            if !approved {
+                return;
+            }
+        }
+        spawn_deep_research_run(
+            &ctx_bg,
+            session.id,
+            session.project_id,
+            session.conversation_id,
+            session.provider_id,
+            session.model_id,
+            session.topic,
+            session.budget.for_production(),
+            additional_query,
+            extra_budget.map(ResearchBudget::for_production),
+        )
+        .await;
+    });
+}
+
+async fn handle_export_research_report_cmd(
+    ctx: &RuntimeCtx,
+    session_id: ResearchSessionId,
+    format: ResearchExportFormat,
+    destination_path: PathBuf,
+) {
+    let Ok(Some(session)) = ctx.deps.research_repo.get_session(&session_id).await else {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner("Research session not found for export.".to_owned()),
+        )
+        .await;
+        return;
+    };
+    let sources = ctx
+        .deps
+        .research_repo
+        .list_sources(&session_id)
+        .await
+        .unwrap_or_default();
+    let claims = ctx
+        .deps
+        .research_repo
+        .list_claims(&session_id)
+        .await
+        .unwrap_or_default();
+    let report = ResearchReport {
+        schema_version: ResearchReport::CURRENT_SCHEMA_VERSION,
+        markdown: session.report_markdown.clone(),
+        narrative: String::new(),
+        session,
+        sources,
+        claims,
+    };
+    match export_research_report(
+        &report,
+        format,
+        &destination_path,
+        ctx.deps.export_files.as_ref(),
+        ctx.deps.research_pdf_exporter.as_deref(),
+    )
+    .await
+    {
+        Ok(()) => {
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::ResearchReportExported {
+                    session_id,
+                    format,
+                    destination_path: destination_path.display().to_string(),
+                },
+            )
+            .await;
+        }
+        Err(err) => {
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::ErrorBanner(format!("Failed to export research report: {err}")),
+            )
+            .await;
+        }
     }
 }
 

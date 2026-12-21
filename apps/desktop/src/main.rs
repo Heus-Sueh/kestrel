@@ -296,6 +296,9 @@ async fn bootstrap(paths: &AppPaths) -> Result<BootstrapContext, BootstrapError>
         .with_permission_audit(sqlite.clone())
         .with_staged_edits_repo(sqlite.clone())
         .with_jobs(sqlite.clone())
+        .with_research_repo(sqlite.clone())
+        .with_research_pdf_exporter(Arc::new(kestrel_tools_work::WorkResearchPdfExporter::new()))
+        .with_data_dir(paths.data_dir.clone())
         .with_skill_store(Arc::new(LocalSkillStore::for_user(
             paths.skills_dir.clone(),
         )))
@@ -314,7 +317,10 @@ async fn bootstrap(paths: &AppPaths) -> Result<BootstrapContext, BootstrapError>
         .with_provider_factory(Arc::new(DesktopProviderFactory));
     let deps = match default_web_search_provider() {
         Ok(web_provider) => {
-            deps.with_native_tool_provider(Arc::new(WebToolProvider::new(Arc::new(web_provider))))
+            let web_arc: Arc<dyn kestrel_core::ports::provider::WebSearchProvider> =
+                Arc::new(web_provider);
+            deps.with_web_search_provider(Arc::clone(&web_arc))
+                .with_native_tool_provider(Arc::new(WebToolProvider::new(web_arc)))
         }
         Err(err) => {
             tracing::warn!(error = %err, "default web search provider unavailable; web tools disabled");

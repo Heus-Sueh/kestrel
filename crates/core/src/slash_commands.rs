@@ -21,6 +21,7 @@ pub enum SlashCommand {
     Doc,
     Sql,
     Study,
+    Research,
     Trace,
     Remember,
 }
@@ -99,6 +100,13 @@ pub const SLASH_COMMAND_SPECS: &[SlashCommandSpec] = &[
         description: "Open Learn Mode (Study Notebooks).",
         target_harness: Some(HarnessId::Learn),
         accepts_args: false,
+    },
+    SlashCommandSpec {
+        command: SlashCommand::Research,
+        trigger: "/research",
+        description: "Run verifiable web research (or switch to Research Harness when empty).",
+        target_harness: Some(HarnessId::Research),
+        accepts_args: true,
     },
     SlashCommandSpec {
         command: SlashCommand::Trace,

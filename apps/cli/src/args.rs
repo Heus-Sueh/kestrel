@@ -136,11 +136,23 @@ pub struct EvalArgs {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResearchArgs {
+    pub topic: String,
+    pub project: Option<String>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub approve_web: bool,
+    pub export: Option<kestrel_core::research::ResearchExportFormat>,
+    pub out: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {
     Help,
     Version,
     Chat(ChatArgs),
     Eval(EvalArgs),
+    Research(ResearchArgs),
     ModelsList {
         provider: Option<String>,
         all: bool,
@@ -320,6 +332,7 @@ where
         "skills" => parse_skills_args(it)?,
         "templates" => parse_templates_args(it)?,
         "eval" => parse_eval_args(it)?,
+        "research" => parse_research_args(it)?,
         other => return Err(CliParseError::UnknownArgument(other.to_owned())),
     };
 
@@ -858,6 +871,56 @@ fn parse_eval_args(mut it: impl Iterator<Item = OsString>) -> Result<CliCommand,
     }
 
     Ok(CliCommand::Eval(args))
+}
+
+fn parse_research_args(it: impl Iterator<Item = OsString>) -> Result<CliCommand, CliParseError> {
+    let mut it = it.peekable();
+    let mut topic_parts = Vec::new();
+    let mut project = None;
+    let mut provider = None;
+    let mut model = None;
+    let mut approve_web = false;
+    let mut export = None;
+    let mut out = None;
+
+    while let Some(arg) = it.next() {
+        let s = arg.to_string_lossy();
+        match s.as_ref() {
+            "--project" => project = Some(take_non_empty_string(&mut it, "--project")?),
+            "--provider" => provider = Some(take_non_empty_string(&mut it, "--provider")?),
+            "--model" => model = Some(take_non_empty_string(&mut it, "--model")?),
+            "--approve-web" => approve_web = true,
+            "--export" => {
+                let raw = take_non_empty_string(&mut it, "--export")?;
+                let fmt = raw
+                    .parse::<kestrel_core::research::ResearchExportFormat>()
+                    .map_err(|_| CliParseError::InvalidValue {
+                        flag: "--export",
+                        value: raw,
+                        reason: "expected md, json, or pdf",
+                    })?;
+                export = Some(fmt);
+            }
+            "--out" => out = Some(PathBuf::from(take_non_empty_string(&mut it, "--out")?)),
+            other if other.starts_with('-') => {
+                return Err(CliParseError::UnknownArgument(other.to_owned()));
+            }
+            other => topic_parts.push(other.to_owned()),
+        }
+    }
+    let topic = topic_parts.join(" ").trim().to_owned();
+    if topic.is_empty() {
+        return Err(CliParseError::MissingArgument("research topic"));
+    }
+    Ok(CliCommand::Research(ResearchArgs {
+        topic,
+        project,
+        provider,
+        model,
+        approve_web,
+        export,
+        out,
+    }))
 }
 
 fn take_non_empty_string(

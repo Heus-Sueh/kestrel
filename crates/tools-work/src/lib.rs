@@ -1346,3 +1346,41 @@ pub fn markdown_to_artifact_spec(
     crate::artifacts::validate_artifact_spec(&spec)?;
     Ok(spec)
 }
+
+/// Adapter implementing [`kestrel_core::ports::provider::ResearchPdfExporter`] via
+/// `kestrel-tools-work`'s deterministic Markdown → PDF 1.4 renderer (`M14`).
+#[derive(Debug, Default, Clone)]
+pub struct WorkResearchPdfExporter {
+    templates: TemplateRegistry,
+}
+
+impl WorkResearchPdfExporter {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            templates: TemplateRegistry::with_builtins(),
+        }
+    }
+}
+
+impl kestrel_core::ports::provider::ResearchPdfExporter for WorkResearchPdfExporter {
+    fn render_pdf<'a>(
+        &'a self,
+        report: &'a kestrel_core::research::ResearchReport,
+    ) -> BoxFuture<'a, Result<Vec<u8>, kestrel_core::error::StorageError>> {
+        let title = format!("Research Report: {}", report.session.topic);
+        let markdown = if report.markdown.is_empty() {
+            kestrel_core::research::render_research_markdown(report)
+        } else {
+            report.markdown.clone()
+        };
+        let templates = self.templates.clone();
+        Box::pin(async move {
+            let spec = markdown_to_artifact_spec(&title, &markdown, ArtifactOutputFormat::Pdf)
+                .map_err(|e| kestrel_core::error::StorageError::Io(e.to_string()))?;
+            let rendered = render_artifact(&spec, &templates)
+                .map_err(|e| kestrel_core::error::StorageError::Io(e.to_string()))?;
+            Ok(rendered.bytes)
+        })
+    }
+}

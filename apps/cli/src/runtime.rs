@@ -142,6 +142,9 @@ impl HeadlessSession {
         .with_permission_audit(sqlite.clone())
         .with_staged_edits_repo(sqlite.clone())
         .with_jobs(sqlite.clone())
+        .with_research_repo(sqlite.clone())
+        .with_research_pdf_exporter(Arc::new(kestrel_tools_work::WorkResearchPdfExporter::new()))
+        .with_data_dir(paths.data_dir.clone())
         .with_skill_store(skill_store.clone())
         .with_skills_repo(sqlite.clone())
         .with_mcp_servers(sqlite.clone())
@@ -152,8 +155,12 @@ impl HeadlessSession {
         .with_blobs(Arc::new(LocalBlobStore::new(paths.blobs_dir.clone())))
         .with_provider_factory(Arc::new(CliProviderFactory));
         let deps = match default_web_search_provider() {
-            Ok(web_provider) => deps
-                .with_native_tool_provider(Arc::new(WebToolProvider::new(Arc::new(web_provider)))),
+            Ok(web_provider) => {
+                let web_arc: Arc<dyn kestrel_core::ports::provider::WebSearchProvider> =
+                    Arc::new(web_provider);
+                deps.with_web_search_provider(Arc::clone(&web_arc))
+                    .with_native_tool_provider(Arc::new(WebToolProvider::new(web_arc)))
+            }
             Err(_) => deps,
         };
 
@@ -310,6 +317,122 @@ impl HeadlessSession {
     }
 }
 
+async fn cmd_research(
+    session: &mut HeadlessSession,
+    args: crate::args::ResearchArgs,
+    json_mode: bool,
+    io: &mut CliIo<'_>,
+) -> Result<(), CliRunError> {
+    let provider_id = args
+        .provider
+        .map(ProviderId::new)
+        .or_else(|| {
+            session
+                .providers
+                .iter()
+                .find(|p| p.enabled)
+                .map(|p| p.id.clone())
+        })
+        .ok_or_else(|| CliRunError::CommandFailed("no enabled provider configured".to_owned()))?;
+    let model_id = match args.model {
+        Some(m) => ModelId::new(m),
+        None => {
+            let models = session
+                .fetch_models(&provider_id, ModelListFilter::InstalledOnly)
+                .await?;
+            models.first().map(|m| m.id.clone()).ok_or_else(|| {
+                CliRunError::CommandFailed("no installed model found; pass --model <id>".to_owned())
+            })?
+        }
+    };
+    let project_id = args.project.map(ProjectId::new);
+    session.handle.send_command(AppCommand::StartDeepResearch {
+        conversation_id: None,
+        project_id,
+        provider_id,
+        model_id,
+        topic: args.topic,
+        budget: kestrel_core::research::ResearchBudget::default(),
+    })?;
+
+    let final_session = loop {
+        tokio::select! {
+            biased;
+            () = io.cancel.cancelled() => {
+                return Err(CliRunError::CommandFailed("research cancelled".to_owned()));
+            }
+            ev = session.handle.recv_control() => {
+                let Some(ev) = ev else {
+                    return Err(CliRunError::CommandFailed("core closed unexpectedly".to_owned()));
+                };
+                match ev {
+                    ControlEvent::ToolApprovalRequested(req) => {
+                        let decision = if args.approve_web {
+                            ToolApprovalDecision::Approve
+                        } else {
+                            ToolApprovalDecision::Deny {
+                                reason: Some(
+                                    "Pass --approve-web to approve Deep Research budget."
+                                        .to_owned(),
+                                ),
+                            }
+                        };
+                        session.handle.send_command(AppCommand::RespondToolApproval {
+                            approval_id: req.approval_id,
+                            decision,
+                        })?;
+                    }
+                    ControlEvent::ResearchSessionUpdated(rec) => {
+                        if rec.status.is_terminal() {
+                            break rec;
+                        }
+                        if !json_mode {
+                            let _ = writeln!(io.stderr, "[research] {} — {}", rec.status.label(), rec.current_stage.label());
+                        }
+                    }
+                    ControlEvent::ErrorBanner(msg) => {
+                        return Err(CliRunError::CommandFailed(msg));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    };
+
+    if let (Some(fmt), Some(out_path)) = (args.export, args.out) {
+        session
+            .handle
+            .send_command(AppCommand::ExportResearchReport {
+                session_id: final_session.id.clone(),
+                format: fmt,
+                destination_path: out_path,
+            })?;
+        while let Some(ev) = session.handle.recv_control().await {
+            match ev {
+                ControlEvent::ResearchReportExported { .. } => break,
+                ControlEvent::ErrorBanner(msg) => return Err(CliRunError::CommandFailed(msg)),
+                _ => {}
+            }
+        }
+    }
+
+    if json_mode {
+        let json = serde_json::to_string_pretty(&final_session)
+            .map_err(|e| CliRunError::CommandFailed(e.to_string()))?;
+        writeln!(io.stdout, "{json}")?;
+    } else if !final_session.report_markdown.is_empty() {
+        writeln!(io.stdout, "{}", final_session.report_markdown)?;
+    } else {
+        writeln!(
+            io.stdout,
+            "Research session {} ended with status: {}",
+            final_session.id,
+            final_session.status.label()
+        )?;
+    }
+    Ok(())
+}
+
 async fn seed_default_providers_if_empty(
     providers: &dyn ProviderRepository,
 ) -> Result<(), StorageError> {
@@ -374,6 +497,7 @@ pub async fn run_cli(parsed: ParsedCli, io: &mut CliIo<'_>) -> Result<(), CliRun
 
     let result = match parsed.command {
         CliCommand::Help | CliCommand::Version | CliCommand::Eval(_) => Ok(()),
+        CliCommand::Research(args) => cmd_research(&mut session, args, json_mode, io).await,
         CliCommand::ProvidersList => cmd_providers_list(&session, json_mode, io),
         CliCommand::ProvidersProbe { provider } => {
             cmd_providers_probe(&mut session, provider.as_deref(), json_mode, io).await
