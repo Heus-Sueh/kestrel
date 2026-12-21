@@ -34,7 +34,7 @@ Kestrel must provide a straightforward, local-first AI experience for non-techni
 
 - **Goal:** Build only the solid workspace foundation—inverted crate DAG, domain contracts/ports, reliable command/event runtime, verified SQLite/FTS5/TOML persistence, and a minimal event-driven `eframe` window (no premature full UI or provider endpoints).
 - **Deliverables:**
-  - Root `Cargo.toml` (`edition = "2024"`, `resolver = "2"`, `rust-version = "1.95"`, `[workspace.lints.rust] unsafe_code = "forbid"`) + `[lints] workspace = true` in every crate.
+  - Root `Cargo.toml` (`edition = "2024"`, `resolver = "2"`, `rust-version = "1.98"`, `[workspace.lints.rust] unsafe_code = "forbid"`) + `[lints] workspace = true` in every crate.
   - `crates/core`: Domain models, provider & storage port traits (`AiProvider`, `ModelLifecycle`, `ModelCatalog`, `ModelOptions`, `HardwareTelemetry`, `ConversationRepository`, `ProviderRepository`, `ModelSettingsRepository`, `SettingsStore`, `SecretStore`), `ProviderRegistry`, two-level `ProviderCapabilities` / `ModelCapabilities`, `AppCommand`, reliable `ControlEvent` + ordered `StreamDelta` coalescer, `CancellationToken` lifecycle, `SettingsService`, headless unit tests with in-memory fakes.
   - `crates/storage`: Dedicated SQLite worker thread (`rusqlite` bundled, WAL, `foreign_keys = ON`), `schema_migrations` + v1 schema (`conversations.active_leaf_message_id`, `messages.parent_id` cascade, `model_user_settings`, `search_fts`), **explicit automated FTS5 runtime verification test** (`ENABLE_FTS5` + table creation + `MATCH` query), startup crash-recovery test, atomic versioned `settings.toml`, strict zero-disk secret adapter (`keyring` + `env:VAR_NAME` + session-only memory).
   - `crates/providers`: Crate skeleton compiling against `kestrel-core` ports (no concrete endpoints yet; URL/TLS validation helpers).
@@ -271,7 +271,7 @@ Architectural invariants preserved across every milestone below:
 
 ---
 
-## M11 — Work Agent (Documents, Spreadsheets, SQL & Presentations)
+## M11 — Work Agent (Documents, Spreadsheets, SQL & Presentations) *(Completed)*
 
 - **Goal:** Enable reliable multi-file knowledge work across PDF, DOCX, XLSX, CSV, PPTX, Markdown, text, and images within projects using structured templates, SQL validation, and versioned outputs.
 - **Deliverables:**
@@ -288,9 +288,18 @@ Architectural invariants preserved across every milestone below:
 
 ---
 
+### Recent Implemented Extensions & Planned Consolidation
+
+- **Unified Agent Protocol & Harnesses (`Task 96410` — Partially Implemented):** single runtime with 5 declarative `HarnessProfile`s (`Chat`, `Code`, `Work`, `Research`, `Learn`), single authoritative `ExecutionPlan` DAG (`state_store.rs` + 5 atomic `task.*` mutations), and `config/model_profiles/*.toml` embedded via `include_str!` with optional runtime disk overrides. Pending: wire `banned_token_ids` (where backend supports it) and explicit lifecycle hooks (`before_tool_execution`, `on_task_verification`).
+- **Chat Presentation Layer *(Completed)*:** read-only projection (`kestrel-core::presentation`) over `AgentEvent`, mandatory merge of `MessageRole::Tool` rows, `Simple` vs. `Advanced` visibility via `AppSettings::advanced_mode`, fixed 26 px zero-layout-shift hover action strip (`Copy`/`Edit`/`Regenerate` + `⋯`), and non-collapsed read-only approval callouts.
+- **M17 — Learn Mode (`Tasks 97204 / 97210` — Partially Implemented):** dedicated `ActiveView::Learn` sidebar route (`Learn Home` + `Learn Workspace`), SQLite `v12` (`learn_source_scopes`, `learn_progress`, `learn_flashcards`), `SourceScope` grounding, *Generate Study Pack*, and *no-cheat* tool policy. Pending: real local CPU TTS audio synthesis (`GenerateLearnAudioOverview` currently plans `.wav` script output) and removal of legacy `learn_panel.rs`.
+- **Deterministic Slash Commands (`Task 97415` — Implemented):** `/plan`, `/status`, `/compact`, `/diff`, `/code`, `/doc`, `/sql`, `/study`, `/trace` via `kestrel-core::slash_commands`, composer autocomplete, and deterministic dispatch in `state.rs::submit_composer`.
+
+---
+
 ### Later Phase — Routing, Intelligence, Voice & Productivity (M12–M16)
 
-## M12 — Intelligent Model Routing & Hardware Advisor
+## M12 — Intelligent Model Routing & Hardware Advisor *(Core + UI Advisor Implemented)*
 
 - **Goal:** Intelligently route sessions and sub-tasks across local, LAN remote, and cloud runtimes while providing data-driven hardware guidance and runtime tuning.
 - **Deliverables:**

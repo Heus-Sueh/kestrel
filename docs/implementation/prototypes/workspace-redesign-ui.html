@@ -1,0 +1,1249 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark" data-mode="simple">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Kestrel — Workspace, Chat &amp; Project Redesign Prototype</title>
+  <style>
+    /* ── Kestrel Authentic Design Tokens (Obsidian Dark & Warm Neutral Light) ── */
+    :root,
+    [data-theme="dark"] {
+      --bg-canvas: #121212;
+      --bg-sidebar: #171717;
+      --bg-elevated: #1e1e1e;
+      --bg-input: #181818;
+      --bg-hover: #252525;
+      --bg-selected: #2a2a2a;
+      --bg-bubble: #242424;
+      --bg-code: #151515;
+      --border-subtle: #2b2b2b;
+      --border-control: #4a4a4a;
+      --text-primary: #f0f0f0;
+      --text-secondary: #b0b0b0;
+      --text-muted: #9a9a9a;
+      --accent: #b84e34;
+      --accent-hover: #c95a3f;
+      --accent-text: #ffffff;
+      --accent-soft: rgba(184, 78, 52, 0.17);
+      --accent-border: rgba(184, 78, 52, 0.52);
+      --ok: #4ade80;
+      --ok-soft: rgba(74, 222, 128, 0.13);
+      --warn: #f5b95e;
+      --warn-soft: rgba(245, 185, 94, 0.14);
+      --err: #f07878;
+      --err-soft: rgba(240, 120, 120, 0.14);
+      --info: #7dd3fc;
+      --info-soft: rgba(125, 211, 252, 0.13);
+      --diff-add-bg: rgba(74, 222, 128, 0.11);
+      --diff-del-bg: rgba(240, 120, 120, 0.12);
+      --focus-ring: #f0f0f0;
+      --shadow-pop: 0 12px 34px rgba(0, 0, 0, 0.52);
+    }
+
+    [data-theme="light"] {
+      --bg-canvas: #ffffff;
+      --bg-sidebar: #f5f5f4;
+      --bg-elevated: #fafaf9;
+      --bg-input: #f6f6f5;
+      --bg-hover: #ecece9;
+      --bg-selected: #e5e5e1;
+      --bg-bubble: #f1f1ee;
+      --bg-code: #f5f5f3;
+      --border-subtle: #e2e2de;
+      --border-control: #8e8e8a;
+      --text-primary: #171717;
+      --text-secondary: #525252;
+      --text-muted: #666666;
+      --accent: #b0442a;
+      --accent-hover: #9a3921;
+      --accent-text: #ffffff;
+      --accent-soft: rgba(176, 68, 42, 0.11);
+      --accent-border: rgba(176, 68, 42, 0.45);
+      --ok: #137344;
+      --ok-soft: rgba(19, 115, 68, 0.1);
+      --warn: #964a0c;
+      --warn-soft: rgba(150, 74, 12, 0.11);
+      --err: #ba282e;
+      --err-soft: rgba(186, 40, 46, 0.1);
+      --info: #0369a1;
+      --info-soft: rgba(3, 105, 161, 0.1);
+      --diff-add-bg: rgba(19, 115, 68, 0.1);
+      --diff-del-bg: rgba(186, 40, 46, 0.1);
+      --focus-ring: #171717;
+      --shadow-pop: 0 12px 30px rgba(0, 0, 0, 0.14);
+    }
+
+    :root {
+      --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+      --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+      --r-card: 12px;
+      --r-inner: 8px;
+      --r-chip: 6px;
+      --r-pill: 999px;
+      --sidebar-w: 258px;
+      --panel-w: 380px;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { height: 100%; background: var(--bg-canvas); color: var(--text-primary); font-family: var(--font-sans); font-size: 14px; line-height: 1.5; overflow: hidden; -webkit-font-smoothing: antialiased; }
+    button, input, textarea, select { font: inherit; color: inherit; }
+    button { background: none; border: none; cursor: pointer; }
+    button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-visible, [tabindex]:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+    @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
+
+    .mono { font-family: var(--font-mono); }
+    .muted { color: var(--text-muted); }
+    .secondary { color: var(--text-secondary); }
+    .small { font-size: 12px; }
+    .xs { font-size: 11px; }
+    .strong { font-weight: 600; }
+    .hidden { display: none !important; }
+    .ico { width: 15px; height: 15px; flex-shrink: 0; stroke: currentColor; fill: none; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+    .ico.sm { width: 13px; height: 13px; }
+    .ico.lg { width: 18px; height: 18px; }
+
+    /* ── Prototype Review Strip (clearly separate from app shell) ── */
+    .proto-bar {
+      height: 36px;
+      background: var(--bg-elevated);
+      border-bottom: 1px solid var(--border-subtle);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 12px;
+      gap: 10px;
+      font-size: 12px;
+    }
+    .proto-brand { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
+    .proto-tag { padding: 2px 7px; border-radius: var(--r-pill); background: var(--accent-soft); color: var(--accent); border: 1px solid var(--accent-border); font-weight: 600; font-size: 11px; }
+    .proto-jump { display: flex; align-items: center; gap: 4px; overflow-x: auto; scrollbar-width: none; }
+    .proto-jump::-webkit-scrollbar { display: none; }
+    .proto-jump button { padding: 3px 8px; border-radius: var(--r-chip); color: var(--text-secondary); white-space: nowrap; font-size: 11.5px; }
+    .proto-jump button:hover { background: var(--bg-hover); color: var(--text-primary); }
+    .proto-jump button.active { background: var(--bg-selected); color: var(--text-primary); font-weight: 600; }
+    .proto-toggles { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+    .seg { display: inline-flex; border: 1px solid var(--border-subtle); border-radius: var(--r-chip); background: var(--bg-input); padding: 2px; gap: 1px; }
+    .seg button { padding: 2px 8px; border-radius: 5px; font-size: 11px; color: var(--text-secondary); }
+    .seg button.active { background: var(--bg-selected); color: var(--text-primary); font-weight: 600; }
+
+    /* ── Main App Shell ── */
+    .shell { display: flex; height: calc(100vh - 36px); width: 100vw; overflow: hidden; }
+
+    /* Sidebar */
+    .sidebar {
+      width: var(--sidebar-w);
+      flex-shrink: 0;
+      background: var(--bg-sidebar);
+      border-right: 1px solid var(--border-subtle);
+      display: flex;
+      flex-direction: column;
+      padding: 12px 10px 10px;
+      gap: 4px;
+      overflow: hidden;
+      transition: width 140ms ease, padding 140ms ease;
+    }
+    .sidebar.collapsed { width: 0; padding: 0; border-right: none; }
+    .sb-head { display: flex; align-items: center; justify-content: space-between; padding: 2px 6px 8px; }
+    .sb-logo { font-size: 16px; font-weight: 600; letter-spacing: -0.015em; display: flex; align-items: center; gap: 8px; }
+    .sb-logo-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); }
+    .icon-btn { width: 28px; height: 28px; border-radius: var(--r-pill); display: inline-flex; align-items: center; justify-content: center; color: var(--text-secondary); flex-shrink: 0; }
+    .icon-btn:hover { background: var(--bg-hover); color: var(--text-primary); }
+    .icon-btn.active { background: var(--accent-soft); color: var(--accent); border: 1px solid var(--accent-border); }
+    .icon-btn.warn { background: var(--warn-soft); color: var(--warn); border: 1px solid var(--warn); }
+    .icon-btn.border { border: 1px solid var(--border-subtle); background: var(--bg-input); }
+    .icon-btn.sq { border-radius: var(--r-chip); }
+
+    .nav-btn {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      padding: 6px 9px;
+      border-radius: var(--r-inner);
+      color: var(--text-secondary);
+      font-size: 13px;
+      text-align: left;
+    }
+    .nav-btn:hover { background: var(--bg-hover); color: var(--text-primary); }
+    .nav-btn.active { background: var(--bg-selected); color: var(--text-primary); font-weight: 500; }
+    .nav-btn .kbd-hint { margin-left: auto; font-family: var(--font-mono); font-size: 10.5px; color: var(--text-muted); }
+    .nav-badge { margin-left: auto; font-size: 10.5px; padding: 1px 6px; border-radius: var(--r-pill); background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+
+    .sb-section { margin-top: 10px; }
+    .sb-section-head {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 4px 9px;
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      color: var(--text-muted);
+      border-radius: var(--r-chip);
+    }
+    .sb-section-head:hover { color: var(--text-secondary); }
+    .sb-scroll { flex: 1; overflow-y: auto; margin-top: 4px; display: flex; flex-direction: column; gap: 2px; min-height: 60px; }
+    .chat-row { display: flex; align-items: center; gap: 8px; padding: 6px 9px; border-radius: var(--r-inner); color: var(--text-secondary); font-size: 12.5px; cursor: pointer; }
+    .chat-row:hover { background: var(--bg-hover); color: var(--text-primary); }
+    .chat-row.active { background: var(--bg-selected); color: var(--text-primary); font-weight: 500; }
+    .chat-row span.title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+    .sb-footer { border-top: 1px solid var(--border-subtle); padding-top: 8px; margin-top: 6px; display: flex; flex-direction: column; gap: 3px; }
+    .runtime-pill {
+      display: flex; align-items: center; gap: 8px;
+      padding: 7px 10px; border-radius: var(--r-inner);
+      background: var(--bg-elevated); border: 1px solid var(--border-subtle);
+      font-size: 12px; color: var(--text-secondary); width: 100%; text-align: left;
+    }
+    .runtime-pill:hover { border-color: var(--border-control); color: var(--text-primary); }
+    .dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
+    .dot.ok { background: var(--ok); }
+    .dot.warn { background: var(--warn); }
+    .dot.err { background: var(--err); }
+    .dot.muted { background: var(--text-muted); }
+
+    /* Mode gating */
+    [data-mode="simple"] .adv-only { display: none !important; }
+    [data-mode="advanced"] .simple-hint { display: none !important; }
+
+    /* Main Column */
+    .main { flex: 1; min-width: 0; display: flex; flex-direction: column; background: var(--bg-canvas); overflow: hidden; position: relative; }
+    .view-header {
+      height: 50px; flex-shrink: 0;
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 0 18px; border-bottom: 1px solid var(--border-subtle); gap: 12px;
+    }
+    .vh-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+    .vh-title { font-size: 14.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .vh-right { display: flex; align-items: center; gap: 6px; }
+    .content-scroll { flex: 1; overflow-y: auto; padding: 24px 28px 40px; }
+    .page { max-width: 1040px; margin: 0 auto; width: 100%; }
+    .page-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 18px; flex-wrap: wrap; }
+    .page-head h1 { font-size: 22px; font-weight: 600; letter-spacing: -0.02em; }
+    .page-head p { color: var(--text-secondary); font-size: 13.5px; margin-top: 3px; max-width: 660px; }
+
+    /* Buttons & Controls */
+    .btn {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 6px 12px; border-radius: var(--r-inner);
+      font-size: 12.5px; font-weight: 500;
+      border: 1px solid var(--border-subtle); background: var(--bg-elevated); color: var(--text-primary);
+      white-space: nowrap;
+    }
+    .btn:hover { background: var(--bg-hover); border-color: var(--border-control); }
+    .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+    .btn.primary:hover { background: var(--accent-hover); }
+    .btn.ghost { background: transparent; border-color: transparent; color: var(--text-secondary); }
+    .btn.ghost:hover { background: var(--bg-hover); color: var(--text-primary); }
+    .btn.danger { color: var(--err); border-color: var(--err-soft); background: var(--err-soft); }
+    .btn.sm { padding: 4px 9px; font-size: 12px; }
+
+    .input, .textarea, .select {
+      width: 100%; padding: 7px 11px; border-radius: var(--r-inner);
+      background: var(--bg-input); border: 1px solid var(--border-subtle);
+      color: var(--text-primary); font-size: 13px;
+    }
+    .input:focus, .textarea:focus, .select:focus { border-color: var(--accent-border); outline: none; }
+    .search-bar { display: flex; align-items: center; gap: 8px; padding: 0 10px; height: 34px; border-radius: var(--r-inner); background: var(--bg-input); border: 1px solid var(--border-subtle); max-width: 340px; flex: 1; }
+    .search-bar input { background: none; border: none; outline: none; width: 100%; font-size: 13px; }
+    .toolbar-row { display: flex; align-items: center; gap: 8px; margin-bottom: 16px; flex-wrap: wrap; }
+
+    /* Pills & Tags */
+    .tag { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: var(--r-pill); font-size: 11px; font-weight: 500; background: var(--bg-input); border: 1px solid var(--border-subtle); color: var(--text-secondary); white-space: nowrap; }
+    .tag.ok { background: var(--ok-soft); color: var(--ok); border-color: transparent; }
+    .tag.warn { background: var(--warn-soft); color: var(--warn); border-color: transparent; }
+    .tag.err { background: var(--err-soft); color: var(--err); border-color: transparent; }
+    .tag.info { background: var(--info-soft); color: var(--info); border-color: transparent; }
+    .tag.accent { background: var(--accent-soft); color: var(--accent); border-color: var(--accent-border); }
+    .chip { display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; border-radius: var(--r-chip); font-size: 12px; background: var(--bg-elevated); border: 1px solid var(--border-subtle); color: var(--text-primary); }
+    .chip button { color: var(--text-muted); font-size: 12px; line-height: 1; }
+    .chip button:hover { color: var(--text-primary); }
+
+    /* Cards & Grids */
+    .grid { display: grid; gap: 12px; }
+    .grid.c3 { grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); }
+    .grid.c2 { grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); }
+    .grid.kpis { grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); }
+    .card { background: var(--bg-elevated); border: 1px solid var(--border-subtle); border-radius: var(--r-card); padding: 15px 16px; display: flex; flex-direction: column; gap: 9px; }
+    .card.clickable { cursor: pointer; }
+    .card.clickable:hover { border-color: var(--border-control); }
+    .card-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+    .card-title { font-size: 14px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+    .card-desc { color: var(--text-secondary); font-size: 12.5px; line-height: 1.45; }
+    .card-meta { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; margin-top: auto; }
+    .list-table { border: 1px solid var(--border-subtle); border-radius: var(--r-card); overflow: hidden; background: var(--bg-elevated); }
+    .list-row { display: flex; align-items: center; gap: 12px; padding: 11px 15px; border-bottom: 1px solid var(--border-subtle); }
+    .list-row:last-child { border-bottom: none; }
+    .list-row:hover { background: var(--bg-hover); }
+
+    /* Tabs */
+    .tabs { display: flex; align-items: center; gap: 4px; border-bottom: 1px solid var(--border-subtle); margin-bottom: 16px; overflow-x: auto; }
+    .tab { padding: 8px 12px; font-size: 13px; color: var(--text-secondary); border-bottom: 2px solid transparent; white-space: nowrap; display: inline-flex; align-items: center; gap: 6px; }
+    .tab:hover { color: var(--text-primary); }
+    .tab.active { color: var(--text-primary); border-bottom-color: var(--accent); font-weight: 500; }
+
+    /* Callout */
+    .callout { display: flex; gap: 10px; align-items: flex-start; padding: 11px 14px; border-radius: var(--r-inner); background: var(--info-soft); border: 1px solid rgba(125,211,252,0.22); font-size: 12.5px; color: var(--text-primary); margin-bottom: 16px; }
+    .callout.warn { background: var(--warn-soft); border-color: rgba(245,185,94,0.28); }
+    .callout.accent { background: var(--accent-soft); border-color: var(--accent-border); }
+
+    /* ── Chat & Contextual Panel Layout ── */
+    .chat-wrap { flex: 1; display: flex; min-height: 0; overflow: hidden; }
+    .chat-col { flex: 1; min-width: 320px; display: flex; flex-direction: column; min-height: 0; position: relative; }
+    .chat-thread { flex: 1; overflow-y: auto; padding: 24px 24px 16px; }
+    .chat-inner { max-width: 760px; margin: 0 auto; display: flex; flex-direction: column; gap: 20px; }
+    .msg-user { align-self: flex-end; max-width: 78%; background: var(--bg-bubble); border: 1px solid var(--border-subtle); border-radius: 14px 14px 4px 14px; padding: 10px 14px; font-size: 14px; }
+    .msg-asst { display: flex; flex-direction: column; gap: 9px; max-width: 72ch; }
+    .msg-head { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--text-secondary); }
+    .msg-body { font-size: 14px; line-height: 1.62; color: var(--text-primary); }
+    .msg-body p + p { margin-top: 8px; }
+    .msg-actions { display: flex; align-items: center; gap: 4px; color: var(--text-muted); font-size: 11.5px; }
+    .msg-actions button { padding: 3px 6px; border-radius: var(--r-chip); color: var(--text-muted); display: inline-flex; align-items: center; gap: 4px; }
+    .msg-actions button:hover { background: var(--bg-hover); color: var(--text-primary); }
+    .code-box { background: var(--bg-code); border: 1px solid var(--border-subtle); border-radius: var(--r-inner); overflow: hidden; margin: 4px 0; }
+    .code-head { display: flex; align-items: center; justify-content: space-between; padding: 5px 11px; border-bottom: 1px solid var(--border-subtle); font-size: 11.5px; color: var(--text-muted); }
+    .code-box pre { padding: 10px 12px; font-family: var(--font-mono); font-size: 12.5px; overflow-x: auto; line-height: 1.5; }
+    .activity-card { background: var(--bg-elevated); border: 1px solid var(--border-subtle); border-radius: var(--r-inner); padding: 9px 12px; display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; }
+    .activity-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .cite-chip { display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: var(--r-pill); background: var(--bg-elevated); border: 1px solid var(--border-subtle); font-size: 11.5px; color: var(--info); cursor: pointer; vertical-align: baseline; }
+    .cite-chip:hover { border-color: var(--info); }
+    .artifact-inline { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 11px 14px; border-radius: var(--r-card); background: var(--bg-elevated); border: 1px solid var(--border-subtle); }
+    .artifact-inline:hover { border-color: var(--border-control); }
+
+    /* Composer */
+    .composer-outer { padding: 10px 24px 16px; flex-shrink: 0; }
+    .composer-box { max-width: 760px; margin: 0 auto; background: var(--bg-elevated); border: 1px solid var(--border-subtle); border-radius: 16px; padding: 10px 12px 9px; position: relative; }
+    .composer-box:focus-within { border-color: var(--border-control); }
+    .composer-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 7px; align-items: center; }
+    .composer-ta { width: 100%; background: none; border: none; outline: none; resize: none; font-size: 14px; line-height: 1.45; min-height: 44px; color: var(--text-primary); }
+    .composer-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 8px; }
+    .composer-left, .composer-right { display: flex; align-items: center; gap: 5px; }
+    .model-pill {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 4px 10px; border-radius: var(--r-pill);
+      background: var(--bg-input); border: 1px solid var(--border-subtle);
+      font-size: 12px; color: var(--text-primary); max-width: 240px;
+    }
+    .model-pill:hover { border-color: var(--border-control); }
+    .model-pill span.lbl { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .send-btn { width: 30px; height: 30px; border-radius: 50%; background: var(--accent); color: #fff; display: inline-flex; align-items: center; justify-content: center; }
+    .send-btn:hover { background: var(--accent-hover); }
+
+    /* Popovers / Autocomplete */
+    .popover {
+      position: absolute; bottom: calc(100% + 8px); left: 10px; width: 360px; max-width: calc(100% - 20px);
+      background: var(--bg-elevated); border: 1px solid var(--border-control); border-radius: var(--r-card);
+      box-shadow: var(--shadow-pop); padding: 6px; z-index: 40;
+    }
+    .pop-head { padding: 5px 8px 6px; font-size: 11px; font-weight: 600; color: var(--text-muted); border-bottom: 1px solid var(--border-subtle); margin-bottom: 4px; display: flex; justify-content: space-between; }
+    .pop-item { width: 100%; display: flex; align-items: flex-start; gap: 9px; padding: 7px 9px; border-radius: var(--r-inner); text-align: left; }
+    .pop-item:hover, .pop-item.active { background: var(--bg-hover); }
+    .pop-item .title { font-size: 12.5px; font-weight: 500; color: var(--text-primary); }
+    .pop-item .desc { font-size: 11.5px; color: var(--text-muted); }
+
+    /* Resizable Contextual Panel */
+    .resize-handle { width: 5px; cursor: col-resize; background: transparent; flex-shrink: 0; border-left: 1px solid var(--border-subtle); }
+    .resize-handle:hover { background: var(--accent-soft); }
+    .ctx-panel { width: var(--panel-w); min-width: 280px; max-width: 560px; flex-shrink: 0; background: var(--bg-sidebar); display: flex; flex-direction: column; overflow: hidden; }
+    .ctx-panel.closed { display: none; }
+    .ctx-tabs { display: flex; align-items: center; gap: 2px; padding: 7px 8px 0; border-bottom: 1px solid var(--border-subtle); overflow-x: auto; }
+    .ctx-tab { display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px; font-size: 12px; color: var(--text-secondary); border-radius: 7px 7px 0 0; border: 1px solid transparent; border-bottom: none; white-space: nowrap; }
+    .ctx-tab:hover { color: var(--text-primary); background: var(--bg-hover); }
+    .ctx-tab.active { background: var(--bg-canvas); color: var(--text-primary); border-color: var(--border-subtle); font-weight: 500; }
+    .ctx-body { flex: 1; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 12px; }
+
+    /* Accordion (Assistant Editor) */
+    .acc { background: var(--bg-elevated); border: 1px solid var(--border-subtle); border-radius: var(--r-card); overflow: hidden; margin-bottom: 10px; }
+    .acc-head { width: 100%; display: flex; align-items: center; justify-content: space-between; padding: 12px 16px; text-align: left; }
+    .acc-head:hover { background: var(--bg-hover); }
+    .acc-title { font-size: 13.5px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+    .acc-body { padding: 4px 16px 16px; border-top: 1px solid var(--border-subtle); display: flex; flex-direction: column; gap: 12px; }
+    .field { display: flex; flex-direction: column; gap: 5px; }
+    .field label { font-size: 12px; font-weight: 500; color: var(--text-secondary); }
+    .form-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+
+    /* Progress bar */
+    .prog-track { height: 7px; border-radius: var(--r-pill); background: var(--bg-input); border: 1px solid var(--border-subtle); overflow: hidden; }
+    .prog-fill { height: 100%; background: var(--accent); border-radius: var(--r-pill); }
+
+    /* Diff Editor */
+    .ide-split { display: grid; grid-template-columns: 220px 1fr; border: 1px solid var(--border-subtle); border-radius: var(--r-card); overflow: hidden; background: var(--bg-elevated); min-height: 500px; }
+    .tree { background: var(--bg-sidebar); border-right: 1px solid var(--border-subtle); padding: 10px 8px; display: flex; flex-direction: column; gap: 2px; }
+    .tree-row { display: flex; align-items: center; justify-content: space-between; padding: 5px 8px; border-radius: var(--r-chip); font-size: 12.5px; cursor: pointer; color: var(--text-secondary); }
+    .tree-row:hover { background: var(--bg-hover); color: var(--text-primary); }
+    .tree-row.active { background: var(--bg-selected); color: var(--text-primary); font-weight: 500; }
+    .diff-grid { display: grid; grid-template-columns: 1fr 1fr; font-family: var(--font-mono); font-size: 12px; line-height: 1.55; }
+    .diff-grid.inline { grid-template-columns: 1fr; }
+    .diff-pane { overflow-x: auto; }
+    .diff-pane:first-child { border-right: 1px solid var(--border-subtle); }
+    .diff-line { padding: 1px 12px; white-space: pre; display: flex; gap: 12px; }
+    .diff-line .ln { color: var(--text-muted); user-select: none; min-width: 24px; text-align: right; }
+    .diff-line.add { background: var(--diff-add-bg); }
+    .diff-line.del { background: var(--diff-del-bg); }
+
+    /* Command Palette Modal */
+    .modal-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,0.58); display: flex; align-items: flex-start; justify-content: center; padding-top: 11vh; z-index: 90; }
+    .palette { width: 610px; max-width: calc(100vw - 24px); background: var(--bg-elevated); border: 1px solid var(--border-control); border-radius: 14px; box-shadow: var(--shadow-pop); overflow: hidden; }
+    .pal-input { display: flex; align-items: center; gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--border-subtle); }
+    .pal-input input { flex: 1; background: none; border: none; outline: none; font-size: 14.5px; }
+    .pal-list { max-height: 410px; overflow-y: auto; padding: 8px; }
+    .pal-cat { padding: 6px 10px 3px; font-size: 11px; font-weight: 600; color: var(--text-muted); }
+    .pal-row { width: 100%; display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: var(--r-inner); text-align: left; }
+    .pal-row:hover, .pal-row.active { background: var(--bg-hover); }
+    .pal-foot { display: flex; align-items: center; justify-content: space-between; padding: 8px 14px; border-top: 1px solid var(--border-subtle); font-size: 11.5px; color: var(--text-muted); background: var(--bg-sidebar); }
+
+    /* Toast */
+    .toast { position: fixed; bottom: 20px; right: 20px; background: var(--bg-elevated); border: 1px solid var(--border-control); box-shadow: var(--shadow-pop); padding: 9px 14px; border-radius: var(--r-inner); font-size: 12.5px; z-index: 120; display: flex; align-items: center; gap: 8px; }
+
+    /* Toggle Switch */
+    .switch { width: 34px; height: 19px; border-radius: var(--r-pill); background: var(--bg-input); border: 1px solid var(--border-control); position: relative; flex-shrink: 0; }
+    .switch::after { content: ""; position: absolute; top: 2px; left: 2px; width: 13px; height: 13px; border-radius: 50%; background: var(--text-secondary); transition: transform 120ms ease; }
+    .switch.on { background: var(--accent); border-color: var(--accent); }
+    .switch.on::after { transform: translateX(15px); background: #fff; }
+  </style>
+</head>
+<body>
+  <!-- Prototype Review Bar (for evaluating all 14 screens, Simple/Advanced, Dark/Light) -->
+  <div class="proto-bar">
+    <div class="proto-brand">
+      <span class="proto-tag">Prototype</span>
+      <span class="muted">Open WebUI–Inspired Redesign</span>
+    </div>
+    <div class="proto-jump" id="screenJump"></div>
+    <div class="proto-toggles">
+      <div class="seg" role="group" aria-label="Complexity mode">
+        <button id="modeSimple" class="active" onclick="setMode('simple')">Simple</button>
+        <button id="modeAdv" onclick="setMode('advanced')">Advanced</button>
+      </div>
+      <div class="seg" role="group" aria-label="Theme">
+        <button id="themeDark" class="active" onclick="setTheme('dark')">Dark</button>
+        <button id="themeLight" onclick="setTheme('light')">Light</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="shell">
+    <!-- Left Navigation Sidebar -->
+    <aside class="sidebar" id="sidebar" aria-label="Primary navigation">
+      <div class="sb-head">
+        <div class="sb-logo"><span class="sb-logo-dot"></span>Kestrel</div>
+        <button class="icon-btn" title="Collapse sidebar (Ctrl+B)" aria-label="Collapse sidebar" onclick="toggleSidebar()">
+          <svg class="ico" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
+        </button>
+      </div>
+
+      <button class="nav-btn" onclick="go('chat')">
+        <svg class="ico" viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+        New Chat <span class="kbd-hint">Ctrl+N</span>
+      </button>
+      <button class="nav-btn" onclick="openPalette()">
+        <svg class="ico" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+        Search <span class="kbd-hint">Ctrl+K</span>
+      </button>
+
+      <div class="sb-section">
+        <div class="sb-section-head">GLOBAL</div>
+        <button class="nav-btn" data-nav="chat" onclick="go('chat')">
+          <svg class="ico" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+          Chat
+        </button>
+        <button class="nav-btn" data-nav="projects" onclick="go('project-overview')">
+          <svg class="ico" viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>
+          Projects
+        </button>
+        <button class="nav-btn" data-nav="activity" onclick="go('project-tasks')">
+          <svg class="ico" viewBox="0 0 24 24"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
+          Activity <span class="nav-badge">2</span>
+        </button>
+      </div>
+
+      <div class="sb-section">
+        <button class="sb-section-head" onclick="toggleWorkspaceGroup()" aria-expanded="true" id="wsToggle">
+          <span>WORKSPACE</span>
+          <svg class="ico sm" id="wsChevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+        </button>
+        <div id="wsGroup">
+          <button class="nav-btn" data-nav="workspace" onclick="go('workspace')">
+            <svg class="ico" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>
+            Overview
+          </button>
+          <button class="nav-btn" data-nav="assistants" onclick="go('assistants')">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2"/><path d="M20 14h2"/><path d="M15 13v2"/><path d="M9 13v2"/></svg>
+            Assistants &amp; Models
+          </button>
+          <button class="nav-btn" data-nav="knowledge" onclick="go('knowledge')">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/></svg>
+            Knowledge
+          </button>
+          <button class="nav-btn" data-nav="skills" onclick="go('skills')">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/></svg>
+            Skills
+          </button>
+          <button class="nav-btn" data-nav="prompts" onclick="go('prompts')">
+            <svg class="ico" viewBox="0 0 24 24"><path d="m7 11 2-2-2-2"/><path d="M11 13h4"/><rect width="18" height="18" x="3" y="3" rx="2"/></svg>
+            Prompts
+          </button>
+          <button class="nav-btn" data-nav="tools" onclick="go('tools')">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
+            Tools
+          </button>
+          <button class="nav-btn adv-only" data-nav="spec" onclick="go('assistant-editor')">
+            <svg class="ico" viewBox="0 0 24 24"><line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/><line x1="21" x2="12" y1="12" y2="12"/><line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="12" x2="3" y1="20" y2="20"/></svg>
+            Specialization
+          </button>
+        </div>
+      </div>
+
+      <div class="sb-section" style="flex:1;display:flex;flex-direction:column;min-height:0;">
+        <div class="sb-section-head">CHATS</div>
+        <div class="sb-scroll">
+          <div class="chat-row active" onclick="go('chat')"><span class="title">Q4 financial report &amp; risks</span></div>
+          <div class="chat-row" onclick="go('code-diff')"><span class="title">Fix JWT clock-skew check</span></div>
+          <div class="chat-row" onclick="go('chat-panel')"><span class="title">Compare Lemonade vs llama.cpp</span></div>
+          <div class="chat-row" onclick="go('artifact-preview')"><span class="title">Generate onboarding deck</span></div>
+        </div>
+      </div>
+
+      <div class="sb-footer">
+        <button class="nav-btn" onclick="toast('Settings view — preserves existing General / Inference / Hardware / Shortcuts tabs')">
+          <svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          Settings <span class="kbd-hint">Ctrl+,</span>
+        </button>
+        <button class="runtime-pill" onclick="toast('Managed Lemonade runtime healthy — RX 7600 (8 GB VRAM), 1 model loaded')">
+          <span class="dot ok"></span>
+          <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Lemonade · 1 loaded</span>
+          <span class="xs muted adv-only">RX 7600</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Primary Main View -->
+    <main class="main" id="main"></main>
+  </div>
+
+  <!-- Command Palette (Screen 14) -->
+  <div class="modal-backdrop hidden" id="paletteBackdrop" onclick="if(event.target===this) closePalette()">
+    <div class="palette" role="dialog" aria-modal="true" aria-label="Search and Command Palette">
+      <div class="pal-input">
+        <svg class="ico" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+        <input id="palSearch" placeholder="Search chats, projects, assistants, models, knowledge, skills, prompts, tools…" oninput="renderPaletteList()" />
+        <button class="tag" onclick="closePalette()">Esc</button>
+      </div>
+      <div class="pal-list" id="palList"></div>
+      <div class="pal-foot">
+        <span>↑↓ navigate · Enter open · Esc close</span>
+        <span>Reuses FTS5 + Resource Registry</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast hidden" id="toast"></div>
+
+  <script>
+    const SCREENS = [
+      { id: 'chat', label: '1. Chat' },
+      { id: 'chat-panel', label: '2. Chat + Panel' },
+      { id: 'workspace', label: '3. Workspace' },
+      { id: 'assistants', label: '4. Assistants & Models' },
+      { id: 'assistant-editor', label: '5. Assistant Editor' },
+      { id: 'knowledge', label: '6. Knowledge' },
+      { id: 'skills', label: '7. Skills' },
+      { id: 'prompts', label: '8. Prompts' },
+      { id: 'tools', label: '9. Tools' },
+      { id: 'project-overview', label: '10. Project Overview' },
+      { id: 'project-tasks', label: '11. Project Tasks' },
+      { id: 'artifact-preview', label: '12. Artifact Preview' },
+      { id: 'code-diff', label: '13. Code & Diff' },
+      { id: 'palette', label: '14. Ctrl+K Palette' },
+    ];
+
+    const state = {
+      screen: 'chat',
+      mode: 'simple',
+      theme: 'dark',
+      sidebarOpen: true,
+      wsExpanded: false,
+      panelOpen: false,
+      panelTab: 'artifacts',
+      selectedModel: 'Q4 Analyst (Gemma-4-E4B)',
+      chips: ['@q4_financials.xlsx', '$spreadsheet-analysis'],
+      popover: null, // 'model' | '@' | '/' | '$'
+      assistantsTab: 'assistants',
+      projectTab: 'overview',
+      diffMode: 'side',
+      diffAccepted: {},
+      artifactVersion: 'v3',
+      dagInspectorOpen: false,
+      promptSelected: 'exec-summary',
+      toolSelected: 'work__execute_readonly_sql',
+      palIdx: 0,
+      expandedAcc: { identity: true, model: true, instructions: false, knowledge: false, skills: false, tools: false, behavior: false, evaluation: false, history: false },
+    };
+
+    const PALETTE_ITEMS = [
+      { cat: 'Actions', title: 'New Chat', desc: 'Start a fresh conversation', action: () => go('chat') },
+      { cat: 'Actions', title: 'Open Workspace Overview', desc: 'Assistants, Knowledge, Skills, Prompts, Tools', action: () => go('workspace') },
+      { cat: 'Actions', title: 'Toggle Simple / Advanced Mode', desc: 'Progressive disclosure for technical controls', action: () => setMode(state.mode === 'simple' ? 'advanced' : 'simple') },
+      { cat: 'Actions', title: 'Switch Theme (Dark / Light)', desc: 'Obsidian Dark / Warm Neutral Light', action: () => setTheme(state.theme === 'dark' ? 'light' : 'dark') },
+      { cat: 'Conversations', title: 'Q4 financial report & risks', desc: 'Project: Finance Hub · 12 messages', action: () => go('chat-panel') },
+      { cat: 'Conversations', title: 'Fix JWT clock-skew check', desc: 'Project: Auth Service · 3 pending hunks', action: () => go('code-diff') },
+      { cat: 'Projects', title: 'Finance Hub', desc: '4 chats · 6 files · 2 artifacts', action: () => go('project-overview') },
+      { cat: 'Assistants', title: 'Q4 Analyst', desc: 'Preset over Gemma-4-E4B-it-GGUF', action: () => go('assistant-editor') },
+      { cat: 'Models', title: 'Gemma-4-E4B-it-GGUF', desc: 'Loaded · RX 7600 (8 GB)', action: () => { state.assistantsTab='models'; go('assistants'); } },
+      { cat: 'Knowledge', title: 'Q4 Board Pack', desc: '14 docs · Hybrid FTS5 + Vector indexed', action: () => go('knowledge') },
+      { cat: 'Skills', title: '$spreadsheet-analysis', desc: 'XLSX/CSV inspection & SQL checks', action: () => go('skills') },
+      { cat: 'Prompts', title: '/exec-summary', desc: 'Executive brief with {{audience}} & {{tone}}', action: () => go('prompts') },
+      { cat: 'Tools', title: 'work__execute_readonly_sql', desc: 'Built-in · Read-only SQLite authorizer', action: () => go('tools') },
+      { cat: 'Artifacts', title: 'Q4_Executive_Report.docx', desc: 'v3 · Approved · 12 KB', action: () => go('artifact-preview') },
+    ];
+
+    function toast(msg) {
+      const el = document.getElementById('toast');
+      el.innerHTML = `<span class="dot ok"></span><span>${msg}</span>`;
+      el.classList.remove('hidden');
+      clearTimeout(window._t);
+      window._t = setTimeout(() => el.classList.add('hidden'), 2600);
+    }
+
+    function setTheme(t) {
+      state.theme = t;
+      document.documentElement.setAttribute('data-theme', t);
+      document.getElementById('themeDark').classList.toggle('active', t === 'dark');
+      document.getElementById('themeLight').classList.toggle('active', t === 'light');
+    }
+
+    function setMode(m) {
+      state.mode = m;
+      document.documentElement.setAttribute('data-mode', m);
+      document.getElementById('modeSimple').classList.toggle('active', m === 'simple');
+      document.getElementById('modeAdv').classList.toggle('active', m === 'advanced');
+      state.wsExpanded = (m === 'advanced');
+      syncWorkspaceGroup();
+      render();
+    }
+
+    function syncWorkspaceGroup() {
+      const g = document.getElementById('wsGroup');
+      const c = document.getElementById('wsChevron');
+      g.classList.toggle('hidden', !state.wsExpanded);
+      c.style.transform = state.wsExpanded ? 'rotate(0deg)' : 'rotate(-90deg)';
+      document.getElementById('wsToggle').setAttribute('aria-expanded', state.wsExpanded);
+    }
+
+    function toggleWorkspaceGroup() { state.wsExpanded = !state.wsExpanded; syncWorkspaceGroup(); }
+    function toggleSidebar() { state.sidebarOpen = !state.sidebarOpen; document.getElementById('sidebar').classList.toggle('collapsed', !state.sidebarOpen); }
+
+    function go(id) {
+      if (id === 'palette') { openPalette(); return; }
+      closePalette();
+      state.popover = null;
+      state.screen = id;
+      state.panelOpen = (id === 'chat-panel');
+      if (['workspace','assistants','assistant-editor','knowledge','skills','prompts','tools'].includes(id)) {
+        state.wsExpanded = true; syncWorkspaceGroup();
+      }
+      render();
+    }
+
+    function openPalette() {
+      document.getElementById('paletteBackdrop').classList.remove('hidden');
+      const inp = document.getElementById('palSearch');
+      inp.value = ''; state.palIdx = 0;
+      renderPaletteList();
+      setTimeout(() => inp.focus(), 10);
+      highlightJump('palette');
+    }
+    function closePalette() { document.getElementById('paletteBackdrop').classList.add('hidden'); highlightJump(state.screen); }
+
+    function renderPaletteList() {
+      const q = document.getElementById('palSearch').value.toLowerCase();
+      const filtered = PALETTE_ITEMS.filter(i => !q || (i.title + ' ' + i.desc + ' ' + i.cat).toLowerCase().includes(q));
+      window._palFiltered = filtered;
+      if (state.palIdx >= filtered.length) state.palIdx = 0;
+      const groups = {};
+      filtered.forEach((it, idx) => { (groups[it.cat] = groups[it.cat] || []).push({ ...it, idx }); });
+      const html = Object.entries(groups).map(([cat, rows]) =>
+        `<div class="pal-cat">${cat}</div>` + rows.map(r =>
+          `<button class="pal-row ${r.idx === state.palIdx ? 'active' : ''}" onclick="window._palFiltered[${r.idx}].action()">
+            <div style="flex:1;"><div class="strong" style="font-size:13px;">${r.title}</div><div class="xs muted">${r.desc}</div></div>
+            <span class="xs muted">${cat}</span>
+          </button>`
+        ).join('')
+      ).join('') || `<div style="padding:28px;text-align:center;" class="muted small">No matches for "${q}" — try searching a chat, skill, or command.</div>`;
+      document.getElementById('palList').innerHTML = html;
+    }
+
+    function highlightJump(id) {
+      document.querySelectorAll('#screenJump button').forEach(b => b.classList.toggle('active', b.dataset.id === id));
+      document.querySelectorAll('.sidebar .nav-btn[data-nav]').forEach(b => {
+        const nav = b.dataset.nav;
+        const on = (nav === id) || (nav === 'chat' && id === 'chat-panel') || (nav === 'projects' && id === 'project-overview') || (nav === 'activity' && id === 'project-tasks') || (nav === 'assistants' && id === 'assistant-editor');
+        b.classList.toggle('active', on);
+      });
+    }
+
+    function headerHtml(title, rightHtml = '', pill = '') {
+      return `<div class="view-header">
+        <div class="vh-left">
+          ${!state.sidebarOpen ? `<button class="icon-btn" title="Expand sidebar (Ctrl+B)" onclick="toggleSidebar()"><svg class="ico" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg></button>` : ''}
+          <span class="vh-title">${title}</span>
+          ${pill ? `<span class="tag">${pill}</span>` : ''}
+        </div>
+        <div class="vh-right">${rightHtml}</div>
+      </div>`;
+    }
+
+    function renderChatScreen() {
+      const panelToggle = `<button class="icon-btn ${state.panelOpen ? 'active' : ''}" title="Toggle contextual panel" aria-label="Toggle contextual panel" onclick="state.panelOpen=!state.panelOpen; render();">
+        <svg class="ico" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="15" y1="3" x2="15" y2="21"/></svg>
+      </button>`;
+      const popHtml = renderComposerPopover();
+      return headerHtml('Q4 financial report &amp; risks', panelToggle, 'Finance Hub') + `
+        <div class="chat-wrap">
+          <div class="chat-col">
+            <div class="chat-thread">
+              <div class="chat-inner">
+                <div class="msg-user">Summarize Q4 revenue trends from <span class="mono small">@q4_financials.xlsx</span> and flag the top two margin risks.</div>
+                <div class="msg-asst">
+                  <div class="msg-head">
+                    <span class="dot ok"></span><span class="strong" style="color:var(--text-primary)">Q4 Analyst</span>
+                    <span class="muted">· Gemma-4-E4B-it-GGUF · 54.2 tok/s</span>
+                  </div>
+                  <div class="activity-card">
+                    <div class="activity-row">
+                      <span style="display:flex;align-items:center;gap:7px;"><span class="dot ok"></span><span class="strong">Completed (2 tool steps)</span></span>
+                      <span class="xs muted">1.8s · Work harness</span>
+                    </div>
+                    <div class="xs secondary">Inspected 3 sheets in <span class="mono">q4_financials.xlsx</span> · Executed read-only SQL aggregation</div>
+                  </div>
+                  <div class="msg-body">
+                    <p>Q4 consolidated revenue reached <strong>$4.82M</strong> (+14.6% QoQ), driven primarily by Enterprise renewals
+                      <button class="cite-chip" onclick="openPanelTab('sources')">q4_financials.xlsx · Sheet1!B14</button>.
+                      Gross margin compressed by <strong>210 bps</strong> compared to Q3.</p>
+                    <p><strong>Top two margin risks:</strong></p>
+                    <p>1. Cloud egress spiked 38% following EU snapshot replication <button class="cite-chip" onclick="openPanelTab('sources')">Board_Notes.pdf · p.7</button>.</p>
+                    <p>2. Annual discount overrides averaged 18.4% vs the 12% policy target.</p>
+                  </div>
+                  <div class="artifact-inline">
+                    <div style="display:flex;align-items:center;gap:10px;">
+                      <svg class="ico lg" style="color:var(--accent)" viewBox="0 0 24 24"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>
+                      <div><div class="strong" style="font-size:13px;">Q4_Executive_Report.docx</div><div class="xs muted">Generated artifact · v3 · Verified</div></div>
+                    </div>
+                    <div style="display:flex;gap:6px;">
+                      <button class="btn sm" onclick="go('artifact-preview')">Preview</button>
+                      <button class="btn sm primary" onclick="toast('Exported Q4_Executive_Report.docx')">Export</button>
+                    </div>
+                  </div>
+                  <div class="msg-actions">
+                    <button onclick="toast('Copied response')">Copy</button>
+                    <button onclick="toast('Regenerating branch…')">Regenerate</button>
+                    <button onclick="toast('Forked session into new tab')">Fork</button>
+                    <button onclick="openPanelTab('activity')">Execution details</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="composer-outer">
+              <div class="composer-box">
+                ${popHtml}
+                <div class="composer-chips">
+                  <button class="model-pill" onclick="togglePop('model')" title="Select Assistant preset or base model">
+                    <span class="dot ok"></span><span class="lbl">${state.selectedModel}</span>
+                    <svg class="ico sm muted" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+                  </button>
+                  ${state.chips.map((c,i) => `<span class="chip">${c} <button onclick="state.chips.splice(${i},1);render();" aria-label="Remove ${c}">×</button></span>`).join('')}
+                  <span class="xs muted" style="margin-left:auto;">@ resource · / prompt · $ skill</span>
+                </div>
+                <textarea class="composer-ta" placeholder="Ask Kestrel… (type @ for files/knowledge, / for prompts, $ for skills)" oninput="handleTriggerInput(this.value)"></textarea>
+                <div class="composer-bar">
+                  <div class="composer-left">
+                    <button class="icon-btn border" title="Attach files" aria-label="Attach files" onclick="toast('Attachment picker opened')"><svg class="ico" viewBox="0 0 24 24"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg></button>
+                    <button class="icon-btn" title="Search the web — enable web search tools" aria-label="Web search" onclick="this.classList.toggle('active')"><svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/></svg></button>
+                    <button class="icon-btn" title="Plan mode — require approval before edits" aria-label="Plan mode" onclick="this.classList.toggle('active')"><svg class="ico" viewBox="0 0 24 24"><path d="M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5"/><path d="M9 18h6"/><path d="M10 22h4"/></svg></button>
+                    <button class="icon-btn active" title="Harness: Auto (Work) — click to switch" aria-label="Execution harness" onclick="toast('Harness menu: Auto / Chat / Code / Work / Research')"><svg class="ico" viewBox="0 0 24 24"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg></button>
+                    <button class="icon-btn active" title="Approval mode: Approve for Me (Project: Finance Hub)" aria-label="Approval mode" onclick="toast('Approval mode: Ask for Approval / Approve for Me / Full Access')"><svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/></svg></button>
+                    <button class="icon-btn" title="Quick triggers (@ resource, / prompt, $ skill)" aria-label="Insert trigger" onclick="togglePop('@')"><svg class="ico" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="M12 5v14"/></svg></button>
+                  </div>
+                  <div class="composer-right">
+                    <span class="xs muted adv-only mono">3.2k / 131k ctx</span>
+                    <button class="send-btn" title="Send message (Enter)" aria-label="Send message" onclick="toast('Message sent to Q4 Analyst')">
+                      <svg class="ico" viewBox="0 0 24 24"><path d="m5 12 7-7 7 7"/><path d="M12 19V5"/></svg>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="resize-handle ${state.panelOpen ? '' : 'hidden'}" id="panelResizer" title="Drag to resize contextual panel"></div>
+          <aside class="ctx-panel ${state.panelOpen ? '' : 'closed'}" aria-label="Contextual workspace panel">
+            <div class="ctx-tabs">
+              ${['artifacts','files','sources','knowledge','activity','history'].map(t =>
+                `<button class="ctx-tab ${state.panelTab===t?'active':''}" onclick="state.panelTab='${t}';render();">${t[0].toUpperCase()+t.slice(1)}</button>`
+              ).join('')}
+              <button class="icon-btn sm" style="margin-left:auto;" title="Close panel" onclick="state.panelOpen=false;render();">×</button>
+            </div>
+            <div class="ctx-body">${renderContextPanelBody()}</div>
+          </aside>
+        </div>`;
+    }
+
+    function openPanelTab(tab) { state.panelOpen = true; state.panelTab = tab; render(); }
+    function togglePop(kind) { state.popover = (state.popover === kind ? null : kind); render(); }
+    function handleTriggerInput(v) {
+      if (v.endsWith('@')) { state.popover = '@'; render(); }
+      else if (v.endsWith('/')) { state.popover = '/'; render(); }
+      else if (v.endsWith('$')) { state.popover = '$'; render(); }
+    }
+
+    function renderComposerPopover() {
+      if (!state.popover) return '';
+      if (state.popover === 'model') {
+        return `<div class="popover">
+          <div class="pop-head"><span>ASSISTANTS &amp; MODELS</span><button onclick="state.popover=null;render();">Close</button></div>
+          ${[
+            ['Q4 Analyst (Gemma-4-E4B)', 'Assistant preset · 2 Skills · Q4 Knowledge', 'ok', 'Preset'],
+            ['Code Reviewer (Gemma-4-E4B)', 'Assistant preset · Coding harness', 'ok', 'Preset'],
+            ['Gemma-4-E4B-it-GGUF', 'Loaded · RX 7600 · 48 tok/s', 'ok', 'Loaded'],
+            ['Jan-v3.5-4B-GGUF', 'Installed on disk · clicks load lazily', 'muted', 'Installed'],
+            ['Qwen3-8B-Q4_K_M', 'Available to download (4.9 GB)', 'warn', 'Download'],
+          ].map(([n,d,dot,tag]) => `<button class="pop-item" onclick="state.selectedModel='${n}';state.popover=null;render();toast('Selected ${n}')">
+            <span class="dot ${dot}" style="margin-top:6px;"></span>
+            <div style="flex:1;"><div class="title">${n}</div><div class="desc">${d}</div></div>
+            <span class="tag">${tag}</span>
+          </button>`).join('')}
+        </div>`;
+      }
+      const list = state.popover === '@'
+        ? [['@q4_financials.xlsx','Project file · 3 sheets'],['@Q4 Board Pack','Knowledge base · 14 docs'],['@Finance Hub','Project context']]
+        : state.popover === '/'
+        ? [['/exec-summary','Prompt template · {{audience}}, {{tone}}'],['/compare-risks','Prompt template · table format'],['/fork','Command · fork this session']]
+        : [['$spreadsheet-analysis','Skill · XLSX/CSV + SQL safety'],['$pdf-table-extraction','Skill · multi-page PDF tables'],['$rust-review','Skill · idiomatic Rust checks']];
+      return `<div class="popover">
+        <div class="pop-head">
+          <span>${state.popover==='@'?'RESOURCES (@)':state.popover==='/'?'PROMPTS & COMMANDS (/)':'SKILLS ($)'}</span>
+          <span style="display:flex;gap:6px;">
+            <button onclick="state.popover='@';render();">@</button>
+            <button onclick="state.popover='/';render();">/</button>
+            <button onclick="state.popover='$';render();">$</button>
+          </span>
+        </div>
+        ${list.map(([t,d]) => `<button class="pop-item" onclick="if(!state.chips.includes('${t}')) state.chips.push('${t}');state.popover=null;render();"><div style="flex:1;"><div class="title mono">${t}</div><div class="desc">${d}</div></div></button>`).join('')}
+      </div>`;
+    }
+
+    function renderContextPanelBody() {
+      if (state.panelTab === 'sources') return `
+        <div class="small strong">Cited sources (2)</div>
+        <div class="card"><div class="card-row"><span class="strong small">q4_financials.xlsx</span><span class="tag ok">Verified</span></div><div class="xs muted">Sheet1 · Rows B14:F22 · Revenue &amp; Renewal breakdown</div><button class="btn sm" onclick="go('artifact-preview')">Open in Preview</button></div>
+        <div class="card"><div class="card-row"><span class="strong small">Board_Notes.pdf</span><span class="tag info">Project</span></div><div class="xs muted">Page 7 · Cloud infrastructure egress variance</div><button class="btn sm" onclick="go('knowledge')">Inspect in Knowledge</button></div>`;
+      if (state.panelTab === 'files') return `
+        <div class="small strong">Project files · Finance Hub</div>
+        <div class="list-table">
+          <div class="list-row"><span class="mono small" style="flex:1">q4_financials.xlsx</span><button class="btn sm" onclick="go('artifact-preview')">Preview</button></div>
+          <div class="list-row"><span class="mono small" style="flex:1">Board_Notes.pdf</span><button class="btn sm" onclick="go('artifact-preview')">Preview</button></div>
+          <div class="list-row"><span class="mono small" style="flex:1">src/auth_service.rs</span><button class="btn sm" onclick="go('code-diff')">Diff (3)</button></div>
+        </div>`;
+      if (state.panelTab === 'knowledge') return `
+        <div class="small strong">Bound Knowledge</div>
+        <div class="card"><div class="strong small">Q4 Board Pack</div><div class="xs muted">14 docs · Hybrid FTS5 + Vector RRF · Indexed 4m ago</div><button class="btn sm" onclick="go('knowledge')">Manage collection</button></div>`;
+      if (state.panelTab === 'activity') return `
+        <div class="small strong">Execution Timeline</div>
+        <div class="card"><div class="card-row"><span class="small strong">Work Agent · 2 tools</span><span class="tag ok">Done</span></div><div class="xs secondary">1. work__inspect_spreadsheet (0.4s)<br/>2. work__execute_readonly_sql (1.1s)</div></div>`;
+      if (state.panelTab === 'history') return `
+        <div class="small strong">Artifact Versions</div>
+        <div class="card"><div class="card-row"><span class="small strong">v3 · Current</span><span class="tag ok">Approved</span></div><div class="xs muted">Added EU egress footnote &amp; summary table</div></div>
+        <div class="card"><div class="card-row"><span class="small strong">v2</span><span class="tag">Draft</span></div><div class="xs muted">Initial DOCX generation</div></div>`;
+      return `
+        <div class="card-row"><span class="small strong">Q4_Executive_Report.docx</span><span class="tag ok">${state.artifactVersion}</span></div>
+        <div class="card" style="background:var(--bg-canvas);">
+          <div class="strong" style="font-size:15px;">Q4 Financial Summary</div>
+          <div class="small secondary">Consolidated revenue rose to <strong>$4.82M</strong> (+14.6% QoQ). Gross margin declined 210 bps driven by cloud egress and discount overrides.</div>
+          <div class="code-box"><pre>Segment       Q3       Q4     Delta
+Enterprise  $2.9M    $3.5M   +20.7%
+Mid-Market  $1.3M    $1.32M   +1.5%</pre></div>
+          <div style="display:flex;gap:6px;"><button class="btn sm" onclick="go('artifact-preview')">Full preview</button><button class="btn sm primary" onclick="toast('Exported artifact')">Export</button></div>
+        </div>`;
+    }
+
+    function renderWorkspace() {
+      const tiles = [
+        ['Assistants & Models','2 presets · 3 installed · 1 loaded','Manage reusable personas and base models','assistants'],
+        ['Knowledge','3 collections · 42 documents','Manage RAG collections, indexing status, and provenance','knowledge'],
+        ['Skills','8 enabled · SKILL.md compatible','Reusable Markdown playbooks invoked with $','skills'],
+        ['Prompts','12 templates · 3 favorites','Parameterized slash commands invoked with /','prompts'],
+        ['Tools','19 built-in · 2 MCP servers','Inspect schemas, permission categories, and safe test runs','tools'],
+        ['Specialization','Evaluation & profiles (Advanced)','Compare model reliability and task-routing profiles','assistant-editor'],
+      ];
+      return headerHtml('Workspace', `<button class="btn primary sm" onclick="go('assistant-editor')">New Assistant</button>`) + `
+        <div class="content-scroll"><div class="page">
+          <div class="page-head">
+            <div><h1>Workspace</h1><p>One calm home for every reusable assistant, knowledge base, skill, prompt, and tool across Kestrel.</p></div>
+          </div>
+          <div class="grid c3">
+            ${tiles.map(([t,m,d,target]) => `<div class="card clickable" onclick="go('${target}')">
+              <div class="card-title">${t}</div>
+              <div class="card-desc">${d}</div>
+              <div class="card-meta"><span class="tag">${m}</span></div>
+            </div>`).join('')}
+          </div>
+        </div></div>`;
+    }
+
+    function renderAssistants() {
+      const isA = state.assistantsTab === 'assistants';
+      return headerHtml('Assistants &amp; Models', `<button class="btn primary sm" onclick="go('assistant-editor')">New Assistant</button>`) + `
+        <div class="content-scroll"><div class="page">
+          <div class="page-head">
+            <div><h1>Assistants &amp; Models</h1><p>Assistants are reusable configuration presets wrapping any base model — they never modify model weights.</p></div>
+          </div>
+          <div class="tabs">
+            <button class="tab ${isA?'active':''}" onclick="state.assistantsTab='assistants';render();">Assistants <span class="tag">3</span></button>
+            <button class="tab ${!isA?'active':''}" onclick="state.assistantsTab='models';render();">Base Models <span class="tag">4</span></button>
+          </div>
+          <div class="toolbar-row">
+            <div class="search-bar"><svg class="ico sm muted" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg><input placeholder="Search ${isA?'assistants, tags…':'models, recipes…'}" /></div>
+            <span class="tag accent">All</span><span class="tag">Work</span><span class="tag">Coding</span><span class="tag">Research</span>
+          </div>
+          ${isA ? `<div class="grid c3">
+            ${[
+              ['Q4 Analyst','Gemma-4-E4B-it-GGUF','Finance & spreadsheet analyst using read-only SQL and board packs.',['Work','2 Skills','1 Knowledge'],'ok','Ready'],
+              ['Code Reviewer','Gemma-4-E4B-it-GGUF','Careful Rust/TypeScript reviewer using AST and diff tools.',['Coding','3 Skills','4 Tools'],'ok','Ready'],
+              ['Literature Brief','Jan-v3.5-4B-GGUF','Citation-first research assistant with web trust boundaries.',['Research','1 Skill','Web'],'muted','Installed'],
+            ].map(([n,m,d,tags,st,stLbl]) => `<div class="card">
+              <div class="card-row"><span class="card-title">${n}</span><span class="tag ${st}">${stLbl}</span></div>
+              <div class="xs muted mono">Base: ${m}</div>
+              <div class="card-desc">${d}</div>
+              <div class="card-meta">${tags.map(t=>`<span class="tag">${t}</span>`).join('')}</div>
+              <div style="display:flex;gap:6px;margin-top:6px;">
+                <button class="btn primary sm" onclick="state.selectedModel='${n}';go('chat');">Use in Chat</button>
+                <button class="btn sm" onclick="go('assistant-editor')">Edit</button>
+                <button class="btn ghost sm" onclick="toast('Duplicated ${n}')">Duplicate</button>
+              </div>
+            </div>`).join('')}
+          </div>` : `<div class="list-table">
+            ${[
+              ['Gemma-4-E4B-it-GGUF','Lemonade · llama.cpp · 4.2 GB · 131k ctx','ok','Loaded'],
+              ['Jan-v3.5-4B-GGUF','Lemonade · llama.cpp · 2.6 GB · 32k ctx','muted','Installed'],
+              ['nomic-embed-text-v1.5','Lemonade · Embeddings · 274 MB','ok','Ready'],
+              ['Qwen3-8B-Q4_K_M','Hugging Face catalog · 4.9 GB','warn','Downloadable'],
+            ].map(([n,meta,st,lbl]) => `<div class="list-row">
+              <div style="flex:1;"><div class="strong">${n}</div><div class="xs muted">${meta}</div></div>
+              <span class="tag ${st}">${lbl}</span>
+              <button class="btn sm" onclick="toast('${lbl==='Downloadable'?'Started download':'Updated model state'} for ${n}')">${lbl==='Loaded'?'Unload':lbl==='Downloadable'?'Download':'Load'}</button>
+            </div>`).join('')}
+          </div>`}
+        </div></div>`;
+    }
+
+    function renderAssistantEditor() {
+      const sections = [
+        ['identity','1. Identity', 'Name, description, icon, tags', `<div class="form-2"><div class="field"><label>Name</label><input class="input" value="Q4 Analyst" /></div><div class="field"><label>Tags</label><input class="input" value="finance, spreadsheets, sql" /></div></div><div class="field"><label>Description</label><input class="input" value="Finance & spreadsheet analyst using read-only SQL and board packs." /></div>`],
+        ['model','2. Model', 'Base model, runtime & profile', `<div class="form-2"><div class="field"><label>Base model</label><select class="select"><option>Gemma-4-E4B-it-GGUF (Loaded)</option><option>Jan-v3.5-4B-GGUF (Installed)</option></select></div><div class="field"><label>Default harness</label><select class="select"><option>Auto (Work recommended)</option><option>Work</option><option>Chat</option></select></div></div>`],
+        ['instructions','3. Instructions', 'System prompt & template variables', `<div class="field"><label>System instructions (supports {{date}}, {{project_name}})</label><textarea class="textarea" rows="4">Inspect spreadsheets before aggregating. Always run read-only SQL for exact totals and cite exact sheet/cell provenance.</textarea></div>`],
+        ['knowledge','4. Knowledge', '1 collection linked', `<div class="list-table"><div class="list-row"><span style="flex:1" class="small">Q4 Board Pack (14 docs · Indexed)</span><span class="switch on" onclick="this.classList.toggle('on')"></span></div><div class="list-row"><span style="flex:1" class="small">Company Policies (8 docs · Indexed)</span><span class="switch" onclick="this.classList.toggle('on')"></span></div></div>`],
+        ['skills','5. Skills', '2 Skills · Auto-selection on', `<div class="list-table"><div class="list-row"><span style="flex:1" class="small mono">$spreadsheet-analysis</span><span class="switch on" onclick="this.classList.toggle('on')"></span></div><div class="list-row"><span style="flex:1" class="small mono">$pdf-table-extraction</span><span class="switch on" onclick="this.classList.toggle('on')"></span></div></div>`],
+        ['tools','6. Tools', 'Work & read-only SQL tools', `<div class="list-table"><div class="list-row"><span style="flex:1" class="small mono">work__execute_readonly_sql</span><span class="tag ok">Safe read</span></div><div class="list-row"><span style="flex:1" class="small mono">work__create_artifact</span><span class="tag warn">Approval</span></div></div>`],
+        ['behavior','7. Behavior (Advanced)', 'Temperature, max tokens, grammar', `<div class="form-2"><div class="field"><label>Temperature</label><input class="input" value="0.2" /></div><div class="field"><label>Reserved output tokens</label><input class="input" value="2048" /></div></div>`],
+        ['evaluation','8. Evaluation', '94% tool reliability (18 runs)', `<div class="grid kpis"><div class="card"><span class="xs muted">Tool call validity</span><strong style="font-size:20px;">94%</strong></div><div class="card"><span class="xs muted">Avg tok/s</span><strong style="font-size:20px;">51.4</strong></div><div class="card"><span class="xs muted">Repairs triggered</span><strong style="font-size:20px;">1 / 18</strong></div></div>`],
+        ['history','9. History', '3 saved revisions', `<div class="list-table"><div class="list-row"><span style="flex:1" class="small">v3 · Current — Linked Q4 Board Pack</span><span class="xs muted">Today</span></div><div class="list-row"><span style="flex:1" class="small">v2 — Tightened SQL instruction</span><button class="btn sm" onclick="toast('Restored v2 draft')">Restore</button></div></div>`],
+      ];
+      return headerHtml('Edit Assistant: Q4 Analyst', `<button class="btn sm" onclick="go('assistants')">Cancel</button><button class="btn primary sm" onclick="toast('Saved Q4 Analyst (v4)')">Save changes</button>`) + `
+        <div class="content-scroll"><div class="page">
+          <div class="callout">
+            <svg class="ico" style="color:var(--info);margin-top:2px;" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>
+            <div><strong>Preset, not fine-tuning:</strong> Custom Assistants save instructions, Skills, Knowledge, and tool permissions over an existing base model. They never modify model weights.</div>
+          </div>
+          ${sections.map(([k,t,sub,body]) => `<div class="acc">
+            <button class="acc-head" onclick="state.expandedAcc.${k}=!state.expandedAcc.${k};render();">
+              <div><div class="acc-title">${t}</div><div class="xs muted">${sub}</div></div>
+              <svg class="ico sm muted" style="transform:rotate(${state.expandedAcc[k]?0:-90}deg)" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+            </button>
+            ${state.expandedAcc[k] ? `<div class="acc-body">${body}</div>` : ''}
+          </div>`).join('')}
+        </div></div>`;
+    }
+
+    function renderKnowledge() {
+      return headerHtml('Knowledge', `<button class="btn primary sm" onclick="toast('Created new Knowledge collection')">New Collection</button>`) + `
+        <div class="content-scroll"><div class="page">
+          <div class="page-head"><div><h1>Knowledge</h1><p>Persistent document collections indexed with Kestrel's Hybrid FTS5 + Vector retrieval pipeline.</p></div></div>
+          <div class="grid c3">
+            ${[
+              ['Q4 Board Pack','14 docs · PDF, XLSX','Hybrid FTS5 + Vector RRF','ok','Indexed · 4m ago'],
+              ['Company Policies','8 docs · DOCX, MD','FTS5 fallback (embedder off)','warn','Lexical only'],
+              ['Engineering RFCs','20 docs · MD, PDF','Hybrid FTS5 + Vector RRF','ok','Indexed · 2h ago'],
+            ].map(([n,c,p,st,lbl]) => `<div class="card">
+              <div class="card-row"><span class="card-title">${n}</span><span class="tag ${st}">${lbl}</span></div>
+              <div class="xs muted">${c}</div>
+              <div class="xs secondary">${p}</div>
+              <div style="display:flex;gap:6px;margin-top:6px;">
+                <button class="btn sm" onclick="go('artifact-preview')">Browse</button>
+                <button class="btn ghost sm" onclick="toast('Queued incremental reindex for ${n}')">Reindex</button>
+              </div>
+            </div>`).join('')}
+          </div>
+        </div></div>`;
+    }
+
+    function renderSkills() {
+      return headerHtml('Skills', `<button class="btn primary sm" onclick="toast('Create SKILL.md wizard opened')">New Skill</button>`) + `
+        <div class="content-scroll"><div class="page">
+          <div class="page-head"><div><h1>Skills</h1><p>Modular <span class="mono">SKILL.md</span> behavioral playbooks loaded progressively and invoked in Chat with <span class="mono">$slug</span>.</p></div></div>
+          <div class="toolbar-row">
+            <div class="search-bar"><input placeholder="Filter skills by name, format, or harness…" /></div>
+            <span class="tag accent">All (8)</span><span class="tag">Work</span><span class="tag">Coding</span><span class="tag">Project</span>
+          </div>
+          <div class="list-table">
+            ${[
+              ['$spreadsheet-analysis','Work · xlsx, csv · Global','Inspect, aggregate, and verify formulas safely via read-only SQL.',true],
+              ['$pdf-table-extraction','Work · pdf · Global','Extract multi-page PDF tables while preserving page citations.',true],
+              ['$rust-review','Code · rs · Project: Auth Service','Review Rust patches for unsafe usage, clippy lints, and error handling.',true],
+              ['$slide-storytelling','Work · pptx · Global','Structure concise executive slide decks with clear hierarchy.',false],
+            ].map(([s,meta,desc,on]) => `<div class="list-row">
+              <div style="flex:1;">
+                <div style="display:flex;align-items:center;gap:8px;"><span class="strong mono">${s}</span><span class="xs muted">${meta}</span></div>
+                <div class="xs secondary">${desc}</div>
+              </div>
+              <button class="btn ghost sm" onclick="toast('Previewed SKILL.md instructions for ${s}')">Preview</button>
+              <span class="switch ${on?'on':''}" onclick="this.classList.toggle('on')" aria-label="Toggle ${s}"></span>
+            </div>`).join('')}
+          </div>
+        </div></div>`;
+    }
+
+    function renderPrompts() {
+      return headerHtml('Prompts', `<button class="btn primary sm" onclick="toast('New prompt template created')">New Prompt</button>`) + `
+        <div class="content-scroll"><div class="page">
+          <div class="page-head"><div><h1>Prompts</h1><p>Reusable slash-command templates invoked directly in Chat with <span class="mono">/command</span> and dynamic input forms.</p></div></div>
+          <div class="grid c2">
+            <div class="list-table">
+              ${[
+                ['/exec-summary','Work · Favorite','Executive brief with {{audience}} and {{tone}}'],
+                ['/compare-risks','Work','Side-by-side risk matrix table from attached sources'],
+                ['/bug-triage','Coding','Minimal reproduction plan with {{error_log}}'],
+                ['/sql-check','Data','Validate query safety & expected output shape'],
+              ].map(([cmd,cat,desc]) => `<div class="list-row" style="cursor:pointer;" onclick="toast('Loaded ${cmd} preview')">
+                <div style="flex:1;"><div class="strong mono">${cmd} <span class="tag" style="margin-left:6px;">${cat}</span></div><div class="xs secondary">${desc}</div></div>
+              </div>`).join('')}
+            </div>
+            <div class="card">
+              <div class="card-row"><span class="strong mono">/exec-summary</span><span class="tag accent">v2</span></div>
+              <div class="field"><label>audience</label><input class="input" value="Board of Directors" /></div>
+              <div class="field"><label>tone</label><select class="select"><option>Concise executive</option><option>Technical deep dive</option></select></div>
+              <div class="code-box"><pre>Write a crisp brief for {{audience}} in a {{tone}} tone citing exact sources.</pre></div>
+              <button class="btn primary sm" onclick="state.chips.push('/exec-summary');go('chat');">Insert in Chat</button>
+            </div>
+          </div>
+        </div></div>`;
+    }
+
+    function renderTools() {
+      return headerHtml('Tools', `<button class="btn primary sm" onclick="toast('Add stdio MCP server dialog opened')">Add MCP Server</button>`) + `
+        <div class="content-scroll"><div class="page">
+          <div class="page-head"><div><h1>Tools</h1><p>Unified view of ToolRegistry entries (Built-in, MCP, Connectors) governed by Permission Manager and Tool Execution Gate.</p></div></div>
+          <div class="grid c2">
+            <div class="list-table">
+              ${[
+                ['work__execute_readonly_sql','Built-in','Read','ok'],
+                ['work__create_artifact','Built-in','Create','warn'],
+                ['coding__propose_edit','Built-in','Modify','warn'],
+                ['coding__run_command','Built-in','Execute','err'],
+                ['mcp__github__list_prs','MCP','External','info'],
+              ].map(([n,src,perm,cls]) => `<div class="list-row" style="cursor:pointer;" onclick="state.toolSelected='${n}';render();">
+                <div style="flex:1;"><div class="strong mono small">${n}</div><div class="xs muted">${src}</div></div>
+                <span class="tag ${cls}">${perm}</span>
+              </div>`).join('')}
+            </div>
+            <div class="card">
+              <div class="card-row"><span class="strong mono">${state.toolSelected}</span><span class="tag ok">Active</span></div>
+              <div class="xs secondary">Runs isolated read-only SQLite queries with <span class="mono">PRAGMA query_only = ON</span>, authorizer allowlist, row caps, and timeout protection.</div>
+              <div class="xs strong muted">INPUT SCHEMA</div>
+              <div class="code-box"><pre>{
+  "dataset_path": "string (workspace-relative)",
+  "sql": "string (single SELECT statement)"
+}</pre></div>
+              <button class="btn sm" onclick="toast('Executed sandboxed dry-run test — OK (12 ms)')">Run controlled test</button>
+            </div>
+          </div>
+        </div></div>`;
+    }
+
+    function renderProjectOverview() {
+      const tabs = ['overview','chats','files','tasks','knowledge','artifacts','history'];
+      return headerHtml('Finance Hub', `<button class="btn sm" onclick="go('project-tasks')">Tasks</button><button class="btn primary sm" onclick="go('chat')">New Project Chat</button>`, 'Project') + `
+        <div class="content-scroll"><div class="page">
+          <div class="page-head"><div><h1>Finance Hub</h1><p>Folder: <span class="mono small">~/Projects/finance-hub</span> · Default Assistant: Q4 Analyst · Isolation enforced.</p></div></div>
+          <div class="tabs">
+            ${tabs.map(t => `<button class="tab ${state.projectTab===t?'active':''}" onclick="state.projectTab='${t}';if(t==='tasks')go('project-tasks');else if(t==='artifacts')go('artifact-preview');else if(t==='files')go('code-diff');else render();">${t[0].toUpperCase()+t.slice(1)}</button>`).join('')}
+          </div>
+          <div class="grid kpis" style="margin-bottom:16px;">
+            <div class="card"><span class="xs muted">Active sessions</span><strong style="font-size:22px;">4</strong></div>
+            <div class="card"><span class="xs muted">Project files</span><strong style="font-size:22px;">6</strong></div>
+            <div class="card"><span class="xs muted">Pending tasks</span><strong style="font-size:22px;">2</strong></div>
+            <div class="card"><span class="xs muted">Artifacts</span><strong style="font-size:22px;">3</strong></div>
+          </div>
+          <div class="grid c2">
+            <div class="card"><div class="card-row"><span class="strong">Recent Artifacts</span><button class="btn ghost sm" onclick="go('artifact-preview')">Open</button></div>
+              <div class="small secondary">• Q4_Executive_Report.docx (v3 · Approved)</div>
+              <div class="small secondary">• Margin_Risks_Chart.svg (v2 · Verified)</div>
+            </div>
+            <div class="card"><div class="card-row"><span class="strong">Pending Approvals &amp; Jobs</span><span class="tag warn">1 waiting</span></div>
+              <div class="small secondary">• Edit <span class="mono">src/auth_service.rs</span> — 3 hunks staged</div>
+              <div class="small secondary">• Vector reindex job — Completed 4m ago</div>
+            </div>
+          </div>
+        </div></div>`;
+    }
+
+    function renderProjectTasks() {
+      return headerHtml('Finance Hub · Tasks &amp; Activity', `<button class="btn sm" onclick="go('project-overview')">Back to Overview</button>`) + `
+        <div class="content-scroll"><div class="page">
+          <div class="page-head"><div><h1>Tasks &amp; Background Activity</h1><p>Progressive execution checklist backed by the single authoritative SQLite DAG (<span class="mono">ExecutionPlan</span>).</p></div></div>
+          <div class="card" style="margin-bottom:16px;">
+            <div class="card-row"><span class="strong">Q4 Executive Package</span><span class="tag info">Running · 2 of 4 steps completed</span></div>
+            <div class="prog-track"><div class="prog-fill" style="width:50%;"></div></div>
+            <div class="list-table" style="margin-top:6px;">
+              <div class="list-row"><span class="dot ok"></span><span style="flex:1">1. Inspect <span class="mono">q4_financials.xlsx</span></span><span class="tag ok">Done</span></div>
+              <div class="list-row"><span class="dot ok"></span><span style="flex:1">2. Run margin variance SQL query</span><span class="tag ok">Done</span></div>
+              <div class="list-row"><span class="dot warn"></span><span style="flex:1">3. Generate Q4 DOCX summary</span><span class="tag warn">Running</span></div>
+              <div class="list-row"><span class="dot muted"></span><span style="flex:1">4. Verify output schema &amp; citations</span><span class="tag">Pending</span></div>
+            </div>
+            <div style="display:flex;justify-content:flex-end;margin-top:6px;">
+              <button class="btn ghost sm" onclick="state.dagInspectorOpen=!state.dagInspectorOpen;render();">${state.dagInspectorOpen?'Hide':'Advanced / Inspector'}</button>
+            </div>
+            ${state.dagInspectorOpen ? `<div class="code-box"><pre>Plan rev=4 · DFS cycle check: OK
+t1 [Completed] deps=[] evidence=[file:q4_financials.xlsx >=10B]
+t2 [Completed] deps=[t1] evidence=[tool:tc_sql_92]
+t3 [Running]   deps=[t2] evidence=[]
+t4 [Pending]   deps=[t3] evidence=[]</pre></div>` : ''}
+          </div>
+        </div></div>`;
+    }
+
+    function renderArtifactPreview() {
+      return headerHtml('Q4_Executive_Report.docx', `<div class="seg"><button class="${state.artifactVersion==='v3'?'active':''}" onclick="state.artifactVersion='v3';render();">v3</button><button class="${state.artifactVersion==='v2'?'active':''}" onclick="state.artifactVersion='v2';render();">v2</button></div><button class="btn primary sm" onclick="toast('Exported ${state.artifactVersion}')">Export</button>`, 'Sandboxed Preview') + `
+        <div class="content-scroll"><div class="page">
+          <div class="card" style="padding:28px 34px;gap:14px;">
+            <div class="card-row"><h2 style="font-size:20px;">Q4 Executive Financial Report (${state.artifactVersion})</h2><span class="tag ok">Read-only · Approved</span></div>
+            <div class="xs muted">Source provenance: q4_financials.xlsx (3 sheets), Board_Notes.pdf (p. 4–9) · SHA-256 verified</div>
+            <hr style="border:none;border-top:1px solid var(--border-subtle);" />
+            <p class="secondary" style="max-width:70ch;">${state.artifactVersion==='v3'
+              ? 'Consolidated Q4 revenue reached $4.82M (+14.6% QoQ). This revision adds the EU cloud egress breakdown and enterprise discount override audit requested in review.'
+              : 'Initial Q4 draft: consolidated revenue reached $4.82M (+14.6% QoQ). Cloud egress footnote pending verification.'}</p>
+            <div class="code-box"><pre>Metric                  Q3          Q4         Change
+Revenue                 $4.21M      $4.82M     +14.6%
+Gross Margin            74.2%       72.1%      -210 bps
+Enterprise Renewal      91.0%       94.3%      +330 bps</pre></div>
+          </div>
+        </div></div>`;
+    }
+
+    function renderCodeDiff() {
+      const side = state.diffMode === 'side';
+      const accepted = !!state.diffAccepted.h1;
+      return headerHtml('Agent Workspace · Code &amp; Diff Review',
+        `<div class="seg"><button class="${side?'active':''}" onclick="state.diffMode='side';render();">Side-by-side</button><button class="${!side?'active':''}" onclick="state.diffMode='inline';render();">Inline</button></div>
+         <button class="btn primary sm" onclick="state.diffAccepted.h1=true;render();toast('Accepted hunk in src/auth_service.rs')">${accepted?'Accepted ✓':'Accept hunk'}</button>
+         <button class="btn danger sm" onclick="toast('Rejected hunk — original preserved')">Reject</button>`,
+        '3 pending changes') + `
+        <div class="content-scroll"><div class="page">
+          <div class="ide-split">
+            <div class="tree">
+              <div class="xs strong muted" style="padding:4px 8px;">PROJECT FILES</div>
+              <div class="tree-row active"><span>src/auth_service.rs</span><span class="tag warn">M</span></div>
+              <div class="tree-row"><span>src/main.rs</span><span class="xs muted">·</span></div>
+              <div class="tree-row"><span>tests/jwt_skew.rs</span><span class="tag ok">A</span></div>
+              <div class="tree-row"><span>Cargo.toml</span><span class="xs muted">·</span></div>
+            </div>
+            <div>
+              <div class="card-row" style="padding:9px 14px;border-bottom:1px solid var(--border-subtle);background:var(--bg-sidebar);">
+                <span class="mono small strong">src/auth_service.rs</span>
+                <span class="xs muted">Diff review stays inside Workspace Code Editor (never in composer)</span>
+              </div>
+              <div class="diff-grid ${side?'':'inline'}">
+                ${side ? `<div class="diff-pane">
+                  <div class="diff-line"><span class="ln">41</span><span>pub fn verify_exp(exp: u64, now: u64) -&gt; bool {</span></div>
+                  <div class="diff-line del"><span class="ln">42</span><span>-   now &lt;= exp</span></div>
+                  <div class="diff-line"><span class="ln">43</span><span>}</span></div>
+                </div><div class="diff-pane">
+                  <div class="diff-line"><span class="ln">41</span><span>pub fn verify_exp(exp: u64, now: u64) -&gt; bool {</span></div>
+                  <div class="diff-line add"><span class="ln">42</span><span>+   now &lt;= exp.saturating_add(30) // clock-skew leeway</span></div>
+                  <div class="diff-line"><span class="ln">43</span><span>}</span></div>
+                </div>` : `<div class="diff-pane">
+                  <div class="diff-line"><span class="ln">41</span><span>pub fn verify_exp(exp: u64, now: u64) -&gt; bool {</span></div>
+                  <div class="diff-line del"><span class="ln">42</span><span>-   now &lt;= exp</span></div>
+                  <div class="diff-line add"><span class="ln">42</span><span>+   now &lt;= exp.saturating_add(30) // clock-skew leeway</span></div>
+                  <div class="diff-line"><span class="ln">43</span><span>}</span></div>
+                </div>`}
+              </div>
+            </div>
+          </div>
+        </div></div>`;
+    }
+
+    function render() {
+      const m = document.getElementById('main');
+      const map = {
+        'chat': renderChatScreen,
+        'chat-panel': renderChatScreen,
+        'workspace': renderWorkspace,
+        'assistants': renderAssistants,
+        'assistant-editor': renderAssistantEditor,
+        'knowledge': renderKnowledge,
+        'skills': renderSkills,
+        'prompts': renderPrompts,
+        'tools': renderTools,
+        'project-overview': renderProjectOverview,
+        'project-tasks': renderProjectTasks,
+        'artifact-preview': renderArtifactPreview,
+        'code-diff': renderCodeDiff,
+      };
+      m.innerHTML = (map[state.screen] || renderChatScreen)();
+      highlightJump(state.screen);
+      attachResizer();
+    }
+
+    function attachResizer() {
+      const h = document.getElementById('panelResizer');
+      if (!h) return;
+      h.onmousedown = (e) => {
+        e.preventDefault();
+        const startX = e.clientX;
+        const startW = parseInt(getComputedStyle(document.documentElement).getPropertyValue('--panel-w')) || 380;
+        const onMove = (ev) => {
+          const next = Math.min(560, Math.max(280, startW + (startX - ev.clientX)));
+          document.documentElement.style.setProperty('--panel-w', next + 'px');
+        };
+        const onUp = () => { window.removeEventListener('mousemove', onMove); window.removeEventListener('mouseup', onUp); };
+        window.addEventListener('mousemove', onMove);
+        window.addEventListener('mouseup', onUp);
+      };
+    }
+
+    // Build prototype screen jumper
+    document.getElementById('screenJump').innerHTML = SCREENS.map(s =>
+      `<button data-id="${s.id}" onclick="go('${s.id}')">${s.label}</button>`
+    ).join('');
+
+    // Global keyboard shortcuts (Ctrl+K, Ctrl+B, Esc, arrows inside palette)
+    document.addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); openPalette(); }
+      else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b') { e.preventDefault(); toggleSidebar(); }
+      else if (e.key === 'Escape') {
+        if (!document.getElementById('paletteBackdrop').classList.contains('hidden')) closePalette();
+        else if (state.popover) { state.popover = null; render(); }
+      } else if (!document.getElementById('paletteBackdrop').classList.contains('hidden')) {
+        const list = window._palFiltered || [];
+        if (e.key === 'ArrowDown') { e.preventDefault(); state.palIdx = Math.min(list.length-1, state.palIdx+1); renderPaletteList(); }
+        if (e.key === 'ArrowUp') { e.preventDefault(); state.palIdx = Math.max(0, state.palIdx-1); renderPaletteList(); }
+        if (e.key === 'Enter' && list[state.palIdx]) { e.preventDefault(); list[state.palIdx].action(); }
+      }
+    });
+
+    syncWorkspaceGroup();
+    render();
+  </script>
+</body>
+</html>

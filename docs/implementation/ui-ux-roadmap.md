@@ -67,17 +67,16 @@ The theme must keep text contrast at WCAG 2.2 AA for normal text and must not re
 
 ## Prioritized UI/UX work
 
-### P0 — Context reliability and recoverable failure
+### P0 — Context reliability and recoverable failure *(Core shipped in M10.6b)*
 
-**Current fix:** prompt budgeting now uses the effective context requested for the loaded local runtime, clamped to the model's advertised maximum. Short histories cannot bypass the absolute input budget: the assembler removes the oldest complete turns first and preserves the latest user request. If required instructions plus the current request still cannot fit, Kestrel stops before sending and gives a recovery action. The output allowance is sent explicitly as `max_tokens`, consistent with the reserved output budget. Regression tests cover a model that advertises 131,072 tokens but is loaded with 16,384 and the short-history budget bypass.
+**Shipped:** prompt budgeting uses the effective loaded context window clamped to model metadata, with model-aware `TokenizerProfile`, upfront output token reservation, KV-cache-stable prefixes, deterministic hard-fit pruning/truncation (RAG → summary → older recent turns → UTF-8 head+tail truncation of oversized non-latest-user messages), bounded overflow recovery (`compacted_for_recovery`), and `ContextQualityMetrics` in the Context Inspector. Local preflight overflow skips futile retries immediately and logs a category token breakdown.
 
-**Next work:**
+**Remaining polish:**
 
-1. **Tokenizer-aware accounting.** Add an optional per-model tokenizer/counting port when a compatible tokenizer is available. Keep a conservative deterministic fallback; include message framing, tool schemas, system/assistant/skill instructions, image inputs, extracted documents, and multimodal markers. No runtime model download and no provider or UI I/O in `kestrel-core`.
-2. **Bounded overflow recovery.** On a typed context-limit response, distinguish it from auth, network, rate-limit, and memory errors. Before any output has streamed or any tool has run, rebuild with a smaller input budget and retry a small fixed number of times. Preserve the stored conversation, message IDs, attachments, and agent checkpoint semantics. Never replay after partial output or side effects; then show a friendly error with Retry and diagnostics.
-3. **Context quality measures.** Extend deterministic fixtures with retained-fact recall, relevant-history precision, omitted critical instruction checks, and before/after compaction comparisons. Keep model-based evaluations separate, reproducible, and labeled by model/data version.
+1. Optional provider-supplied exact tokenizer port (beyond deterministic family profiles).
+2. Expand deterministic context quality benchmarks with real user-exported multi-turn fixtures.
 
-**Acceptance:** the request's estimated prompt plus explicit output reserve stays within the active runtime context; the stale-model-metadata regression passes; recoverable overflow retries only when side-effect free; non-context provider failures are never misclassified or retried as context failures; quality evaluations report actual scores and fixture versions.
+**Acceptance:** estimated prompt plus explicit output reserve stays within the active runtime context; stale-model-metadata and runaway-assistant-reply regressions pass; recoverable overflow retries only when side-effect free; non-context provider failures are never misclassified as context failures.
 
 ### P1 — Chat clarity and agent work
 
