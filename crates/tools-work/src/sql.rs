@@ -532,7 +532,6 @@ pub fn validate_readonly_sql_syntax(
         "INSERT",
         "UPDATE",
         "DELETE",
-        "REPLACE",
         "DROP",
         "ALTER",
         "CREATE",
@@ -552,12 +551,28 @@ pub fn validate_readonly_sql_syntax(
         "SQLITE_SCHEMA",
         "SQLITE_TEMP_MASTER",
     ];
-    for tok in &tokens {
+    for (idx, tok) in tokens.iter().enumerate() {
         let up = tok.to_ascii_uppercase();
         if FORBIDDEN_KEYWORDS.contains(&up.as_str()) {
             return Err(WorkToolError::SqlValidation(format!(
                 "prohibited SQL keyword '{up}' is not allowed in read-only mode"
             )));
+        }
+        // Allow SQLite's read-only scalar function REPLACE(x, y, z) while blocking
+        // statement/conflict forms such as `REPLACE INTO` and `OR REPLACE`.
+        if up == "REPLACE" {
+            let prev_is_or = idx
+                .checked_sub(1)
+                .and_then(|p| tokens.get(p))
+                .is_some_and(|p| p.eq_ignore_ascii_case("OR"));
+            let next_tok = tokens.get(idx + 1).map(String::as_str);
+            let next_is_into = next_tok.is_some_and(|n| n.eq_ignore_ascii_case("INTO"));
+            let next_is_lparen = next_tok == Some("(");
+            if next_is_into || (prev_is_or && !next_is_lparen) {
+                return Err(WorkToolError::SqlValidation(
+                    "prohibited SQL keyword 'REPLACE' is not allowed in read-only mode".to_owned(),
+                ));
+            }
         }
     }
 

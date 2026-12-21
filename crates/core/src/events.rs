@@ -513,6 +513,18 @@ pub enum AppCommand {
     },
     /// Opens the native OS folder chooser off the UI thread for selecting a Project working folder.
     OpenProjectFolderPicker,
+    /// Opens an `http://` or `https://` URL in the user's default browser off the UI thread.
+    OpenExternalUrl { url: String },
+    /// Opens a workspace file or generated artifact with the OS default application off the UI thread.
+    OpenResourceExternal {
+        resource_id: crate::resources::ResourceId,
+    },
+    /// Opens a workspace-relative file (e.g. a Work artifact or staged edit) with the OS default app.
+    OpenWorkspaceFileExternal {
+        project_id: Option<ProjectId>,
+        conversation_id: Option<ConversationId>,
+        rel_path: String,
+    },
     /// Ensures the internally managed local inference runtime is started and healthy (`M10.5`).
     EnsureManagedRuntime,
     /// Restarts the internally managed local inference runtime for error recovery (`M10.5`).
@@ -625,6 +637,43 @@ pub enum AppCommand {
         version_id: ArtifactVersionId,
         target_rel_path: String,
         target_format: String,
+    },
+    /// Loads all persisted Study Notebooks (`SourceScope`, progress, and due flashcards) for `Learn Home` (`Task 97210`).
+    LoadLearnNotebooks,
+    /// Dispatches a typed [`crate::learn::LearnHomeAction`] off the UI thread (`Task 97210`).
+    DispatchLearnHomeAction(crate::learn::LearnHomeAction),
+    /// Persists a generated or updated Study Notebook (`SourceScope`, progress, flashcards, and plan DAG).
+    SaveLearnNotebook {
+        scope: crate::learn::SourceScope,
+        node_meta: Vec<crate::learn::LearnNodeMeta>,
+        flashcards: Vec<crate::learn::Flashcard>,
+        plan: crate::plan_mode::ExecutionPlan,
+    },
+    /// Persists an SM-2 flashcard review rating deterministically in SQLite.
+    ReviewLearnFlashcard { card: crate::learn::Flashcard },
+    /// Persists updated mastery progress for a lesson node and unlocked prerequisites.
+    UpdateLearnProgress {
+        plan_id: crate::plan_mode::PlanId,
+        node_meta: Vec<crate::learn::LearnNodeMeta>,
+    },
+    /// Opens the native OS file picker and attaches chosen files to a Study Notebook's `SourceScope`.
+    OpenLearnSourcePicker { plan_id: crate::plan_mode::PlanId },
+    /// Deletes a Study Notebook (`SourceScope`, progress, and flashcards) from SQLite.
+    DeleteLearnNotebook { plan_id: crate::plan_mode::PlanId },
+    /// Extracts real text from attached `SourceScope` documents (PDF via `pdftotext`, MD, TXT, CSV, code)
+    /// and generates a grounded Study Pack using the selected model (with deterministic local fallback).
+    GenerateLearnStudyPack {
+        plan_id: crate::plan_mode::PlanId,
+        topic: String,
+        scope: crate::learn::SourceScope,
+        provider_id: Option<ProviderId>,
+        model_id: Option<ModelId>,
+    },
+    /// Runs optional CPU Audio Overview script/TTS planning off the UI thread.
+    GenerateLearnAudioOverview {
+        plan_id: crate::plan_mode::PlanId,
+        topic: String,
+        scope: crate::learn::SourceScope,
     },
     /// Cancels active background work and cleanly shuts down the core runtime.
     Shutdown,
@@ -941,6 +990,32 @@ pub enum ControlEvent {
         version_id: ArtifactVersionId,
         exported_path: String,
         format: String,
+    },
+    /// Hydrated list of persisted Study Notebooks for `Learn Home` (`Task 97210`).
+    LearnNotebooksLoaded {
+        notebooks: Vec<crate::learn::LearnNotebookSnapshot>,
+        total_due_flashcards: usize,
+    },
+    /// A Study Notebook was created or opened and is ready for `Learn Workspace` (`Task 97210`).
+    LearnNotebookOpened {
+        notebook: Box<crate::learn::LearnNotebookSnapshot>,
+    },
+    /// A Study Notebook persistence call succeeded.
+    LearnNotebookSaved { plan_id: crate::plan_mode::PlanId },
+    /// A Study Notebook was deleted from SQLite.
+    LearnNotebookDeleted { plan_id: crate::plan_mode::PlanId },
+    /// Result of document-grounded Study Pack generation (`Gerar Material`).
+    LearnStudyPackGenerated {
+        plan_id: crate::plan_mode::PlanId,
+        notebook: Box<crate::learn::LearnNotebookSnapshot>,
+        used_model: bool,
+        extracted_sources: usize,
+        warning: Option<String>,
+    },
+    /// CPU Audio Overview planning/synthesis finished for `plan_id`.
+    LearnAudioOverviewReady {
+        plan_id: crate::plan_mode::PlanId,
+        result: crate::learn::AudioOverviewResult,
     },
     /// Non-fatal operational or validation error banner surfaced to the UI.
     ErrorBanner(String),

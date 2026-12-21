@@ -6,7 +6,7 @@ use kestrel_core::error::StorageError;
 use rusqlite::Connection;
 
 /// Current SQLite schema version supported by this build.
-pub const CURRENT_DB_SCHEMA_VERSION: u32 = 11;
+pub const CURRENT_DB_SCHEMA_VERSION: u32 = 12;
 
 const MIGRATION_V1_SQL: &str = r#"
 CREATE TABLE providers (
@@ -438,6 +438,36 @@ CREATE INDEX IF NOT EXISTS idx_staged_edits_status
     ON staged_edits(status, created_at DESC);
 "#;
 
+const MIGRATION_V12_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS learn_source_scopes (
+    plan_id TEXT PRIMARY KEY,
+    locked INTEGER NOT NULL DEFAULT 1,
+    sources_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS learn_progress (
+    plan_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    node_kind TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    hints_used INTEGER NOT NULL DEFAULT 0,
+    mastery_state TEXT NOT NULL,
+    last_verified_at INTEGER,
+    source_refs_json TEXT NOT NULL,
+    PRIMARY KEY (plan_id, task_id)
+);
+
+CREATE TABLE IF NOT EXISTS learn_flashcards (
+    id TEXT PRIMARY KEY,
+    plan_id TEXT NOT NULL,
+    due_at INTEGER NOT NULL,
+    card_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_learn_flashcards_plan_due
+    ON learn_flashcards(plan_id, due_at ASC);
+"#;
+
 pub(crate) fn map_db_err(err: rusqlite::Error) -> StorageError {
     StorageError::Database(err.to_string())
 }
@@ -616,6 +646,15 @@ fn run_migrations(conn: &mut Connection) -> Result<(), StorageError> {
         tx.execute_batch(MIGRATION_V11_SQL).map_err(map_db_err)?;
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (11, ?1)",
+            [applied_at],
+        )
+        .map_err(map_db_err)?;
+    }
+
+    if current_version < 12 {
+        tx.execute_batch(MIGRATION_V12_SQL).map_err(map_db_err)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (12, ?1)",
             [applied_at],
         )
         .map_err(map_db_err)?;

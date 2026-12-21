@@ -68,6 +68,7 @@ use crate::goal_integrity::{
 use crate::harness::{
     HarnessId, HarnessProfile, filter_tools_for_harness, select_harness_deterministic,
 };
+use crate::learn::{LearnNotebookStore, LearnToolProvider};
 use crate::model_service::{ModelEnsureOutcome, ModelService, ModelSwitchError};
 use crate::permissions::{
     ApprovalMode, ApprovalSource, DeniedOperationLedger, OperationCategory, PermissionAuditEvent,
@@ -85,9 +86,9 @@ use crate::ports::provider::{
 use crate::ports::storage::{
     AgentEventRepository, ArtifactVersionRepository, AssistantRepository, BackgroundJobRepository,
     BlobStore, ConversationRepository, ExportFileStore, FilePicker, GoalContractRepository,
-    McpServerRepository, ModelSettingsRepository, PermissionAuditRepository, PlanRepository,
-    ProjectRepository, ProviderRepository, ResourceRepository, SecretStore, SettingsStore,
-    SkillAndTemplateRepository, SkillStore, StagedEditRepository, VectorStore,
+    LearnRepository, McpServerRepository, ModelSettingsRepository, PermissionAuditRepository,
+    PlanRepository, ProjectRepository, ProviderRepository, ResourceRepository, SecretStore,
+    SettingsStore, SkillAndTemplateRepository, SkillStore, StagedEditRepository, VectorStore,
     WorkingMemoryRepository,
 };
 use crate::protocol::{ModelCompatibilityProfileRegistry, normalize_assistant_output};
@@ -622,6 +623,65 @@ impl PlanRepository for NoopPlanRepository {
     }
 }
 
+struct NoopLearnRepository;
+
+impl LearnRepository for NoopLearnRepository {
+    fn save_source_scope(
+        &self,
+        _scope: crate::learn::SourceScope,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn get_source_scope<'a>(
+        &'a self,
+        _plan_id: &'a PlanId,
+    ) -> BoxFuture<'a, Result<Option<crate::learn::SourceScope>, StorageError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn list_source_scopes(
+        &self,
+    ) -> BoxFuture<'_, Result<Vec<crate::learn::SourceScope>, StorageError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn delete_source_scope<'a>(
+        &'a self,
+        _plan_id: &'a PlanId,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn upsert_learn_progress(
+        &self,
+        _entries: Vec<crate::learn::LearnNodeMeta>,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn list_learn_progress<'a>(
+        &'a self,
+        _plan_id: &'a PlanId,
+    ) -> BoxFuture<'a, Result<Vec<crate::learn::LearnNodeMeta>, StorageError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn upsert_learn_flashcards(
+        &self,
+        _cards: Vec<crate::learn::Flashcard>,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn list_learn_flashcards<'a>(
+        &'a self,
+        _plan_id: &'a PlanId,
+    ) -> BoxFuture<'a, Result<Vec<crate::learn::Flashcard>, StorageError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
 struct NoopVectorStore;
 
 impl VectorStore for NoopVectorStore {
@@ -844,6 +904,7 @@ pub struct CoreDependencies {
     pub agent_events: Arc<dyn AgentEventRepository>,
     pub resources: Arc<dyn ResourceRepository>,
     pub plans: Arc<dyn PlanRepository>,
+    pub learn: Arc<dyn LearnRepository>,
     pub vector_store: Arc<dyn VectorStore>,
     pub working_memory: Arc<dyn WorkingMemoryRepository>,
     pub artifact_versions: Arc<dyn ArtifactVersionRepository>,
@@ -886,6 +947,7 @@ impl CoreDependencies {
             agent_events: Arc::new(NoopAgentEventRepository),
             resources: Arc::new(NoopResourceRepository),
             plans: Arc::new(NoopPlanRepository),
+            learn: Arc::new(NoopLearnRepository),
             vector_store: Arc::new(NoopVectorStore),
             working_memory: Arc::new(NoopWorkingMemoryRepository),
             artifact_versions: Arc::new(NoopArtifactVersionRepository),
@@ -980,6 +1042,13 @@ impl CoreDependencies {
     #[must_use]
     pub fn with_plans(mut self, plans: Arc<dyn PlanRepository>) -> Self {
         self.plans = plans;
+        self
+    }
+
+    /// Replaces the [`LearnRepository`] used for persistent M12/M17 Study Notebooks (`Task 97210`).
+    #[must_use]
+    pub fn with_learn(mut self, learn: Arc<dyn LearnRepository>) -> Self {
+        self.learn = learn;
         self
     }
 
@@ -1397,11 +1466,16 @@ async fn run_event_loop(
     shutdown_token: CancellationToken,
 ) {
     let evidence_ledger = Arc::new(SessionEvidenceLedger::new());
+    let learn_store = Arc::new(LearnNotebookStore::new());
     deps.tool_registry
         .register(Arc::new(ExecutionStateToolProvider::new(
             Arc::clone(&deps.plans),
             Arc::clone(&evidence_ledger),
         )));
+    deps.tool_registry.register(Arc::new(
+        LearnToolProvider::new(Arc::clone(&deps.plans), Arc::clone(&learn_store))
+            .with_learn_repo(Arc::clone(&deps.learn)),
+    ));
     let activity = AgentEventDispatcher::new()
         .with_runtime_bridge(control_tx.clone(), Arc::clone(&repaint), coalescer.clone())
         .with_repository(Arc::clone(&deps.agent_events));
@@ -1426,7 +1500,20 @@ async fn run_event_loop(
         event_bus: AgentEventBroadcastBus::default(),
         evidence_ledger,
         harness_overrides: Arc::new(StdMutex::new(HashMap::new())),
-        model_compat_registry: Arc::new(ModelCompatibilityProfileRegistry::with_builtin_profiles()),
+        model_compat_registry: Arc::new({
+            let mut reg = ModelCompatibilityProfileRegistry::with_builtin_profiles();
+            let overrides_dir = std::path::Path::new("config/model_profiles");
+            if overrides_dir.is_dir()
+                && let Err(err) = reg.load_overrides_from_dir(overrides_dir)
+            {
+                tracing::warn!(
+                    path = %overrides_dir.display(),
+                    error = %err,
+                    "failed to load model profile overrides; continuing with embedded defaults"
+                );
+            }
+            reg
+        }),
         deps,
         coalescer,
         control_tx,
@@ -2268,6 +2355,47 @@ async fn dispatch_command(
                 }
             });
         }
+        AppCommand::OpenExternalUrl { url } => {
+            let task_ctx = ctx.clone();
+            tasks.spawn(async move {
+                let res = tokio::task::spawn_blocking(move || open_external_url_sync(&url)).await;
+                match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        emit_ignoring_closed(&task_ctx, ControlEvent::ErrorBanner(err)).await;
+                    }
+                    Err(err) => {
+                        emit_ignoring_closed(
+                            &task_ctx,
+                            ControlEvent::ErrorBanner(format!("Failed to open link: {err}")),
+                        )
+                        .await;
+                    }
+                }
+            });
+        }
+        AppCommand::OpenResourceExternal { resource_id } => {
+            let task_ctx = ctx.clone();
+            tasks.spawn(async move {
+                handle_open_resource_external_cmd(&task_ctx, resource_id).await;
+            });
+        }
+        AppCommand::OpenWorkspaceFileExternal {
+            project_id,
+            conversation_id,
+            rel_path,
+        } => {
+            let task_ctx = ctx.clone();
+            tasks.spawn(async move {
+                handle_open_workspace_file_external_cmd(
+                    &task_ctx,
+                    project_id,
+                    conversation_id,
+                    rel_path,
+                )
+                .await;
+            });
+        }
         AppCommand::EnsureManagedRuntime => {
             ensure_registry_hydrated(ctx, registry_hydrated).await;
             handle_managed_runtime_cmd(ctx, false, tasks).await;
@@ -2439,6 +2567,199 @@ async fn dispatch_command(
             handle_export_artifact_version_cmd(ctx, version_id, target_rel_path, target_format)
                 .await;
         }
+        AppCommand::LoadLearnNotebooks => {
+            handle_load_learn_notebooks_cmd(ctx).await;
+        }
+        AppCommand::DispatchLearnHomeAction(action) => {
+            handle_dispatch_learn_home_action_cmd(ctx, action).await;
+        }
+        AppCommand::SaveLearnNotebook {
+            scope,
+            node_meta,
+            flashcards,
+            plan,
+        } => {
+            handle_save_learn_notebook_cmd(ctx, scope, node_meta, flashcards, plan).await;
+        }
+        AppCommand::ReviewLearnFlashcard { card } => {
+            if let Err(err) = ctx.deps.learn.upsert_learn_flashcards(vec![card]).await {
+                emit_ignoring_closed(
+                    ctx,
+                    ControlEvent::ErrorBanner(format!("Failed to save flashcard review: {err}")),
+                )
+                .await;
+            } else {
+                handle_load_learn_notebooks_cmd(ctx).await;
+            }
+        }
+        AppCommand::UpdateLearnProgress { plan_id, node_meta } => {
+            if let Err(err) = ctx.deps.learn.upsert_learn_progress(node_meta).await {
+                emit_ignoring_closed(
+                    ctx,
+                    ControlEvent::ErrorBanner(format!(
+                        "Failed to update lesson progress for {}: {err}",
+                        plan_id.as_str()
+                    )),
+                )
+                .await;
+            } else {
+                handle_load_learn_notebooks_cmd(ctx).await;
+            }
+        }
+        AppCommand::OpenLearnSourcePicker { plan_id } => {
+            let task_ctx = ctx.clone();
+            let cancel = ctx.shutdown_token.child_token();
+            tasks.spawn(async move {
+                match task_ctx
+                    .deps
+                    .file_picker
+                    .pick_attachments(false, cancel)
+                    .await
+                {
+                    Ok(paths) if !paths.is_empty() => {
+                        let mut scope = match task_ctx.deps.learn.get_source_scope(&plan_id).await {
+                            Ok(Some(existing)) => existing,
+                            Ok(None) => {
+                                crate::learn::SourceScope::new(plan_id.clone(), true, Vec::new())
+                            }
+                            Err(err) => {
+                                emit_ignoring_closed(
+                                    &task_ctx,
+                                    ControlEvent::ErrorBanner(format!(
+                                        "Failed to load notebook sources: {err}"
+                                    )),
+                                )
+                                .await;
+                                return;
+                            }
+                        };
+
+                        let computed = tokio::task::spawn_blocking(move || {
+                            const MAX_HASH_BYTES: usize = 32 * 1024 * 1024;
+                            let mut items = Vec::with_capacity(paths.len());
+                            for path in paths {
+                                let label = path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or("source")
+                                    .to_owned();
+                                let hash = match std::fs::metadata(&path) {
+                                    Ok(meta) if meta.len() <= MAX_HASH_BYTES as u64 => {
+                                        match std::fs::read(&path) {
+                                            Ok(bytes) => {
+                                                crate::learn::source_digest_hex(&path, &bytes)
+                                            }
+                                            Err(_) => crate::learn::source_digest_hex(&path, &[]),
+                                        }
+                                    }
+                                    _ => crate::learn::source_digest_hex(&path, &[]),
+                                };
+                                items.push((path, label, hash));
+                            }
+                            items
+                        })
+                        .await
+                        .unwrap_or_default();
+
+                        let mut changed = false;
+                        for (path, label, content_hash) in computed {
+                            if scope.sources.iter().any(|s| s.path == path) {
+                                continue;
+                            }
+                            let id = scope.next_source_id();
+                            scope.sources.push(crate::learn::SourceRef {
+                                id,
+                                path,
+                                content_hash,
+                                label,
+                            });
+                            changed = true;
+                        }
+
+                        if changed {
+                            if let Err(err) = task_ctx.deps.learn.save_source_scope(scope).await {
+                                emit_ignoring_closed(
+                                    &task_ctx,
+                                    ControlEvent::ErrorBanner(format!(
+                                        "Failed to save notebook sources: {err}"
+                                    )),
+                                )
+                                .await;
+                                return;
+                            }
+                            handle_load_learn_notebooks_cmd(&task_ctx).await;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        emit_ignoring_closed(&task_ctx, ControlEvent::ErrorBanner(err.to_string()))
+                            .await;
+                    }
+                }
+            });
+        }
+        AppCommand::DeleteLearnNotebook { plan_id } => {
+            if let Err(err) = ctx.deps.learn.delete_source_scope(&plan_id).await {
+                emit_ignoring_closed(
+                    ctx,
+                    ControlEvent::ErrorBanner(format!(
+                        "Failed to delete study notebook {}: {err}",
+                        plan_id.as_str()
+                    )),
+                )
+                .await;
+            } else {
+                emit_ignoring_closed(ctx, ControlEvent::LearnNotebookDeleted { plan_id }).await;
+                handle_load_learn_notebooks_cmd(ctx).await;
+            }
+        }
+        AppCommand::GenerateLearnStudyPack {
+            plan_id,
+            topic,
+            scope,
+            provider_id,
+            model_id,
+        } => {
+            let task_ctx = ctx.clone();
+            let cancel = ctx.shutdown_token.child_token();
+            tasks.spawn(async move {
+                handle_generate_learn_study_pack_cmd(
+                    &task_ctx,
+                    plan_id,
+                    topic,
+                    scope,
+                    provider_id,
+                    model_id,
+                    cancel,
+                )
+                .await;
+            });
+        }
+        AppCommand::GenerateLearnAudioOverview {
+            plan_id,
+            topic,
+            scope,
+        } => {
+            let task_ctx = ctx.clone();
+            let audio_dir = std::env::temp_dir().join("kestrel-learn-audio");
+            tasks.spawn(async move {
+                let result = tokio::task::spawn_blocking(move || {
+                    crate::learn::synthesize_cpu_tts_audio_overview(&topic, &scope, &audio_dir)
+                })
+                .await;
+                if let Ok(res) = result {
+                    emit_ignoring_closed(
+                        &task_ctx,
+                        ControlEvent::LearnAudioOverviewReady {
+                            plan_id,
+                            result: res,
+                        },
+                    )
+                    .await;
+                }
+            });
+        }
         AppCommand::Shutdown => {}
     }
 }
@@ -2449,6 +2770,732 @@ async fn emit_ignoring_closed(ctx: &RuntimeCtx, event: ControlEvent) {
         .is_err()
     {
         tracing::debug!("ControlEvent receiver closed before delivery");
+    }
+}
+
+fn is_safe_http_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let Some(rest) = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    !rest.is_empty()
+}
+
+fn launch_os_default_app_sync(target: &str, kind_label: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        c.arg(target);
+        c
+    };
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", "start", "", target]);
+        c
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let mut cmd = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(target);
+        c
+    };
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| format!("Could not open {kind_label} '{target}': {err}"))
+}
+
+fn open_external_url_sync(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !is_safe_http_url(trimmed) {
+        return Err(format!(
+            "Blocked unsafe URL scheme (only http:// and https:// are allowed): {trimmed}"
+        ));
+    }
+    launch_os_default_app_sync(trimmed, "browser link")
+}
+
+async fn resolve_workspace_file_canonical(
+    ctx: &RuntimeCtx,
+    project_id: Option<&ProjectId>,
+    conversation_id: Option<&ConversationId>,
+    rel_path: &str,
+    display_name: &str,
+) -> Result<std::path::PathBuf, String> {
+    let root_dir = if let Some(pid) = project_id {
+        resolve_project_root_dir(ctx, pid).await
+    } else {
+        None
+    }
+    .or_else(|| resolve_conversation_workspace_dir(ctx, conversation_id));
+
+    match root_dir {
+        Some(root) => {
+            if let Err(err) = crate::resources::validate_safe_relative_path(rel_path) {
+                Err(format!("Blocked unsafe artifact path: {err}"))
+            } else {
+                let candidate = root.join(rel_path);
+                match (root.canonicalize(), candidate.canonicalize()) {
+                    (Ok(root_canon), Ok(abs_canon)) => {
+                        if !abs_canon.starts_with(&root_canon) {
+                            Err("Blocked path escaping workspace root.".to_owned())
+                        } else if !abs_canon.is_file() {
+                            Err(format!(
+                                "Artifact file '{display_name}' does not exist on disk yet."
+                            ))
+                        } else {
+                            Ok(abs_canon)
+                        }
+                    }
+                    (_, Err(_)) => Err(format!(
+                        "Artifact file '{display_name}' does not exist on disk yet (apply any pending diff first)."
+                    )),
+                    (Err(err), _) => Err(format!("Workspace root unavailable: {err}")),
+                }
+            }
+        }
+        None => Err(format!(
+            "No workspace folder is attached for '{display_name}'."
+        )),
+    }
+}
+
+async fn handle_open_workspace_file_external_cmd(
+    ctx: &RuntimeCtx,
+    project_id: Option<ProjectId>,
+    conversation_id: Option<ConversationId>,
+    rel_path: String,
+) {
+    let display = std::path::Path::new(&rel_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(&rel_path);
+    match resolve_workspace_file_canonical(
+        ctx,
+        project_id.as_ref(),
+        conversation_id.as_ref(),
+        &rel_path,
+        display,
+    )
+    .await
+    {
+        Ok(path) => {
+            let path_str = path.to_string_lossy().into_owned();
+            let res =
+                tokio::task::spawn_blocking(move || launch_os_default_app_sync(&path_str, "file"))
+                    .await;
+            match res {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err)).await;
+                }
+                Err(err) => {
+                    emit_ignoring_closed(
+                        ctx,
+                        ControlEvent::ErrorBanner(format!("Failed to open file: {err}")),
+                    )
+                    .await;
+                }
+            }
+        }
+        Err(err) => {
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err)).await;
+        }
+    }
+}
+
+async fn handle_open_resource_external_cmd(ctx: &RuntimeCtx, resource_id: ResourceId) {
+    let resource = match ctx.deps.resources.get_resource(&resource_id).await {
+        Ok(Some(res)) => res,
+        Ok(None) => {
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::ErrorBanner(format!(
+                    "Could not open artifact '{resource_id}': resource not found."
+                )),
+            )
+            .await;
+            return;
+        }
+        Err(err) => {
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
+            return;
+        }
+    };
+
+    if let Err(reason) = validate_resource_access(
+        &resource,
+        resource.project_id.as_ref(),
+        resource.session_id.as_ref(),
+    ) {
+        emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(reason)).await;
+        return;
+    }
+
+    let resolved_path: Result<std::path::PathBuf, String> =
+        if let Some(ref rel_path) = resource.rel_path {
+            resolve_workspace_file_canonical(
+                ctx,
+                resource.project_id.as_ref(),
+                resource.session_id.as_ref(),
+                rel_path,
+                &resource.name,
+            )
+            .await
+        } else if let Some(ref storage_key) = resource.storage_key {
+            match ctx.deps.blobs.read_blob(storage_key).await {
+                Ok(bytes) => {
+                    let open_dir = std::env::temp_dir().join("kestrel-open");
+                    let safe_name: String = resource
+                        .name
+                        .chars()
+                        .map(|c| {
+                            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                                c
+                            } else {
+                                '_'
+                            }
+                        })
+                        .collect();
+                    let target = open_dir.join(format!("{}_{safe_name}", resource.id.as_str()));
+                    tokio::task::spawn_blocking(move || {
+                        std::fs::create_dir_all(&open_dir)
+                            .and_then(|()| std::fs::write(&target, &bytes))
+                            .map(|()| target)
+                            .map_err(|e| format!("Failed to stage artifact for external app: {e}"))
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("Failed to stage artifact: {e}")))
+                }
+                Err(err) => Err(format!("Unable to read stored artifact: {err}")),
+            }
+        } else {
+            Err(format!(
+                "Artifact '{}' has no file path or stored content to open.",
+                resource.name
+            ))
+        };
+
+    match resolved_path {
+        Ok(path) => {
+            let path_str = path.to_string_lossy().into_owned();
+            let res =
+                tokio::task::spawn_blocking(move || launch_os_default_app_sync(&path_str, "file"))
+                    .await;
+            match res {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err)).await;
+                }
+                Err(err) => {
+                    emit_ignoring_closed(
+                        ctx,
+                        ControlEvent::ErrorBanner(format!("Failed to open file: {err}")),
+                    )
+                    .await;
+                }
+            }
+        }
+        Err(err) => {
+            emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err)).await;
+        }
+    }
+}
+
+async fn load_learn_notebook_snapshots(
+    ctx: &RuntimeCtx,
+) -> Result<(Vec<crate::learn::LearnNotebookSnapshot>, usize), StorageError> {
+    let now = unix_timestamp_secs();
+    let scopes = ctx.deps.learn.list_source_scopes().await?;
+    let mut notebooks = Vec::with_capacity(scopes.len());
+    let mut total_due = 0usize;
+
+    for scope in scopes {
+        let progress = ctx.deps.learn.list_learn_progress(&scope.plan_id).await?;
+        let flashcards = ctx.deps.learn.list_learn_flashcards(&scope.plan_id).await?;
+        let stored_plan = ctx.deps.plans.get_plan(&scope.plan_id).await?;
+
+        let topic = stored_plan
+            .as_ref()
+            .map(|p| crate::learn::strip_learn_prefix(&p.title).to_owned())
+            .filter(|t| !t.trim().is_empty())
+            .or_else(|| scope.sources.first().map(|s| s.label.clone()))
+            .unwrap_or_else(|| scope.plan_id.as_str().to_owned());
+
+        let mut pack = crate::learn::generate_study_pack(&topic, &scope, now);
+        if let Some(plan) = stored_plan {
+            pack.plan = plan;
+        }
+        if !progress.is_empty() {
+            pack.node_meta = progress;
+        }
+        if !flashcards.is_empty() {
+            pack.flashcards = flashcards;
+        }
+        let conv_id = pack.plan.session_id.clone();
+        let proj_id = pack.plan.project_id.clone();
+        let summary = crate::learn::derive_notebook_summary(&scope, &pack, conv_id, proj_id, now);
+        total_due = total_due.saturating_add(summary.due_flashcards);
+        notebooks.push(crate::learn::LearnNotebookSnapshot {
+            summary,
+            scope,
+            pack,
+            audio_overview: None,
+        });
+    }
+    notebooks.sort_by_key(|n| std::cmp::Reverse(n.summary.updated_at));
+    Ok((notebooks, total_due))
+}
+
+async fn handle_load_learn_notebooks_cmd(ctx: &RuntimeCtx) {
+    match load_learn_notebook_snapshots(ctx).await {
+        Ok((notebooks, total_due_flashcards)) => {
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::LearnNotebooksLoaded {
+                    notebooks,
+                    total_due_flashcards,
+                },
+            )
+            .await;
+        }
+        Err(err) => {
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::ErrorBanner(format!("Failed to load study notebooks: {err}")),
+            )
+            .await;
+        }
+    }
+}
+
+async fn handle_generate_learn_study_pack_cmd(
+    ctx: &RuntimeCtx,
+    plan_id: PlanId,
+    topic: String,
+    scope: crate::learn::SourceScope,
+    provider_id: Option<ProviderId>,
+    model_id: Option<ModelId>,
+    cancel: CancellationToken,
+) {
+    const MAX_SOURCE_READ_BYTES: usize = 32 * 1024 * 1024;
+    let now = unix_timestamp_secs();
+
+    // 1. Extract real UTF-8 text from every attached SourceRef (PDF via `pdftotext`, MD, TXT, CSV, code).
+    let mut extracted_docs = Vec::new();
+    let mut warnings = Vec::new();
+    for src in &scope.sources {
+        let raw_bytes = match ctx
+            .deps
+            .blobs
+            .read_file_bounded(&src.path, MAX_SOURCE_READ_BYTES)
+            .await
+        {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                warnings.push(format!("{}: {err}", src.label));
+                continue;
+            }
+        };
+        let mime = match classify_attachment_bytes(&src.label, &raw_bytes) {
+            Ok((_kind, m)) => m,
+            Err(_) => "text/plain",
+        };
+        match ctx
+            .deps
+            .blobs
+            .extract_document_text(mime.to_owned(), raw_bytes)
+            .await
+        {
+            Ok(text) if !text.trim().is_empty() => {
+                extracted_docs.push(crate::learn::ExtractedSourceDoc {
+                    source_id: src.id.clone(),
+                    label: src.label.clone(),
+                    text,
+                });
+            }
+            Ok(_) => warnings.push(format!("{}: sem texto extraível", src.label)),
+            Err(err) => warnings.push(format!("{}: {err}", src.label)),
+        }
+    }
+
+    let extracted_sources = extracted_docs.len();
+    let mut generated_pack: Option<crate::learn::StudyPack> = None;
+    let mut used_model = false;
+
+    // 2. If a chat model is selected & registered, lazily load it and request a grounded JSON StudyPack.
+    if let (Some(pid), Some(mid)) = (provider_id.as_ref(), model_id.as_ref())
+        && let Some(provider) = ctx.registry.read().await.get(pid).cloned()
+    {
+        let settings = ctx.deps.settings.load().await.unwrap_or_default();
+        let active_other_models = Vec::new();
+        let load_opts =
+            resolve_effective_load_options(ctx, pid, &provider, mid, LoadOptions::default()).await;
+        let load_res = ctx
+            .model_service
+            .ensure_model_loaded_with_hook(
+                &provider,
+                mid,
+                load_opts,
+                settings.model_load_policy,
+                settings.auto_unload_on_switch,
+                &active_other_models,
+                cancel.clone(),
+                || notify_model_loading(ctx, pid, mid),
+            )
+            .await;
+
+        let load_ok = load_res.is_ok();
+        let load_err = load_res.as_ref().err().map(ToString::to_string);
+        // Always emit terminal ModelLoadStateChanged (Loaded / Unloaded) so the UI spinner stops.
+        emit_model_switch_events(ctx, pid, mid, load_res).await;
+
+        if load_ok {
+            let clean_topic = crate::learn::strip_learn_prefix(&topic).to_owned();
+            let prompt = crate::learn::build_study_pack_prompt(&clean_topic, &extracted_docs);
+            let schema_fmt = crate::domain::ResponseFormat::JsonSchema {
+                name: "kestrel_study_pack".to_owned(),
+                description: Some("Structured Study Pack grounded in notebook sources".to_owned()),
+                schema: crate::learn::study_pack_json_schema(),
+                strict: true,
+            };
+            let messages = vec![
+                ChatMessage::text(MessageRole::System, crate::learn::STUDY_PACK_SKILL_PROMPT),
+                ChatMessage::text(MessageRole::User, prompt),
+            ];
+            let mut acc = stream_collect_text(
+                provider.as_ref(),
+                mid,
+                messages.clone(),
+                Some(schema_fmt),
+                cancel.clone(),
+                &mut warnings,
+            )
+            .await;
+
+            // If provider rejected JSON Schema grammar mode, retry once with plain JsonObject mode.
+            if acc.trim().is_empty() {
+                acc = stream_collect_text(
+                    provider.as_ref(),
+                    mid,
+                    messages,
+                    Some(crate::domain::ResponseFormat::JsonObject),
+                    cancel.clone(),
+                    &mut warnings,
+                )
+                .await;
+            }
+
+            if let Some(pack) =
+                crate::learn::parse_generated_study_pack_json(&acc, &clean_topic, &scope, now)
+            {
+                generated_pack = Some(pack);
+                used_model = true;
+            } else if !acc.trim().is_empty() {
+                // Single bounded JSON-repair pass for small local models.
+                let repair_msgs = vec![
+                    ChatMessage::text(MessageRole::System, crate::learn::STUDY_PACK_SKILL_PROMPT),
+                    ChatMessage::text(
+                        MessageRole::User,
+                        crate::learn::build_study_pack_repair_prompt(&acc),
+                    ),
+                ];
+                let repaired = stream_collect_text(
+                    provider.as_ref(),
+                    mid,
+                    repair_msgs,
+                    Some(crate::domain::ResponseFormat::JsonObject),
+                    cancel.clone(),
+                    &mut warnings,
+                )
+                .await;
+                if let Some(pack) = crate::learn::parse_generated_study_pack_json(
+                    &repaired,
+                    &clean_topic,
+                    &scope,
+                    now,
+                ) {
+                    generated_pack = Some(pack);
+                    used_model = true;
+                } else {
+                    warnings.push(
+                        "Resposta do modelo não pôde ser interpretada como JSON; usado resumo local das fontes."
+                            .to_owned(),
+                    );
+                }
+            }
+        } else if let Some(err) = load_err {
+            warnings.push(format!("falha ao carregar modelo: {err}"));
+        }
+    }
+
+    // 3. Clean deterministic fallback grounded in the real extracted document excerpts.
+    let mut pack = generated_pack.unwrap_or_else(|| {
+        crate::learn::generate_study_pack_from_extracted_docs(&topic, &scope, &extracted_docs, now)
+    });
+    pack.plan.id = plan_id.clone();
+    let prev_rev = ctx
+        .deps
+        .plans
+        .get_plan(&plan_id)
+        .await
+        .ok()
+        .flatten()
+        .map_or(0, |p| p.revision);
+    pack.plan.revision = prev_rev.saturating_add(1);
+
+    let _ = ctx.deps.plans.upsert_plan(pack.plan.clone()).await;
+    let _ = ctx.deps.learn.save_source_scope(scope.clone()).await;
+    let _ = ctx
+        .deps
+        .learn
+        .upsert_learn_progress(pack.node_meta.clone())
+        .await;
+    let _ = ctx
+        .deps
+        .learn
+        .upsert_learn_flashcards(pack.flashcards.clone())
+        .await;
+
+    let summary = crate::learn::derive_notebook_summary(
+        &scope,
+        &pack,
+        pack.plan.session_id.clone(),
+        pack.plan.project_id.clone(),
+        now,
+    );
+    let notebook = crate::learn::LearnNotebookSnapshot {
+        summary,
+        scope,
+        pack,
+        audio_overview: None,
+    };
+    let warning = (!warnings.is_empty()).then(|| warnings.join(" · "));
+    emit_ignoring_closed(
+        ctx,
+        ControlEvent::LearnStudyPackGenerated {
+            plan_id,
+            notebook: Box::new(notebook),
+            used_model,
+            extracted_sources,
+            warning,
+        },
+    )
+    .await;
+    handle_load_learn_notebooks_cmd(ctx).await;
+}
+
+async fn stream_collect_text(
+    provider: &dyn AiProvider,
+    model_id: &ModelId,
+    messages: Vec<ChatMessage>,
+    response_format: Option<crate::domain::ResponseFormat>,
+    cancel: CancellationToken,
+    warnings: &mut Vec<String>,
+) -> String {
+    let request = ChatRequest {
+        model: model_id.clone(),
+        messages,
+        params: SamplingParams {
+            temperature: Some(0.15),
+            max_tokens: Some(1800),
+            ..SamplingParams::default()
+        },
+        assistant_prefill: None,
+        tools: Vec::new(),
+        tool_choice: None,
+        response_format,
+    };
+    let Ok(mut stream) = provider.chat_stream(request, cancel).await else {
+        return String::new();
+    };
+    let mut acc = String::new();
+    while let Some(item) = stream.next().await {
+        match item {
+            Ok(ChatStreamEvent::ContentDelta(chunk)) => acc.push_str(&chunk),
+            Ok(ChatStreamEvent::Finished { .. }) => break,
+            Ok(_) => {}
+            Err(err) => {
+                warnings.push(format!("modelo interrompido: {err}"));
+                break;
+            }
+        }
+    }
+    acc
+}
+
+async fn handle_save_learn_notebook_cmd(
+    ctx: &RuntimeCtx,
+    scope: crate::learn::SourceScope,
+    node_meta: Vec<crate::learn::LearnNodeMeta>,
+    flashcards: Vec<crate::learn::Flashcard>,
+    plan: ExecutionPlan,
+) {
+    let plan_id = scope.plan_id.clone();
+    if let Err(err) = ctx.deps.plans.upsert_plan(plan).await {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner(format!("Failed to save study plan: {err}")),
+        )
+        .await;
+        return;
+    }
+    if let Err(err) = ctx.deps.learn.save_source_scope(scope).await {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner(format!("Failed to save source scope: {err}")),
+        )
+        .await;
+        return;
+    }
+    if let Err(err) = ctx.deps.learn.upsert_learn_progress(node_meta).await {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner(format!("Failed to save learn progress: {err}")),
+        )
+        .await;
+        return;
+    }
+    if let Err(err) = ctx.deps.learn.upsert_learn_flashcards(flashcards).await {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::ErrorBanner(format!("Failed to save flashcards: {err}")),
+        )
+        .await;
+        return;
+    }
+    emit_ignoring_closed(ctx, ControlEvent::LearnNotebookSaved { plan_id }).await;
+    handle_load_learn_notebooks_cmd(ctx).await;
+}
+
+async fn handle_dispatch_learn_home_action_cmd(
+    ctx: &RuntimeCtx,
+    action: crate::learn::LearnHomeAction,
+) {
+    let now = unix_timestamp_secs();
+    match action {
+        crate::learn::LearnHomeAction::OpenNotebook { plan_id } => {
+            if let Ok((notebooks, total_due_flashcards)) = load_learn_notebook_snapshots(ctx).await
+                && let Some(nb) = notebooks
+                    .iter()
+                    .find(|n| n.summary.plan_id == plan_id)
+                    .cloned()
+            {
+                emit_ignoring_closed(
+                    ctx,
+                    ControlEvent::LearnNotebooksLoaded {
+                        notebooks,
+                        total_due_flashcards,
+                    },
+                )
+                .await;
+                emit_ignoring_closed(
+                    ctx,
+                    ControlEvent::LearnNotebookOpened {
+                        notebook: Box::new(nb),
+                    },
+                )
+                .await;
+            }
+        }
+        crate::learn::LearnHomeAction::StartDailyReview => {
+            if let Ok((notebooks, total_due_flashcards)) = load_learn_notebook_snapshots(ctx).await
+            {
+                let target = notebooks
+                    .iter()
+                    .find(|n| n.summary.due_flashcards > 0)
+                    .or_else(|| notebooks.first())
+                    .cloned();
+                emit_ignoring_closed(
+                    ctx,
+                    ControlEvent::LearnNotebooksLoaded {
+                        notebooks,
+                        total_due_flashcards,
+                    },
+                )
+                .await;
+                if let Some(nb) = target {
+                    emit_ignoring_closed(
+                        ctx,
+                        ControlEvent::LearnNotebookOpened {
+                            notebook: Box::new(nb),
+                        },
+                    )
+                    .await;
+                }
+            }
+        }
+        crate::learn::LearnHomeAction::CreateSourceNotebook { topic, project_id }
+        | crate::learn::LearnHomeAction::CreateProjectPath { topic, project_id }
+        | crate::learn::LearnHomeAction::LearnFromWorkspace {
+            topic, project_id, ..
+        } => {
+            let clean_topic = if topic.trim().is_empty() {
+                "New Study Notebook".to_owned()
+            } else {
+                topic.trim().to_owned()
+            };
+            let plan_id = PlanId::new(format!("learn-{}", ulid::Ulid::new()));
+            let mut sources = Vec::new();
+            if let Some(ref pid) = project_id
+                && let Ok(files) = ctx.deps.projects.list_project_files(pid).await
+            {
+                for (idx, f) in files.into_iter().take(12).enumerate() {
+                    sources.push(crate::learn::SourceRef {
+                        id: format!("src-{:02}", idx + 1),
+                        path: PathBuf::from(f.rel_path),
+                        content_hash: f.sha256,
+                        label: f.filename,
+                    });
+                }
+            }
+            let scope = crate::learn::SourceScope::new(plan_id.clone(), true, sources);
+            let mut pack = crate::learn::generate_study_pack(&clean_topic, &scope, now);
+            pack.plan.id = plan_id.clone();
+            pack.plan.project_id = project_id.clone();
+            let summary = crate::learn::derive_notebook_summary(
+                &scope,
+                &pack,
+                pack.plan.session_id.clone(),
+                project_id,
+                now,
+            );
+            let _ = ctx.deps.plans.upsert_plan(pack.plan.clone()).await;
+            let _ = ctx.deps.learn.save_source_scope(scope.clone()).await;
+            let _ = ctx
+                .deps
+                .learn
+                .upsert_learn_progress(pack.node_meta.clone())
+                .await;
+            let _ = ctx
+                .deps
+                .learn
+                .upsert_learn_flashcards(pack.flashcards.clone())
+                .await;
+            let snapshot = crate::learn::LearnNotebookSnapshot {
+                summary,
+                scope,
+                pack,
+                audio_overview: None,
+            };
+            handle_load_learn_notebooks_cmd(ctx).await;
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::LearnNotebookOpened {
+                    notebook: Box::new(snapshot),
+                },
+            )
+            .await;
+        }
     }
 }
 
@@ -3884,6 +4931,121 @@ fn vision_unsupported_message(model_id: &ModelId) -> String {
     )
 }
 
+fn classify_provider_locality(cfg: &ProviderConfig) -> crate::routing::RoutingLocality {
+    if cfg.kind == ProviderKind::Lemonade {
+        return crate::routing::RoutingLocality::Local;
+    }
+    let low = cfg.base_url.to_ascii_lowercase();
+    if low.contains("://127.0.0.1") || low.contains("://localhost") || low.contains("://[::1]") {
+        crate::routing::RoutingLocality::Local
+    } else if low.contains("://192.168.")
+        || low.contains("://10.")
+        || low.contains("://172.16.")
+        || low.contains("://172.17.")
+        || low.contains("://172.18.")
+        || low.contains("://172.19.")
+        || low.contains("://172.2")
+        || low.contains("://172.30.")
+        || low.contains("://172.31.")
+    {
+        crate::routing::RoutingLocality::LanRemote
+    } else {
+        crate::routing::RoutingLocality::Cloud
+    }
+}
+
+async fn resolve_auto_routed_model(
+    ctx: &RuntimeCtx,
+    settings: &AppSettings,
+    fallback_provider: &ProviderId,
+    fallback_model: &ModelId,
+    prompt: &str,
+    has_images: bool,
+) -> (ProviderId, ModelId, Option<String>) {
+    use crate::routing::{ModelRole, RoutingCandidate, RoutingPolicy, RoutingRequest, route_model};
+
+    let providers = ctx
+        .deps
+        .providers
+        .list_providers()
+        .await
+        .unwrap_or_default();
+    let provider_meta: HashMap<ProviderId, (bool, crate::routing::RoutingLocality)> = providers
+        .iter()
+        .map(|p| (p.id.clone(), (p.enabled, classify_provider_locality(p))))
+        .collect();
+
+    let cached: Vec<ModelInfo> = ctx
+        .model_cache
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .values()
+        .cloned()
+        .collect();
+    if cached.is_empty() {
+        return (fallback_provider.clone(), fallback_model.clone(), None);
+    }
+
+    let candidates: Vec<RoutingCandidate> = cached
+        .iter()
+        .filter(|m| m.downloaded)
+        .filter_map(|m| {
+            let (enabled, locality) = provider_meta.get(&m.provider_id).copied()?;
+            Some(RoutingCandidate::from_model_info(m, locality, enabled))
+        })
+        .collect();
+
+    let low = prompt.to_ascii_lowercase();
+    let role = if has_images {
+        ModelRole::Vision
+    } else if [
+        "rust", "python", "cargo", "bug", "refator", "refactor", "html", "css", "js", "git",
+        "código", "codigo", "code", "teste",
+    ]
+    .iter()
+    .any(|k| low.contains(k))
+    {
+        ModelRole::Coder
+    } else if [
+        "sql",
+        "xlsx",
+        "csv",
+        "docx",
+        "planilha",
+        "relatório",
+        "relatorio",
+    ]
+    .iter()
+    .any(|k| low.contains(k))
+    {
+        ModelRole::Tools
+    } else {
+        ModelRole::Chat
+    };
+
+    let req = RoutingRequest {
+        role,
+        prompt: prompt.to_owned(),
+        requires_tools: role == ModelRole::Tools || role == ModelRole::Coder,
+        requires_vision: has_images,
+        requires_structured_output: false,
+        estimated_context_tokens: ((prompt.chars().count() / 4) as u32).saturating_add(1_024),
+    };
+    let policy = RoutingPolicy {
+        strategy: settings.auto_routing_strategy,
+        ..RoutingPolicy::default()
+    };
+
+    match route_model(&req, &candidates, &policy) {
+        Some(decision) => (
+            decision.selected_provider_id,
+            decision.selected_model_id,
+            Some(decision.rationale),
+        ),
+        None => (fallback_provider.clone(), fallback_model.clone(), None),
+    }
+}
+
 fn extension_for_mime(mime: &str) -> &'static str {
     match mime {
         "image/png" => "png",
@@ -4054,6 +5216,30 @@ async fn handle_send_message_with_images_cmd(
     }
 
     let settings = ctx.settings_service.load().await.unwrap_or_default();
+    let has_image_attachment = stored_attachments
+        .iter()
+        .any(|(_, b)| is_image_mime(&b.mime_type));
+    let (provider_id, model_id, auto_routing_note) = if settings.auto_model_routing {
+        resolve_auto_routed_model(
+            ctx,
+            &settings,
+            &provider_id,
+            &model_id,
+            trimmed,
+            has_image_attachment,
+        )
+        .await
+    } else {
+        (provider_id, model_id, None)
+    };
+    if let Some(ref note) = auto_routing_note {
+        tracing::info!(
+            provider_id = %provider_id,
+            model_id = %model_id,
+            routing = %note,
+            "M12 auto-routing selected model for turn"
+        );
+    }
     let now = unix_timestamp_secs();
     let title_seed = if !trimmed.is_empty() {
         trimmed.to_owned()
@@ -5595,10 +6781,19 @@ async fn run_persisted_chat_turn(
         ..RecoveryPolicy::default()
     });
     let mut accepted_tool_tracker = StreamingToolCallTracker::new();
+    let mut staged_edit_counts: HashMap<String, usize> = HashMap::new();
     let mut prior_tool_names: Vec<String> = Vec::new();
     let mut pending_tool_choice: Option<ToolChoiceMode> = None;
     let mut turn_reliability_traces: Vec<ContextTraceEntry> = Vec::new();
+    let turn_load_policy = ctx
+        .settings_service
+        .load()
+        .await
+        .map(|s| s.model_load_policy)
+        .unwrap_or(crate::domain::ModelLoadPolicy::SingleActiveAutoUnload);
     let mut decision_coordinator = if let Some(ref prov) = provider
+        && !(prov.kind() == ProviderKind::Lemonade
+            && turn_load_policy == crate::domain::ModelLoadPolicy::SingleActiveAutoUnload)
         && let Some((rerank_model_id, est_mem_mib)) =
             resolve_installed_rerank_model(&ctx, &provider_id)
         && let Some(model) = build_reranker_decision_model_for_provider(
@@ -5804,6 +6999,19 @@ async fn run_persisted_chat_turn(
             && accumulated_tool_calls.is_empty()
         {
             for recovery_attempt in 1u8..=2u8 {
+                let is_preflight_overflow = matches!(
+                    &outcome,
+                    PersistedStreamOutcome::Failed { code, message }
+                        if *code == "context_limit" && message == CONTEXT_BUDGET_ERROR_MESSAGE
+                );
+                if is_preflight_overflow {
+                    tracing::warn!(
+                        conversation_id = %conversation_id,
+                        message_id = %message_id,
+                        "skipping context overflow retry: immutable prefix and latest message exceed model context budget"
+                    );
+                    break;
+                }
                 let is_overflow = matches!(
                     &outcome,
                     PersistedStreamOutcome::Failed { code, message }
@@ -6455,7 +7663,44 @@ async fn run_persisted_chat_turn(
                     ),
                     Some(tool_def) => {
                         let parsed_args = parse_tool_arguments_lenient(&call.arguments_json);
-                        if accepted_tool_tracker.is_duplicate_execution(
+                        let staged_rewrite_key = (tool_def.name == "propose_edit")
+                            .then(|| {
+                                parsed_args
+                                    .get("path")
+                                    .and_then(|v| v.as_str())
+                                    .map(|p| p.trim().trim_start_matches("./").replace('\\', "/"))
+                            })
+                            .flatten()
+                            .filter(|p| !p.is_empty());
+                        let staged_rewrite_count = staged_rewrite_key
+                            .as_ref()
+                            .and_then(|k| staged_edit_counts.get(k).copied())
+                            .unwrap_or(0);
+                        if let Some(ref rel_key) = staged_rewrite_key
+                            && staged_rewrite_count >= 2
+                        {
+                            turn_reliability_traces.push(ContextTraceEntry {
+                                category: "tool_reliability".to_owned(),
+                                label: format!("Re-staging blocked ({rel_key})"),
+                                tokens: 0,
+                                disposition: ContextItemDisposition::Pruned,
+                                reason:
+                                    "Prevented repeated propose_edit rewrite loop on same path in one turn."
+                                        .to_owned(),
+                            });
+                            (
+                                ToolExecutionResult {
+                                    tool_call_id: call.id.clone(),
+                                    content: format!(
+                                        "STOP: '{rel_key}' has already been staged {staged_rewrite_count} times in this turn and is saved in Kestrel's pending review queue. Do NOT rewrite '{rel_key}' again. Move on to another missing file, or finish your response summarizing all staged files for the user to click Accept & Apply."
+                                    ),
+                                    is_error: true,
+                                },
+                                tool_def.name.clone(),
+                                tool_def.server_name.clone(),
+                                format!("Blocked repeat staging {rel_key}"),
+                            )
+                        } else if accepted_tool_tracker.is_duplicate_execution(
                             &call.id,
                             &tool_def.qualified_name,
                             &parsed_args,
@@ -6473,10 +7718,10 @@ async fn run_persisted_chat_turn(
                                 ToolExecutionResult {
                                     tool_call_id: call.id.clone(),
                                     content: format!(
-                                        "Skipped duplicate call to '{}': this exact tool call already executed in this step.",
+                                        "NOT executed: duplicate call to '{}'. This exact call already ran in this turn. Check the earlier result above — if it failed, change the arguments before retrying, and do NOT claim the action succeeded unless an earlier call actually succeeded.",
                                         tool_def.name
                                     ),
-                                    is_error: false,
+                                    is_error: true,
                                 },
                                 tool_def.name.clone(),
                                 tool_def.server_name.clone(),
@@ -6826,7 +8071,27 @@ async fn run_persisted_chat_turn(
                                     is_error: true,
                                 },
                                 ToolApprovalDecision::Approve => {
-                                    if let Some(native_outcome) = ctx
+                                    let learn_blocked = ctx
+                                        .harness_overrides
+                                        .lock()
+                                        .unwrap_or_else(PoisonError::into_inner)
+                                        .get(&conversation_id)
+                                        .copied()
+                                        == Some(HarnessId::Learn)
+                                        && HarnessProfile::blocks_tool(
+                                            HarnessId::Learn,
+                                            &tool_def.qualified_name,
+                                        );
+                                    if learn_blocked {
+                                        ToolExecutionResult {
+                                            tool_call_id: call.id.clone(),
+                                            content: format!(
+                                                "Learn mode no-cheat policy blocked '{}'. Autonomous file mutations and destructive commands are disabled while learning — ask for a hint or switch out of Learn mode.",
+                                                tool_def.qualified_name
+                                            ),
+                                            is_error: true,
+                                        }
+                                    } else if let Some(native_outcome) = ctx
                                         .deps
                                         .tool_registry
                                         .call_native(
@@ -6936,19 +8201,51 @@ async fn run_persisted_chat_turn(
                                                             .await;
                                                         }
                                                     }
-                                                    let _ = ctx
-                                                        .deps
-                                                        .staged_edits_repo
-                                                        .upsert_staged_edit(edit.clone())
-                                                        .await;
-                                                    let snapshot = {
+                                                    let norm_staged_key = edit
+                                                        .rel_path
+                                                        .trim()
+                                                        .trim_start_matches("./")
+                                                        .replace('\\', "/");
+                                                    *staged_edit_counts
+                                                        .entry(norm_staged_key.clone())
+                                                        .or_insert(0) += 1;
+                                                    let (superseded_ids, snapshot) = {
                                                         let mut edits =
                                                             ctx.staged_edits.lock().unwrap_or_else(
                                                                 PoisonError::into_inner,
                                                             );
-                                                        edits.push(edit);
-                                                        edits.clone()
+                                                        let mut removed = Vec::new();
+                                                        edits.retain(|existing| {
+                                                            let existing_key = existing
+                                                                .rel_path
+                                                                .trim()
+                                                                .trim_start_matches("./")
+                                                                .replace('\\', "/");
+                                                            let supersede = existing.status
+                                                                == StagedEditStatus::Pending
+                                                                && existing.project_id
+                                                                    == edit.project_id
+                                                                && existing_key == norm_staged_key;
+                                                            if supersede {
+                                                                removed.push(existing.id.clone());
+                                                            }
+                                                            !supersede
+                                                        });
+                                                        edits.push(edit.clone());
+                                                        (removed, edits.clone())
                                                     };
+                                                    for old_id in &superseded_ids {
+                                                        let _ = ctx
+                                                            .deps
+                                                            .staged_edits_repo
+                                                            .delete_staged_edit(old_id)
+                                                            .await;
+                                                    }
+                                                    let _ = ctx
+                                                        .deps
+                                                        .staged_edits_repo
+                                                        .upsert_staged_edit(edit)
+                                                        .await;
                                                     emit_ignoring_closed(
                                                         &ctx,
                                                         ControlEvent::StagedEditsUpdated(snapshot),
@@ -7127,6 +8424,72 @@ async fn run_persisted_chat_turn(
                                     ControlEvent::StagedEditsUpdated(snapshot),
                                 )
                                 .await;
+                                created_artifact_path = Some(out_path.to_owned());
+                                created_artifact_summary =
+                                    Some(format!("Generated via {}", tool_def.name));
+                                let artifact_rel = out_path.to_owned();
+                                ctx.activity
+                                    .emit(
+                                        &task_id,
+                                        Some(&conversation_id),
+                                        AgentEventPayload::ArtifactCreated {
+                                            artifact_id: new_ulid(),
+                                            artifact_kind: ArtifactKind::Document,
+                                            title: std::path::Path::new(&artifact_rel)
+                                                .file_name()
+                                                .and_then(|n| n.to_str())
+                                                .unwrap_or(&artifact_rel)
+                                                .to_owned(),
+                                            path: Some(artifact_rel.clone()),
+                                            summary: format!("Generated via {}", tool_def.name),
+                                            is_partial: false,
+                                        },
+                                    )
+                                    .await;
+                                if let Ok(mut res) = Resource::new_workspace_file(
+                                    plan.conversation.project_id.clone(),
+                                    Some(conversation_id.clone()),
+                                    &artifact_rel,
+                                    ResourceOrigin::AgentGenerated,
+                                    ResourceLifecycleState::Created,
+                                ) {
+                                    res.task_id = Some(task_id.clone());
+                                    if ctx
+                                        .deps
+                                        .resources
+                                        .upsert_resource(res.clone())
+                                        .await
+                                        .is_ok()
+                                    {
+                                        let key =
+                                            res.rel_path.clone().or_else(|| Some(res.name.clone()));
+                                        if let Some(existing) =
+                                            turn_resource_refs.iter_mut().find(|(id, pres, k)| {
+                                                id == &res.id
+                                                    || (*pres != FilePresentation::InlineChip
+                                                        && k.is_some()
+                                                        && *k == key)
+                                            })
+                                        {
+                                            *existing = (
+                                                res.id.clone(),
+                                                FilePresentation::GeneratedArtifactCard,
+                                                key,
+                                            );
+                                        } else {
+                                            turn_resource_refs.push((
+                                                res.id.clone(),
+                                                FilePresentation::GeneratedArtifactCard,
+                                                key,
+                                            ));
+                                        }
+                                        emit_ignoring_closed(
+                                            &ctx,
+                                            ControlEvent::ResourceUpdated(res),
+                                        )
+                                        .await;
+                                    }
+                                }
                             }
                             ctx.event_bus
                                 .publish(LifecycleHookEvent::AfterToolExecution {
@@ -7669,10 +9032,14 @@ async fn run_persisted_chat_turn_inner(
                 compat_profile.recommended_max_tools,
                 active_plan_for_turn.is_some(),
             );
-        } else if active_plan_for_turn.is_none() {
-            // Avoid polluting casual Chat/MCP requests with atomic DAG mutation tools
-            // when no multi-step execution plan is active.
-            tools.retain(|tool| !tool.qualified_name.starts_with("task__"));
+        } else {
+            // Avoid polluting casual Chat/MCP requests with Learn tools, or atomic DAG mutation
+            // tools when no multi-step execution plan is active.
+            tools.retain(|tool| {
+                !tool.qualified_name.starts_with("learn__")
+                    && (active_plan_for_turn.is_some()
+                        || !tool.qualified_name.starts_with("task__"))
+            });
         }
     }
     sort_tools_deterministically(&mut tools);
@@ -7712,15 +9079,17 @@ async fn run_persisted_chat_turn_inner(
         ModelProfileRegistry::with_builtin_defaults().resolve(model_id.as_str(), Some(&caps));
 
     // 2. Adaptive Skill selection, dependency/conflict resolution, progressive loading & composition.
-    let available_skills = load_resolved_skills(ctx, bound_project.as_ref().map(|p| &p.id))
+    let disk_skills = load_resolved_skills(ctx, bound_project.as_ref().map(|p| &p.id))
         .await
         .unwrap_or_default();
-    let skill_manifests = ctx
+    let disk_manifests = ctx
         .deps
         .skill_store
-        .discover_skill_manifests(&available_skills)
+        .discover_skill_manifests(&disk_skills)
         .await
         .unwrap_or_default();
+    let (available_skills, skill_manifests) =
+        crate::builtin_skills::merge_skills_with_builtins(disk_skills, disk_manifests);
     let historical_stats = ctx
         .deps
         .working_memory
@@ -7739,13 +9108,23 @@ async fn run_persisted_chat_turn_inner(
     let skill_token_budget = ((context_cfg.input_budget_tokens()
         * usize::from(model_profile.skill_context_share_pct))
         / 100)
-        .clamp(400, 3_000);
+        .clamp(400, 2_500);
+    let mut skill_doc_formats = attachment_exts.clone();
+    if skill_doc_formats.is_empty() {
+        let lower_q = latest_user_query.to_ascii_lowercase();
+        for ext in ["xlsx", "csv", "docx", "pptx", "pdf"] {
+            let needle = format!(".{ext}");
+            if lower_q.contains(&needle) {
+                skill_doc_formats.push(ext.to_owned());
+            }
+        }
+    }
     let selection_policy = SkillSelectionPolicy {
         max_active_skills: model_profile.max_active_skills,
         token_budget: skill_token_budget,
         pinned_slugs: settings.pinned_skills.clone(),
         harness_id: Some(active_harness_id.as_str().to_owned()),
-        document_formats: attachment_exts.clone(),
+        document_formats: skill_doc_formats,
         ..SkillSelectionPolicy::default()
     };
     let skill_selection = select_and_resolve_skills(
@@ -8064,6 +9443,19 @@ async fn run_persisted_chat_turn_inner(
         dedup_chunks = context_report.deduplicated_chunks,
         "context engine assembled prompt"
     );
+    if context_budget_failure.is_some() {
+        tracing::warn!(
+            conversation_id = %conversation.id,
+            budget = context_report.budget_tokens,
+            est_tokens = context_report.estimated_prompt_tokens,
+            system_tokens = context_report.category_tokens.system_and_project,
+            tools_tokens = context_report.category_tokens.tools_schema,
+            rag_tokens = context_report.category_tokens.rag_context,
+            history_tokens = context_report.category_tokens.recent_history,
+            output_reserve = context_report.category_tokens.output_reserve,
+            "context preflight budget exceeded even after hard-fit compaction"
+        );
+    }
     let _ = emit_control_event(
         &ctx.control_tx,
         ctx.repaint.as_ref(),
@@ -10942,7 +12334,9 @@ async fn load_resolved_skills(
 
 async fn emit_skills_list(ctx: &RuntimeCtx, project_id: Option<&ProjectId>) {
     match load_resolved_skills(ctx, project_id).await {
-        Ok(skills) => {
+        Ok(disk_skills) => {
+            let (skills, _) =
+                crate::builtin_skills::merge_skills_with_builtins(disk_skills, HashMap::new());
             *ctx.skills_cache
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) = skills.clone();
@@ -11229,10 +12623,11 @@ async fn resolve_effective_load_options(
     options
 }
 
+const CONTEXT_BUDGET_ERROR_MESSAGE: &str = "This chat and its required instructions are too large for the active model's context. Shorten the message or choose a model with a larger context window.";
+
 fn context_budget_error(report: &ContextAssemblyReport) -> Option<String> {
-    (report.estimated_prompt_tokens > report.budget_tokens).then(|| {
-        "This chat and its required instructions are too large for the active model's context. Shorten the message or choose a model with a larger context window.".to_owned()
-    })
+    (report.estimated_prompt_tokens > report.budget_tokens)
+        .then(|| CONTEXT_BUDGET_ERROR_MESSAGE.to_owned())
 }
 
 /// Uses the context size actually requested for this loaded model instead of the provider's

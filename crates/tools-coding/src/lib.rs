@@ -139,7 +139,7 @@ impl NativeToolProvider for CodingToolProvider {
             ),
             (
                 "propose_edit",
-                "Create a new UTF-8 source/text file or replace an existing UTF-8 text file inside the active workspace (works in any regular folder; no Git repository required). Submits the file change for review and save. NEVER use this tool for binary office/document files (.docx, .xlsx, .pptx, .pdf) — use work__create_artifact instead. Always pass the complete raw file content in proposed_content — never pass a unified diff or line-numbered read_file output.",
+                "Create a new UTF-8 source/text file or replace an existing UTF-8 text file inside the active workspace (works in any regular folder; no Git repository required). Submits the file change to Kestrel's pending review queue — it is NOT written to disk until the user clicks Accept & Apply, so do NOT call read_file/list_dir expecting it on disk yet and do NOT re-submit the same file unchanged. NEVER use this tool for binary office/document files (.docx, .xlsx, .pptx, .pdf) — use work__create_artifact instead. Always pass the complete raw file content in proposed_content — never pass a unified diff or line-numbered read_file output.",
                 json!({
                     "type": "object",
                     "required": ["path", "proposed_content"],
@@ -402,8 +402,8 @@ async fn dispatch_coding_tool(
                 .to_owned();
             let edit = stage_file_edit(policy, ctx, path, proposed, description)?;
             let summary = format!(
-                "Prepared file change {} for '{}' (ready for the user to click Accept & Apply in Kestrel to write to disk; no Git repository or git_commit is needed):\n{}",
-                edit.id, edit.rel_path, edit.unified_diff
+                "STAGED SUCCESSFULLY ({}): '{}' is saved in Kestrel's pending review queue (NOT written to disk yet until the user clicks Accept & Apply; no Git repository or git_commit is needed). Do NOT call read_file or list_dir expecting '{}' on disk yet, and do NOT re-submit '{}' unless you intentionally want to change its content. Move on to the next file or finish your response.\n{}",
+                edit.id, edit.rel_path, edit.rel_path, edit.rel_path, edit.unified_diff
             );
             Ok((summary, Some(edit)))
         }

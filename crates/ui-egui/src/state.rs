@@ -67,19 +67,77 @@ pub enum ActiveView {
     #[default]
     Home,
     Projects,
+    Learn,
+    Activity,
+    Workspace,
     Assistants,
+    Knowledge,
     Skills,
+    Prompts,
+    Tools,
     Models,
     Providers,
     Settings(SettingsTab),
 }
 
-/// On-demand agent panel destination beside the active chat.
+/// Active sub-tab inside the unified `Assistants & Models` Workspace view.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum AssistantsViewTab {
+    #[default]
+    Assistants,
+    Models,
+}
+
+/// On-demand contextual panel destination beside the active chat.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum AgentPanelTab {
     #[default]
     Activity,
     Files,
+    Artifacts,
+    Sources,
+    Knowledge,
+    History,
+    Learn,
+}
+
+/// Active inner tab inside the `Learn` interactive sidebar workspace.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum LearnSidebarTab {
+    #[default]
+    Path,
+    Map,
+    Practice,
+    Audio,
+}
+
+/// Top-level screen rendered under `ActiveView::Learn` (`Task 97210`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub enum LearnViewMode {
+    #[default]
+    Home,
+    Workspace {
+        plan_id: kestrel_core::plan_mode::PlanId,
+    },
+}
+
+/// Active interactive practice sub-tab inside `Learn Workspace -> Prática`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum LearnPracticeKind {
+    #[default]
+    Flashcards,
+    Quiz,
+    Widget,
+    Sql,
+    Code,
+}
+
+/// Creation flow requested from `Learn Home` quick-action cards or `+ Novo Caderno`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LearnCreateMode {
+    SourceNotebook,
+    ProjectPath,
+    FromWorkspace,
 }
 
 /// Active sub-tab inside the M9 Skills & Prompt Templates view.
@@ -362,6 +420,7 @@ pub struct HardwareUiState {
     pub system_stats: Option<SystemStats>,
     pub system_stats_error: Option<String>,
     pub downloads: Vec<DownloadInfo>,
+    pub advisor_target_ctx: Option<u32>,
 }
 
 /// Live connection status tracked for a configured provider.
@@ -1350,6 +1409,7 @@ pub struct UiViewState {
     pub hf_install_open: bool,
     pub hf_repo_input: String,
     pub hf_quant_input: String,
+    pub hf_recipe_input: String,
     pub hf_custom_name_input: String,
     pub hf_install_error: Option<String>,
     pub active_pulls: BTreeMap<(ProviderId, ModelId), ModelPullUiState>,
@@ -1398,6 +1458,59 @@ pub struct UiViewState {
     pub permission_audit_events: Vec<PermissionAuditEvent>,
     /// When `Some(project_id)`, displays the explicit Full Access confirmation modal for that scope.
     pub pending_full_access_confirm: Option<Option<ProjectId>>,
+    /// Collapsible `WORKSPACE` sidebar group (defaults to collapsed in Simple Mode, expanded in Advanced Mode).
+    pub sidebar_workspace_expanded: bool,
+    /// Active tab inside the unified `Assistants & Models` Workspace view.
+    pub assistants_view_tab: AssistantsViewTab,
+    pub assistant_search_query: String,
+    pub knowledge_search_query: String,
+    pub prompt_search_query: String,
+    pub tool_search_query: String,
+    pub selected_tool_name: Option<String>,
+    /// Expanded accordion section keys inside the 9-section Assistant Editor.
+    pub assistant_editor_expanded: HashSet<String>,
+    /// Active inner tab inside the M12 `Learn` interactive sidebar.
+    pub learn_sidebar_tab: LearnSidebarTab,
+    /// Active screen inside `ActiveView::Learn` (`Home` vs `Workspace`).
+    pub learn_view_mode: LearnViewMode,
+    /// Hydrated Study Notebooks displayed on `Learn Home`.
+    pub learn_notebooks: Vec<kestrel_core::learn::LearnNotebookSnapshot>,
+    /// Total pending SM-2 flashcards across all Study Notebooks.
+    pub learn_total_due_flashcards: usize,
+    pub learn_notebooks_loaded: bool,
+    pub learn_search_query: String,
+    pub learn_create_mode: Option<LearnCreateMode>,
+    pub learn_create_topic: String,
+    pub learn_confirm_delete: Option<kestrel_core::plan_mode::PlanId>,
+    pub learn_sources_drawer_open: bool,
+    pub learn_selected_lesson_id: Option<String>,
+    pub learn_map_zoom: f32,
+    pub learn_map_pan: [f32; 2],
+    pub learn_practice_kind: LearnPracticeKind,
+    pub learn_quiz_selected: Option<usize>,
+    pub learn_quiz_feedback: Option<(bool, String)>,
+    pub learn_sql_draft: String,
+    pub learn_sql_result: String,
+    pub learn_code_draft: String,
+    pub learn_hint_level: Option<kestrel_core::learn::HintLevel>,
+    pub learn_hint_message: Option<String>,
+    pub learn_exercise_answer_draft: String,
+    pub learn_tutor_draft: String,
+    pub learn_audio_playing: bool,
+    pub learn_audio_progress: f32,
+    pub learn_audio_speed: f32,
+    pub learn_audio_show_transcript: bool,
+    /// Feedback banner inside `Learn Workspace` (e.g. after clicking `Gerar Material`).
+    pub learn_status_notice: Option<String>,
+    pub learn_generating_material: bool,
+    pub learn_guide_expanded: bool,
+    /// Active in-session Study Pack generated from the locked `SourceScope`.
+    pub learn_study_pack: Option<kestrel_core::learn::StudyPack>,
+    pub learn_active_flashcard_idx: usize,
+    pub learn_flashcard_flipped: bool,
+    pub learn_widget_slider_value: f32,
+    pub learn_audio_overview: Option<kestrel_core::learn::AudioOverviewResult>,
+    pub learn_topic_draft: String,
     pub goal_contracts: BTreeMap<ConversationId, GoalContract>,
     pub goal_drift: BTreeMap<ConversationId, DriftReport>,
     pub goal_omissions: BTreeMap<ConversationId, OmissionReport>,
@@ -1491,7 +1604,8 @@ impl Default for UiViewState {
             models_search_query: String::new(),
             hf_install_open: false,
             hf_repo_input: String::new(),
-            hf_quant_input: "Q4_K_M".to_owned(),
+            hf_quant_input: String::new(),
+            hf_recipe_input: String::new(),
             hf_custom_name_input: String::new(),
             hf_install_error: None,
             active_pulls: BTreeMap::new(),
@@ -1514,6 +1628,53 @@ impl Default for UiViewState {
             workspace_files_loading: HashSet::new(),
             agent_panel_open: false,
             agent_panel_tab: AgentPanelTab::Activity,
+            sidebar_workspace_expanded: false,
+            assistants_view_tab: AssistantsViewTab::default(),
+            assistant_search_query: String::new(),
+            knowledge_search_query: String::new(),
+            prompt_search_query: String::new(),
+            tool_search_query: String::new(),
+            selected_tool_name: None,
+            assistant_editor_expanded: ["identity", "model"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            learn_sidebar_tab: LearnSidebarTab::default(),
+            learn_view_mode: LearnViewMode::default(),
+            learn_notebooks: Vec::new(),
+            learn_total_due_flashcards: 0,
+            learn_notebooks_loaded: false,
+            learn_search_query: String::new(),
+            learn_create_mode: None,
+            learn_create_topic: String::new(),
+            learn_confirm_delete: None,
+            learn_sources_drawer_open: false,
+            learn_selected_lesson_id: None,
+            learn_map_zoom: 1.0,
+            learn_map_pan: [0.0, 0.0],
+            learn_practice_kind: LearnPracticeKind::default(),
+            learn_quiz_selected: None,
+            learn_quiz_feedback: None,
+            learn_sql_draft: "SELECT name, score FROM exercises ORDER BY score DESC;".to_owned(),
+            learn_sql_result: String::new(),
+            learn_code_draft: "fn solve(x: i32) -> i32 {\n    x * 2\n}\n".to_owned(),
+            learn_hint_level: None,
+            learn_hint_message: None,
+            learn_exercise_answer_draft: String::new(),
+            learn_tutor_draft: String::new(),
+            learn_audio_playing: false,
+            learn_audio_progress: 0.0,
+            learn_audio_speed: 1.0,
+            learn_audio_show_transcript: false,
+            learn_status_notice: None,
+            learn_generating_material: false,
+            learn_guide_expanded: false,
+            learn_study_pack: None,
+            learn_active_flashcard_idx: 0,
+            learn_flashcard_flipped: false,
+            learn_widget_slider_value: 0.5,
+            learn_audio_overview: None,
+            learn_topic_draft: String::new(),
             workspace_browser_path: ".".into(),
             workspace_selected_file: None,
             project_draft: None,
@@ -1684,6 +1845,7 @@ impl UiViewState {
                 providers,
             } => {
                 self.sync_inference_drafts_from_settings(&settings);
+                self.sidebar_workspace_expanded = settings.advanced_mode;
                 self.settings = settings;
                 self.conversations = conversations;
                 self.apply_initial_providers(providers);
@@ -1691,6 +1853,7 @@ impl UiViewState {
             }
             ControlEvent::SettingsUpdated(settings) => {
                 self.sync_inference_drafts_from_settings(&settings);
+                self.sidebar_workspace_expanded = settings.advanced_mode;
                 self.settings = settings;
             }
             ControlEvent::ProviderHealthUpdated {
@@ -2910,6 +3073,122 @@ impl UiViewState {
                     version_id, exported_path, format
                 ));
             }
+            ControlEvent::LearnNotebooksLoaded {
+                notebooks,
+                total_due_flashcards,
+            } => {
+                self.learn_notebooks = notebooks;
+                self.learn_total_due_flashcards = total_due_flashcards;
+                self.learn_notebooks_loaded = true;
+            }
+            ControlEvent::LearnNotebookOpened { notebook } => {
+                let notebook = *notebook;
+                let plan_id = notebook.summary.plan_id.clone();
+                self.learn_topic_draft = notebook.summary.title.clone();
+                self.learn_study_pack = Some(notebook.pack.clone());
+                self.learn_audio_overview = notebook.audio_overview.clone();
+                self.learn_active_flashcard_idx = 0;
+                self.learn_flashcard_flipped = false;
+                self.learn_hint_level = None;
+                self.learn_hint_message = None;
+                self.learn_status_notice = None;
+                if let Some(existing) = self
+                    .learn_notebooks
+                    .iter_mut()
+                    .find(|n| n.summary.plan_id == plan_id)
+                {
+                    *existing = notebook;
+                } else {
+                    self.learn_notebooks.insert(0, notebook);
+                }
+                self.learn_view_mode = LearnViewMode::Workspace { plan_id };
+                self.active_view = ActiveView::Learn;
+            }
+            ControlEvent::LearnNotebookSaved { .. } => {
+                if self.learn_status_notice.is_none() {
+                    self.learn_status_notice =
+                        Some("Material de estudo salvo no SQLite.".to_owned());
+                }
+            }
+            ControlEvent::LearnNotebookDeleted { plan_id } => {
+                self.learn_notebooks
+                    .retain(|n| n.summary.plan_id != plan_id);
+                self.learn_total_due_flashcards = self
+                    .learn_notebooks
+                    .iter()
+                    .map(|n| n.summary.due_flashcards)
+                    .sum();
+                if matches!(
+                    &self.learn_view_mode,
+                    LearnViewMode::Workspace { plan_id: open_id } if open_id == &plan_id
+                ) {
+                    self.learn_view_mode = LearnViewMode::Home;
+                    self.learn_study_pack = None;
+                    self.learn_audio_overview = None;
+                    self.learn_selected_lesson_id = None;
+                }
+                if self.learn_confirm_delete.as_ref() == Some(&plan_id) {
+                    self.learn_confirm_delete = None;
+                }
+            }
+            ControlEvent::LearnStudyPackGenerated {
+                plan_id,
+                notebook,
+                used_model,
+                extracted_sources,
+                warning,
+            } => {
+                let nb = *notebook;
+                let step_count = nb.pack.plan.steps.len();
+                let card_count = nb.pack.flashcards.len();
+                self.learn_generating_material = false;
+                self.learn_guide_expanded = true;
+                self.learn_active_flashcard_idx = 0;
+                self.learn_flashcard_flipped = false;
+                self.learn_sidebar_tab = LearnSidebarTab::Path;
+                self.learn_study_pack = Some(nb.pack.clone());
+                if let Some(existing) = self
+                    .learn_notebooks
+                    .iter_mut()
+                    .find(|n| n.summary.plan_id == plan_id)
+                {
+                    *existing = nb;
+                } else {
+                    self.learn_notebooks.insert(0, nb);
+                }
+                self.learn_total_due_flashcards = self
+                    .learn_notebooks
+                    .iter()
+                    .map(|n| n.summary.due_flashcards)
+                    .sum();
+                let mut msg = if used_model {
+                    format!(
+                        "Material gerado com o modelo ({extracted_sources} fonte(s)): {step_count} lições e {card_count} flashcards salvos."
+                    )
+                } else if extracted_sources > 0 {
+                    format!(
+                        "Material extraído de {extracted_sources} fonte(s): {step_count} lições e {card_count} flashcards salvos."
+                    )
+                } else {
+                    format!(
+                        "Material inicial criado: {step_count} lições e {card_count} flashcards (anexe um PDF/texto em Fontes para fundamentar o conteúdo)."
+                    )
+                };
+                if let Some(w) = warning {
+                    msg.push_str(&format!(" · {w}"));
+                }
+                self.learn_status_notice = Some(msg);
+            }
+            ControlEvent::LearnAudioOverviewReady { plan_id, result } => {
+                if let Some(nb) = self
+                    .learn_notebooks
+                    .iter_mut()
+                    .find(|n| n.summary.plan_id == plan_id)
+                {
+                    nb.audio_overview = Some(result.clone());
+                }
+                self.learn_audio_overview = Some(result);
+            }
             ControlEvent::ErrorBanner(message) => {
                 if let Some(provider) = self.active_provider_mut() {
                     provider.probing = false;
@@ -3188,6 +3467,16 @@ impl UiViewState {
         out
     }
 
+    /// Installed/loaded models suitable for interactive chat / text generation
+    /// (omits embeddings, rerankers, STT/TTS, and image-generation models).
+    #[must_use]
+    pub fn installed_chat_models(&self) -> Vec<(&ProviderUiState, &ModelInfo)> {
+        self.installed_models()
+            .into_iter()
+            .filter(|(_, model)| model.is_text_generation_model())
+            .collect()
+    }
+
     /// Allocation-free check for whether any enabled provider has at least one installed/loaded model.
     #[must_use]
     pub fn has_any_installed_model(&self) -> bool {
@@ -3212,7 +3501,7 @@ impl UiViewState {
             return;
         }
         let installed: Vec<(ProviderId, ModelId, Option<u32>)> = self
-            .installed_models()
+            .installed_chat_models()
             .into_iter()
             .map(|(provider, model)| {
                 (
@@ -3798,6 +4087,61 @@ impl UiViewState {
     pub fn submit_composer(&mut self, commands: &mut Vec<AppCommand>) {
         if self.active_conversation_streaming() {
             return;
+        }
+        let raw_content = self.active_chat.composer_text.trim().to_owned();
+        if let Some(parsed) = kestrel_core::slash_commands::parse_slash_command(&raw_content) {
+            self.active_chat.composer_text.clear();
+            let active_cid = self.active_chat.conversation.as_ref().map(|c| c.id.clone());
+            match parsed.command {
+                kestrel_core::slash_commands::SlashCommand::Status => {
+                    self.agent_panel_open = true;
+                    self.agent_panel_tab = AgentPanelTab::Activity;
+                    return;
+                }
+                kestrel_core::slash_commands::SlashCommand::Compact => {
+                    self.context_inspector_open = true;
+                    return;
+                }
+                kestrel_core::slash_commands::SlashCommand::Diff => {
+                    self.agent_panel_open = true;
+                    self.agent_panel_tab = AgentPanelTab::Files;
+                    return;
+                }
+                kestrel_core::slash_commands::SlashCommand::Study => {
+                    self.open_learn();
+                    commands.push(AppCommand::LoadLearnNotebooks);
+                    return;
+                }
+                kestrel_core::slash_commands::SlashCommand::Trace => {
+                    self.active_view = ActiveView::Activity;
+                    return;
+                }
+                kestrel_core::slash_commands::SlashCommand::Plan => {
+                    self.active_chat.pending_plan_mode = true;
+                    if parsed.args.is_empty() {
+                        return;
+                    }
+                    self.active_chat.composer_text = parsed.args;
+                }
+                kestrel_core::slash_commands::SlashCommand::Code
+                | kestrel_core::slash_commands::SlashCommand::Doc
+                | kestrel_core::slash_commands::SlashCommand::Sql => {
+                    if let Some(harness) = parsed.command.spec().target_harness
+                        && let Some(cid) = active_cid
+                    {
+                        self.active_harnesses.insert(cid.clone(), harness);
+                        self.harness_explicit.insert(cid.clone(), true);
+                        commands.push(AppCommand::SetHarnessMode {
+                            conversation_id: cid,
+                            harness: Some(harness),
+                        });
+                    }
+                    if parsed.args.is_empty() {
+                        return;
+                    }
+                    self.active_chat.composer_text = parsed.args;
+                }
+            }
         }
         let Some((provider_id, model_id)) = self.selected_model.clone() else {
             return;
@@ -4637,6 +4981,16 @@ impl UiViewState {
         AppCommand::UpdateSettings(self.settings.clone())
     }
 
+    pub fn set_auto_model_routing(
+        &mut self,
+        enabled: bool,
+        strategy: kestrel_core::routing::RoutingStrategy,
+    ) -> AppCommand {
+        self.settings.auto_model_routing = enabled;
+        self.settings.auto_routing_strategy = strategy;
+        AppCommand::UpdateSettings(self.settings.clone())
+    }
+
     /// Opens the Agent Workspace `Files` tab focused directly on a staged diff without mutating disk.
     pub fn open_workspace_diff(&mut self, edit_id: Option<StagedEditId>) {
         let resolved_id = edit_id.or_else(|| {
@@ -4998,9 +5352,66 @@ impl UiViewState {
         })
     }
 
-    /// Switches to the Assistants management view.
+    /// Switches to the Assistants & Models Workspace view.
     pub fn open_assistants(&mut self) {
+        self.sidebar_workspace_expanded = true;
+        self.assistants_view_tab = AssistantsViewTab::Assistants;
         self.active_view = ActiveView::Assistants;
+    }
+
+    /// Switches to the global Activity view (agent tasks, background jobs, pending approvals).
+    pub fn open_activity(&mut self) {
+        self.active_view = ActiveView::Activity;
+    }
+
+    /// Switches to the top-level `Learn` sidebar route (`Learn Home`).
+    pub fn open_learn(&mut self) {
+        self.learn_view_mode = LearnViewMode::Home;
+        self.active_view = ActiveView::Learn;
+    }
+
+    /// Opens a specific Study Notebook inside `Learn Workspace`.
+    pub fn open_learn_workspace(&mut self, plan_id: kestrel_core::plan_mode::PlanId) {
+        if let Some(nb) = self
+            .learn_notebooks
+            .iter()
+            .find(|n| n.summary.plan_id == plan_id)
+        {
+            self.learn_topic_draft = nb.summary.title.clone();
+            self.learn_study_pack = Some(nb.pack.clone());
+            self.learn_audio_overview = nb.audio_overview.clone();
+            self.learn_active_flashcard_idx = 0;
+            self.learn_flashcard_flipped = false;
+            self.learn_hint_level = None;
+            self.learn_hint_message = None;
+        }
+        self.learn_view_mode = LearnViewMode::Workspace { plan_id };
+        self.active_view = ActiveView::Learn;
+    }
+
+    /// Switches to the unified Workspace Overview hub.
+    pub fn open_workspace(&mut self) {
+        self.sidebar_workspace_expanded = true;
+        self.active_view = ActiveView::Workspace;
+    }
+
+    /// Switches to the Workspace Knowledge library view.
+    pub fn open_knowledge(&mut self) {
+        self.sidebar_workspace_expanded = true;
+        self.active_view = ActiveView::Knowledge;
+    }
+
+    /// Switches to the Workspace Prompts library view.
+    pub fn open_prompts(&mut self) {
+        self.sidebar_workspace_expanded = true;
+        self.skills_view_tab = SkillsViewTab::Templates;
+        self.active_view = ActiveView::Prompts;
+    }
+
+    /// Switches to the Workspace Tools library view.
+    pub fn open_tools(&mut self) {
+        self.sidebar_workspace_expanded = true;
+        self.active_view = ActiveView::Tools;
     }
 
     /// Starts creating a new assistant profile draft.

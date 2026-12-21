@@ -419,6 +419,21 @@ pub fn render_resource_card(
                             source_message_id: source_message_id.clone(),
                         });
                     }
+                    let open_btn = ui.add_enabled(
+                        can_preview,
+                        fastframe_ui::Button::ghost("Open")
+                            .small()
+                            .accessibility_label(format!(
+                                "Open {} with system default app",
+                                resource.name
+                            ))
+                            .tooltip("Open with system default app"),
+                    );
+                    if open_btn.clicked() {
+                        on_command(AppCommand::OpenResourceExternal {
+                            resource_id: resource.id.clone(),
+                        });
+                    }
                 });
             });
         });
@@ -617,6 +632,22 @@ pub fn render_resource_preview_pane(
             let copy_btn = ui.add(fastframe_ui::Button::ghost("Copy").xsmall());
             if copy_btn.clicked() {
                 ui.ctx().copy_text(text.clone());
+            }
+        }
+        if payload.resource.lifecycle != ResourceLifecycleState::Planned {
+            let open_ext_btn = ui.add(
+                fastframe_ui::Button::ghost("Open in app")
+                    .xsmall()
+                    .accessibility_label(format!(
+                        "Open {} with system default app",
+                        payload.resource.name
+                    ))
+                    .tooltip("Open with system default app"),
+            );
+            if open_ext_btn.clicked() {
+                on_command(AppCommand::OpenResourceExternal {
+                    resource_id: payload.resource.id.clone(),
+                });
             }
         }
     });

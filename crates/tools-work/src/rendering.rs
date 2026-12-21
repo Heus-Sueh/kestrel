@@ -7,10 +7,10 @@
 use std::fmt::Write as _;
 use std::io::{Cursor, Write as IoWrite};
 
+pub use kestrel_core::permissions::sha256_hex;
 use kestrel_core::resources::ArtifactLifecycleStage;
 use rust_xlsxwriter::{Format, Workbook};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
@@ -286,6 +286,15 @@ fn render_csv(
 
 #[must_use]
 pub fn csv_escape(field: &str) -> String {
+    let mut wtr = csv::WriterBuilder::new()
+        .has_headers(false)
+        .from_writer(Vec::new());
+    if wtr.write_record([field]).is_ok()
+        && let Ok(bytes) = wtr.into_inner()
+        && let Ok(s) = String::from_utf8(bytes)
+    {
+        return s.trim_end_matches(['\r', '\n']).to_owned();
+    }
     if field.contains(',') || field.contains('"') || field.contains('\n') || field.contains('\r') {
         format!("\"{}\"", field.replace('"', "\"\""))
     } else {
@@ -321,6 +330,7 @@ fn render_xlsx(
                 headers,
                 rows,
                 formulas,
+                ..
             } = block
             {
                 let raw_name = title.as_deref().unwrap_or(&sec.heading);
@@ -334,8 +344,18 @@ fn render_xlsx(
         }
     }
 
-    // Add Summary sheet when multiple tables or an executive summary exist.
-    if spec.summary.is_some() || table_sheets.len() > 1 || table_sheets.is_empty() {
+    let has_non_table_notes = spec.sections.iter().any(|sec| {
+        sec.blocks
+            .iter()
+            .any(|b| !matches!(b, ContentBlock::Table { .. }))
+    });
+
+    // Add Summary sheet when multiple tables, summary, prose notes, or no tables exist.
+    if spec.summary.is_some()
+        || table_sheets.len() > 1
+        || table_sheets.is_empty()
+        || has_non_table_notes
+    {
         let summary_ws = workbook.add_worksheet();
         summary_ws
             .set_name("Summary")
@@ -398,9 +418,7 @@ fn render_xlsx(
                 if let Some(formula) = trimmed.strip_prefix('=') {
                     ws.write_formula(excel_r, c_idx as u16, formula)
                         .map_err(|e| WorkToolError::Rendering(e.to_string()))?;
-                } else if let Ok(num) = trimmed.replace(',', "").parse::<f64>()
-                    && num.is_finite()
-                {
+                } else if let Some(num) = parse_strict_excel_number(trimmed) {
                     ws.write_number_with_format(excel_r, c_idx as u16, num, &num_fmt)
                         .map_err(|e| WorkToolError::Rendering(e.to_string()))?;
                 } else {
@@ -427,6 +445,40 @@ fn render_xlsx(
     workbook
         .save_to_buffer()
         .map_err(|e| WorkToolError::Rendering(format!("rust_xlsxwriter save failed: {e}")))
+}
+
+/// Parses plain numeric strings (e.g. `1250.50`) and strict US thousands-grouped numbers
+/// (e.g. `1,250` or `1,234,567.89`), intentionally rejecting locale decimal-comma strings
+/// like `450,00` so they are never silently scaled by 100x.
+fn parse_strict_excel_number(raw: &str) -> Option<f64> {
+    if raw.is_empty() {
+        return None;
+    }
+    if let Ok(num) = raw.parse::<f64>()
+        && num.is_finite()
+    {
+        return Some(num);
+    }
+    if !raw.contains(',') {
+        return None;
+    }
+    let unsigned = raw
+        .strip_prefix('-')
+        .or_else(|| raw.strip_prefix('+'))
+        .unwrap_or(raw);
+    let int_part = unsigned.split('.').next()?;
+    let groups: Vec<&str> = int_part.split(',').collect();
+    if groups.len() < 2
+        || !(1..=3).contains(&groups[0].len())
+        || !groups[0].bytes().all(|b| b.is_ascii_digit())
+        || !groups[1..]
+            .iter()
+            .all(|g| g.len() == 3 && g.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let num = raw.replace(',', "").parse::<f64>().ok()?;
+    num.is_finite().then_some(num)
 }
 
 fn sanitize_excel_sheet_name(
@@ -526,21 +578,98 @@ fn render_docx(
         xml_escape(&template.id),
     );
 
-    let styles_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    let font_sans = primary_ooxml_font(&template.tokens.font_sans, "Calibri");
+    let font_mono = primary_ooxml_font(&template.tokens.font_mono, "Consolas");
+    let color_text = ooxml_hex_color(&template.tokens.text_primary, "1F2937");
+    let color_muted = ooxml_hex_color(&template.tokens.text_secondary, "475569");
+    let color_accent = ooxml_hex_color(&template.tokens.accent_primary, "0F766E");
+    let color_border = ooxml_hex_color(&template.tokens.border_subtle, "CBD5E1");
+    let color_header_bg = ooxml_hex_color(&template.tokens.bg_surface, "F1F5F9");
+
+    let styles_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
-  <w:style w:type="paragraph" w:styleId="Title"><w:name w:val="Title"/><w:rPr><w:b/><w:sz w:val="40"/></w:rPr></w:style>
-  <w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:rPr><w:b/><w:sz w:val="32"/></w:rPr></w:style>
-  <w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/><w:rPr><w:b/><w:sz w:val="26"/></w:rPr></w:style>
-  <w:style w:type="paragraph" w:styleId="Heading3"><w:name w:val="heading 3"/><w:rPr><w:b/><w:sz w:val="22"/></w:rPr></w:style>
-</w:styles>"#;
+  <w:docDefaults>
+    <w:rPrDefault>
+      <w:rPr>
+        <w:rFonts w:ascii="{font_sans}" w:hAnsi="{font_sans}" w:cs="{font_sans}"/>
+        <w:color w:val="{color_text}"/>
+        <w:sz w:val="22"/>
+        <w:szCs w:val="22"/>
+      </w:rPr>
+    </w:rPrDefault>
+    <w:pPrDefault>
+      <w:pPr>
+        <w:spacing w:before="0" w:after="120" w:line="276" w:lineRule="auto"/>
+      </w:pPr>
+    </w:pPrDefault>
+  </w:docDefaults>
+  <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+    <w:name w:val="Normal"/>
+    <w:pPr><w:spacing w:before="0" w:after="120" w:line="276" w:lineRule="auto"/></w:pPr>
+  </w:style>
+  <w:style w:type="paragraph" w:styleId="Title">
+    <w:name w:val="Title"/>
+    <w:basedOn w:val="Normal"/>
+    <w:pPr><w:keepNext/><w:spacing w:before="0" w:after="160" w:line="260" w:lineRule="auto"/><w:pBdr><w:bottom w:val="single" w:sz="12" w:space="6" w:color="{color_accent}"/></w:pBdr></w:pPr>
+    <w:rPr><w:b/><w:color w:val="{color_text}"/><w:sz w:val="44"/><w:szCs w:val="44"/></w:rPr>
+  </w:style>
+  <w:style w:type="paragraph" w:styleId="Subtitle">
+    <w:name w:val="Subtitle"/>
+    <w:basedOn w:val="Normal"/>
+    <w:pPr><w:spacing w:before="0" w:after="160" w:line="264" w:lineRule="auto"/></w:pPr>
+    <w:rPr><w:i/><w:color w:val="{color_muted}"/><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr>
+  </w:style>
+  <w:style w:type="paragraph" w:styleId="Heading1">
+    <w:name w:val="heading 1"/>
+    <w:basedOn w:val="Normal"/>
+    <w:pPr><w:keepNext/><w:spacing w:before="280" w:after="100" w:line="264" w:lineRule="auto"/></w:pPr>
+    <w:rPr><w:b/><w:color w:val="{color_accent}"/><w:sz w:val="32"/><w:szCs w:val="32"/></w:rPr>
+  </w:style>
+  <w:style w:type="paragraph" w:styleId="Heading2">
+    <w:name w:val="heading 2"/>
+    <w:basedOn w:val="Normal"/>
+    <w:pPr><w:keepNext/><w:spacing w:before="220" w:after="80" w:line="264" w:lineRule="auto"/></w:pPr>
+    <w:rPr><w:b/><w:color w:val="{color_text}"/><w:sz w:val="26"/><w:szCs w:val="26"/></w:rPr>
+  </w:style>
+  <w:style w:type="paragraph" w:styleId="Heading3">
+    <w:name w:val="heading 3"/>
+    <w:basedOn w:val="Normal"/>
+    <w:pPr><w:keepNext/><w:spacing w:before="160" w:after="60" w:line="264" w:lineRule="auto"/></w:pPr>
+    <w:rPr><w:b/><w:color w:val="{color_muted}"/><w:sz w:val="23"/><w:szCs w:val="23"/></w:rPr>
+  </w:style>
+  <w:style w:type="paragraph" w:styleId="ListParagraph">
+    <w:name w:val="List Paragraph"/>
+    <w:basedOn w:val="Normal"/>
+    <w:pPr><w:ind w:left="360"/><w:spacing w:before="0" w:after="80" w:line="264" w:lineRule="auto"/></w:pPr>
+  </w:style>
+  <w:style w:type="paragraph" w:styleId="Callout">
+    <w:name w:val="Callout"/>
+    <w:basedOn w:val="Normal"/>
+    <w:pPr><w:shd w:val="clear" w:color="auto" w:fill="{color_header_bg}"/><w:pBdr><w:left w:val="single" w:sz="18" w:space="8" w:color="{color_accent}"/></w:pBdr><w:ind w:left="240" w:right="120"/><w:spacing w:before="120" w:after="160" w:line="276" w:lineRule="auto"/></w:pPr>
+    <w:rPr><w:color w:val="{color_text}"/><w:sz w:val="21"/><w:szCs w:val="21"/></w:rPr>
+  </w:style>
+  <w:style w:type="paragraph" w:styleId="CodeBlock">
+    <w:name w:val="Code Block"/>
+    <w:basedOn w:val="Normal"/>
+    <w:pPr><w:shd w:val="clear" w:color="auto" w:fill="{color_header_bg}"/><w:ind w:left="160" w:right="160"/><w:spacing w:before="80" w:after="120" w:line="240" w:lineRule="auto"/></w:pPr>
+    <w:rPr><w:rFonts w:ascii="{font_mono}" w:hAnsi="{font_mono}" w:cs="{font_mono}"/><w:sz w:val="19"/><w:szCs w:val="19"/></w:rPr>
+  </w:style>
+</w:styles>"#,
+        font_sans = xml_escape(&font_sans),
+        font_mono = xml_escape(&font_mono),
+    );
 
     let mut body = String::new();
     body.push_str(&docx_paragraph(&spec.title, Some("Title")));
     if let Some(ref sub) = spec.subtitle {
-        body.push_str(&docx_paragraph(sub, None));
+        body.push_str(&docx_paragraph(sub, Some("Subtitle")));
     }
     if let Some(ref summary) = spec.summary {
-        body.push_str(&docx_paragraph(&format!("Summary: {summary}"), None));
+        body.push_str(&docx_paragraph(
+            &format!("Resumo: {summary}"),
+            Some("Callout"),
+        ));
     }
 
     for sec in &spec.sections {
@@ -562,7 +691,10 @@ fn render_docx(
                         } else {
                             "• ".to_owned()
                         };
-                        body.push_str(&docx_paragraph(&format!("{prefix}{item}"), None));
+                        body.push_str(&docx_paragraph(
+                            &format!("{prefix}{item}"),
+                            Some("ListParagraph"),
+                        ));
                     }
                 }
                 ContentBlock::Table {
@@ -574,19 +706,28 @@ fn render_docx(
                     if let Some(t) = title {
                         body.push_str(&docx_paragraph(t, Some("Heading3")));
                     }
-                    body.push_str(&docx_table(headers, rows));
+                    body.push_str(&docx_table(headers, rows, &color_border, &color_header_bg));
+                    body.push_str(&docx_paragraph("", None));
                 }
                 ContentBlock::CodeBlock { code, .. } => {
-                    body.push_str(&docx_paragraph(code, None));
+                    for line in code.lines() {
+                        body.push_str(&docx_paragraph(line, Some("CodeBlock")));
+                    }
                 }
                 ContentBlock::Equation { latex, .. } => {
-                    body.push_str(&docx_paragraph(&format!("Equation: {latex}"), None));
+                    body.push_str(&docx_paragraph(
+                        &format!("Equation: {latex}"),
+                        Some("CodeBlock"),
+                    ));
                 }
                 ContentBlock::Citation { key, text, .. } => {
-                    body.push_str(&docx_paragraph(&format!("[{key}] {text}"), None));
+                    body.push_str(&docx_paragraph(
+                        &format!("[{key}] {text}"),
+                        Some("ListParagraph"),
+                    ));
                 }
                 ContentBlock::Callout { title, body: b, .. } => {
-                    body.push_str(&docx_paragraph(&format!("{title}: {b}"), None));
+                    body.push_str(&docx_paragraph(&format!("{title}: {b}"), Some("Callout")));
                 }
                 ContentBlock::Link { label, url } => {
                     body.push_str(&docx_paragraph(&format!("{label} ({url})"), None));
@@ -626,7 +767,10 @@ fn render_docx(
 <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
   <w:body>
     {body}
-    <w:sectPr/>
+    <w:sectPr>
+      <w:pgSz w:w="11906" w:h="16838"/>
+      <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="708" w:footer="708" w:gutter="0"/>
+    </w:sectPr>
   </w:body>
 </w:document>"#
     );
@@ -662,21 +806,52 @@ fn docx_paragraph(text: &str, style: Option<&str>) -> String {
     )
 }
 
-fn docx_table(headers: &[String], rows: &[Vec<String>]) -> String {
-    let mut xml = String::from("<w:tbl>");
-    xml.push_str("<w:tr>");
+fn primary_ooxml_font(font_stack: &str, fallback: &str) -> String {
+    font_stack
+        .split(',')
+        .next()
+        .map(|s| s.trim().trim_matches('"').trim_matches('\''))
+        .filter(|s| !s.is_empty() && !matches!(*s, "sans-serif" | "serif" | "monospace"))
+        .unwrap_or(fallback)
+        .to_owned()
+}
+
+fn ooxml_hex_color(raw: &str, fallback: &str) -> String {
+    let hex = raw.trim().trim_start_matches('#');
+    if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        hex.to_ascii_uppercase()
+    } else {
+        fallback.to_owned()
+    }
+}
+
+fn docx_table(
+    headers: &[String],
+    rows: &[Vec<String>],
+    border_hex: &str,
+    header_bg_hex: &str,
+) -> String {
+    let mut xml = format!(
+        r#"<w:tbl><w:tblPr><w:tblW w:w="5000" w:type="pct"/><w:tblBorders><w:top w:val="single" w:sz="4" w:space="0" w:color="{border_hex}"/><w:left w:val="single" w:sz="4" w:space="0" w:color="{border_hex}"/><w:bottom w:val="single" w:sz="4" w:space="0" w:color="{border_hex}"/><w:right w:val="single" w:sz="4" w:space="0" w:color="{border_hex}"/><w:insideH w:val="single" w:sz="4" w:space="0" w:color="{border_hex}"/><w:insideV w:val="single" w:sz="4" w:space="0" w:color="{border_hex}"/></w:tblBorders><w:tblCellMar><w:top w:w="80" w:type="dxa"/><w:left w:w="120" w:type="dxa"/><w:bottom w:w="80" w:type="dxa"/><w:right w:w="120" w:type="dxa"/></w:tblCellMar></w:tblPr>"#
+    );
+    xml.push_str("<w:tr><w:trPr><w:tblHeader/></w:trPr>");
     for h in headers {
         xml.push_str(&format!(
-            "<w:tc><w:p><w:r><w:rPr><w:b/></w:rPr><w:t xml:space=\"preserve\">{}</w:t></w:r></w:p></w:tc>",
+            "<w:tc><w:tcPr><w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"{header_bg_hex}\"/></w:tcPr><w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\" w:line=\"240\" w:lineRule=\"auto\"/></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t xml:space=\"preserve\">{}</w:t></w:r></w:p></w:tc>",
             xml_escape(h)
         ));
     }
     xml.push_str("</w:tr>");
-    for row in rows {
+    for (r_idx, row) in rows.iter().enumerate() {
+        let row_bg = if r_idx % 2 == 1 {
+            "<w:tcPr><w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"F8FAFC\"/></w:tcPr>"
+        } else {
+            ""
+        };
         xml.push_str("<w:tr>");
         for cell in row {
             xml.push_str(&format!(
-                "<w:tc><w:p><w:r><w:t xml:space=\"preserve\">{}</w:t></w:r></w:p></w:tc>",
+                "<w:tc>{row_bg}<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\" w:line=\"240\" w:lineRule=\"auto\"/></w:pPr><w:r><w:t xml:space=\"preserve\">{}</w:t></w:r></w:p></w:tc>",
                 xml_escape(cell)
             ));
         }
@@ -1407,15 +1582,4 @@ pub(crate) fn xml_escape(s: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
-}
-
-/// Computes lowercase hex SHA-256 of arbitrary artifact bytes.
-#[must_use]
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
 }

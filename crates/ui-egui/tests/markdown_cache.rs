@@ -468,3 +468,113 @@ fn ordered_lists_keep_marker_gap_and_code_editor_settles_with_zero_idle_repaints
         ctx.repaint_causes()
     );
 }
+
+#[test]
+fn markdown_links_open_safe_http_urls_and_reject_unsafe_schemes() {
+    let ctx = Context::default();
+    let tokens = ThemeTokens::dark();
+    let mut cache = MarkdownBlockCache::new();
+    let msg_id = MessageId::new("msg-links");
+    let source =
+        "Veja [GTA Inside](https://www.gtainside.com/mods) ou [Perigo](javascript:alert(1)).";
+    let style = MarkdownRenderStyle {
+        dark_mode: true,
+        font_scale: 1.0,
+        wrap_width: 640.0,
+    };
+
+    let (out1, _) = run_markdown_frame(&ctx, &mut cache, &tokens, &msg_id, 1, source, style);
+    let find_word_pos = |needle: &str| -> egui::Pos2 {
+        out1.shapes
+            .iter()
+            .find_map(|clipped| {
+                let egui::Shape::Text(text) = &clipped.shape else {
+                    return None;
+                };
+                let byte_idx = text.galley.job.text.find(needle)?;
+                let char_idx = text.galley.job.text[..byte_idx].chars().count() + 1;
+                let r = text
+                    .galley
+                    .pos_from_cursor(egui::text::CCursor::new(char_idx));
+                Some(text.pos + r.center().to_vec2())
+            })
+            .expect("target link word must be painted")
+    };
+
+    let safe_pos = find_word_pos("GTA Inside");
+    let mut opened_safe = None;
+    let mut out_safe = ctx.run_ui(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(800.0, 400.0),
+            )),
+            events: vec![
+                egui::Event::PointerMoved(safe_pos),
+                egui::Event::PointerButton {
+                    pos: safe_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: safe_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        },
+        |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let resp = cache.render_message(ui, &tokens, &msg_id, 1, source, style);
+                opened_safe = resp.opened_url;
+            });
+        },
+    );
+    out_safe.textures_delta.clear();
+    assert_eq!(
+        opened_safe.as_deref(),
+        Some("https://www.gtainside.com/mods")
+    );
+    assert!(out_safe.platform_output.commands.iter().any(|cmd| {
+        matches!(cmd, egui::OutputCommand::OpenUrl(u) if u.url == "https://www.gtainside.com/mods")
+    }));
+
+    // Unsafe javascript: link must never open.
+    let unsafe_pos = find_word_pos("Perigo");
+    let mut opened_unsafe = None;
+    let mut out_unsafe = ctx.run_ui(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(800.0, 400.0),
+            )),
+            events: vec![
+                egui::Event::PointerMoved(unsafe_pos),
+                egui::Event::PointerButton {
+                    pos: unsafe_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: unsafe_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        },
+        |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let resp = cache.render_message(ui, &tokens, &msg_id, 1, source, style);
+                opened_unsafe = resp.opened_url;
+            });
+        },
+    );
+    out_unsafe.textures_delta.clear();
+    assert_eq!(opened_unsafe, None);
+}

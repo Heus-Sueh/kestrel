@@ -1,0 +1,24 @@
+schema_version: 1
+id: multi-source-synthesis
+version: 1.0.0
+category: research
+task_types:
+  - research
+triggers:
+  - compare
+  - sintetize
+  - synthesis
+  - sources
+  - fontes
+tools:
+  - web__search
+  - web__fetch_page
+  - work__search_document
+operations:
+  - compare
+  - summarize
+harness_ids:
+  - research
+priority: 85
+loading: progressive
+estimated_tokens: 115

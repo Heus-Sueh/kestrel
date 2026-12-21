@@ -107,7 +107,7 @@ fn render_sidebar_contents(
     let search_shortcut = show_shortcuts.then(|| format!("{MOD_LABEL}+K"));
     let settings_shortcut = show_shortcuts.then(|| format!("{MOD_LABEL}+,"));
 
-    // Reference-inspired borderless left-aligned navigation with crisp vector icons & shortcut hints.
+    // Global primary navigation (Open WebUI–inspired grouped shell, Simple Mode calm by default).
     render_nav_item(
         ui,
         Icon::NewChat,
@@ -165,10 +165,16 @@ fn render_sidebar_contents(
         state.quick_search.open,
         selected_fill,
         tokens,
-        Some(&format!("Quick search conversations ({MOD_LABEL}+K)")),
+        Some(&format!(
+            "Search chats, projects, workspace resources & commands ({MOD_LABEL}+K)"
+        )),
         || state.open_quick_search(),
     );
-    ui.add_space(2.0);
+
+    ui.add_space(8.0);
+    ui.label(RichText::new("GLOBAL").small().color(tokens.text_muted));
+    ui.add_space(3.0);
+
     render_nav_item(
         ui,
         Icon::Projects,
@@ -183,39 +189,180 @@ fn render_sidebar_contents(
         || state.open_projects(),
     );
     ui.add_space(2.0);
+    let learn_due_hint = (state.learn_total_due_flashcards > 0)
+        .then(|| state.learn_total_due_flashcards.to_string());
     render_nav_item(
         ui,
-        Icon::Assistants,
+        Icon::BookOpen,
         icon_sz,
-        "Assistants",
-        None,
+        "Learn",
+        learn_due_hint.as_deref(),
         btn_h,
-        matches!(state.active_view, ActiveView::Assistants),
+        matches!(state.active_view, ActiveView::Learn),
         selected_fill,
         tokens,
-        Some("Manage reusable assistant profiles and system prompts"),
-        || state.open_assistants(),
-    );
-    ui.add_space(2.0);
-    render_nav_item(
-        ui,
-        Icon::FileText,
-        icon_sz,
-        "Skills",
-        None,
-        btn_h,
-        matches!(state.active_view, ActiveView::Skills),
-        selected_fill,
-        tokens,
-        Some("Manage Agent Skills (SKILL.md) and reusable Prompt Templates"),
+        Some("Grounded study notebooks, project paths, and spaced-repetition flashcards"),
         || {
-            let mut cmds = Vec::new();
-            state.open_skills(&mut cmds);
-            for cmd in cmds {
-                on_command(cmd);
-            }
+            state.open_learn();
+            on_command(AppCommand::LoadLearnNotebooks);
         },
     );
+    ui.add_space(2.0);
+    let active_jobs_count = state
+        .background_jobs
+        .iter()
+        .filter(|j| {
+            matches!(
+                j.status,
+                kestrel_core::domain::BackgroundJobStatus::Queued
+                    | kestrel_core::domain::BackgroundJobStatus::Running
+            )
+        })
+        .count();
+    let activity_hint = (active_jobs_count > 0).then(|| active_jobs_count.to_string());
+    render_nav_item(
+        ui,
+        Icon::Activity,
+        icon_sz,
+        "Activity",
+        activity_hint.as_deref(),
+        btn_h,
+        matches!(state.active_view, ActiveView::Activity),
+        selected_fill,
+        tokens,
+        Some("View running agent tasks, background jobs, and pending approvals"),
+        || state.open_activity(),
+    );
+
+    // Collapsible WORKSPACE section (collapsed by default in Simple Mode, expanded in Advanced Mode).
+    ui.add_space(8.0);
+    let ws_chevron = if state.sidebar_workspace_expanded {
+        Icon::ChevronDown
+    } else {
+        Icon::ChevronRight
+    };
+    let ws_header = ui
+        .add_sized(
+            [ui.available_width(), 22.0],
+            Button::new((
+                RichText::new("WORKSPACE").small().color(tokens.text_muted),
+                Atom::grow(),
+                icon_atom(ws_chevron, 12.0, tokens.text_muted),
+            ))
+            .frame(false),
+        )
+        .on_hover_text(
+            "Toggle Workspace resources (Assistants, Models, Knowledge, Skills, Prompts, Tools)",
+        );
+    if ws_header.has_focus() {
+        draw_focus_ring(ui, ws_header.rect, 6, tokens);
+    }
+    ws_header.widget_info(|| {
+        WidgetInfo::selected(
+            Role::Button,
+            true,
+            state.sidebar_workspace_expanded,
+            "Workspace section",
+        )
+    });
+    if ws_header.clicked() {
+        state.sidebar_workspace_expanded = !state.sidebar_workspace_expanded;
+    }
+
+    if state.sidebar_workspace_expanded {
+        ui.add_space(2.0);
+        render_nav_item(
+            ui,
+            Icon::LayoutGrid,
+            icon_sz,
+            "Workspace",
+            None,
+            btn_h,
+            matches!(state.active_view, ActiveView::Workspace),
+            selected_fill,
+            tokens,
+            Some("Unified overview of reusable Workspace resources"),
+            || state.open_workspace(),
+        );
+        ui.add_space(2.0);
+        render_nav_item(
+            ui,
+            Icon::Assistants,
+            icon_sz,
+            "Assistants",
+            None,
+            btn_h,
+            matches!(state.active_view, ActiveView::Assistants),
+            selected_fill,
+            tokens,
+            Some("Manage reusable assistant presets and base models"),
+            || state.open_assistants(),
+        );
+        ui.add_space(2.0);
+        render_nav_item(
+            ui,
+            Icon::BookOpen,
+            icon_sz,
+            "Knowledge",
+            None,
+            btn_h,
+            matches!(state.active_view, ActiveView::Knowledge),
+            selected_fill,
+            tokens,
+            Some("Browse project sources, indexed documents, and retrieval status"),
+            || state.open_knowledge(),
+        );
+        ui.add_space(2.0);
+        render_nav_item(
+            ui,
+            Icon::FileText,
+            icon_sz,
+            "Skills",
+            None,
+            btn_h,
+            matches!(state.active_view, ActiveView::Skills),
+            selected_fill,
+            tokens,
+            Some("Manage Agent Skills (SKILL.md) playbooks"),
+            || {
+                let mut cmds = Vec::new();
+                state.skills_view_tab = crate::state::SkillsViewTab::Skills;
+                state.open_skills(&mut cmds);
+                for cmd in cmds {
+                    on_command(cmd);
+                }
+            },
+        );
+        ui.add_space(2.0);
+        render_nav_item(
+            ui,
+            Icon::Terminal,
+            icon_sz,
+            "Prompts",
+            None,
+            btn_h,
+            matches!(state.active_view, ActiveView::Prompts),
+            selected_fill,
+            tokens,
+            Some("Manage reusable slash-command prompt templates"),
+            || state.open_prompts(),
+        );
+        ui.add_space(2.0);
+        render_nav_item(
+            ui,
+            Icon::Wrench,
+            icon_sz,
+            "Tools",
+            None,
+            btn_h,
+            matches!(state.active_view, ActiveView::Tools),
+            selected_fill,
+            tokens,
+            Some("Inspect built-in tools, MCP servers, schemas, and permissions"),
+            || state.open_tools(),
+        );
+    }
+
     ui.add_space(2.0);
     render_nav_item(
         ui,

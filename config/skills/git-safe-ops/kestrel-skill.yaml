@@ -1,0 +1,25 @@
+schema_version: 1
+id: git-safe-ops
+version: 1.0.0
+category: coding
+task_types:
+  - coding
+triggers:
+  - git
+  - commit
+  - push
+  - branch
+  - diff
+tools:
+  - coding__git_diff
+  - coding__run_command
+operations:
+  - inspect
+  - validate
+harness_ids:
+  - code
+priority: 90
+loading: progressive
+estimated_tokens: 120
+required_validations:
+  - user_approval

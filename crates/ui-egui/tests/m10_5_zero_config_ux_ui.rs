@@ -84,9 +84,8 @@ fn m10_5_simple_chat_exposes_assistant_choice_and_skill_autocomplete_without_aut
         "typing @rust should suggest enabled skills: {labels:?}"
     );
     assert!(
-        labels.iter().any(|label| label == "Skills")
-            && labels.iter().any(|label| label == "Assistants"),
-        "Simple Mode keeps Skills and Assistants accessible in navigation: {labels:?}"
+        labels.iter().any(|label| label == "Workspace section"),
+        "Simple Mode exposes collapsible Workspace section: {labels:?}"
     );
     assert!(
         !labels.iter().any(|label| label == "Providers"),
@@ -216,12 +215,8 @@ fn m10_5_simple_mode_first_run_onboarding_and_progressive_disclosure_zero_idle_r
         "Simple Mode empty Home must expose 1-click starter model CTA: {simple_labels:?}"
     );
     assert!(
-        simple_labels.iter().any(|l| l == "Assistants"),
-        "Simple Mode sidebar must keep Assistants accessible"
-    );
-    assert!(
-        simple_labels.iter().any(|l| l == "Skills"),
-        "Simple Mode sidebar must keep Skills accessible"
+        simple_labels.iter().any(|l| l == "Workspace section"),
+        "Simple Mode sidebar must expose collapsible Workspace section"
     );
     assert!(
         !simple_labels.iter().any(|l| l == "Providers"),

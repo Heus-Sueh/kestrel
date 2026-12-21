@@ -25,6 +25,7 @@ use kestrel_core::domain::{
 use kestrel_core::events::AppCommand;
 use kestrel_core::runtime::CoreHandle;
 
+use crate::activity_page::render_activity_page;
 use crate::agent_panel::render_agent_panel;
 use crate::assistants_view::render_assistants_view;
 use crate::chat_view::render_chat_view;
@@ -43,6 +44,9 @@ use crate::theme::{
     clamp_font_scale, theme_label,
 };
 use crate::tools_view::render_settings_tools;
+use crate::workspace_view::{
+    render_knowledge_view, render_prompts_view, render_tools_view, render_workspace_overview,
+};
 
 const READABLE_MAX_WIDTH: f32 = 760.0;
 const MODELS_MAX_WIDTH: f32 = 920.0;
@@ -782,9 +786,74 @@ fn render_central_workspace(
                 );
             });
         }
+        ActiveView::Learn => {
+            let mode = state.learn_view_mode.clone();
+            match mode {
+                crate::state::LearnViewMode::Workspace { plan_id } => {
+                    let ws_frame = Frame::NONE
+                        .fill(tokens.bg_canvas)
+                        .inner_margin(Margin::ZERO);
+                    CentralPanel::default().frame(ws_frame).show(ui, |ui| {
+                        crate::learn_workspace::render_learn_workspace(
+                            ui, state, tokens, md_cache, &plan_id, on_command,
+                        );
+                    });
+                }
+                crate::state::LearnViewMode::Home => {
+                    let pad = if ui.available_width() < 520.0 { 12 } else { 24 };
+                    let central_frame = Frame::NONE
+                        .fill(tokens.bg_canvas)
+                        .inner_margin(Margin::same(pad));
+                    CentralPanel::default().frame(central_frame).show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("kestrel_learn_home_scroll")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                let available_w = ui.available_width();
+                                let col_w = available_w.min(READABLE_MAX_WIDTH);
+                                let side_pad = ((available_w - col_w) * 0.5).max(0.0);
+                                ui.horizontal(|ui| {
+                                    if side_pad > 0.0 {
+                                        ui.add_space(side_pad);
+                                    }
+                                    ui.vertical(|ui| {
+                                        ui.set_width(col_w);
+                                        if state.settings.sidebar_collapsed {
+                                            ui.horizontal(|ui| {
+                                                let expand_resp = ui
+                                                    .button("Sidebar")
+                                                    .on_hover_text("Expand sidebar (Ctrl+B)");
+                                                expand_resp.widget_info(|| {
+                                                    WidgetInfo::labeled(
+                                                        Role::Button,
+                                                        true,
+                                                        "Expand sidebar",
+                                                    )
+                                                });
+                                                if expand_resp.clicked() {
+                                                    on_command(state.toggle_sidebar());
+                                                }
+                                            });
+                                            ui.add_space(12.0);
+                                        }
+                                        crate::learn_home::render_learn_home(
+                                            ui, state, tokens, on_command,
+                                        );
+                                    });
+                                });
+                            });
+                    });
+                }
+            }
+        }
         ActiveView::Projects
+        | ActiveView::Activity
+        | ActiveView::Workspace
         | ActiveView::Assistants
+        | ActiveView::Knowledge
         | ActiveView::Skills
+        | ActiveView::Prompts
+        | ActiveView::Tools
         | ActiveView::Models
         | ActiveView::Providers
         | ActiveView::Settings(_) => {
@@ -842,11 +911,26 @@ fn render_central_workspace(
                                     ActiveView::Projects => {
                                         render_projects_view(ui, state, tokens, on_command);
                                     }
+                                    ActiveView::Activity => {
+                                        render_activity_page(ui, state, tokens, on_command);
+                                    }
+                                    ActiveView::Workspace => {
+                                        render_workspace_overview(ui, state, tokens, on_command);
+                                    }
                                     ActiveView::Assistants => {
                                         render_assistants_view(ui, state, tokens, on_command);
                                     }
+                                    ActiveView::Knowledge => {
+                                        render_knowledge_view(ui, state, tokens, on_command);
+                                    }
                                     ActiveView::Skills => {
                                         render_skills_view(ui, state, tokens, on_command);
+                                    }
+                                    ActiveView::Prompts => {
+                                        render_prompts_view(ui, state, tokens, on_command);
+                                    }
+                                    ActiveView::Tools => {
+                                        render_tools_view(ui, state, tokens, on_command);
                                     }
                                     ActiveView::Models => {
                                         render_models_view(ui, state, tokens, on_command);
@@ -859,7 +943,7 @@ fn render_central_workspace(
                                             ui, state, info, tokens, tab, on_command,
                                         );
                                     }
-                                    ActiveView::Home => {}
+                                    ActiveView::Home | ActiveView::Learn => {}
                                 }
                             });
                         });
@@ -1108,6 +1192,65 @@ fn render_settings_general(
         });
         if adv_cb.changed() {
             on_command(state.set_advanced_mode(adv));
+        }
+
+        ui.add_space(10.0);
+        ui.label(
+            RichText::new("Automatic model routing (M12)")
+                .strong()
+                .color(tokens.text_primary),
+        );
+        ui.label(
+            RichText::new(
+                "When enabled, Kestrel selects a downloaded model matching task role and capabilities (vision, coding, tools, chat) without extra LLM calls.",
+            )
+            .small()
+            .color(tokens.text_secondary),
+        );
+        let mut auto_route = state.settings.auto_model_routing;
+        let mut route_strategy = state.settings.auto_routing_strategy;
+        let route_cb = ui.checkbox(&mut auto_route, "Enable automatic model routing");
+        route_cb.widget_info(|| {
+            WidgetInfo::selected(
+                Role::CheckBox,
+                true,
+                auto_route,
+                "Toggle automatic model routing",
+            )
+        });
+        let mut routing_changed = route_cb.changed();
+        if auto_route {
+            ui.horizontal_wrapped(|ui| {
+                for (label, val) in [
+                    (
+                        "Local First",
+                        kestrel_core::routing::RoutingStrategy::LocalFirst,
+                    ),
+                    (
+                        "Local Only",
+                        kestrel_core::routing::RoutingStrategy::LocalOnly,
+                    ),
+                    (
+                        "Fastest Cascade",
+                        kestrel_core::routing::RoutingStrategy::FastestCascade,
+                    ),
+                    (
+                        "Best Quality",
+                        kestrel_core::routing::RoutingStrategy::BestQuality,
+                    ),
+                ] {
+                    let rb = ui.radio_value(&mut route_strategy, val, label);
+                    rb.widget_info(|| {
+                        WidgetInfo::selected(Role::RadioButton, true, route_strategy == val, label)
+                    });
+                    if rb.changed() {
+                        routing_changed = true;
+                    }
+                }
+            });
+        }
+        if routing_changed {
+            on_command(state.set_auto_model_routing(auto_route, route_strategy));
         }
 
         ui.add_space(14.0);

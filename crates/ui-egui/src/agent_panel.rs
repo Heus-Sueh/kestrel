@@ -14,7 +14,7 @@ use kestrel_core::domain::{BackgroundJobId, ProjectId, StagedEdit, StagedEditSta
 use kestrel_core::events::{AppCommand, ToolActivityPhase};
 use kestrel_core::goal_integrity::GoalState;
 
-use crate::activity_view::{ActivityCardActions, render_activity_card};
+use crate::activity_view::{ActivityCardActions, render_tool_activity_group};
 use crate::diff_editor::{render_workspace_diff_editor, status_badge_colors};
 use crate::icons::Icon;
 use crate::resource_view::render_resource_preview_pane;
@@ -36,6 +36,41 @@ pub fn render_agent_panel(
     ui.vertical(|ui| {
         ui.set_max_width(panel_width);
 
+        // Dedicated Study Notebook mode when Learn is open (zero cramped 7-tab overflow).
+        if state.agent_panel_tab == AgentPanelTab::Learn {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Study Notebook")
+                        .font(fastframe_fonts::Weight::SemiBold.font_id(16.0 * font_scale))
+                        .color(tokens.text_primary),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let close = ui.add(
+                        fastframe_ui::Button::icon_only(
+                            Icon::Close.image(tokens.text_secondary, 14.0),
+                        )
+                        .small()
+                        .accessibility_label("Close study notebook")
+                        .tooltip("Close study notebook"),
+                    );
+                    if close.clicked() {
+                        state.agent_panel_open = false;
+                    }
+                    let back = ui.add(
+                        fastframe_ui::Button::ghost("Workspace")
+                            .small()
+                            .tooltip("Back to Agent workspace (Activity / Files / Context)"),
+                    );
+                    if back.clicked() {
+                        state.agent_panel_tab = AgentPanelTab::Activity;
+                    }
+                });
+            });
+            ui.add_space(10.0);
+            crate::learn_panel::render_learn_panel(ui, state, tokens, on_command);
+            return;
+        }
+
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("Agent workspace")
@@ -43,16 +78,12 @@ pub fn render_agent_panel(
                     .color(tokens.text_primary),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let close = ui
-                    .add(
-                        fastframe_ui::Button::icon_only(
-                            Icon::Close.image(tokens.text_secondary, 14.0),
-                        )
+                let close = ui.add(
+                    fastframe_ui::Button::icon_only(Icon::Close.image(tokens.text_secondary, 14.0))
                         .small()
                         .accessibility_label("Close agent actions and files")
                         .tooltip("Close agent workspace"),
-                    )
-                    .on_hover_text("Close agent workspace");
+                );
                 if close.clicked() {
                     state.agent_panel_open = false;
                 }
@@ -61,9 +92,15 @@ pub fn render_agent_panel(
 
         ui.add_space(8.0);
 
+        // Keep top bar strictly to 3 breathable tabs so nothing clips at 280–360px widths.
         let mut selected_tab = match state.agent_panel_tab {
             AgentPanelTab::Activity => 0usize,
             AgentPanelTab::Files => 1usize,
+            AgentPanelTab::Artifacts
+            | AgentPanelTab::Sources
+            | AgentPanelTab::Knowledge
+            | AgentPanelTab::History => 2usize,
+            AgentPanelTab::Learn => 0usize,
         };
         let tab_resp = TabBar::new("kestrel_agent_panel_tabs", &mut selected_tab)
             .style(&tab_bar_styles::Segmented)
@@ -71,12 +108,25 @@ pub fn render_agent_panel(
             .fill()
             .tab(Tab::new("Activity"))
             .tab(Tab::new("Files"))
+            .tab(Tab::new("Context"))
             .show(ui);
         if tab_resp.changed {
-            state.agent_panel_tab = if selected_tab == 0 {
-                AgentPanelTab::Activity
-            } else {
-                AgentPanelTab::Files
+            state.agent_panel_tab = match selected_tab {
+                0 => AgentPanelTab::Activity,
+                1 => AgentPanelTab::Files,
+                _ => {
+                    if matches!(
+                        state.agent_panel_tab,
+                        AgentPanelTab::Artifacts
+                            | AgentPanelTab::Sources
+                            | AgentPanelTab::Knowledge
+                            | AgentPanelTab::History
+                    ) {
+                        state.agent_panel_tab
+                    } else {
+                        AgentPanelTab::Artifacts
+                    }
+                }
             };
         }
 
@@ -84,9 +134,36 @@ pub fn render_agent_panel(
 
         match state.agent_panel_tab {
             AgentPanelTab::Activity => render_activity(ui, state, tokens, on_command),
-            AgentPanelTab::Files => {
-                render_files(ui, state, tokens, on_command);
+            AgentPanelTab::Files => render_files(ui, state, tokens, on_command),
+            AgentPanelTab::Artifacts
+            | AgentPanelTab::Sources
+            | AgentPanelTab::Knowledge
+            | AgentPanelTab::History => {
+                // Clean secondary pill strip inside Context tab (no clipping in the top bar).
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for (tab, label) in [
+                        (AgentPanelTab::Artifacts, "Artifacts"),
+                        (AgentPanelTab::Sources, "Sources"),
+                        (AgentPanelTab::Knowledge, "Knowledge"),
+                        (AgentPanelTab::History, "History"),
+                    ] {
+                        let active = state.agent_panel_tab == tab;
+                        let btn = ui.selectable_label(active, label);
+                        if btn.clicked() {
+                            state.agent_panel_tab = tab;
+                        }
+                    }
+                });
+                ui.add_space(8.0);
+                match state.agent_panel_tab {
+                    AgentPanelTab::Sources => render_contextual_sources(ui, state, tokens),
+                    AgentPanelTab::Knowledge => render_contextual_knowledge(ui, state, tokens),
+                    AgentPanelTab::History => render_contextual_history(ui, state, tokens),
+                    _ => render_contextual_artifacts(ui, state, tokens, on_command),
+                }
             }
+            AgentPanelTab::Learn => {}
         }
     });
 }
@@ -288,13 +365,20 @@ fn render_activity(
         .show(ui, |ui| {
             ui.set_max_width(list_max_w);
             if !unified_tasks.is_empty() {
+                let vis_mode = kestrel_core::presentation::VisibilityMode::from_advanced_mode(
+                    state.settings.advanced_mode,
+                );
+                let empty_args = std::collections::HashMap::new();
                 for task in &unified_tasks {
                     let expanded = state.expanded_activity_tasks.contains(&task.task_id);
+                    let group =
+                        kestrel_core::presentation::project_task_group(task, &empty_args, vis_mode);
                     ui.push_id(task.task_id.as_str(), |ui| {
-                        render_activity_card(
+                        render_tool_activity_group(
                             ui,
-                            task,
+                            &group,
                             expanded,
+                            vis_mode,
                             tokens,
                             font_scale,
                             true,
@@ -587,7 +671,7 @@ fn render_files(
             Layout::top_down(Align::Min),
             |ui| {
                 if avail_w >= 300.0 {
-                    let default_tree_w = (avail_w * 0.34).clamp(140.0, 230.0);
+                    let default_tree_w = (avail_w * 0.34).clamp(130.0, 240.0);
                     let max_tree_w = (avail_w - 160.0).max(120.0);
                     ResizablePanelGroup::horizontal("kestrel_agent_files_split")
                         .panel(
@@ -600,36 +684,41 @@ fn render_files(
                             if index == 0 {
                                 egui::Frame::NONE
                                     .inner_margin(egui::Margin {
-                                        right: 6,
+                                        right: 10,
                                         ..egui::Margin::ZERO
                                     })
                                     .show(ui, |ui| {
-                                        if !visible_staged.is_empty() {
-                                            render_pending_changes_section(
-                                                ui,
-                                                state,
-                                                tokens,
-                                                Some(&project_id),
-                                                &visible_staged,
-                                                on_command,
-                                            );
-                                            ui.add_space(6.0);
-                                            ui.separator();
-                                            ui.add_space(4.0);
-                                        }
-                                        render_file_tree(
-                                            ui,
-                                            state,
-                                            tokens,
-                                            &project_id,
-                                            &current_path,
-                                            on_command,
-                                        );
+                                        ScrollArea::vertical()
+                                            .id_salt("kestrel_agent_files_left_scroll")
+                                            .auto_shrink([false, false])
+                                            .show(ui, |ui| {
+                                                if !visible_staged.is_empty() {
+                                                    render_pending_changes_section(
+                                                        ui,
+                                                        state,
+                                                        tokens,
+                                                        Some(&project_id),
+                                                        &visible_staged,
+                                                        on_command,
+                                                    );
+                                                    ui.add_space(8.0);
+                                                    ui.separator();
+                                                    ui.add_space(6.0);
+                                                }
+                                                render_file_tree(
+                                                    ui,
+                                                    state,
+                                                    tokens,
+                                                    &project_id,
+                                                    &current_path,
+                                                    on_command,
+                                                );
+                                            });
                                     });
                             } else {
                                 egui::Frame::NONE
                                     .inner_margin(egui::Margin {
-                                        left: 10,
+                                        left: 12,
                                         ..egui::Margin::ZERO
                                     })
                                     .show(ui, |ui| {
@@ -655,54 +744,76 @@ fn render_files(
                             }
                         });
                 } else {
-                    let default_list_h = (avail_h * 0.34).clamp(96.0, 220.0);
-                    let max_list_h = (avail_h - 140.0).max(96.0);
+                    let default_list_h = (avail_h * 0.34).clamp(110.0, 240.0);
+                    let max_list_h = (avail_h - 160.0).max(110.0);
                     ResizablePanelGroup::vertical("kestrel_agent_files_split_compact")
                         .panel(
                             ResizablePanel::new()
                                 .size(default_list_h)
-                                .size_range(80.0..=max_list_h),
+                                .size_range(90.0..=max_list_h),
                         )
-                        .panel(ResizablePanel::new().size_range(120.0..=f32::INFINITY))
+                        .panel(ResizablePanel::new().size_range(140.0..=f32::INFINITY))
                         .show(ui, |ui, index| {
                             if index == 0 {
-                                if !visible_staged.is_empty() {
-                                    render_pending_changes_section(
-                                        ui,
-                                        state,
-                                        tokens,
-                                        Some(&project_id),
-                                        &visible_staged,
-                                        on_command,
-                                    );
-                                    ui.add_space(4.0);
-                                }
-                                render_file_tree(
-                                    ui,
-                                    state,
-                                    tokens,
-                                    &project_id,
-                                    &current_path,
-                                    on_command,
-                                );
+                                egui::Frame::NONE
+                                    .inner_margin(egui::Margin {
+                                        bottom: 8,
+                                        ..egui::Margin::ZERO
+                                    })
+                                    .show(ui, |ui| {
+                                        ScrollArea::vertical()
+                                            .id_salt("kestrel_agent_files_top_scroll")
+                                            .auto_shrink([false, false])
+                                            .show(ui, |ui| {
+                                                if !visible_staged.is_empty() {
+                                                    render_pending_changes_section(
+                                                        ui,
+                                                        state,
+                                                        tokens,
+                                                        Some(&project_id),
+                                                        &visible_staged,
+                                                        on_command,
+                                                    );
+                                                    ui.add_space(6.0);
+                                                    ui.separator();
+                                                    ui.add_space(4.0);
+                                                }
+                                                render_file_tree(
+                                                    ui,
+                                                    state,
+                                                    tokens,
+                                                    &project_id,
+                                                    &current_path,
+                                                    on_command,
+                                                );
+                                            });
+                                    });
                             } else {
-                                ui.add_space(6.0);
-                                if let Some(ref edit) = selected_diff {
-                                    render_workspace_diff_editor(
-                                        ui, state, tokens, edit, on_command,
-                                    );
-                                } else if has_resource_preview {
-                                    render_resource_preview_pane(ui, state, tokens, on_command);
-                                } else if let Some(ref path) = selected_file {
-                                    render_selected_file_preview(
-                                        ui,
-                                        state,
-                                        tokens,
-                                        &project_id,
-                                        path,
-                                        on_command,
-                                    );
-                                }
+                                egui::Frame::NONE
+                                    .inner_margin(egui::Margin {
+                                        top: 10,
+                                        ..egui::Margin::ZERO
+                                    })
+                                    .show(ui, |ui| {
+                                        if let Some(ref edit) = selected_diff {
+                                            render_workspace_diff_editor(
+                                                ui, state, tokens, edit, on_command,
+                                            );
+                                        } else if has_resource_preview {
+                                            render_resource_preview_pane(
+                                                ui, state, tokens, on_command,
+                                            );
+                                        } else if let Some(ref path) = selected_file {
+                                            render_selected_file_preview(
+                                                ui,
+                                                state,
+                                                tokens,
+                                                &project_id,
+                                                path,
+                                                on_command,
+                                            );
+                                        }
+                                    });
                             }
                         });
                 }
@@ -741,32 +852,86 @@ fn render_staged_only_workspace(
         egui::vec2(avail_w, avail_h),
         Layout::top_down(Align::Min),
         |ui| {
-            if avail_w >= 320.0 {
-                let default_w = (avail_w * 0.34).clamp(150.0, 230.0);
+            if avail_w >= 520.0 {
+                let default_w = (avail_w * 0.36).clamp(180.0, 260.0);
+                let max_w = (avail_w - 240.0).max(180.0);
                 ResizablePanelGroup::horizontal("kestrel_agent_staged_only_split")
                     .panel(
                         ResizablePanel::new()
                             .size(default_w)
-                            .size_range(130.0..=(avail_w - 160.0).max(130.0)),
+                            .size_range(160.0..=max_w),
                     )
-                    .panel(ResizablePanel::new().size_range(150.0..=f32::INFINITY))
+                    .panel(ResizablePanel::new().size_range(220.0..=f32::INFINITY))
                     .show(ui, |ui, index| {
                         if index == 0 {
-                            render_pending_changes_section(
-                                ui, state, tokens, None, staged, on_command,
-                            );
+                            egui::Frame::NONE
+                                .inner_margin(egui::Margin {
+                                    right: 10,
+                                    ..egui::Margin::ZERO
+                                })
+                                .show(ui, |ui| {
+                                    ScrollArea::vertical()
+                                        .id_salt("kestrel_agent_staged_left_scroll")
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| {
+                                            render_pending_changes_section(
+                                                ui, state, tokens, None, staged, on_command,
+                                            );
+                                        });
+                                });
                         } else if let Some(ref edit) = active_edit {
-                            render_workspace_diff_editor(ui, state, tokens, edit, on_command);
+                            egui::Frame::NONE
+                                .inner_margin(egui::Margin {
+                                    left: 12,
+                                    ..egui::Margin::ZERO
+                                })
+                                .show(ui, |ui| {
+                                    render_workspace_diff_editor(
+                                        ui, state, tokens, edit, on_command,
+                                    );
+                                });
                         }
                     });
             } else {
-                render_pending_changes_section(ui, state, tokens, None, staged, on_command);
-                if let Some(ref edit) = active_edit {
-                    ui.add_space(8.0);
-                    ui.separator();
-                    ui.add_space(6.0);
-                    render_workspace_diff_editor(ui, state, tokens, edit, on_command);
-                }
+                let default_list_h = (avail_h * 0.34).clamp(110.0, 240.0);
+                let max_list_h = (avail_h - 160.0).max(110.0);
+                ResizablePanelGroup::vertical("kestrel_agent_staged_only_split_compact")
+                    .panel(
+                        ResizablePanel::new()
+                            .size(default_list_h)
+                            .size_range(90.0..=max_list_h),
+                    )
+                    .panel(ResizablePanel::new().size_range(140.0..=f32::INFINITY))
+                    .show(ui, |ui, index| {
+                        if index == 0 {
+                            egui::Frame::NONE
+                                .inner_margin(egui::Margin {
+                                    bottom: 8,
+                                    ..egui::Margin::ZERO
+                                })
+                                .show(ui, |ui| {
+                                    ScrollArea::vertical()
+                                        .id_salt("kestrel_agent_staged_top_scroll")
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| {
+                                            render_pending_changes_section(
+                                                ui, state, tokens, None, staged, on_command,
+                                            );
+                                        });
+                                });
+                        } else if let Some(ref edit) = active_edit {
+                            egui::Frame::NONE
+                                .inner_margin(egui::Margin {
+                                    top: 10,
+                                    ..egui::Margin::ZERO
+                                })
+                                .show(ui, |ui| {
+                                    render_workspace_diff_editor(
+                                        ui, state, tokens, edit, on_command,
+                                    );
+                                });
+                        }
+                    });
             }
         },
     );
@@ -831,7 +996,7 @@ fn render_pending_changes_section(
         });
     }
 
-    ui.add_space(4.0);
+    ui.add_space(6.0);
     for edit in staged {
         let selected = state.staged_diff_selected_edit.as_ref() == Some(&edit.id);
         let file_name = edit.rel_path.rsplit('/').next().unwrap_or(&edit.rel_path);
@@ -850,10 +1015,52 @@ fn render_pending_changes_section(
             .fill(fill)
             .stroke(Stroke::new(1.0, stroke))
             .corner_radius(CornerRadius::same(6))
-            .inner_margin(Margin::symmetric(8, 5))
+            .inner_margin(Margin::symmetric(10, 6))
             .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
+                let inner_w = ui.available_width();
+                ui.set_width(inner_w);
+                if inner_w >= 210.0 {
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.add(
+                                Tag::custom(
+                                    edit.status.label(),
+                                    badge_bg,
+                                    badge_fg,
+                                    tokens.border_subtle,
+                                )
+                                .small(),
+                            );
+                            ui.add_space(8.0);
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                let row_btn = ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(file_name)
+                                                .monospace()
+                                                .small()
+                                                .color(tokens.text_primary),
+                                        )
+                                        .truncate()
+                                        .frame(false),
+                                    )
+                                    .on_hover_text(&edit.rel_path);
+                                row_btn.widget_info(|| {
+                                    WidgetInfo::selected(
+                                        Role::Button,
+                                        true,
+                                        selected,
+                                        format!("Review diff for {}", edit.rel_path),
+                                    )
+                                });
+                                if row_btn.clicked() {
+                                    state.staged_diff_selected_edit = Some(edit.id.clone());
+                                    state.active_preview_resource_id = None;
+                                }
+                            });
+                        });
+                    });
+                } else {
                     let row_btn = ui
                         .add(
                             egui::Button::new(
@@ -862,6 +1069,7 @@ fn render_pending_changes_section(
                                     .small()
                                     .color(tokens.text_primary),
                             )
+                            .truncate()
                             .frame(false),
                         )
                         .on_hover_text(&edit.rel_path);
@@ -877,20 +1085,19 @@ fn render_pending_changes_section(
                         state.staged_diff_selected_edit = Some(edit.id.clone());
                         state.active_preview_resource_id = None;
                     }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.add(
-                            Tag::custom(
-                                edit.status.label(),
-                                badge_bg,
-                                badge_fg,
-                                tokens.border_subtle,
-                            )
-                            .small(),
-                        );
-                    });
-                });
+                    ui.add_space(3.0);
+                    ui.add(
+                        Tag::custom(
+                            edit.status.label(),
+                            badge_bg,
+                            badge_fg,
+                            tokens.border_subtle,
+                        )
+                        .small(),
+                    );
+                }
             });
-        ui.add_space(3.0);
+        ui.add_space(5.0);
     }
 }
 
@@ -1186,4 +1393,398 @@ fn request_file(
         project_id: project_id.clone(),
         relative_path,
     });
+}
+
+fn render_contextual_artifacts(
+    ui: &mut Ui,
+    state: &mut UiViewState,
+    tokens: &ThemeTokens,
+    on_command: &mut dyn FnMut(AppCommand),
+) {
+    let font_scale = state.settings.font_scale.clamp(0.85, 1.60);
+    let active_conv_id = state
+        .active_chat
+        .conversation
+        .as_ref()
+        .map(|c| c.id.clone());
+    let active_project_id = state.active_project_id.clone();
+
+    let project_versions: Vec<_> = active_project_id
+        .as_ref()
+        .and_then(|pid| state.artifact_versions_by_project.get(pid))
+        .cloned()
+        .unwrap_or_default();
+
+    let session_generated: Vec<_> = state
+        .session_resources
+        .values()
+        .filter(|r| {
+            matches!(
+                r.origin,
+                kestrel_core::resources::ResourceOrigin::AgentGenerated
+                    | kestrel_core::resources::ResourceOrigin::ToolProduced
+            ) && active_conv_id.as_ref().is_none_or(|cid| {
+                r.session_id.as_ref() == Some(cid)
+                    || (active_project_id.is_some() && r.project_id == active_project_id)
+            })
+        })
+        .cloned()
+        .collect();
+
+    let applied_work_edits: Vec<_> = state
+        .staged_edits
+        .iter()
+        .filter(|e| {
+            e.status == kestrel_core::domain::StagedEditStatus::Applied
+                && active_conv_id
+                    .as_ref()
+                    .is_some_and(|cid| e.conversation_id.as_ref() == Some(cid))
+        })
+        .cloned()
+        .collect();
+
+    let mut seen_keys = std::collections::HashSet::<String>::new();
+
+    ScrollArea::vertical()
+        .id_salt("kestrel_ctx_artifacts_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            if project_versions.is_empty()
+                && session_generated.is_empty()
+                && applied_work_edits.is_empty()
+            {
+                crate::components::empty_state_card(
+                    ui,
+                    Icon::FileText,
+                    "No artifacts yet",
+                    "Generated documents, spreadsheets, diagrams, and web previews for this chat or project appear here.",
+                    None,
+                    tokens,
+                    font_scale,
+                );
+                return;
+            }
+
+            for res in &session_generated {
+                let key = res
+                    .rel_path
+                    .clone()
+                    .unwrap_or_else(|| res.name.clone())
+                    .to_ascii_lowercase();
+                if !seen_keys.insert(key) {
+                    continue;
+                }
+                crate::components::resource_card_frame(tokens).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(&res.name)
+                                .strong()
+                                .color(tokens.text_primary),
+                        );
+                        crate::components::status_badge(
+                            ui,
+                            res.lifecycle.label(),
+                            tokens.accent_primary,
+                            tokens,
+                        );
+                    });
+                    if let Some(ref rel) = res.rel_path {
+                        ui.label(
+                            RichText::new(rel)
+                                .small()
+                                .monospace()
+                                .color(tokens.text_muted),
+                        );
+                    }
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if ui
+                            .add(fastframe_ui::Button::new("Preview").small())
+                            .clicked()
+                        {
+                            on_command(AppCommand::OpenResourcePreview {
+                                resource_id: res.id.clone(),
+                                source_message_id: None,
+                            });
+                        }
+                        if ui
+                            .add(
+                                fastframe_ui::Button::ghost("Open")
+                                    .small()
+                                    .tooltip("Open with system default app"),
+                            )
+                            .clicked()
+                        {
+                            on_command(AppCommand::OpenResourceExternal {
+                                resource_id: res.id.clone(),
+                            });
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+            }
+
+            for edit in applied_work_edits.iter().rev() {
+                let key = edit.rel_path.to_ascii_lowercase();
+                if !seen_keys.insert(key) {
+                    continue;
+                }
+                let filename = std::path::Path::new(&edit.rel_path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&edit.rel_path);
+                crate::components::resource_card_frame(tokens).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(filename)
+                                .strong()
+                                .color(tokens.text_primary),
+                        );
+                        crate::components::status_badge(
+                            ui,
+                            "Created",
+                            tokens.status_ok,
+                            tokens,
+                        );
+                    });
+                    if !edit.description.trim().is_empty() {
+                        ui.label(
+                            RichText::new(&edit.description)
+                                .small()
+                                .color(tokens.text_secondary),
+                        );
+                    }
+                    ui.label(
+                        RichText::new(&edit.rel_path)
+                            .small()
+                            .monospace()
+                            .color(tokens.text_muted),
+                    );
+                    ui.add_space(4.0);
+                    if ui
+                        .add(
+                            fastframe_ui::Button::primary("Open")
+                                .small()
+                                .tooltip("Open with system default app"),
+                        )
+                        .clicked()
+                    {
+                        on_command(AppCommand::OpenWorkspaceFileExternal {
+                            project_id: edit.project_id.clone(),
+                            conversation_id: edit.conversation_id.clone(),
+                            rel_path: edit.rel_path.clone(),
+                        });
+                    }
+                });
+                ui.add_space(6.0);
+            }
+
+            for ver in &project_versions {
+                let key = ver.original_filename.to_ascii_lowercase();
+                if !seen_keys.insert(key) {
+                    continue;
+                }
+                crate::components::resource_card_frame(tokens).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(&ver.original_filename)
+                                .strong()
+                                .color(tokens.text_primary),
+                        );
+                        crate::components::status_badge(
+                            ui,
+                            &format!("v{}", ver.version_number),
+                            tokens.accent_primary,
+                            tokens,
+                        );
+                    });
+                    if !ver.change_description.trim().is_empty() {
+                        ui.label(
+                            RichText::new(&ver.change_description)
+                                .small()
+                                .color(tokens.text_secondary),
+                        );
+                    }
+                    ui.label(
+                        RichText::new(&ver.stored_path)
+                            .small()
+                            .monospace()
+                            .color(tokens.text_muted),
+                    );
+                    ui.add_space(4.0);
+                    if ui
+                        .add(
+                            fastframe_ui::Button::ghost("Open")
+                                .small()
+                                .tooltip("Open with system default app"),
+                        )
+                        .clicked()
+                    {
+                        on_command(AppCommand::OpenWorkspaceFileExternal {
+                            project_id: Some(ver.project_id.clone()),
+                            conversation_id: active_conv_id.clone(),
+                            rel_path: ver.stored_path.clone(),
+                        });
+                    }
+                });
+                ui.add_space(6.0);
+            }
+        });
+}
+
+fn render_contextual_sources(ui: &mut Ui, state: &mut UiViewState, tokens: &ThemeTokens) {
+    let font_scale = state.settings.font_scale.clamp(0.85, 1.60);
+    let sources: Vec<_> = state
+        .session_resources
+        .values()
+        .filter(|r| {
+            state.active_chat.conversation.as_ref().is_none_or(|c| {
+                r.session_id.as_ref() == Some(&c.id)
+                    || (state.active_project_id.is_some()
+                        && r.project_id == state.active_project_id)
+            })
+        })
+        .cloned()
+        .collect();
+
+    ScrollArea::vertical()
+        .id_salt("kestrel_ctx_sources_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            if sources.is_empty() {
+                crate::components::empty_state_card(
+                    ui,
+                    Icon::BookOpen,
+                    "No cited sources",
+                    "Files and web pages referenced in this conversation will appear here with provenance.",
+                    None,
+                    tokens,
+                    font_scale,
+                );
+                return;
+            }
+            for res in &sources {
+                crate::components::resource_card_frame(tokens).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new(&res.name)
+                            .strong()
+                            .color(tokens.text_primary),
+                    );
+                    if let Some(ref rel) = res.rel_path {
+                        ui.label(
+                            RichText::new(rel)
+                                .small()
+                                .monospace()
+                                .color(tokens.text_muted),
+                        );
+                    }
+                });
+                ui.add_space(6.0);
+            }
+        });
+}
+
+fn render_contextual_knowledge(ui: &mut Ui, state: &mut UiViewState, tokens: &ThemeTokens) {
+    let font_scale = state.settings.font_scale.clamp(0.85, 1.60);
+    let files: Vec<_> = state
+        .active_project_id
+        .as_ref()
+        .and_then(|pid| state.project_files.get(pid))
+        .cloned()
+        .unwrap_or_default();
+
+    ScrollArea::vertical()
+        .id_salt("kestrel_ctx_knowledge_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            if files.is_empty() {
+                if crate::components::empty_state_card(
+                    ui,
+                    Icon::BookOpen,
+                    "No bound knowledge files",
+                    "Attach documents inside a Project to ground responses with Hybrid FTS5 + Vector retrieval.",
+                    Some("Open Knowledge"),
+                    tokens,
+                    font_scale,
+                ) {
+                    state.open_knowledge();
+                }
+                return;
+            }
+            for f in &files {
+                crate::components::resource_card_frame(tokens).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.add(Icon::FileText.image(tokens.text_secondary, 13.0));
+                        ui.label(
+                            RichText::new(&f.filename)
+                                .small()
+                                .monospace()
+                                .color(tokens.text_primary),
+                        );
+                    });
+                });
+                ui.add_space(6.0);
+            }
+        });
+}
+
+fn render_contextual_history(ui: &mut Ui, state: &mut UiViewState, tokens: &ThemeTokens) {
+    let font_scale = state.settings.font_scale.clamp(0.85, 1.60);
+    let mut versions: Vec<_> = state
+        .active_project_id
+        .as_ref()
+        .and_then(|pid| state.artifact_versions_by_project.get(pid))
+        .cloned()
+        .unwrap_or_default();
+    versions.sort_by_key(|a| std::cmp::Reverse(a.version_number));
+
+    ScrollArea::vertical()
+        .id_salt("kestrel_ctx_history_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            if versions.is_empty() {
+                crate::components::empty_state_card(
+                    ui,
+                    Icon::TemporaryChat,
+                    "No revision history yet",
+                    "Every generated artifact revision and update will be tracked here.",
+                    None,
+                    tokens,
+                    font_scale,
+                );
+                return;
+            }
+            for ver in &versions {
+                crate::components::resource_card_frame(tokens).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        crate::components::status_badge(
+                            ui,
+                            &format!("v{}", ver.version_number),
+                            tokens.text_secondary,
+                            tokens,
+                        );
+                        ui.label(
+                            RichText::new(&ver.original_filename)
+                                .strong()
+                                .color(tokens.text_primary),
+                        );
+                    });
+                    if !ver.change_description.trim().is_empty() {
+                        ui.label(
+                            RichText::new(&ver.change_description)
+                                .small()
+                                .color(tokens.text_muted),
+                        );
+                    }
+                });
+                ui.add_space(6.0);
+            }
+        });
 }

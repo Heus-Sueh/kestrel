@@ -191,10 +191,14 @@ fn harness_toggle_and_progressive_checklist_ui_hide_raw_dag_until_inspector_open
     let labels = collect_labels(&out_collapsed);
     let text = collect_text(&out_collapsed);
 
-    // 1. Harness toggle surfaces active Work harness cleanly.
+    // 1. Simple Mode hides manual Chat/Code/Work/Learn toggle and shows only a subtle status badge.
     assert!(
-        labels.iter().any(|l| l == "Execution harness: Work"),
-        "expected Harness selector in composer: {labels:?}"
+        !labels.iter().any(|l| l == "Execution harness: Work"),
+        "manual harness toggle must stay hidden in Simple Mode: {labels:?}"
+    );
+    assert!(
+        text.iter().any(|t| t == "Analisando documento"),
+        "expected subtle auto-harness status pill in Simple Mode: {text:?}"
     );
     // 2. Clean linear progress checklist ('1 of 2 steps completed').
     assert!(
@@ -213,13 +217,19 @@ fn harness_toggle_and_progressive_checklist_ui_hide_raw_dag_until_inspector_open
         "progressive checklist must settle with zero idle repaints"
     );
 
-    // 4. Opening Advanced / Inspector reveals raw DAG IDs, deps, and graph version.
+    // 4. Advanced Mode surfaces optional manual harness override and inspector reveals raw DAG IDs.
+    state.settings.advanced_mode = true;
     state.expanded_plan_dag_inspectors.insert(plan_id);
     for _ in 0..3 {
         let _ = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime);
     }
     let (out_open, _) = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime);
+    let open_labels = collect_labels(&out_open);
     let open_text = collect_text(&out_open);
+    assert!(
+        open_labels.iter().any(|l| l == "Execution harness: Work"),
+        "expected optional manual harness override inside Advanced Mode: {open_labels:?}"
+    );
     assert!(
         open_text
             .iter()

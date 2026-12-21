@@ -17,6 +17,7 @@ use crate::domain::{
 };
 use crate::error::StorageError;
 use crate::goal_integrity::{GoalContract, GoalContractId};
+use crate::learn::{Flashcard, LearnNodeMeta, SourceScope};
 use crate::permissions::PermissionAuditEvent;
 use crate::plan_mode::{ExecutionPlan, PlanId};
 use crate::ports::BoxFuture;
@@ -756,4 +757,41 @@ pub trait SecretStore: Send + Sync {
         &'a self,
         provider_id: &'a ProviderId,
     ) -> BoxFuture<'a, Result<(), StorageError>>;
+}
+
+/// Repository port for M12 / Learn Mode (`SourceScope`, `learn_progress`, `learn_flashcards` in SQLite v12).
+pub trait LearnRepository: Send + Sync {
+    fn save_source_scope(&self, scope: SourceScope) -> BoxFuture<'_, Result<(), StorageError>>;
+
+    fn get_source_scope<'a>(
+        &'a self,
+        plan_id: &'a PlanId,
+    ) -> BoxFuture<'a, Result<Option<SourceScope>, StorageError>>;
+
+    fn list_source_scopes(&self) -> BoxFuture<'_, Result<Vec<SourceScope>, StorageError>>;
+
+    fn delete_source_scope<'a>(
+        &'a self,
+        plan_id: &'a PlanId,
+    ) -> BoxFuture<'a, Result<(), StorageError>>;
+
+    fn upsert_learn_progress(
+        &self,
+        entries: Vec<LearnNodeMeta>,
+    ) -> BoxFuture<'_, Result<(), StorageError>>;
+
+    fn list_learn_progress<'a>(
+        &'a self,
+        plan_id: &'a PlanId,
+    ) -> BoxFuture<'a, Result<Vec<LearnNodeMeta>, StorageError>>;
+
+    fn upsert_learn_flashcards(
+        &self,
+        cards: Vec<Flashcard>,
+    ) -> BoxFuture<'_, Result<(), StorageError>>;
+
+    fn list_learn_flashcards<'a>(
+        &'a self,
+        plan_id: &'a PlanId,
+    ) -> BoxFuture<'a, Result<Vec<Flashcard>, StorageError>>;
 }

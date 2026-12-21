@@ -1,0 +1,32 @@
+schema_version: 1
+id: pptx-outline-gen
+version: 1.0.0
+category: work
+task_types:
+  - document_analysis
+triggers:
+  - pptx
+  - slides
+  - apresentação
+  - presentation
+  - deck
+formats:
+  - pptx
+tools:
+  - work__create_artifact
+  - work__validate_artifact
+operations:
+  - author
+  - format
+  - generate
+  - validate
+harness_ids:
+  - work
+priority: 88
+loading: progressive
+estimated_tokens: 160
+reference_paths:
+  - references/checklist.md
+required_validations:
+  - file_exists
+  - layout_valid

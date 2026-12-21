@@ -15,6 +15,10 @@ use kestrel_core::activity::{
     ActivityState, ActivityStepView, AgentTaskId, AgentTaskProjection, ProgressIndicator,
     ToolActivityView,
 };
+use kestrel_core::presentation::{
+    ApprovalRequestView, DeveloperTraceView, ExecutionErrorView, InferenceMetricsView,
+    ToolActivityGroupView, ToolActivityItemView, VisibilityMode, should_auto_expand_group,
+};
 
 use crate::icons::{Icon, icon_atom};
 use crate::theme::ThemeTokens;
@@ -794,4 +798,607 @@ fn compact_preview_summary(text: &str, max_chars: usize) -> String {
 
 fn mono_font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Monospace)
+}
+
+/// Unified, non-redundant activity card rendered from [`ToolActivityGroupView`] across
+/// `chat_view.rs`, `agent_panel.rs`, and `activity_page.rs`.
+#[allow(clippy::too_many_arguments)]
+pub fn render_tool_activity_group(
+    ui: &mut Ui,
+    group: &ToolActivityGroupView,
+    user_expanded: bool,
+    mode: VisibilityMode,
+    tokens: &ThemeTokens,
+    font_scale: f32,
+    is_rail: bool,
+    actions: &mut ActivityCardActions,
+) {
+    let expanded = should_auto_expand_group(group, user_expanded);
+    let border_color = match group.state {
+        ActivityState::RequiresApproval => tokens.status_warn,
+        ActivityState::Failed => tokens.status_error,
+        _ => tokens.border_subtle,
+    };
+    let card_width = (ui.available_width() - 4.0).max(160.0);
+    let inner_width = (card_width - 24.0).max(120.0);
+
+    Frame::NONE
+        .fill(tokens.bg_elevated)
+        .stroke(Stroke::new(1.0, border_color))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(0))
+        .show(ui, |ui| {
+            ui.set_max_width(card_width);
+            ui.set_width(card_width);
+
+            // Single non-redundant header: state icon + summary_label + duration + Stop + chevron.
+            Frame::NONE
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_max_width(inner_width);
+                    ui.set_width(inner_width);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        render_state_icon(ui, group.state, tokens, 14.0);
+
+                        let title_w = (inner_width - 108.0).max(80.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(title_w, 0.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                let lbl = ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&group.summary_label)
+                                            .font(
+                                                fastframe_fonts::Weight::SemiBold
+                                                    .font_id(13.0 * font_scale),
+                                            )
+                                            .color(tokens.text_primary),
+                                    )
+                                    .truncate(),
+                                );
+                                lbl.widget_info(|| {
+                                    WidgetInfo::labeled(
+                                        Role::Label,
+                                        true,
+                                        format!("Agent status: {}", group.summary_label),
+                                    )
+                                });
+                            },
+                        );
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let chevron_icon = if expanded {
+                                Icon::ChevronDown
+                            } else {
+                                Icon::ChevronRight
+                            };
+                            let toggle_btn = ui
+                                .add(
+                                    Button::new(icon_atom(chevron_icon, 14.0, tokens.text_muted))
+                                        .fill(Color32::TRANSPARENT)
+                                        .stroke(Stroke::NONE)
+                                        .corner_radius(CornerRadius::same(6))
+                                        .min_size(Vec2::splat(22.0)),
+                                )
+                                .on_hover_text(if expanded {
+                                    "Hide details"
+                                } else {
+                                    "Show details"
+                                });
+                            let toggle_lbl = if expanded {
+                                format!("Collapse activity details for {}", group.summary_label)
+                            } else {
+                                format!("Expand activity details for {}", group.summary_label)
+                            };
+                            toggle_btn.widget_info(|| {
+                                WidgetInfo::selected(
+                                    Role::Button,
+                                    true,
+                                    expanded,
+                                    toggle_lbl.clone(),
+                                )
+                            });
+                            if toggle_btn.clicked()
+                                && let Some(ref tid) = group.task_id
+                            {
+                                actions.toggle_expand = Some(tid.clone());
+                            }
+
+                            if group.can_stop
+                                && let Some(ref tid) = group.task_id
+                            {
+                                let stop_btn = ui
+                                    .add(
+                                        Button::new(
+                                            RichText::new("Stop")
+                                                .size(11.5 * font_scale)
+                                                .color(tokens.text_secondary),
+                                        )
+                                        .fill(tokens.bg_sidebar)
+                                        .stroke(Stroke::new(1.0, tokens.border_subtle))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .min_size(Vec2::new(40.0, 22.0)),
+                                    )
+                                    .on_hover_text("Cancel this running task");
+                                stop_btn.widget_info(|| {
+                                    WidgetInfo::labeled(
+                                        Role::Button,
+                                        true,
+                                        format!("Stop agent task {}", group.summary_label),
+                                    )
+                                });
+                                if stop_btn.clicked() {
+                                    actions.cancel_task = Some(tid.clone());
+                                }
+                            }
+
+                            if let Some(ref dur) = group.duration_label {
+                                ui.label(
+                                    RichText::new(dur)
+                                        .font(mono_font(11.5 * font_scale))
+                                        .color(tokens.text_muted),
+                                );
+                            }
+                        });
+                    });
+                });
+
+            if group.state == ActivityState::RequiresApproval {
+                Frame::NONE
+                    .inner_margin(Margin::symmetric(12, 2))
+                    .show(ui, |ui| {
+                        render_state_pill(ui, group.state, tokens);
+                    });
+            }
+
+            if group.interrupted_by_restart {
+                Frame::NONE
+                    .inner_margin(Margin::symmetric(12, 4))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("Interrupted by previous shutdown")
+                                .small()
+                                .color(tokens.status_warn),
+                        );
+                    });
+            }
+
+            // Compact active step checklist (only while not yet completed so calm chats stay compact).
+            if !expanded
+                && !is_rail
+                && group.state != ActivityState::Completed
+                && !group.steps.is_empty()
+            {
+                ui.separator();
+                Frame::NONE
+                    .inner_margin(Margin::symmetric(12, 6))
+                    .show(ui, |ui| {
+                        ui.set_width(inner_width);
+                        for step in &group.steps {
+                            render_step_row(ui, step, tokens, font_scale);
+                        }
+                    });
+            }
+
+            // Partial results strip (clearly labeled Partial · <kind> while task is active).
+            if !expanded && !is_rail && !group.partial_results.is_empty() && group.state.is_active()
+            {
+                ui.separator();
+                Frame::NONE
+                    .inner_margin(Margin::symmetric(12, 6))
+                    .show(ui, |ui| {
+                        ui.set_max_width(inner_width);
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        for pr in &group.partial_results {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.add(
+                                    Tag::custom(
+                                        format!("Partial · {}", pr.kind.label()),
+                                        tokens.bg_sidebar,
+                                        tokens.text_secondary,
+                                        tokens.border_subtle,
+                                    )
+                                    .small(),
+                                );
+                                ui.label(
+                                    RichText::new(&pr.title)
+                                        .small()
+                                        .strong()
+                                        .color(tokens.text_primary),
+                                );
+                                ui.label(
+                                    RichText::new(&pr.summary)
+                                        .small()
+                                        .color(tokens.text_secondary),
+                                );
+                            });
+                        }
+                    });
+            }
+
+            // Expanded details: steps, tool items (grouped by parallel_group_id), partial results, artifacts.
+            if expanded {
+                ui.separator();
+                Frame::NONE
+                    .inner_margin(Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.set_max_width(inner_width);
+                        ui.set_width(inner_width);
+                        ui.spacing_mut().item_spacing.y = 6.0;
+
+                        for step in &group.steps {
+                            render_step_row(ui, step, tokens, font_scale);
+                        }
+
+                        // Group concurrent tool calls sharing the same parallel_group_id.
+                        let mut rendered_parallel: HashSet<&str> = HashSet::new();
+                        for item in &group.items {
+                            if let Some(ref pg) = item.parallel_group_id {
+                                if !rendered_parallel.insert(pg.as_str()) {
+                                    continue;
+                                }
+                                let peers: Vec<&ToolActivityItemView> = group
+                                    .items
+                                    .iter()
+                                    .filter(|cand| {
+                                        cand.parallel_group_id.as_deref() == Some(pg.as_str())
+                                    })
+                                    .collect();
+                                if peers.len() > 1 {
+                                    let any_running = peers.iter().any(|p| p.state.is_active());
+                                    let header = if any_running {
+                                        format!(
+                                            "Running in parallel ({} concurrent tools)",
+                                            peers.len()
+                                        )
+                                    } else {
+                                        format!("Parallel group ({} tools)", peers.len())
+                                    };
+                                    ui.label(
+                                        RichText::new(header)
+                                            .small()
+                                            .strong()
+                                            .color(tokens.text_secondary),
+                                    );
+                                    for peer in peers {
+                                        render_tool_item_detail(ui, peer, mode, tokens, font_scale);
+                                    }
+                                    continue;
+                                }
+                            }
+                            render_tool_item_detail(ui, item, mode, tokens, font_scale);
+                        }
+
+                        if !group.partial_results.is_empty() && !is_rail {
+                            for pr in &group.partial_results {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.add(
+                                        Tag::custom(
+                                            format!("Partial · {}", pr.kind.label()),
+                                            tokens.bg_sidebar,
+                                            tokens.text_secondary,
+                                            tokens.border_subtle,
+                                        )
+                                        .small(),
+                                    );
+                                    ui.label(
+                                        RichText::new(&pr.title)
+                                            .small()
+                                            .strong()
+                                            .color(tokens.text_primary),
+                                    );
+                                    ui.label(
+                                        RichText::new(&pr.summary)
+                                            .small()
+                                            .color(tokens.text_secondary),
+                                    );
+                                });
+                            }
+                        }
+
+                        if !group.artifacts.is_empty() {
+                            ui.label(
+                                RichText::new("Artifacts")
+                                    .font(
+                                        fastframe_fonts::Weight::SemiBold
+                                            .font_id(12.0 * font_scale),
+                                    )
+                                    .color(tokens.text_secondary),
+                            );
+                            for art in &group.artifacts {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(&art.title)
+                                            .small()
+                                            .color(tokens.text_primary),
+                                    );
+                                    ui.label(
+                                        RichText::new(&art.summary)
+                                            .small()
+                                            .color(tokens.text_muted),
+                                    );
+                                    if matches!(
+                                        art.artifact_kind,
+                                        kestrel_core::activity::ArtifactKind::StagedEdit
+                                    ) && ui.small_button("Review diff").clicked()
+                                    {
+                                        actions.open_staged_diffs = true;
+                                    }
+                                });
+                            }
+                        }
+
+                        // Concise footer metadata.
+                        let count = group.items.len();
+                        if count > 0 {
+                            let mut meta = format!(
+                                "{count} {}",
+                                if count == 1 {
+                                    "operation"
+                                } else {
+                                    "operations"
+                                }
+                            );
+                            if let Some(ref dur) = group.duration_label {
+                                meta.push_str(" · ");
+                                meta.push_str(dur);
+                            }
+                            ui.label(RichText::new(meta).small().color(tokens.text_muted));
+                        }
+                    });
+            }
+        });
+}
+
+fn render_tool_item_detail(
+    ui: &mut Ui,
+    item: &ToolActivityItemView,
+    mode: VisibilityMode,
+    tokens: &ThemeTokens,
+    font_scale: f32,
+) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            render_state_icon(ui, item.state, tokens, 12.5);
+            ui.label(
+                RichText::new(&item.title)
+                    .size(12.5 * font_scale)
+                    .color(tokens.text_primary),
+            );
+            if let Some(ref dur) = item.duration_label {
+                ui.label(
+                    RichText::new(dur)
+                        .font(mono_font(11.0 * font_scale))
+                        .color(tokens.text_muted),
+                );
+            }
+            if let Some(ref pg) = item.parallel_group_id {
+                ui.label(
+                    RichText::new(format!("parallel:{pg}"))
+                        .font(mono_font(10.5 * font_scale))
+                        .color(tokens.text_muted),
+                );
+            }
+        });
+        if !item.description.trim().is_empty() {
+            ui.label(
+                RichText::new(&item.description)
+                    .small()
+                    .color(tokens.text_secondary),
+            );
+        }
+        if let Some(ref out) = item.output_summary {
+            let trimmed = compact_preview_summary(out, 400);
+            if !trimmed.is_empty() {
+                ui.label(RichText::new(trimmed).small().color(tokens.text_muted));
+            }
+        }
+        if let Some(ref err) = item.error {
+            ui.label(
+                RichText::new(format!("{} — {}", err.headline, err.what_happened))
+                    .small()
+                    .color(tokens.status_error),
+            );
+            if mode == VisibilityMode::Advanced
+                && let Some(ref tech) = err.technical_details
+            {
+                ui.label(
+                    RichText::new(tech)
+                        .font(mono_font(11.0 * font_scale))
+                        .color(tokens.text_muted),
+                );
+            }
+        }
+        if mode == VisibilityMode::Advanced {
+            if let Some(ref raw_name) = item.raw_tool_name {
+                let id_part = item.tool_call_id.as_deref().unwrap_or("-");
+                ui.label(
+                    RichText::new(format!("tool={raw_name} id={id_part}"))
+                        .font(mono_font(11.0 * font_scale))
+                        .color(tokens.text_muted),
+                );
+            }
+            if let Some(ref raw_args) = item.raw_args_json {
+                let snippet = compact_preview_summary(raw_args, 400);
+                ui.label(
+                    RichText::new(snippet)
+                        .font(mono_font(11.0 * font_scale))
+                        .color(tokens.text_secondary),
+                );
+            }
+        }
+    });
+}
+
+/// Non-collapsed read-only status callout displayed inline in chat when an approval is pending.
+/// Interactive Allow/Deny controls remain in the blocking modal (`app.rs`).
+pub fn render_approval_status_card(
+    ui: &mut Ui,
+    approval: &ApprovalRequestView,
+    mode: VisibilityMode,
+    tokens: &ThemeTokens,
+    font_scale: f32,
+) {
+    let dark_mode = ui.visuals().dark_mode;
+    Frame::NONE
+        .fill(ThemeTokens::callout_fill(dark_mode))
+        .stroke(Stroke::new(1.0, tokens.status_warn))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(12, 9))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.add(Icon::CircleAlert.image(tokens.status_warn, 14.0));
+                ui.label(
+                    RichText::new("Waiting for your approval")
+                        .font(fastframe_fonts::Weight::SemiBold.font_id(12.5 * font_scale))
+                        .color(tokens.status_warn),
+                );
+            });
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(&approval.title)
+                    .size(13.0 * font_scale)
+                    .color(tokens.text_primary),
+            );
+            if !approval.description.trim().is_empty() {
+                ui.label(
+                    RichText::new(&approval.description)
+                        .small()
+                        .color(tokens.text_secondary),
+                );
+            }
+            if mode == VisibilityMode::Advanced
+                && let Some(ref call_id) = approval.tool_call_id
+            {
+                ui.label(
+                    RichText::new(format!(
+                        "approval_id={} call_id={call_id}",
+                        approval.approval_id
+                    ))
+                    .font(mono_font(11.0 * font_scale))
+                    .color(tokens.text_muted),
+                );
+            }
+        });
+}
+
+/// Deferred user actions returned by [`render_execution_error_card`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ExecutionErrorAction {
+    pub retry: bool,
+    pub copy_diagnostics: bool,
+}
+
+/// Plain-language error card hiding raw error codes/payloads in Simple Mode.
+pub fn render_execution_error_card(
+    ui: &mut Ui,
+    error: &ExecutionErrorView,
+    mode: VisibilityMode,
+    tokens: &ThemeTokens,
+    font_scale: f32,
+    can_retry: bool,
+) -> ExecutionErrorAction {
+    let mut action = ExecutionErrorAction::default();
+    Frame::NONE
+        .fill(tokens.bg_elevated)
+        .stroke(Stroke::new(1.0, tokens.status_error))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new(&error.headline)
+                    .font(fastframe_fonts::Weight::SemiBold.font_id(13.0 * font_scale))
+                    .color(tokens.status_error),
+            );
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(&error.what_happened)
+                    .small()
+                    .color(tokens.text_primary),
+            );
+            if mode == VisibilityMode::Advanced
+                && let Some(ref tech) = error.technical_details
+            {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(tech)
+                        .font(mono_font(11.0 * font_scale))
+                        .color(tokens.text_muted),
+                );
+            }
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                let retry_lbl = error.recovery_label.as_deref().unwrap_or("Retry");
+                let retry_btn = ui.add_enabled(can_retry, Button::new(retry_lbl).small());
+                if retry_btn.clicked() {
+                    action.retry = true;
+                }
+                if mode == VisibilityMode::Advanced && ui.small_button("Copy Diagnostics").clicked()
+                {
+                    action.copy_diagnostics = true;
+                }
+            });
+        });
+    action
+}
+
+/// Inference telemetry row shown strictly in `VisibilityMode::Advanced`.
+pub fn render_inference_metrics_panel(
+    ui: &mut Ui,
+    metrics: &InferenceMetricsView,
+    tokens: &ThemeTokens,
+) {
+    let mut parts = Vec::new();
+    if let Some(ref mid) = metrics.model_id {
+        parts.push(mid.as_str().to_owned());
+    }
+    if let Some(tps) = metrics.tokens_per_second
+        && tps > 0.0
+    {
+        parts.push(format!("{tps:.1} tok/s"));
+    }
+    if let Some(p) = metrics.prompt_tokens {
+        if let Some(c) = metrics.completion_tokens {
+            parts.push(format!("{p} prompt / {c} completion"));
+        } else {
+            parts.push(format!("{p} prompt"));
+        }
+    } else if let Some(c) = metrics.completion_tokens {
+        parts.push(format!("{c} completion"));
+    }
+    if let Some(dur) = metrics.total_duration_ms {
+        parts.push(format_duration_ms(dur));
+    }
+    if !parts.is_empty() {
+        ui.label(
+            RichText::new(parts.join(" · "))
+                .font(mono_font(11.0))
+                .color(tokens.text_muted),
+        );
+    }
+}
+
+/// Developer trace line shown strictly in `VisibilityMode::Advanced`.
+pub fn render_developer_trace_panel(ui: &mut Ui, trace: &DeveloperTraceView, tokens: &ThemeTokens) {
+    let mut line = format!(
+        "task={} seq={} events={}",
+        trace.task_id.as_str(),
+        trace.last_sequence,
+        trace.timeline_event_count
+    );
+    if let Some(ref code) = trace.raw_error_code {
+        line.push_str(&format!(" error={code}"));
+    }
+    ui.label(
+        RichText::new(line)
+            .font(mono_font(10.5))
+            .color(tokens.text_muted),
+    );
 }

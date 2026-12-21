@@ -628,6 +628,8 @@ async fn toml_settings_atomic_roundtrip_reset_and_rejects_corrupt_or_future_sche
         project_approval_modes: std::collections::BTreeMap::new(),
         web_search_enabled: true,
         pinned_skills: vec!["rust-audit".into()],
+        auto_model_routing: true,
+        auto_routing_strategy: kestrel_core::routing::RoutingStrategy::FastestCascade,
     };
     store.save(&custom).await.unwrap();
     assert_eq!(store.load().await.unwrap(), custom);

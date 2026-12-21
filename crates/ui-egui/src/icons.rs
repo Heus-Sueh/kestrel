@@ -25,7 +25,7 @@ fastframe_icons::icons! {
         Share => "share",
         MoreHorizontal => lucide "ellipsis",
         SidebarToggle => lucide "panel-left",
-        Tabs => "tabs",
+        Columns2 => "columns-2",
         Sliders => "sliders",
         SendArrow => "arrow-up",
         ArrowDown => "arrow-down",
@@ -47,6 +47,13 @@ fastframe_icons::icons! {
         FileText => "file-text",
         Globe => "globe",
         Lightbulb => "lightbulb",
+        MessageSquare => "message-square",
+        Code => "code",
+        Activity => "activity",
+        BookOpen => "book-open",
+        Wrench => "wrench",
+        LayoutGrid => "layout-grid",
+        Terminal => "terminal",
     }
 }
 

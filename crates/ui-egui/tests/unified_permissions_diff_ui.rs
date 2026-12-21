@@ -290,3 +290,134 @@ fn full_access_confirmation_modal_and_advanced_mode_audit_visibility_work_cleanl
         ToolApprovalMode::AskEveryAction
     );
 }
+
+#[test]
+fn staged_only_files_tab_has_no_overlapping_labels_or_badges() {
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let mut state = UiViewState::default();
+    let info = launch_info();
+    let mut cache = MarkdownBlockCache::new();
+    let mut ime = false;
+
+    let make_edit =
+        |id: &str, path: &str, status: StagedEditStatus, summary: Option<&str>| StagedEdit {
+            id: StagedEditId::new(id),
+            project_id: None,
+            conversation_id: Some(ConversationId::new("c-staged")),
+            rel_path: path.to_owned(),
+            original_content: String::new(),
+            proposed_content: String::new(),
+            unified_diff: String::new(),
+            description: "Work artifact generated via create_artifact (sha256: 3a4df42ca848...)"
+                .to_owned(),
+            status,
+            created_at: 1,
+            original_sha256: None,
+            structural_diff_summary: summary.map(str::to_owned),
+            backup_version_id: None,
+        };
+
+    state.staged_edits = vec![
+        make_edit(
+            "e1",
+            "apresentacao_pptx",
+            StagedEditStatus::RolledBack,
+            Some("{\n  \"format\": \"pptx\",\n  \"output_path\": \"apresentacao_pptx\"\n}"),
+        ),
+        make_edit(
+            "e2",
+            "slide_colaboracao_ia.md",
+            StagedEditStatus::Applied,
+            None,
+        ),
+        make_edit(
+            "e3",
+            "apresentacao_geral.docx",
+            StagedEditStatus::Applied,
+            None,
+        ),
+        make_edit(
+            "e4",
+            "diagrama_colaboracao_ia.svg",
+            StagedEditStatus::Applied,
+            None,
+        ),
+    ];
+    state.staged_diff_selected_edit = Some(StagedEditId::new("e1"));
+    state.agent_panel_open = true;
+    state.agent_panel_tab = AgentPanelTab::Files;
+
+    let mut out = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime).0;
+    for _ in 0..4 {
+        out = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime).0;
+    }
+
+    let bounds: Vec<(String, Rect)> = out
+        .shapes
+        .iter()
+        .filter_map(|c| match &c.shape {
+            egui::Shape::Text(t) => Some((
+                t.galley.job.text.clone(),
+                Rect::from_min_size(t.pos, t.galley.size()),
+            )),
+            _ => None,
+        })
+        .collect();
+
+    let close_rect = bounds
+        .iter()
+        .find(|(text, _)| text == "Close diff")
+        .map(|(_, r)| *r)
+        .expect("Close diff button must be painted");
+    assert!(
+        close_rect.right() <= 1360.0,
+        "Close diff clipped past viewport right edge: {close_rect:?}"
+    );
+
+    let struct_rect = bounds
+        .iter()
+        .find(|(text, _)| text == "Structured Document Diff")
+        .map(|(_, r)| *r)
+        .expect("Structured Document Diff card must be painted");
+    assert!(
+        struct_rect.top() > close_rect.bottom(),
+        "Structured Document Diff should render cleanly below diff header: close={close_rect:?}, card={struct_rect:?}"
+    );
+
+    let file_names = [
+        "apresentacao_pptx",
+        "slide_colaboracao_ia.md",
+        "apresentacao_geral.docx",
+        "diagrama_colaboracao_ia.svg",
+    ];
+    let badge_rects: Vec<&(String, Rect)> = bounds
+        .iter()
+        .filter(|(text, _)| text == "Rolled back" || text == "Applied")
+        .collect();
+    assert!(
+        !badge_rects.is_empty(),
+        "expected status badges in staged-only files tab: {bounds:?}"
+    );
+
+    for (badge_text, badge_rect) in &badge_rects {
+        assert!(
+            !badge_rect.intersects(close_rect),
+            "status badge '{badge_text}' overlaps 'Close diff': badge={badge_rect:?}, close={close_rect:?}"
+        );
+        for (text, text_rect) in &bounds {
+            if file_names.contains(&text.as_str()) {
+                assert!(
+                    !badge_rect.intersects(*text_rect),
+                    "filename '{text}' overlaps badge '{badge_text}': file={text_rect:?}, badge={badge_rect:?}"
+                );
+            }
+        }
+    }
+
+    assert!(
+        !ctx.has_requested_repaint(),
+        "settled staged-only files tab requested idle repaint: {:?}",
+        ctx.repaint_causes()
+    );
+}

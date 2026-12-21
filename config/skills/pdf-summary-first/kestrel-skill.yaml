@@ -1,0 +1,30 @@
+schema_version: 1
+id: pdf-summary-first
+version: 1.0.0
+category: work
+task_types:
+  - document_analysis
+triggers:
+  - pdf
+  - relatório
+  - report
+  - documento
+formats:
+  - pdf
+tools:
+  - work__inspect_document
+  - work__search_document
+  - work__extract_document_content
+  - work__create_artifact
+operations:
+  - inspect
+  - extract
+  - summarize
+  - validate
+harness_ids:
+  - work
+priority: 90
+loading: progressive
+estimated_tokens: 150
+required_validations:
+  - source_provenance

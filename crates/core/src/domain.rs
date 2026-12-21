@@ -344,6 +344,12 @@ pub struct AppSettings {
     /// Optional slugs of Agent Skills pinned by the user for automatic inclusion (respecting enabled state).
     #[serde(default)]
     pub pinned_skills: Vec<String>,
+    /// When `true`, deterministically routes turns using `kestrel_core::routing::route_model` (`M12`).
+    #[serde(default)]
+    pub auto_model_routing: bool,
+    /// Strategy used when `auto_model_routing` is enabled (`local_first`, `local_only`, `fastest_cascade`, `best_quality`).
+    #[serde(default)]
+    pub auto_routing_strategy: crate::routing::RoutingStrategy,
 }
 
 impl AppSettings {
@@ -404,6 +410,8 @@ impl Default for AppSettings {
             project_approval_modes: BTreeMap::new(),
             web_search_enabled: false,
             pinned_skills: Vec::new(),
+            auto_model_routing: false,
+            auto_routing_strategy: crate::routing::RoutingStrategy::LocalFirst,
         }
     }
 }
@@ -696,6 +704,101 @@ pub struct ModelInfo {
     pub loaded: bool,
     pub labels: Vec<String>,
     pub capabilities: ModelCapabilities,
+}
+
+impl ModelInfo {
+    /// Returns `true` when this model is suitable for interactive chat / text generation,
+    /// omitting embeddings, rerankers, speech-only (STT/TTS), and image-generation models.
+    #[must_use]
+    pub fn is_text_generation_model(&self) -> bool {
+        for label in &self.labels {
+            let norm = label.trim().to_ascii_lowercase();
+            if matches!(
+                norm.as_str(),
+                "embedding"
+                    | "embeddings"
+                    | "embed"
+                    | "rerank"
+                    | "reranker"
+                    | "reranking"
+                    | "tts"
+                    | "stt"
+                    | "asr"
+                    | "audio-only"
+                    | "image-gen"
+                    | "image-generation"
+                    | "diffusion"
+                    | "sd"
+                    | "whisper"
+                    | "kokoro"
+            ) {
+                return false;
+            }
+        }
+
+        if let Some(ref recipe) = self.recipe {
+            let r = recipe.as_str().trim().to_ascii_lowercase();
+            if matches!(
+                r.as_str(),
+                "whispercpp"
+                    | "kokoro"
+                    | "sd-cpp"
+                    | "sd"
+                    | "embedding"
+                    | "embeddings"
+                    | "rerank"
+                    | "reranker"
+            ) {
+                return false;
+            }
+        }
+
+        for candidate in [self.id.as_str(), self.display_name.as_str()] {
+            let lower = candidate.to_ascii_lowercase();
+            for sub in [
+                "all-minilm",
+                "text-embedding",
+                "stable-diffusion",
+                "bge-m3",
+                "bge-base",
+                "bge-small",
+                "bge-large",
+                "snowflake-arctic-embed",
+                "gte-large",
+                "gte-base",
+                "e5-large",
+                "e5-base",
+                "e5-small",
+            ] {
+                if lower.contains(sub) {
+                    return false;
+                }
+            }
+            if lower
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|tok| {
+                    matches!(
+                        tok,
+                        "embed"
+                            | "embedding"
+                            | "embeddings"
+                            | "rerank"
+                            | "reranker"
+                            | "reranking"
+                            | "whisper"
+                            | "kokoro"
+                            | "sdxl"
+                            | "tts"
+                            | "asr"
+                    )
+                })
+            {
+                return false;
+            }
+        }
+
+        true
+    }
 }
 
 /// Durable user-authored per-model overrides surviving catalog refreshes.
@@ -1773,22 +1876,41 @@ pub struct PullRequest {
     pub recipe: Option<RecipeId>,
 }
 
-/// Parses a Hugging Face URL or `owner/repo[:quant]` reference into a Lemonade-compatible
+/// Parses a Hugging Face URL or `owner/repo[:variant]` reference into a Lemonade-compatible
 /// custom [`PullRequest`] using the required `user.*` namespace and `llamacpp` recipe.
-///
-/// Accepts formats such as:
-/// - `https://huggingface.co/janhq/Jan-v3.5-4B-gguf`
-/// - `https://huggingface.co/janhq/Jan-v3.5-4B-gguf/blob/main/Jan-v3.5-4B-Q4_K_M.gguf`
-/// - `janhq/Jan-v3.5-4B-gguf`
-/// - `janhq/Jan-v3.5-4B-gguf:Q4_K_M`
 pub fn parse_huggingface_gguf_pull_request(
     raw_repo_or_url: &str,
     variant_override: &str,
     custom_name: &str,
 ) -> Result<PullRequest, String> {
+    parse_huggingface_pull_request(raw_repo_or_url, variant_override, custom_name, "llamacpp")
+}
+
+/// Parses a Hugging Face URL or `owner/repo[:variant]` reference into a Lemonade-compatible
+/// custom [`PullRequest`] using the required `user.*` namespace.
+///
+/// Accepts formats such as:
+/// - `https://huggingface.co/LiquidAI/LFM3-Omni-2B` (non-GGUF / `transformers` auto-detected)
+/// - `https://huggingface.co/LiquidAI/LFM3-Omni-2B-GGUF` (`llamacpp` + default `Q4_K_M`)
+/// - `https://huggingface.co/LiquidAI/LFM3-Omni-2B-GGUF/blob/main/LFM3-Omni-2B.Q4_K_M.gguf`
+/// - `https://huggingface.co/janhq/Jan-v3.5-4B-gguf`
+/// - `janhq/Jan-v3.5-4B-gguf:Q4_K_M`
+///
+/// When `recipe_override` is blank, GGUF references (`.gguf` file, `gguf` repo name, or explicit
+/// quantization tag such as `:Q4_K_M`) resolve to `"llamacpp"`; other repositories resolve to
+/// `"transformers"` without appending a bogus `:Q4_K_M` suffix.
+pub fn parse_huggingface_pull_request(
+    raw_repo_or_url: &str,
+    variant_override: &str,
+    custom_name: &str,
+    recipe_override: &str,
+) -> Result<PullRequest, String> {
     let mut s = raw_repo_or_url.trim();
     if s.is_empty() {
-        return Err("Enter a Hugging Face URL or owner/repo (e.g. janhq/Jan-v3.5-4B-gguf).".into());
+        return Err(
+            "Enter a Hugging Face URL or owner/repo (e.g. LiquidAI/LFM3-Omni-2B or janhq/Jan-v3.5-4B-gguf)."
+                .into(),
+        );
     }
     if let Some((before_q, _)) = s.split_once('?') {
         s = before_q;
@@ -1816,12 +1938,13 @@ pub fn parse_huggingface_gguf_pull_request(
     s = s.trim_matches('/');
 
     // Support direct file URLs (`owner/repo/blob/main/Model-Q4_K_M.gguf` or `/resolve/main/...`)
-    // as well as plain `owner/repo` and `owner/repo:Q4_K_M`.
+    // as well as plain `owner/repo` and `owner/repo:variant`.
     let mut inline_variant: Option<String> = None;
+    let mut is_gguf_file_url = false;
     let parts: Vec<&str> = s.split('/').filter(|p| !p.is_empty()).collect();
     if parts.len() < 2 {
         return Err(
-            "Expected a Hugging Face repository like 'janhq/Jan-v3.5-4B-gguf' or its full URL."
+            "Expected a Hugging Face repository like 'LiquidAI/LFM3-Omni-2B' or its full URL."
                 .into(),
         );
     }
@@ -1840,26 +1963,54 @@ pub fn parse_huggingface_gguf_pull_request(
         && let Some(filename) = parts.last()
         && filename.to_ascii_lowercase().ends_with(".gguf")
     {
+        is_gguf_file_url = true;
         inline_variant = Some(extract_gguf_variant_or_stem(filename));
     }
 
-    let variant = {
+    let explicit_variant = {
         let ov = variant_override.trim();
         if !ov.is_empty() {
-            ov.to_owned()
-        } else if let Some(v) = inline_variant {
-            v
+            Some(ov.to_owned())
         } else {
-            "Q4_K_M".to_owned()
+            inline_variant
         }
     };
 
-    let checkpoint = format!("{owner}/{repo_name}:{variant}");
+    let explicit_recipe = recipe_override.trim();
+    let repo_looks_gguf = is_gguf_file_url
+        || repo_name.to_ascii_lowercase().contains("gguf")
+        || explicit_variant
+            .as_deref()
+            .is_some_and(looks_like_gguf_quant_tag);
+
+    let recipe = if !explicit_recipe.is_empty() {
+        explicit_recipe.to_owned()
+    } else if repo_looks_gguf {
+        "llamacpp".to_owned()
+    } else {
+        "transformers".to_owned()
+    };
+
+    let variant = if let Some(v) = explicit_variant {
+        Some(v)
+    } else if recipe.eq_ignore_ascii_case("llamacpp") {
+        Some("Q4_K_M".to_owned())
+    } else {
+        None
+    };
+
+    let checkpoint = match variant {
+        Some(ref v) => format!("{owner}/{repo_name}:{v}"),
+        None => format!("{owner}/{repo_name}"),
+    };
     let raw_model_name = if !custom_name.trim().is_empty() {
         custom_name.trim().to_owned()
     } else {
         let base = strip_gguf_suffix(repo_name);
-        format!("{base}-{variant}")
+        match variant {
+            Some(ref v) => format!("{base}-{v}"),
+            None => base.to_owned(),
+        }
     };
     let sanitized_name = sanitize_user_model_name(&raw_model_name);
     let model_name = if sanitized_name.starts_with("user.") {
@@ -1871,8 +2022,17 @@ pub fn parse_huggingface_gguf_pull_request(
     Ok(PullRequest {
         model_id: ModelId::new(model_name),
         checkpoint: Some(checkpoint),
-        recipe: Some(RecipeId::new("llamacpp")),
+        recipe: Some(RecipeId::new(recipe)),
     })
+}
+
+fn looks_like_gguf_quant_tag(tag: &str) -> bool {
+    let up = tag.trim().to_ascii_uppercase();
+    up.starts_with('Q')
+        || up.starts_with("IQ")
+        || up.starts_with("BF16")
+        || up.starts_with("F16")
+        || up.starts_with("F32")
 }
 
 fn strip_gguf_suffix(name: &str) -> &str {
@@ -1888,16 +2048,10 @@ fn strip_gguf_suffix(name: &str) -> &str {
 
 fn extract_gguf_variant_or_stem(filename: &str) -> String {
     let stem = strip_gguf_suffix(filename);
-    if let Some((_, tail)) = stem.rsplit_once('-') {
-        let up = tail.to_ascii_uppercase();
-        if up.starts_with('Q')
-            || up.starts_with("IQ")
-            || up.starts_with("BF16")
-            || up.starts_with("F16")
-            || up.starts_with("F32")
-        {
-            return tail.to_owned();
-        }
+    if let Some((_, tail)) = stem.rsplit_once(['-', '.'])
+        && looks_like_gguf_quant_tag(tail)
+    {
+        return tail.to_owned();
     }
     filename.to_owned()
 }

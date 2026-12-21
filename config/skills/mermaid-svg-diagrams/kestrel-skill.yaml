@@ -1,0 +1,29 @@
+schema_version: 1
+id: mermaid-svg-diagrams
+version: 1.0.0
+category: work
+task_types:
+  - document_analysis
+triggers:
+  - mermaid
+  - svg
+  - diagrama
+  - diagram
+  - flowchart
+formats:
+  - mermaid
+  - svg
+tools:
+  - work__create_artifact
+  - work__validate_artifact
+operations:
+  - visualize
+  - generate
+  - validate
+harness_ids:
+  - work
+priority: 82
+loading: progressive
+estimated_tokens: 130
+required_validations:
+  - schema_valid

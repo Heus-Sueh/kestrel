@@ -182,3 +182,65 @@ fn m9_ui_skills_view_templates_modal_and_composer_settle_zero_idle_repaints() {
         ctx.repaint_causes()
     );
 }
+
+#[test]
+fn builtin_skills_hidden_in_simple_mode_and_readonly_in_advanced_mode() {
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let info = launch_info();
+    let mut cache = MarkdownBlockCache::new();
+    let mut ime = false;
+    let mut state = UiViewState::default();
+    let (builtins, _) = kestrel_core::builtin_skills::load_builtin_harness_skills();
+    state.apply_control_event(ControlEvent::SkillsUpdated(builtins));
+    state.active_view = ActiveView::Skills;
+
+    // Simple Mode: built-ins must stay hidden.
+    state.settings.advanced_mode = false;
+    let (simple_out, _) = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime);
+    let simple_labels: Vec<String> = simple_out
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .map(|u| {
+            u.nodes
+                .iter()
+                .filter_map(|(_, n)| n.label().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(
+        !simple_labels.iter().any(|l| l.contains("xlsx-csv-sqlite")),
+        "built-in skills must stay hidden in Simple Mode"
+    );
+
+    // Advanced Mode: built-ins appear with disabled Edit/Delete buttons and zero idle repaints.
+    state.settings.advanced_mode = true;
+    for _ in 0..3 {
+        let _ = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime);
+    }
+    let (adv_out, _) = run_frame(&ctx, &mut state, &info, &mut cache, &mut ime);
+    let update = adv_out
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .expect("accesskit update");
+    let edit_node = update
+        .nodes
+        .iter()
+        .find(|(_, n)| n.label() == Some("Edit skill xlsx-csv-sqlite"))
+        .map(|(_, n)| n)
+        .expect("built-in Edit button present in Advanced Mode");
+    assert!(edit_node.is_disabled(), "built-in Edit must be disabled");
+    let del_node = update
+        .nodes
+        .iter()
+        .find(|(_, n)| n.label() == Some("Delete skill xlsx-csv-sqlite"))
+        .map(|(_, n)| n)
+        .expect("built-in Delete button present in Advanced Mode");
+    assert!(del_node.is_disabled(), "built-in Delete must be disabled");
+    assert!(
+        !ctx.has_requested_repaint(),
+        "Advanced Skills view must settle with zero idle repaints"
+    );
+}

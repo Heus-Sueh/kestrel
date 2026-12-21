@@ -1,0 +1,22 @@
+schema_version: 1
+id: code-kata-guide
+version: 1.0.0
+category: learn
+task_types:
+  - coding
+  - other
+triggers:
+  - kata
+  - exercício
+  - prática
+  - exercise
+tools:
+  - learn__verify_submission
+  - learn__hint
+operations:
+  - validate
+harness_ids:
+  - learn
+priority: 85
+loading: progressive
+estimated_tokens: 115

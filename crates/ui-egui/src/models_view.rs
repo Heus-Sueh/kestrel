@@ -8,7 +8,7 @@ use egui::{
 };
 use kestrel_core::domain::{
     CapabilitySupport, DownloadAction, LoadOptions, ModelInfo, ModelListFilter, ModelLoadState,
-    ProviderId, ProviderKind, PullRequest, parse_huggingface_gguf_pull_request,
+    ProviderId, ProviderKind, PullRequest, parse_huggingface_pull_request,
 };
 use kestrel_core::events::AppCommand;
 
@@ -379,7 +379,7 @@ fn render_huggingface_install_card(
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("Install GGUF from Hugging Face")
+                    RichText::new("Install from Hugging Face")
                         .strong()
                         .color(tokens.text_primary),
                 );
@@ -393,7 +393,7 @@ fn render_huggingface_install_card(
             ui.add_space(4.0);
             ui.label(
                 RichText::new(
-                    "Paste a Hugging Face GGUF repository URL (e.g. https://huggingface.co/janhq/Jan-v3.5-4B-gguf) or owner/repo.",
+                    "Paste any Hugging Face repository URL (e.g. https://huggingface.co/LiquidAI/LFM3-Omni-2B or https://huggingface.co/janhq/Jan-v3.5-4B-gguf) or owner/repo.",
                 )
                 .small()
                 .color(tokens.text_secondary),
@@ -406,7 +406,7 @@ fn render_huggingface_install_card(
                     TextEdit::singleline(&mut state.hf_repo_input)
                         .id_salt("kestrel_hf_repo_input")
                         .desired_width(ui.available_width().clamp(220.0, 460.0))
-                        .hint_text("https://huggingface.co/janhq/Jan-v3.5-4B-gguf"),
+                        .hint_text("https://huggingface.co/LiquidAI/LFM3-Omni-2B"),
                 );
                 repo_edit.widget_info(|| {
                     WidgetInfo::labeled(Role::TextInput, true, "Hugging Face repository or URL")
@@ -414,19 +414,56 @@ fn render_huggingface_install_card(
             });
             ui.add_space(6.0);
 
+            // Recipe selector (open strings from live `/system-info` + Auto detection).
+            let mut recipe_presets: Vec<String> = state
+                .hardware
+                .system_info
+                .as_ref()
+                .map(|info| {
+                    info.recipes
+                        .iter()
+                        .map(|r| r.recipe.as_str().to_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if recipe_presets.is_empty() {
+                recipe_presets = vec![
+                    "llamacpp".to_owned(),
+                    "transformers".to_owned(),
+                    "flm".to_owned(),
+                ];
+            }
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Quantization:").small().color(tokens.text_secondary));
-                let quant_edit = ui.add(
-                    TextEdit::singleline(&mut state.hf_quant_input)
-                        .id_salt("kestrel_hf_quant_input")
-                        .desired_width(110.0)
-                        .hint_text("Q4_K_M"),
+                ui.label(RichText::new("Recipe:").small().color(tokens.text_secondary));
+                let recipe_edit = ui.add(
+                    TextEdit::singleline(&mut state.hf_recipe_input)
+                        .id_salt("kestrel_hf_recipe_input")
+                        .desired_width(120.0)
+                        .hint_text("Auto"),
                 );
-                quant_edit.widget_info(|| {
-                    WidgetInfo::labeled(Role::TextInput, true, "GGUF quantization variant")
+                recipe_edit.widget_info(|| {
+                    WidgetInfo::labeled(Role::TextInput, true, "Lemonade recipe override")
                 });
-                for preset in ["Q4_K_M", "Q4_K_XL", "Q5_K_M", "Q6_K", "Q8_0"] {
-                    let active = state.hf_quant_input.trim().eq_ignore_ascii_case(preset);
+                let auto_active = state.hf_recipe_input.trim().is_empty();
+                let auto_chip = ui.add(
+                    Button::new(RichText::new("Auto").small().color(if auto_active {
+                        tokens.text_primary
+                    } else {
+                        tokens.text_secondary
+                    }))
+                    .fill(if auto_active {
+                        ThemeTokens::surface_selected(dark_mode)
+                    } else {
+                        Color32::TRANSPARENT
+                    })
+                    .stroke(Stroke::new(1.0, tokens.border_subtle))
+                    .corner_radius(CornerRadius::same(6)),
+                );
+                if auto_chip.clicked() {
+                    state.hf_recipe_input.clear();
+                }
+                for preset in &recipe_presets {
+                    let active = state.hf_recipe_input.trim().eq_ignore_ascii_case(preset);
                     let chip = ui.add(
                         Button::new(RichText::new(preset).small().color(if active {
                             tokens.text_primary
@@ -442,27 +479,120 @@ fn render_huggingface_install_card(
                         .corner_radius(CornerRadius::same(6)),
                     );
                     if chip.clicked() {
-                        state.hf_quant_input = preset.to_owned();
+                        state.hf_recipe_input = preset.clone();
                     }
                 }
             });
             ui.add_space(6.0);
 
-            let preview = parse_huggingface_gguf_pull_request(
+            let preview = parse_huggingface_pull_request(
                 &state.hf_repo_input,
                 &state.hf_quant_input,
                 &state.hf_custom_name_input,
+                &state.hf_recipe_input,
+            );
+            let resolved_is_llamacpp = preview
+                .as_ref()
+                .ok()
+                .and_then(|req| req.recipe.as_ref())
+                .is_none_or(|r| r.as_str().eq_ignore_ascii_case("llamacpp"));
+
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(if resolved_is_llamacpp {
+                        "Quantization:"
+                    } else {
+                        "Variant (optional):"
+                    })
+                    .small()
+                    .color(tokens.text_secondary),
+                );
+                let quant_edit = ui.add(
+                    TextEdit::singleline(&mut state.hf_quant_input)
+                        .id_salt("kestrel_hf_quant_input")
+                        .desired_width(120.0)
+                        .hint_text(if resolved_is_llamacpp {
+                            "Q4_K_M"
+                        } else {
+                            "None"
+                        }),
+                );
+                quant_edit.widget_info(|| {
+                    WidgetInfo::labeled(Role::TextInput, true, "Model variant or quantization")
+                });
+                if resolved_is_llamacpp {
+                    for preset in ["Q4_K_M", "Q4_K_XL", "Q5_K_M", "Q6_K", "Q8_0"] {
+                        let active = state.hf_quant_input.trim().eq_ignore_ascii_case(preset);
+                        let chip = ui.add(
+                            Button::new(RichText::new(preset).small().color(if active {
+                                tokens.text_primary
+                            } else {
+                                tokens.text_secondary
+                            }))
+                            .fill(if active {
+                                ThemeTokens::surface_selected(dark_mode)
+                            } else {
+                                Color32::TRANSPARENT
+                            })
+                            .stroke(Stroke::new(1.0, tokens.border_subtle))
+                            .corner_radius(CornerRadius::same(6)),
+                        );
+                        if chip.clicked() {
+                            state.hf_quant_input = preset.to_owned();
+                        }
+                    }
+                }
+            });
+            ui.add_space(6.0);
+
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Custom name (optional):").small().color(tokens.text_secondary));
+                let name_edit = ui.add(
+                    TextEdit::singleline(&mut state.hf_custom_name_input)
+                        .id_salt("kestrel_hf_custom_name_input")
+                        .desired_width(220.0)
+                        .hint_text("Auto (user.<repo>)"),
+                );
+                name_edit.widget_info(|| {
+                    WidgetInfo::labeled(Role::TextInput, true, "Custom model name")
+                });
+            });
+            ui.add_space(6.0);
+
+            let preview = parse_huggingface_pull_request(
+                &state.hf_repo_input,
+                &state.hf_quant_input,
+                &state.hf_custom_name_input,
+                &state.hf_recipe_input,
             );
             if let Ok(ref req) = preview {
+                let recipe_lbl = req
+                    .recipe
+                    .as_ref()
+                    .map(|r| r.as_str())
+                    .unwrap_or("auto");
                 ui.label(
                     RichText::new(format!(
-                        "Will register as {} · checkpoint {}",
+                        "Will register as {} · checkpoint {} · recipe {recipe_lbl}",
                         req.model_id,
                         req.checkpoint.as_deref().unwrap_or("")
                     ))
                     .small()
                     .color(tokens.text_muted),
                 );
+                let repo_lower = state.hf_repo_input.to_ascii_lowercase();
+                if recipe_lbl.eq_ignore_ascii_case("llamacpp")
+                    && !repo_lower.contains("gguf")
+                {
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(
+                            "Note: repo name does not mention GGUF. For Safetensors repos switch Recipe to transformers (or use a -GGUF repo for llamacpp).",
+                        )
+                        .small()
+                        .color(tokens.status_warn),
+                    );
+                }
                 ui.add_space(6.0);
             }
             if let Some(ref err) = state.hf_install_error {

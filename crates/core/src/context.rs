@@ -912,7 +912,7 @@ pub fn assemble_context_adaptive(
     // Prompt Cache-Aware Context Management: keep volatile per-turn RAG excerpts in a separate
     // trailing system message rather than mutating `system_messages[0]`, preserving the stable
     // prefix for KV-cache hits across turns in llama.cpp / Lemonade.
-    let volatile_rag_message = if !rag_sections.is_empty() {
+    let mut volatile_rag_message = if !rag_sections.is_empty() {
         let rag_block = format!(
             "Relevant excerpts from shared project files:\n\n{}",
             rag_sections.join("\n\n")
@@ -996,12 +996,31 @@ pub fn assemble_context_adaptive(
 
     // Fast path: everything fits comfortably below the compression trigger.
     if system_tokens + turns_tokens <= trigger_tokens {
-        report.category_tokens.recent_history = turns_tokens;
+        let mut empty_summary: Option<ChatMessage> = None;
+        let mut empty_retrieved: Vec<(usize, usize, ChatMessage)> = Vec::new();
+        hard_fit_context_to_budget(
+            base_system_tokens,
+            tools_schema_tokens,
+            report.budget_tokens,
+            tok_profile,
+            &mut volatile_rag_message,
+            &mut empty_summary,
+            &mut empty_retrieved,
+            &mut turns,
+            &mut report,
+        );
+        report.category_tokens.rag_context = volatile_rag_message
+            .as_ref()
+            .map_or(0, |m| estimate_message_tokens_for_model(m, tok_profile));
+        report.category_tokens.recent_history = turns
+            .iter()
+            .map(|m| estimate_message_tokens_for_model(m, tok_profile))
+            .sum();
         if !turns.is_empty() {
             report.trace.push(ContextTraceEntry {
                 category: "recent_history".to_owned(),
                 label: format!("{} conversation message(s)", turns.len()),
-                tokens: turns_tokens,
+                tokens: report.category_tokens.recent_history,
                 disposition: ContextItemDisposition::Included,
                 reason: "Full active branch fits comfortably within trigger budget.".to_owned(),
             });
@@ -1034,19 +1053,12 @@ pub fn assemble_context_adaptive(
 
     // 3. Dynamic Context Budget + Selective History Retrieval + Context Compression.
     let split_at = turns.len().saturating_sub(config.recent_verbatim_messages);
-    let (older, recent) = turns.split_at(split_at);
-    let recent_tokens: usize = recent
+    let (older, recent_slice) = turns.split_at(split_at);
+    let mut recent_vec: Vec<ChatMessage> = recent_slice.to_vec();
+    let recent_tokens: usize = recent_vec
         .iter()
         .map(|m| estimate_message_tokens_for_model(m, tok_profile))
         .sum();
-    report.category_tokens.recent_history = recent_tokens;
-    report.trace.push(ContextTraceEntry {
-        category: "recent_history".to_owned(),
-        label: format!("Last {} message(s) verbatim", recent.len()),
-        tokens: recent_tokens,
-        disposition: ContextItemDisposition::Included,
-        reason: format!("Preserved verbatim tail for {} profile.", profile.label()),
-    });
 
     let remaining_for_history = budget.saturating_sub(system_tokens + recent_tokens);
 
@@ -1072,7 +1084,6 @@ pub fn assemble_context_adaptive(
             used_retrieval += msg_tokens;
         }
     }
-    report.category_tokens.retrieved_history = used_retrieval;
 
     let mut compressed_lines: Vec<String> = Vec::new();
     for (idx, msg) in older.iter().enumerate() {
@@ -1086,15 +1097,13 @@ pub fn assemble_context_adaptive(
         }
     }
 
-    let mut out = system_messages;
-    if let Some(rag_msg) = volatile_rag_message {
-        out.push(rag_msg);
-    }
-    if !compressed_lines.is_empty() {
+    // Only emit a compressed summary when there is genuine headroom; never force a 128-token
+    // summary on top of an already-overflowing prompt.
+    let mut summary_msg = if !compressed_lines.is_empty() && summary_reserve >= 32 {
         let mut summary_body = String::from(
             "[Compressed earlier conversation summary (full transcript preserved in SQLite):]\n",
         );
-        let max_summary_chars = (summary_reserve.max(128)) * 3;
+        let max_summary_chars = summary_reserve * 3;
         for line in compressed_lines {
             if summary_body.len() + line.len() + 1 > max_summary_chars {
                 summary_body.push_str("- ...");
@@ -1103,24 +1112,75 @@ pub fn assemble_context_adaptive(
             summary_body.push_str(&line);
             summary_body.push('\n');
         }
-        let summary_msg = ChatMessage::text(MessageRole::System, summary_body);
-        let summary_tokens = estimate_message_tokens_for_model(&summary_msg, tok_profile);
-        report.category_tokens.compressed_summary = summary_tokens;
-        report.trace.push(ContextTraceEntry {
-            category: "summary".to_owned(),
-            label: format!("Compressed {} older message(s)", report.compressed_messages),
-            tokens: summary_tokens,
-            disposition: ContextItemDisposition::Compressed,
-            reason: "Older low-overlap turns condensed to stay within context budget.".to_owned(),
-        });
-        out.push(summary_msg);
-    }
+        let msg = ChatMessage::text(MessageRole::System, summary_body);
+        Some(msg)
+    } else {
+        None
+    };
 
     let mut selected_sorted: Vec<(usize, usize)> = selected_older.into_iter().collect();
     selected_sorted.sort_unstable_by_key(|(idx, _)| *idx);
-    report.retrieved_historical_messages = selected_sorted.len();
-    for (idx, score) in selected_sorted {
-        let msg = older[idx].clone();
+    let mut retrieved_entries: Vec<(usize, usize, ChatMessage)> = selected_sorted
+        .into_iter()
+        .map(|(idx, score)| (idx, score, older[idx].clone()))
+        .collect();
+
+    // 4. Hard-fit guardrail: deterministically drop lowest-priority optional sections, then older
+    //    messages from `recent`, and finally truncate oversized non-latest-user messages (e.g. a
+    //    runaway 80-item assistant reply) so the prompt fits the model window whenever physically
+    //    possible.
+    hard_fit_context_to_budget(
+        base_system_tokens,
+        tools_schema_tokens,
+        report.budget_tokens,
+        tok_profile,
+        &mut volatile_rag_message,
+        &mut summary_msg,
+        &mut retrieved_entries,
+        &mut recent_vec,
+        &mut report,
+    );
+
+    report.category_tokens.rag_context = volatile_rag_message
+        .as_ref()
+        .map_or(0, |m| estimate_message_tokens_for_model(m, tok_profile));
+    report.category_tokens.compressed_summary = summary_msg
+        .as_ref()
+        .map_or(0, |m| estimate_message_tokens_for_model(m, tok_profile));
+    report.category_tokens.retrieved_history = retrieved_entries
+        .iter()
+        .map(|(_, _, m)| estimate_message_tokens_for_model(m, tok_profile))
+        .sum();
+    report.category_tokens.recent_history = recent_vec
+        .iter()
+        .map(|m| estimate_message_tokens_for_model(m, tok_profile))
+        .sum();
+    report.retrieved_historical_messages = retrieved_entries.len();
+
+    report.trace.push(ContextTraceEntry {
+        category: "recent_history".to_owned(),
+        label: format!("Last {} message(s) preserved", recent_vec.len()),
+        tokens: report.category_tokens.recent_history,
+        disposition: ContextItemDisposition::Included,
+        reason: format!("Preserved tail for {} profile.", profile.label()),
+    });
+
+    let mut out = system_messages;
+    if let Some(rag_msg) = volatile_rag_message {
+        out.push(rag_msg);
+    }
+    if let Some(s_msg) = summary_msg {
+        report.trace.push(ContextTraceEntry {
+            category: "summary".to_owned(),
+            label: format!("Compressed {} older message(s)", report.compressed_messages),
+            tokens: report.category_tokens.compressed_summary,
+            disposition: ContextItemDisposition::Compressed,
+            reason: "Older low-overlap turns condensed to stay within context budget.".to_owned(),
+        });
+        out.push(s_msg);
+    }
+
+    for (idx, score, msg) in retrieved_entries {
         let tok = estimate_message_tokens_for_model(&msg, tok_profile);
         report.trace.push(ContextTraceEntry {
             category: "retrieved_history".to_owned(),
@@ -1131,7 +1191,7 @@ pub fn assemble_context_adaptive(
         });
         out.push(msg);
     }
-    out.extend(recent.iter().cloned());
+    out.extend(recent_vec);
     let out = crate::chat_service::normalize_system_messages(out);
 
     let msg_tokens: usize = out
@@ -1192,6 +1252,207 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
         out.push(ch);
     }
     out
+}
+
+fn truncate_head_tail(s: &str, max_chars: usize) -> String {
+    const MARKER: &str = "\n\n[...truncated to fit model context...]\n\n";
+    let total = s.chars().count();
+    if total <= max_chars {
+        return s.to_owned();
+    }
+    if max_chars < 64 {
+        return "[omitted to fit model context]".to_owned();
+    }
+    let avail = max_chars.saturating_sub(MARKER.chars().count());
+    let head_len = avail * 60 / 100;
+    let tail_len = avail.saturating_sub(head_len);
+    let head: String = s.chars().take(head_len).collect();
+    let tail: String = s
+        .chars()
+        .rev()
+        .take(tail_len)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    format!("{head}{MARKER}{tail}")
+}
+
+/// Deterministic hard-fit guardrail ensuring assembled context respects `budget_tokens`
+/// whenever the immutable prefix (`system_messages` + `tools_schema`) and latest user message fit.
+#[expect(clippy::too_many_arguments)]
+fn hard_fit_context_to_budget(
+    base_system_tokens: usize,
+    tools_schema_tokens: usize,
+    budget_tokens: usize,
+    tok_profile: TokenizerProfile,
+    volatile_rag: &mut Option<ChatMessage>,
+    summary_msg: &mut Option<ChatMessage>,
+    retrieved: &mut Vec<(usize, usize, ChatMessage)>,
+    recent: &mut Vec<ChatMessage>,
+    report: &mut ContextAssemblyReport,
+) {
+    let total_tokens = |rag: &Option<ChatMessage>,
+                        sum: &Option<ChatMessage>,
+                        ret: &[(usize, usize, ChatMessage)],
+                        rec: &[ChatMessage]| {
+        base_system_tokens
+            .saturating_add(tools_schema_tokens)
+            .saturating_add(
+                rag.as_ref()
+                    .map_or(0, |m| estimate_message_tokens_for_model(m, tok_profile)),
+            )
+            .saturating_add(
+                sum.as_ref()
+                    .map_or(0, |m| estimate_message_tokens_for_model(m, tok_profile)),
+            )
+            .saturating_add(
+                ret.iter()
+                    .map(|(_, _, m)| estimate_message_tokens_for_model(m, tok_profile))
+                    .sum::<usize>(),
+            )
+            .saturating_add(
+                rec.iter()
+                    .map(|m| estimate_message_tokens_for_model(m, tok_profile))
+                    .sum::<usize>(),
+            )
+    };
+
+    // 1. Drop lowest-scoring retrieved older messages first.
+    while total_tokens(volatile_rag, summary_msg, retrieved, recent) > budget_tokens
+        && !retrieved.is_empty()
+    {
+        if let Some((drop_pos, _)) = retrieved
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, (idx, score, _))| (*score, *idx))
+        {
+            let (idx, _, msg) = retrieved.remove(drop_pos);
+            let tok = estimate_message_tokens_for_model(&msg, tok_profile);
+            report.trace.push(ContextTraceEntry {
+                category: "retrieved_history".to_owned(),
+                label: format!("Turn #{} ({})", idx + 1, msg.role.as_str()),
+                tokens: tok,
+                disposition: ContextItemDisposition::Pruned,
+                reason: "Dropped lower-relevance retrieved history to fit context budget."
+                    .to_owned(),
+            });
+        } else {
+            break;
+        }
+    }
+
+    // 2. Drop compressed summary if still over budget.
+    if total_tokens(volatile_rag, summary_msg, retrieved, recent) > budget_tokens
+        && let Some(msg) = summary_msg.take()
+    {
+        let tok = estimate_message_tokens_for_model(&msg, tok_profile);
+        report.trace.push(ContextTraceEntry {
+            category: "summary".to_owned(),
+            label: "Compressed older summary".to_owned(),
+            tokens: tok,
+            disposition: ContextItemDisposition::Pruned,
+            reason: "Dropped compressed history summary to keep latest turn within budget."
+                .to_owned(),
+        });
+    }
+
+    // 3. Drop volatile RAG excerpts if still over budget.
+    if total_tokens(volatile_rag, summary_msg, retrieved, recent) > budget_tokens
+        && let Some(msg) = volatile_rag.take()
+    {
+        let tok = estimate_message_tokens_for_model(&msg, tok_profile);
+        report.injected_rag_chunks = 0;
+        report.trace.push(ContextTraceEntry {
+            category: "rag".to_owned(),
+            label: "Shared project RAG excerpts".to_owned(),
+            tokens: tok,
+            disposition: ContextItemDisposition::Pruned,
+            reason: "Dropped volatile RAG excerpts to keep latest turn within context budget."
+                .to_owned(),
+        });
+    }
+
+    // 4. Drop oldest messages from `recent` while preserving the latest User turn (and any tool
+    //    messages following it).
+    while total_tokens(volatile_rag, summary_msg, retrieved, recent) > budget_tokens {
+        let Some(latest_user_idx) = recent.iter().rposition(|m| m.role == MessageRole::User) else {
+            break;
+        };
+        if latest_user_idx == 0 {
+            break;
+        }
+        let remove_count = recent
+            .iter()
+            .enumerate()
+            .skip(1)
+            .take(latest_user_idx.saturating_sub(1))
+            .find(|(_, m)| m.role == MessageRole::User)
+            .map_or(latest_user_idx, |(idx, _)| idx)
+            .max(1);
+        let removed: Vec<_> = recent.drain(..remove_count).collect();
+        let tok: usize = removed
+            .iter()
+            .map(|m| estimate_message_tokens_for_model(m, tok_profile))
+            .sum();
+        report.trace.push(ContextTraceEntry {
+            category: "recent_history".to_owned(),
+            label: format!("Pruned {} recent message(s)", removed.len()),
+            tokens: tok,
+            disposition: ContextItemDisposition::Pruned,
+            reason: "Removed older message(s) from the recent tail to fit active context budget."
+                .to_owned(),
+        });
+    }
+
+    // 5. If still over budget (e.g. a single oversized assistant/tool message right before/after
+    //    the latest user prompt), head+tail truncate non-latest-user messages until it fits.
+    let max_trunc_passes = recent.len().saturating_mul(6).max(6);
+    for _ in 0..max_trunc_passes {
+        let cur_total = total_tokens(volatile_rag, summary_msg, retrieved, recent);
+        if cur_total <= budget_tokens {
+            break;
+        }
+        let latest_user_idx = recent.iter().rposition(|m| m.role == MessageRole::User);
+        let Some((target_idx, msg_tokens)) = recent
+            .iter()
+            .enumerate()
+            .filter(|(idx, m)| Some(*idx) != latest_user_idx && !m.content.is_empty())
+            .map(|(idx, m)| (idx, estimate_message_tokens_for_model(m, tok_profile)))
+            .max_by_key(|(_, tok)| *tok)
+        else {
+            break;
+        };
+        if msg_tokens <= 16 {
+            break;
+        }
+        let excess = cur_total.saturating_sub(budget_tokens);
+        let target_msg_tokens = msg_tokens.saturating_sub(excess).saturating_sub(16);
+        let current_chars = recent[target_idx].content.chars().count();
+        let scaled_chars = current_chars.saturating_mul(target_msg_tokens) / msg_tokens;
+        let max_chars = scaled_chars
+            .min(current_chars.saturating_mul(85) / 100)
+            .min(current_chars.saturating_sub(1));
+        let truncated = truncate_head_tail(&recent[target_idx].content, max_chars);
+        if truncated == recent[target_idx].content {
+            break;
+        }
+        let before = msg_tokens;
+        recent[target_idx].content = truncated;
+        let after = estimate_message_tokens_for_model(&recent[target_idx], tok_profile);
+        report.trace.push(ContextTraceEntry {
+            category: "recent_history".to_owned(),
+            label: format!(
+                "Truncated oversized {} message",
+                recent[target_idx].role.as_str()
+            ),
+            tokens: before.saturating_sub(after),
+            disposition: ContextItemDisposition::Pruned,
+            reason:
+                "Truncated head+tail of oversized non-latest-user message to fit context budget."
+                    .to_owned(),
+        });
+    }
 }
 
 fn tokenize_for_retrieval(text: &str) -> HashMap<String, usize> {

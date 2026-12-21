@@ -2,12 +2,13 @@
 //! `kestrel-storage`, and `kestrel-providers` with zero GUI (`egui`/`eframe`) dependencies.
 
 pub mod args;
+pub mod eval;
 pub mod paths;
 pub mod runtime;
 
 pub use args::{
-    ChatArgs, CliCommand, CliParseError, GlobalOptions, HELP_TEXT, ParsedCli, ToolApprovalPolicy,
-    parse_args,
+    ChatArgs, CliCommand, CliParseError, EvalArgs, GlobalOptions, HELP_TEXT, ParsedCli,
+    ToolApprovalPolicy, parse_args,
 };
 pub use paths::AppPaths;
 pub use runtime::{CliIo, CliRunError, run_cli};

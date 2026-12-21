@@ -64,7 +64,9 @@ pub fn render_projects_view(
             let pname = p.config.display_name.clone();
             p.models
                 .iter()
-                .filter(|m| m.downloaded || p.is_model_loaded(&m.id))
+                .filter(|m| {
+                    (m.downloaded || p.is_model_loaded(&m.id)) && m.is_text_generation_model()
+                })
                 .map(move |m| {
                     (
                         pid.clone(),

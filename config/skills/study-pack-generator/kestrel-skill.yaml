@@ -1,0 +1,22 @@
+schema_version: 1
+id: study-pack-generator
+version: 1.0.0
+category: learn
+task_types:
+  - other
+triggers:
+  - study
+  - caderno
+  - material
+  - guia
+tools:
+  - learn__generate_study_pack
+  - learn__retrieve_sources
+operations:
+  - generate
+  - summarize
+harness_ids:
+  - learn
+priority: 90
+loading: progressive
+estimated_tokens: 125

@@ -1,0 +1,29 @@
+schema_version: 1
+id: test-driven-fix
+version: 1.0.0
+category: coding
+task_types:
+  - debugging
+  - bug_fix
+triggers:
+  - bug
+  - fix
+  - erro
+  - error
+  - failing
+  - test
+tools:
+  - coding__read_file
+  - coding__propose_edit
+  - coding__run_command
+operations:
+  - analyze
+  - validate
+harness_ids:
+  - code
+priority: 88
+loading: progressive
+estimated_tokens: 120
+required_validations:
+  - reproduce_issue
+  - verify_fix

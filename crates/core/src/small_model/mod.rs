@@ -15,13 +15,13 @@ use serde::{Deserialize, Serialize};
 
 pub use profiles_cache_eval::{
     CacheableOperationKind, CachedResultEntry, DistillationDataset, DistillationExample,
-    DistillationValidationReport, EvalComparisonReport, EvalMetrics, EvalMode, EvalRunRecord,
-    EvalScenario, ExecutionPatternRecord, ExecutionResultCache, FailurePatternRecord,
-    InferenceOptimizationPlan, InferenceTelemetrySnapshot, LoraAdapterMetadata,
-    MemoryPressureLevel, ModelCalibrationProfile, ModelExecutionProfile, ModelProfileRegistry,
-    ReasoningStrategy, ResultCacheKey, RuntimePerformanceProfile, TelemetryMeasurement,
-    VerificationLevel, assess_memory_pressure, calibrate_model_from_runs, compare_eval_runs,
-    recommend_inference_plan, validate_distillation_dataset,
+    DistillationToolStep, DistillationValidationReport, EvalComparisonReport, EvalMetrics,
+    EvalMode, EvalRunRecord, EvalScenario, ExecutionPatternRecord, ExecutionResultCache,
+    FailurePatternRecord, InferenceOptimizationPlan, InferenceTelemetrySnapshot,
+    LoraAdapterMetadata, MemoryPressureLevel, ModelCalibrationProfile, ModelExecutionProfile,
+    ModelProfileRegistry, ReasoningStrategy, ResultCacheKey, RuntimePerformanceProfile,
+    TelemetryMeasurement, VerificationLevel, assess_memory_pressure, calibrate_model_from_runs,
+    compare_eval_runs, recommend_inference_plan, validate_distillation_dataset,
 };
 pub use prompt_and_memory::{
     AdaptivePromptBundle, AdaptivePromptInput, ExecutionPhase, ModelAssumption, PromptConciseness,

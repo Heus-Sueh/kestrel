@@ -3,7 +3,6 @@
 
 use std::fmt::Write as _;
 
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::artifacts::{ContentBlock, StructuredArtifactSpec};
@@ -74,65 +73,172 @@ pub struct SanitizedHtmlPreview {
     pub stripped_items: Vec<String>,
 }
 
-/// Sanitizes SVG strictly (`M11 §12.9`): strips `<script>`, `<foreignObject>`, `<iframe>`,
-/// `<object>`, `<embed>`, inline `on*` event handlers, `javascript:`/`data:text/html` URIs,
-/// and external `http(s)://` / `file://` href/xlink:href references.
+/// Sanitizes SVG strictly using a real XML tokenizer (`quick-xml`) rather than regexes
+/// (`M11 §12.9`): strips `<script>`, `<foreignObject>`, `<iframe>`, `<object>`, `<embed>`,
+/// inline `on*` event handlers, `javascript:`/`vbscript:`/`data:text/html` URIs, and external
+/// `http(s)://`/`file://` references on `href`/`xlink:href`/`src`.
 pub fn sanitize_svg(raw_svg: &str) -> Result<SanitizedSvgResult, WorkToolError> {
+    use quick_xml::events::{BytesStart, Event as XmlEvent};
+    use quick_xml::{Reader as XmlReader, Writer as XmlWriter};
+    use std::io::Cursor;
+
     if raw_svg.len() > 4 * 1024 * 1024 {
         return Err(WorkToolError::SecurityViolation(
             "SVG exceeds 4 MiB safety limit".to_owned(),
         ));
     }
-    if !raw_svg.to_ascii_lowercase().contains("<svg") {
+
+    let mut reader = XmlReader::from_str(raw_svg);
+    reader.config_mut().trim_text(false);
+    let mut writer = XmlWriter::new(Cursor::new(Vec::with_capacity(raw_svg.len())));
+    let mut buf = Vec::new();
+    let mut stripped = Vec::new();
+    let mut record_stripped = |label: &str| {
+        if !stripped.iter().any(|s: &String| s == label) {
+            stripped.push(label.to_owned());
+        }
+    };
+
+    let mut saw_svg_root = false;
+    let mut skip_depth: usize = 0;
+
+    let filter_attrs = |e: &BytesStart<'_>, record: &mut dyn FnMut(&str)| -> BytesStart<'static> {
+        let mut clean = BytesStart::new(e.name().as_ref().to_owned());
+        for attr in e.attributes().flatten() {
+            let key_cow = attr.key.as_ref().to_owned();
+            let key_lower = key_cow.to_ascii_lowercase();
+            let val_cow = attr
+                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                .map(|c| c.into_owned())
+                .unwrap_or_else(|_| attr.value.clone().into_owned());
+            let val_trim_lower = val_cow.trim().to_ascii_lowercase();
+
+            if key_lower.starts_with("on") {
+                record("inline event handler");
+                continue;
+            }
+            if matches!(key_lower.as_str(), "href" | "xlink:href" | "src") {
+                if val_trim_lower.starts_with("javascript:")
+                    || val_trim_lower.starts_with("vbscript:")
+                {
+                    record("javascript URI");
+                    continue;
+                }
+                if val_trim_lower.starts_with("data:text/html")
+                    || val_trim_lower.starts_with("data:image/svg+xml")
+                {
+                    record("unsafe data URI");
+                    continue;
+                }
+                if val_trim_lower.starts_with("http://")
+                    || val_trim_lower.starts_with("https://")
+                    || val_trim_lower.starts_with("file://")
+                    || val_trim_lower.starts_with("//")
+                {
+                    record("external resource URL");
+                    continue;
+                }
+            }
+            if key_lower == "style"
+                && (val_trim_lower.contains("javascript:")
+                    || val_trim_lower.contains("expression(")
+                    || val_trim_lower.contains("http://")
+                    || val_trim_lower.contains("https://")
+                    || val_trim_lower.contains("file://"))
+            {
+                record("unsafe inline style");
+                continue;
+            }
+            clean.push_attribute((key_cow.as_str(), val_cow.as_str()));
+        }
+        clean
+    };
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(XmlEvent::Start(ref e)) => {
+                let name = e.name().as_ref().to_ascii_lowercase();
+                if skip_depth > 0 {
+                    skip_depth += 1;
+                } else if let Some(label) = forbidden_svg_element_label(&name) {
+                    record_stripped(label);
+                    skip_depth = 1;
+                } else {
+                    if name == "svg" || name.ends_with(":svg") {
+                        saw_svg_root = true;
+                    }
+                    let clean = filter_attrs(e, &mut record_stripped);
+                    let _ = writer.write_event(XmlEvent::Start(clean));
+                }
+            }
+            Ok(XmlEvent::Empty(ref e)) => {
+                let name = e.name().as_ref().to_ascii_lowercase();
+                if skip_depth == 0 {
+                    if let Some(label) = forbidden_svg_element_label(&name) {
+                        record_stripped(label);
+                    } else {
+                        if name == "svg" || name.ends_with(":svg") {
+                            saw_svg_root = true;
+                        }
+                        let clean = filter_attrs(e, &mut record_stripped);
+                        let _ = writer.write_event(XmlEvent::Empty(clean));
+                    }
+                }
+            }
+            Ok(XmlEvent::End(ref e)) => {
+                if skip_depth > 0 {
+                    skip_depth -= 1;
+                } else {
+                    let _ = writer.write_event(XmlEvent::End(e.to_owned()));
+                }
+            }
+            Ok(XmlEvent::Eof) => break,
+            Ok(other) => {
+                if skip_depth == 0 {
+                    let _ = writer.write_event(other.into_owned());
+                }
+            }
+            Err(err) => {
+                return Err(WorkToolError::ArtifactValidation(format!(
+                    "malformed SVG XML rejected during sanitization: {err}"
+                )));
+            }
+        }
+        buf.clear();
+    }
+
+    if !saw_svg_root {
         return Err(WorkToolError::ArtifactValidation(
             "input does not contain a root <svg> element".to_owned(),
         ));
     }
 
-    let mut out = raw_svg.to_owned();
-    let mut stripped = Vec::new();
-
-    for (label, pattern) in [
-        ("script element", r"(?is)<script\b[^>]*>.*?</script>"),
-        (
-            "foreignObject element",
-            r"(?is)<foreignobject\b[^>]*>.*?</foreignobject>",
-        ),
-        ("iframe element", r"(?is)<iframe\b[^>]*>.*?</iframe>"),
-        ("object element", r"(?is)<object\b[^>]*>.*?</object>"),
-        ("embed element", r"(?is)<embed\b[^>]*?/?>"),
-        (
-            "inline event handler",
-            r#"(?i)\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)"#,
-        ),
-        (
-            "javascript URI",
-            r#"(?i)(?:xlink:)?href\s*=\s*["']\s*javascript:[^"']*["']"#,
-        ),
-        (
-            "unsafe data URI",
-            r#"(?i)(?:xlink:)?href\s*=\s*["']\s*data:text/html[^"']*["']"#,
-        ),
-        (
-            "external resource URL",
-            r#"(?i)(?:xlink:)?href\s*=\s*["']\s*(?:https?|file)://[^"']*["']"#,
-        ),
-    ] {
-        let re = Regex::new(pattern).expect("valid regex");
-        if re.is_match(&out) {
-            stripped.push(label.to_owned());
-            out = re.replace_all(&out, "").into_owned();
-        }
-    }
-
+    let sanitized_svg = String::from_utf8(writer.into_inner().into_inner())
+        .map_err(|e| WorkToolError::ArtifactValidation(format!("invalid UTF-8 in SVG: {e}")))?;
     Ok(SanitizedSvgResult {
-        sanitized_svg: out,
+        sanitized_svg,
         stripped_items: stripped,
     })
 }
 
-/// Sanitizes untrusted HTML for read-only sandboxed preview (`M11 §23`).
+fn forbidden_svg_element_label(tag_lower: &str) -> Option<&'static str> {
+    let local = tag_lower.rsplit(':').next().unwrap_or(tag_lower);
+    match local {
+        "script" => Some("script element"),
+        "foreignobject" => Some("foreignObject element"),
+        "iframe" => Some("iframe element"),
+        "object" => Some("object element"),
+        "embed" => Some("embed element"),
+        "handler" | "listener" => Some("script handler element"),
+        _ => None,
+    }
+}
+
+/// Sanitizes untrusted HTML for read-only sandboxed preview using `ammonia` (`html5ever`)
+/// rather than regexes (`M11 §23`).
 pub fn sanitize_html_for_preview(raw_html: &str) -> Result<SanitizedHtmlPreview, WorkToolError> {
+    use std::collections::HashSet;
+
     let policy = SandboxedPreviewPolicy::strict_static();
     if raw_html.len() > policy.max_bytes {
         return Err(WorkToolError::SecurityViolation(format!(
@@ -142,58 +248,55 @@ pub fn sanitize_html_for_preview(raw_html: &str) -> Result<SanitizedHtmlPreview,
         )));
     }
 
-    let mut out = raw_html.to_owned();
+    let lower = raw_html.to_ascii_lowercase();
     let mut stripped = Vec::new();
-
-    for (label, pattern) in [
-        ("script element", r"(?is)<script\b[^>]*>.*?</script>"),
-        ("iframe element", r"(?is)<iframe\b[^>]*>.*?</iframe>"),
-        ("object element", r"(?is)<object\b[^>]*>.*?</object>"),
-        ("embed element", r"(?is)<embed\b[^>]*?/?>"),
-        (
-            "meta refresh",
-            r#"(?is)<meta\b[^>]*http-equiv\s*=\s*['"]?refresh[^>]*>"#,
-        ),
-        ("base tag", r"(?is)<base\b[^>]*>"),
-        (
-            "inline event handler",
-            r#"(?i)\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)"#,
-        ),
-        (
-            "javascript URI",
-            r#"(?i)(?:href|src|action)\s*=\s*["']\s*javascript:[^"']*["']"#,
-        ),
-        (
-            "external script/link/img",
-            r#"(?i)\bsrc\s*=\s*["']\s*(?:https?|file)://[^"']*["']"#,
-        ),
+    for (label, needle) in [
+        ("script element", "<script"),
+        ("iframe element", "<iframe"),
+        ("object element", "<object"),
+        ("embed element", "<embed"),
+        ("base tag", "<base"),
+        ("meta refresh", "http-equiv"),
+        ("javascript URI", "javascript:"),
     ] {
-        let re = Regex::new(pattern).expect("valid regex");
-        if re.is_match(&out) {
+        if lower.contains(needle) {
             stripped.push(label.to_owned());
-            out = re.replace_all(&out, "").into_owned();
         }
     }
 
-    // Ensure strict CSP meta tag is present inside <head> or prepended.
+    let mut builder = ammonia::Builder::default();
+    let mut clean_content = HashSet::new();
+    for tag in ["script", "iframe", "object", "embed", "noscript", "svg"] {
+        clean_content.insert(tag);
+    }
+    builder.clean_content_tags(clean_content);
+    // Allow only inline `data:` URLs (no network http/https or local file:// fetches in preview).
+    let mut schemes = HashSet::new();
+    schemes.insert("data");
+    builder.url_schemes(schemes);
+    builder.link_rel(Some("noopener noreferrer"));
+    builder.add_generic_attributes(["id", "class"]);
+
+    let clean_body = builder.clean(raw_html).to_string();
     let csp_meta = format!(
         "<meta http-equiv=\"Content-Security-Policy\" content=\"{}\">",
         policy.csp
     );
-    if !out.contains("Content-Security-Policy") {
-        if let Some(pos) = out.to_ascii_lowercase().find("<head>") {
-            out.insert_str(pos + 6, &format!("\n  {csp_meta}\n"));
-        } else {
-            out = format!("{csp_meta}\n{out}");
-        }
-    }
+    let out = format!(
+        "<!doctype html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  {csp_meta}\n</head>\n<body>\n{clean_body}\n</body>\n</html>"
+    );
 
-    // Build readable static text fallback stripping tags & styles.
-    let re_style = Regex::new(r"(?is)<style\b[^>]*>.*?</style>").expect("valid regex");
-    let re_tags = Regex::new(r"(?is)<[^>]+>").expect("valid regex");
-    let no_style = re_style.replace_all(&out, " ");
-    let plain = re_tags
-        .replace_all(&no_style, " ")
+    // Readable static text fallback via ammonia with an empty tag allowlist.
+    let mut text_builder = ammonia::Builder::new();
+    text_builder.tags(HashSet::new());
+    let mut text_clean = HashSet::new();
+    for tag in ["script", "style", "iframe", "object", "embed", "noscript"] {
+        text_clean.insert(tag);
+    }
+    text_builder.clean_content_tags(text_clean);
+    let plain = text_builder
+        .clean(raw_html)
+        .to_string()
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
@@ -204,6 +307,152 @@ pub fn sanitize_html_for_preview(raw_html: &str) -> Result<SanitizedHtmlPreview,
         policy,
         stripped_items: stripped,
     })
+}
+
+/// Sanitizes a standalone HTML artifact (e.g., dashboards with inline `<style>`, `<svg>`, and
+/// `<table>`) using `ammonia` (`html5ever`) + strict CSP while blocking scripts, iframes,
+/// event handlers, external CDN fetches, and unsafe CSS.
+pub fn sanitize_html_document_artifact(raw_html: &str) -> Result<String, WorkToolError> {
+    use std::collections::HashSet;
+
+    let policy = SandboxedPreviewPolicy::strict_static();
+    if raw_html.len() > policy.max_bytes {
+        return Err(WorkToolError::SecurityViolation(format!(
+            "HTML artifact ({} bytes) exceeds size limit ({} bytes)",
+            raw_html.len(),
+            policy.max_bytes
+        )));
+    }
+
+    // Extract safe inline <style> blocks separately so ammonia doesn't drop them.
+    let mut safe_styles = Vec::new();
+    let lower = raw_html.to_ascii_lowercase();
+    let mut cursor = 0usize;
+    while let Some(rel_start) = lower[cursor..].find("<style") {
+        let start = cursor + rel_start;
+        let Some(tag_end_rel) = lower[start..].find('>') else {
+            break;
+        };
+        let body_start = start + tag_end_rel + 1;
+        let Some(close_rel) = lower[body_start..].find("</style>") else {
+            break;
+        };
+        let css = &raw_html[body_start..body_start + close_rel];
+        validate_safe_css(css)?;
+        safe_styles.push(css.trim().to_owned());
+        cursor = body_start + close_rel + "</style>".len();
+    }
+
+    let mut builder = ammonia::Builder::default();
+    let mut clean_content = HashSet::new();
+    for tag in ["script", "iframe", "object", "embed", "noscript", "style"] {
+        clean_content.insert(tag);
+    }
+    builder.clean_content_tags(clean_content);
+    builder.add_tags([
+        "header",
+        "nav",
+        "main",
+        "section",
+        "article",
+        "aside",
+        "footer",
+        "svg",
+        "g",
+        "rect",
+        "circle",
+        "ellipse",
+        "line",
+        "polyline",
+        "polygon",
+        "path",
+        "text",
+        "tspan",
+        "title",
+        "desc",
+        "defs",
+        "lineargradient",
+        "stop",
+    ]);
+    builder.add_generic_attributes(["id", "class"]);
+    builder.add_tag_attributes(
+        "svg",
+        [
+            "xmlns",
+            "viewbox",
+            "viewBox",
+            "width",
+            "height",
+            "role",
+            "aria-label",
+            "preserveaspectratio",
+            "preserveAspectRatio",
+        ],
+    );
+    for shape in [
+        "g", "rect", "circle", "ellipse", "line", "polyline", "polygon", "path", "text", "tspan",
+        "stop",
+    ] {
+        builder.add_tag_attributes(
+            shape,
+            [
+                "x",
+                "y",
+                "x1",
+                "y1",
+                "x2",
+                "y2",
+                "cx",
+                "cy",
+                "r",
+                "rx",
+                "ry",
+                "dx",
+                "dy",
+                "width",
+                "height",
+                "d",
+                "points",
+                "fill",
+                "fill-opacity",
+                "stroke",
+                "stroke-width",
+                "stroke-dasharray",
+                "opacity",
+                "font-size",
+                "font-family",
+                "font-weight",
+                "text-anchor",
+                "transform",
+                "offset",
+                "stop-color",
+            ],
+        );
+    }
+    let mut schemes = HashSet::new();
+    schemes.insert("data");
+    builder.url_schemes(schemes);
+    builder.link_rel(Some("noopener noreferrer"));
+
+    let body_source = if let (Some(bs), Some(be)) = (lower.find("<body"), lower.rfind("</body>")) {
+        let content_start = lower[bs..].find('>').map_or(bs, |off| bs + off + 1);
+        &raw_html[content_start..be]
+    } else {
+        raw_html
+    };
+    let clean_body = builder.clean(body_source).to_string();
+    let style_block = if safe_styles.is_empty() {
+        String::new()
+    } else {
+        format!("\n  <style>\n{}\n  </style>", safe_styles.join("\n"))
+    };
+    let csp_meta = format!(
+        "<meta http-equiv=\"Content-Security-Policy\" content=\"{}\">",
+        policy.csp
+    );
+    Ok(format!(
+        "<!doctype html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n  {csp_meta}{style_block}\n</head>\n<body>\n{clean_body}\n</body>\n</html>\n"
+    ))
 }
 
 /// Validates CSS constraints (rejects `@import url(http...)`, `expression(...)`, `javascript:`).

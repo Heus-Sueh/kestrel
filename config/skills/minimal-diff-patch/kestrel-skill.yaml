@@ -1,0 +1,23 @@
+schema_version: 1
+id: minimal-diff-patch
+version: 1.0.0
+category: coding
+task_types:
+  - coding
+  - debugging
+triggers:
+  - edit
+  - patch
+  - refatorar
+  - refactor
+tools:
+  - coding__read_file
+  - coding__propose_edit
+operations:
+  - transform
+  - validate
+harness_ids:
+  - code
+priority: 85
+loading: progressive
+estimated_tokens: 115

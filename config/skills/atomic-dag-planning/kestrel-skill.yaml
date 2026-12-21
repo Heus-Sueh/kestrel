@@ -1,0 +1,27 @@
+schema_version: 1
+id: atomic-dag-planning
+version: 1.0.0
+category: planning
+task_types:
+  - planning
+triggers:
+  - plan
+  - plano
+  - etapas
+  - dag
+tools:
+  - task__add
+  - task__complete
+  - task__modify
+  - task__fail_or_block
+  - task__remove
+operations:
+  - validate
+harness_ids:
+  - code
+  - work
+  - research
+  - learn
+priority: 80
+loading: progressive
+estimated_tokens: 120

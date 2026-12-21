@@ -713,3 +713,24 @@ fn diff_text_versions(
         limitation_note: None,
     }
 }
+
+/// Returns `true` when `bytes` is a valid DOCX archive containing basic styling,
+/// font defaults, page margins, and table borders in OOXML.
+#[must_use]
+pub fn has_styled_docx_ooxml(bytes: &[u8]) -> bool {
+    let Ok(mut archive) = zip::ZipArchive::new(std::io::Cursor::new(bytes)) else {
+        return false;
+    };
+    let mut styles = String::new();
+    let mut doc = String::new();
+    if let Ok(mut f) = archive.by_name("word/styles.xml") {
+        let _ = std::io::Read::read_to_string(&mut f, &mut styles);
+    }
+    if let Ok(mut f) = archive.by_name("word/document.xml") {
+        let _ = std::io::Read::read_to_string(&mut f, &mut doc);
+    }
+    styles.contains("<w:docDefaults>")
+        && styles.contains("<w:rFonts")
+        && doc.contains("<w:pgMar")
+        && doc.contains("<w:tblBorders>")
+}

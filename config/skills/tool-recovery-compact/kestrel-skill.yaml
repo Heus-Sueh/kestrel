@@ -1,0 +1,24 @@
+schema_version: 1
+id: tool-recovery-compact
+version: 1.0.0
+category: reliability
+task_types:
+  - other
+  - coding
+  - debugging
+triggers:
+  - retry
+  - malformed
+  - recovery
+  - invalid
+tools: []
+operations:
+  - validate
+harness_ids:
+  - code
+  - work
+  - research
+  - learn
+priority: 75
+loading: progressive
+estimated_tokens: 110

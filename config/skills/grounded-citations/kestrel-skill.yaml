@@ -1,0 +1,27 @@
+schema_version: 1
+id: grounded-citations
+version: 1.0.0
+category: research
+task_types:
+  - research
+triggers:
+  - search
+  - pesquise
+  - fonte
+  - source
+  - cite
+  - citação
+tools:
+  - web__search
+  - web__fetch_page
+operations:
+  - inspect
+  - summarize
+  - validate
+harness_ids:
+  - research
+priority: 95
+loading: progressive
+estimated_tokens: 130
+required_validations:
+  - source_provenance

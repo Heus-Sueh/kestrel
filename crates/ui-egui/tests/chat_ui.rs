@@ -198,6 +198,7 @@ fn chat_view_renders_markdown_collapsible_reasoning_actions_and_stats() {
         tokens_per_second: Some(52.3),
     });
 
+    state.settings.advanced_mode = true;
     state.apply_control_event(ControlEvent::ConversationLoaded {
         conversation: sample_conversation("c1", "gemma-4"),
         messages: vec![u1, a1],
@@ -221,7 +222,11 @@ fn chat_view_renders_markdown_collapsible_reasoning_actions_and_stats() {
     assert!(labels.iter().any(|l| l.contains("Copy message a1")));
     assert!(labels.iter().any(|l| l.contains("Edit message a1")));
     assert!(labels.iter().any(|l| l.contains("Regenerate message a1")));
-    assert!(labels.iter().any(|l| l.contains("Delete message a1")));
+    assert!(
+        labels
+            .iter()
+            .any(|l| l.contains("More actions for message a1"))
+    );
     assert!(labels.iter().any(|l| l.contains("52.3 tok/s")));
 
     // Click Regenerate -> emits RegenerateMessage.
@@ -1363,6 +1368,7 @@ fn assistant_stopped_badge_keeps_horizontal_spacing_from_model_header() {
         MessageStatus::Stopped,
     );
     assistant.model_id = Some(ModelId::new("Gemma-4-E4B-it-GGUF"));
+    state.settings.advanced_mode = true;
     state.apply_control_event(ControlEvent::ConversationLoaded {
         conversation: conv,
         messages: vec![assistant],

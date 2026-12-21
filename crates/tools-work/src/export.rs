@@ -177,6 +177,7 @@ fn parsed_document_to_spec(
             headers: tbl.headers.clone(),
             rows: tbl.rows.clone(),
             formulas: tbl.formulas.clone(),
+            column_types: Vec::new(),
         };
         if let Some(first) = sections.get_mut(idx) {
             first.blocks.push(block);

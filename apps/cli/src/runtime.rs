@@ -98,13 +98,13 @@ impl ProviderFactory for CliProviderFactory {
     }
 }
 
-struct HeadlessSession {
-    sqlite: Arc<SqliteStore>,
+pub(crate) struct HeadlessSession {
+    pub(crate) sqlite: Arc<SqliteStore>,
     skill_store: Arc<LocalSkillStore>,
     secret_store: Arc<StrictSecretStore>,
-    handle: CoreHandle,
+    pub(crate) handle: CoreHandle,
     join: JoinHandle<()>,
-    notify: Arc<Notify>,
+    pub(crate) notify: Arc<Notify>,
     providers: Vec<ProviderConfig>,
     conversations: Vec<ConversationSummary>,
     assistants: Vec<AssistantProfile>,
@@ -112,7 +112,7 @@ struct HeadlessSession {
 }
 
 impl HeadlessSession {
-    async fn start(paths: &AppPaths) -> Result<Self, CliRunError> {
+    pub(crate) async fn start(paths: &AppPaths) -> Result<Self, CliRunError> {
         let sqlite = Arc::new(SqliteStore::open(paths.db_path.clone())?);
         seed_default_providers_if_empty(sqlite.as_ref()).await?;
         let _ = seed_default_assistants_if_empty(sqlite.as_ref()).await;
@@ -134,6 +134,7 @@ impl HeadlessSession {
         .with_agent_events(sqlite.clone())
         .with_resources(sqlite.clone())
         .with_plans(sqlite.clone())
+        .with_learn(sqlite.clone())
         .with_vector_store(sqlite.clone())
         .with_working_memory(sqlite.clone())
         .with_artifact_versions(sqlite.clone())
@@ -235,7 +236,7 @@ impl HeadlessSession {
         })
     }
 
-    async fn shutdown(mut self) {
+    pub(crate) async fn shutdown(mut self) {
         let _ = self.handle.send_command(AppCommand::Shutdown);
         let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, async {
             while let Some(ev) = self.handle.recv_control().await {
@@ -254,7 +255,10 @@ impl HeadlessSession {
         let _ = self.sqlite.shutdown().await;
     }
 
-    fn resolve_provider(&self, requested: Option<&str>) -> Result<ProviderId, CliRunError> {
+    pub(crate) fn resolve_provider(
+        &self,
+        requested: Option<&str>,
+    ) -> Result<ProviderId, CliRunError> {
         if let Some(id) = requested {
             let pid = ProviderId::new(id);
             if self.providers.iter().any(|p| p.id == pid) {
@@ -272,7 +276,7 @@ impl HeadlessSession {
             .ok_or_else(|| CliRunError::CommandFailed("no providers configured".to_owned()))
     }
 
-    async fn fetch_models(
+    pub(crate) async fn fetch_models(
         &mut self,
         provider_id: &ProviderId,
         filter: ModelListFilter,
@@ -357,6 +361,9 @@ pub async fn run_cli(parsed: ParsedCli, io: &mut CliIo<'_>) -> Result<(), CliRun
             }
             return Ok(());
         }
+        CliCommand::Eval(args) => {
+            return crate::eval::cmd_eval(args, parsed.global.json, io).await;
+        }
         _ => {}
     }
 
@@ -365,7 +372,7 @@ pub async fn run_cli(parsed: ParsedCli, io: &mut CliIo<'_>) -> Result<(), CliRun
     let json_mode = parsed.global.json;
 
     let result = match parsed.command {
-        CliCommand::Help | CliCommand::Version => Ok(()),
+        CliCommand::Help | CliCommand::Version | CliCommand::Eval(_) => Ok(()),
         CliCommand::ProvidersList => cmd_providers_list(&session, json_mode, io),
         CliCommand::ProvidersProbe { provider } => {
             cmd_providers_probe(&mut session, provider.as_deref(), json_mode, io).await

@@ -145,13 +145,38 @@ pub fn render_workspace_diff_editor(
         StagedEditStatus::Pending | StagedEditStatus::Accepted
     );
 
-    // 1. Header: path, status badge, diff stats, and explicit file actions.
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        let file_name = edit.rel_path.rsplit('/').next().unwrap_or(&edit.rel_path);
-        ui.label(RichText::new(file_name).strong().color(tokens.text_primary))
-            .on_hover_text(&edit.rel_path);
+    // 1. Header: filename + Close diff on row 1, status badge + stats + actions on row 2.
+    // Separate rows avoid right_to_left colliding with left-side widgets inside horizontal_wrapped.
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let close_btn = ui.add(
+                Button::new(
+                    RichText::new("Close diff")
+                        .small()
+                        .color(tokens.text_secondary),
+                )
+                .frame(false),
+            );
+            close_btn.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Close diff view"));
+            if close_btn.clicked() {
+                state.staged_diff_selected_edit = None;
+            }
 
+            ui.add_space(8.0);
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                let file_name = edit.rel_path.rsplit('/').next().unwrap_or(&edit.rel_path);
+                ui.add(
+                    Label::new(RichText::new(file_name).strong().color(tokens.text_primary))
+                        .truncate(),
+                )
+                .on_hover_text(&edit.rel_path);
+            });
+        });
+    });
+
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
         let (status_bg, status_fg) = status_badge_colors(edit.status, tokens, dark_mode);
         ui.add(
             Tag::custom(
@@ -178,112 +203,112 @@ pub fn render_workspace_diff_editor(
             );
         }
 
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            let close_btn = ui.add(
-                Button::new(
-                    RichText::new("Close diff")
-                        .small()
-                        .color(tokens.text_secondary),
+        if is_pending {
+            let accept_btn = ui.add(FfButton::primary("Accept & Apply").small());
+            accept_btn.widget_info(|| {
+                WidgetInfo::labeled(
+                    Role::Button,
+                    true,
+                    format!("Accept and apply staged edit for {}", edit.rel_path),
                 )
-                .frame(false),
-            );
-            close_btn.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Close diff view"));
-            if close_btn.clicked() {
-                state.staged_diff_selected_edit = None;
+            });
+            if accept_btn.clicked() {
+                on_command(AppCommand::ApplyStagedEdit {
+                    edit_id: edit.id.clone(),
+                });
             }
 
-            if is_pending {
-                let reject_btn = ui.add(FfButton::new("Reject").small());
-                reject_btn.widget_info(|| {
-                    WidgetInfo::labeled(
-                        Role::Button,
-                        true,
-                        format!("Reject staged edit for {}", edit.rel_path),
-                    )
+            let reject_btn = ui.add(FfButton::new("Reject").small());
+            reject_btn.widget_info(|| {
+                WidgetInfo::labeled(
+                    Role::Button,
+                    true,
+                    format!("Reject staged edit for {}", edit.rel_path),
+                )
+            });
+            if reject_btn.clicked() {
+                on_command(AppCommand::RejectStagedEdit {
+                    edit_id: edit.id.clone(),
                 });
-                if reject_btn.clicked() {
-                    on_command(AppCommand::RejectStagedEdit {
-                        edit_id: edit.id.clone(),
-                    });
-                }
-
-                let accept_btn = ui.add(FfButton::primary("Accept & Apply").small());
-                accept_btn.widget_info(|| {
-                    WidgetInfo::labeled(
-                        Role::Button,
-                        true,
-                        format!("Accept and apply staged edit for {}", edit.rel_path),
-                    )
-                });
-                if accept_btn.clicked() {
-                    on_command(AppCommand::ApplyStagedEdit {
-                        edit_id: edit.id.clone(),
-                    });
-                }
-            } else if edit.status == StagedEditStatus::Applied {
-                let rollback_btn = ui.add(FfButton::new("Rollback").small());
-                rollback_btn.widget_info(|| {
-                    WidgetInfo::labeled(
-                        Role::Button,
-                        true,
-                        format!("Rollback applied edit for {}", edit.rel_path),
-                    )
-                });
-                if rollback_btn.clicked() {
-                    on_command(AppCommand::RollbackStagedEdit {
-                        edit_id: edit.id.clone(),
-                    });
-                }
             }
-        });
+        } else if edit.status == StagedEditStatus::Applied {
+            let rollback_btn = ui.add(FfButton::new("Rollback").small());
+            rollback_btn.widget_info(|| {
+                WidgetInfo::labeled(
+                    Role::Button,
+                    true,
+                    format!("Rollback applied edit for {}", edit.rel_path),
+                )
+            });
+            if rollback_btn.clicked() {
+                on_command(AppCommand::RollbackStagedEdit {
+                    edit_id: edit.id.clone(),
+                });
+            }
+        }
     });
 
     if !edit.description.trim().is_empty() {
-        ui.label(
-            RichText::new(&edit.description)
-                .small()
-                .color(tokens.text_secondary),
+        ui.add_space(6.0);
+        ui.add(
+            Label::new(
+                RichText::new(&edit.description)
+                    .small()
+                    .color(tokens.text_secondary),
+            )
+            .wrap(),
         );
     }
 
     if edit.status == StagedEditStatus::Conflict {
-        ui.add_space(4.0);
+        ui.add_space(6.0);
         Frame::NONE
             .fill(Color32::from_rgba_unmultiplied(239, 68, 68, 22))
             .stroke(Stroke::new(1.0, tokens.status_error))
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::symmetric(10, 8))
             .show(ui, |ui| {
-                ui.label(
-                    RichText::new(
-                        "Conflict detected: this file changed on disk since the edit was staged. Review carefully or ask the agent to regenerate.",
+                ui.set_width(ui.available_width());
+                ui.add(
+                    Label::new(
+                        RichText::new(
+                            "Conflict detected: this file changed on disk since the edit was staged. Review carefully or ask the agent to regenerate.",
+                        )
+                        .small()
+                        .color(tokens.status_error),
                     )
-                    .small()
-                    .color(tokens.status_error),
+                    .wrap(),
                 );
             });
     }
 
     // 2. Format-aware structural summary for binary/structured documents (never raw binary text diff).
     if edit.structural_diff_summary.is_some() || is_binary_office_path(&edit.rel_path) {
-        ui.add_space(8.0);
+        ui.add_space(10.0);
         Frame::NONE
             .fill(tokens.bg_elevated)
             .stroke(Stroke::new(1.0, tokens.border_subtle))
             .corner_radius(CornerRadius::same(10))
             .inner_margin(Margin::same(12))
             .show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.label(
                     RichText::new("Structured Document Diff")
                         .strong()
                         .color(tokens.text_primary),
                 );
-                ui.add_space(4.0);
+                ui.add_space(6.0);
                 let summary = edit.structural_diff_summary.as_deref().unwrap_or(
                     "Binary document changes are reviewed structurally rather than as raw text lines.",
                 );
-                ui.add(Label::new(RichText::new(summary).color(tokens.text_secondary)).wrap());
+                ScrollArea::vertical()
+                    .id_salt(Id::unique(("kestrel_struct_diff_scroll", edit.id.as_str())))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.add(
+                            Label::new(RichText::new(summary).color(tokens.text_secondary)).wrap(),
+                        );
+                    });
             });
         return;
     }

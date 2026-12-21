@@ -6,15 +6,17 @@ use egui::{
     WidgetInfo,
 };
 use fastframe_fonts::Weight;
-use fastframe_ui::{Button as FfButton, Tag};
+use fastframe_ui::{Button as FfButton, Tab, TabBar, Tag, tab_bar_styles};
 use kestrel_core::domain::{AssistantProfile, ModelId, ProviderId};
 use kestrel_core::events::AppCommand;
 
+use crate::components::{info_callout, search_field};
 use crate::icons::Icon;
-use crate::state::UiViewState;
+use crate::models_view::render_models_view;
+use crate::state::{AssistantsViewTab, UiViewState};
 use crate::theme::ThemeTokens;
 
-/// Renders the reusable Assistant Profiles view.
+/// Renders the unified `Assistants & Models` Workspace view.
 pub fn render_assistants_view(
     ui: &mut Ui,
     state: &mut UiViewState,
@@ -24,7 +26,7 @@ pub fn render_assistants_view(
     let is_editing = state.assistant_draft.is_some();
 
     ui.horizontal_wrapped(|ui| {
-        ui.heading(RichText::new("Assistants").color(tokens.text_primary));
+        ui.heading(RichText::new("Assistants & Models").color(tokens.text_primary));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let new_btn = ui
                 .add(
@@ -35,6 +37,7 @@ pub fn render_assistants_view(
                 .on_disabled_hover_text("Finish or cancel the current assistant form first");
             new_btn.widget_info(|| WidgetInfo::labeled(Role::Button, !is_editing, "New Assistant"));
             if new_btn.clicked() {
+                state.assistants_view_tab = AssistantsViewTab::Assistants;
                 state.begin_new_assistant();
             }
         });
@@ -42,11 +45,56 @@ pub fn render_assistants_view(
     ui.add_space(4.0);
     ui.label(
         RichText::new(
-            "Reusable assistant personas with custom system prompts, optional default models, and sampler presets.",
+            "Reusable assistant configuration presets wrapping any base model, paired with your local and remote model catalog.",
         )
         .color(tokens.text_secondary),
     );
-    ui.add_space(14.0);
+    ui.add_space(10.0);
+
+    let mut active_tab = match state.assistants_view_tab {
+        AssistantsViewTab::Assistants => 0usize,
+        AssistantsViewTab::Models => 1usize,
+    };
+    let tab_resp = TabBar::new("kestrel_assistants_models_tabs", &mut active_tab)
+        .style(&tab_bar_styles::Segmented)
+        .small()
+        .tab(Tab::new(format!("Assistants ({})", state.assistants.len())))
+        .tab(Tab::new("Base Models"))
+        .show(ui);
+    if tab_resp.changed {
+        state.assistants_view_tab = if active_tab == 0 {
+            AssistantsViewTab::Assistants
+        } else {
+            AssistantsViewTab::Models
+        };
+    }
+    ui.add_space(12.0);
+
+    if state.assistants_view_tab == AssistantsViewTab::Models {
+        render_models_view(ui, state, tokens, on_command);
+        return;
+    }
+
+    info_callout(
+        ui,
+        Icon::Info,
+        "Preset, not fine-tuning",
+        "Custom Assistants bundle instructions, preferred base model, and sampling parameters. They never alter model weights.",
+        tokens.accent_primary,
+        tokens,
+    );
+    ui.add_space(10.0);
+
+    if !state.assistants.is_empty() && state.assistant_draft.is_none() {
+        search_field(
+            ui,
+            &mut state.assistant_search_query,
+            "Filter assistants by name, description, or prompt…",
+            "Filter assistants",
+            tokens,
+        );
+        ui.add_space(10.0);
+    }
 
     // Collect known provider/model choices for the optional default model picker.
     let model_choices: Vec<(ProviderId, ModelId, String)> = state
@@ -56,13 +104,16 @@ pub fn render_assistants_view(
         .flat_map(|p| {
             let pid = p.config.id.clone();
             let pname = p.config.display_name.clone();
-            p.models.iter().map(move |m| {
-                (
-                    pid.clone(),
-                    m.id.clone(),
-                    format!("{} · {}", m.display_name, pname),
-                )
-            })
+            p.models
+                .iter()
+                .filter(|m| m.is_text_generation_model())
+                .map(move |m| {
+                    (
+                        pid.clone(),
+                        m.id.clone(),
+                        format!("{} · {}", m.display_name, pname),
+                    )
+                })
         })
         .collect();
 
@@ -98,9 +149,21 @@ pub fn render_assistants_view(
         return;
     }
 
-    let snapshot: Vec<AssistantProfile> = state.assistants.clone();
+    let query = state.assistant_search_query.trim().to_ascii_lowercase();
+    let snapshot: Vec<AssistantProfile> = state
+        .assistants
+        .iter()
+        .filter(|a| {
+            query.is_empty()
+                || a.name.to_ascii_lowercase().contains(&query)
+                || a.description.to_ascii_lowercase().contains(&query)
+                || a.system_prompt.to_ascii_lowercase().contains(&query)
+        })
+        .cloned()
+        .collect();
     let mut start_chat_for: Option<AssistantProfile> = None;
     let mut edit_for: Option<AssistantProfile> = None;
+    let mut duplicate_for: Option<AssistantProfile> = None;
     let mut delete_for: Option<(kestrel_core::domain::AssistantId, String)> = None;
 
     for assistant in &snapshot {
@@ -190,6 +253,18 @@ pub fn render_assistants_view(
                     edit_for = Some(assistant.clone());
                 }
 
+                let dup_btn = ui.add(FfButton::ghost("Duplicate").small());
+                dup_btn.widget_info(|| {
+                    WidgetInfo::labeled(
+                        Role::Button,
+                        true,
+                        format!("Duplicate assistant {}", assistant.name),
+                    )
+                });
+                if dup_btn.clicked() {
+                    duplicate_for = Some(assistant.clone());
+                }
+
                 let del_btn = ui.add(FfButton::destructive("Delete").small());
                 del_btn.widget_info(|| {
                     WidgetInfo::labeled(
@@ -215,6 +290,13 @@ pub fn render_assistants_view(
     }
     if let Some(profile) = edit_for {
         state.begin_edit_assistant(&profile);
+    }
+    if let Some(profile) = duplicate_for {
+        state.begin_edit_assistant(&profile);
+        if let Some(draft) = state.assistant_draft.as_mut() {
+            draft.editing_id = None;
+            draft.name = format!("{} (Copy)", profile.name);
+        }
     }
     if let Some((id, name)) = delete_for {
         state.request_delete_assistant(id, name);
@@ -246,6 +328,14 @@ fn render_assistant_editor_card(
             RichText::new(title)
                 .font(Weight::SemiBold.font_id(16.0 * state.settings.font_scale.clamp(0.85, 1.60)))
                 .color(tokens.text_primary),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(
+                "Sections: 1. Identity · 2. Model · 3. Instructions · 4. Knowledge · 5. Skills · 6. Tools · 7. Behavior · 8. Evaluation · 9. History",
+            )
+            .small()
+            .color(tokens.text_muted),
         );
         ui.add_space(10.0);
 

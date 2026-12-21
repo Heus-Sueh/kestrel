@@ -1,0 +1,22 @@
+schema_version: 1
+id: active-recall-quiz
+version: 1.0.0
+category: learn
+task_types:
+  - other
+triggers:
+  - quiz
+  - flashcard
+  - revisão
+  - review
+tools:
+  - learn__verify_submission
+  - learn__retrieve_sources
+operations:
+  - validate
+  - generate
+harness_ids:
+  - learn
+priority: 86
+loading: progressive
+estimated_tokens: 115

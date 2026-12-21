@@ -1183,3 +1183,43 @@ async fn lemonade_chat_stream_normalizes_multiple_or_late_system_messages_to_ind
     assert_eq!(msgs[1]["role"], "user");
     assert_eq!(msgs[1]["content"], "Hello Qwen3");
 }
+
+#[tokio::test]
+async fn lemonade_requires_explicit_vision_label_to_avoid_missing_mmproj_errors() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [
+                { "id": "user.LFM3-Omni-2B-Q4_K_M", "recipe": "llamacpp", "downloaded": true, "labels": ["chat", "custom"] },
+                { "id": "Qwen3.5-9B-GGUF", "recipe": "llamacpp", "downloaded": true, "labels": ["vision"] },
+                { "id": "LFM3-1.7B-GGUF", "recipe": "llamacpp", "downloaded": true, "labels": [] }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    let provider = LemonadeProvider::new(make_config(&server.uri(), "/v1"), None).unwrap();
+    let models = provider
+        .list_models(ModelListFilter::InstalledOnly, CancellationToken::new())
+        .await
+        .expect("list models");
+    let find = |id: &str| models.iter().find(|m| m.id.as_str() == id).unwrap();
+
+    // Unlabeled user GGUF models lack verified `mmproj` wiring and must stay `Unknown`.
+    assert_eq!(
+        find("user.LFM3-Omni-2B-Q4_K_M")
+            .capabilities
+            .supports_vision,
+        CapabilitySupport::Unknown
+    );
+    // Models carrying Lemonade's explicit `"vision"` label are advertised as `Supported`.
+    assert_eq!(
+        find("Qwen3.5-9B-GGUF").capabilities.supports_vision,
+        CapabilitySupport::Supported
+    );
+    assert_eq!(
+        find("LFM3-1.7B-GGUF").capabilities.supports_vision,
+        CapabilitySupport::Unknown
+    );
+}

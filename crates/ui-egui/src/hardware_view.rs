@@ -5,6 +5,7 @@ use egui::{
     Align, CornerRadius, Frame, Layout, Margin, RichText, Role, Sense, Stroke, Ui, WidgetInfo,
 };
 use kestrel_core::events::AppCommand;
+use kestrel_core::routing::{MemoryFitStatus, build_hardware_advisor_report};
 
 use crate::models_view::format_bytes_human;
 use crate::state::UiViewState;
@@ -263,6 +264,133 @@ pub fn render_hardware_settings(
                     }
                 });
                 ui.add_space(10.0);
+            }
+        });
+
+        ui.add_space(12.0);
+
+        // 4. M12 Analytical Hardware & Model Advisor (pure read-only projection over cached state).
+        let target_ctx = state.hardware.advisor_target_ctx.unwrap_or(8_192);
+        let cached_models: Vec<_> = state
+            .providers
+            .get(&provider_id)
+            .map(|p| p.models.clone())
+            .unwrap_or_default();
+        let advisor = build_hardware_advisor_report(
+            sys,
+            state.hardware.system_stats.as_ref(),
+            &cached_models,
+            target_ctx,
+        );
+        card_frame(tokens, tokens.border_subtle).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("Model Fit & Hardware Advisor")
+                        .strong()
+                        .color(tokens.text_primary),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    for (label, ctx_val) in [
+                        ("32k", 32_768u32),
+                        ("16k", 16_384),
+                        ("8k", 8_192),
+                        ("4k", 4_096),
+                    ] {
+                        let selected = target_ctx == ctx_val;
+                        let resp = ui.selectable_label(selected, label);
+                        resp.widget_info(|| {
+                            WidgetInfo::labeled(
+                                Role::Button,
+                                true,
+                                format!("Estimate fit at {label} context"),
+                            )
+                        });
+                        if resp.clicked() {
+                            state.hardware.advisor_target_ctx = Some(ctx_val);
+                        }
+                    }
+                    ui.label(RichText::new("Context:").small().color(tokens.text_muted));
+                });
+            });
+            ui.add_space(6.0);
+
+            for alert in &advisor.alerts {
+                ui.label(
+                    RichText::new(format!("• {alert}"))
+                        .small()
+                        .color(tokens.status_warn),
+                );
+            }
+            if let Some(ref pair) = advisor.speculative_pair {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Speculative pairing: {} + {} draft ({})",
+                        pair.target_model_id.as_str(),
+                        pair.draft_model_id.as_str(),
+                        pair.rationale
+                    ))
+                    .small()
+                    .color(tokens.status_ok),
+                );
+            }
+            ui.add_space(8.0);
+
+            if advisor.model_estimates.is_empty() {
+                ui.label(
+                    RichText::new("No downloaded chat models cached yet.")
+                        .small()
+                        .color(tokens.text_muted),
+                );
+            } else {
+                for est in &advisor.model_estimates {
+                    let badge_color = match est.fit_status {
+                        MemoryFitStatus::FitsGpu => tokens.status_ok,
+                        MemoryFitStatus::PartialOffload | MemoryFitStatus::RamOnly => {
+                            tokens.status_warn
+                        }
+                        MemoryFitStatus::OverflowRisk => tokens.status_error,
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(&est.display_name)
+                                .small()
+                                .strong()
+                                .color(tokens.text_primary),
+                        );
+                        let badge = ui.add(
+                            fastframe_ui::Tag::custom(
+                                est.fit_status.label(),
+                                tokens.bg_sidebar,
+                                badge_color,
+                                tokens.border_subtle,
+                            )
+                            .small(),
+                        );
+                        badge.widget_info(|| {
+                            WidgetInfo::labeled(
+                                Role::Label,
+                                true,
+                                format!("{} fit: {}", est.display_name, est.fit_status.label()),
+                            )
+                        });
+                        ui.label(
+                            RichText::new(format!(
+                                "≈ {} (weights {} + KV {}) · rec {}k · {}",
+                                format_bytes_human(est.total_bytes),
+                                format_bytes_human(est.weights_bytes),
+                                format_bytes_human(est.kv_cache_bytes),
+                                est.recommended_ctx / 1024,
+                                est.recommended_quant,
+                            ))
+                            .small()
+                            .monospace()
+                            .color(tokens.text_secondary),
+                        );
+                    });
+                    ui.add_space(4.0);
+                }
             }
         });
     }

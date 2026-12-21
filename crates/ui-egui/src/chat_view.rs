@@ -15,23 +15,29 @@ use egui::{
 use fastframe_ui::{
     Attachment, Disclosure, DragStyle, DropConfiguration, DropState, Size, drag_styles,
 };
-use fastframe_ui_editor::{CodeEditor, Language};
 use kestrel_core::chat_service::unix_timestamp_secs;
 use kestrel_core::domain::{
     CapabilitySupport, ConversationId, ExportFormat, InferenceStats, MessageId, MessageRole,
-    MessageStatus, ModelId, ProviderId, TokenUsage,
+    MessageStatus, ModelId, ProviderId,
 };
 use kestrel_core::events::{AppCommand, ToolActivityPhase};
 use kestrel_core::export::suggested_export_filename;
 
-use crate::activity_view::{ActivityCardActions, render_activity_card};
+use crate::activity_view::{
+    ActivityCardActions, render_approval_status_card, render_developer_trace_panel,
+    render_execution_error_card, render_inference_metrics_panel, render_tool_activity_group,
+};
 use crate::icons::{Icon, icon_atom};
 use crate::markdown::{MarkdownBlockCache, MarkdownRenderStyle};
 use crate::plan_view::render_execution_plan_card;
 use crate::resource_view::render_message_resource_blocks;
 use crate::state::{AgentPanelTab, QuickStreamStatus, UiViewState};
-use crate::theme::{KestrelCodeEditorStyle, ThemeTokens};
+use crate::theme::ThemeTokens;
 use crate::virtual_list::VirtualLayoutKey;
+use kestrel_core::presentation::{
+    ApprovalRequestView, DeveloperTraceView, InferenceMetricsView, VisibilityMode,
+    project_task_group, translate_execution_error,
+};
 
 const MAX_CHAT_WIDTH: f32 = 760.0;
 const COMPACT_HEIGHT_THRESHOLD: f32 = 360.0;
@@ -56,6 +62,7 @@ fn user_facing_tool_summary(raw: &str) -> &str {
 struct SkillMention {
     range: Range<usize>,
     query: String,
+    trigger: char,
 }
 
 fn skill_mention_at_cursor(text: &str, cursor_char: usize) -> Option<SkillMention> {
@@ -64,14 +71,20 @@ fn skill_mention_at_cursor(text: &str, cursor_char: usize) -> Option<SkillMentio
         .nth(cursor_char)
         .map_or(text.len(), |(byte, _)| byte);
     let before_cursor = &text[..cursor_byte];
-    let mention_start = before_cursor.rfind('@')?;
+    // Support canonical `$slug` (Skills) alongside backward-compatible `@slug`.
+    let mention_start = before_cursor
+        .rfind('$')
+        .into_iter()
+        .chain(before_cursor.rfind('@'))
+        .max()?;
+    let trigger = text[mention_start..].chars().next()?;
     if let Some(previous) = text[..mention_start].chars().next_back()
         && !(previous.is_whitespace() || "([{,;".contains(previous))
     {
         return None;
     }
 
-    let query = &text[mention_start + 1..cursor_byte];
+    let query = &text[mention_start + trigger.len_utf8()..cursor_byte];
     if !query
         .chars()
         .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
@@ -86,6 +99,7 @@ fn skill_mention_at_cursor(text: &str, cursor_char: usize) -> Option<SkillMentio
     Some(SkillMention {
         range: mention_start..cursor_byte + suffix_len,
         query: query.to_ascii_lowercase(),
+        trigger,
     })
 }
 
@@ -442,15 +456,13 @@ fn render_agent_panel_toggle(ui: &mut Ui, state: &mut UiViewState, tokens: &Them
     } else {
         tokens.text_secondary
     };
-    let response = ui
-        .add(
-            fastframe_ui::Button::icon_only(Icon::Tabs.image(icon_color, 15.0))
-                .small()
-                .selected(state.agent_panel_open)
-                .accessibility_label(access_label)
-                .tooltip(tooltip),
-        )
-        .on_hover_text(tooltip);
+    let response = ui.add(
+        fastframe_ui::Button::icon_only(Icon::Columns2.image(icon_color, 15.0))
+            .small()
+            .selected(state.agent_panel_open)
+            .accessibility_label(access_label)
+            .tooltip(tooltip),
+    );
     if response.clicked() {
         state.agent_panel_open = !state.agent_panel_open;
         if state.agent_panel_open && state.agent_panel_tab == AgentPanelTab::Files {
@@ -603,15 +615,13 @@ fn render_active_conversation_header_contents(
             } else {
                 tokens.text_secondary
             };
-            let params_btn = ui
-                .add(
-                    fastframe_ui::Button::icon_only(Icon::Sliders.image(params_icon_color, 15.0))
-                        .small()
-                        .selected(params_open)
-                        .accessibility_label("Toggle conversation parameters")
-                        .tooltip("Chat instructions & parameters"),
-                )
-                .on_hover_text("Chat instructions & parameters");
+            let params_btn = ui.add(
+                fastframe_ui::Button::icon_only(Icon::Sliders.image(params_icon_color, 15.0))
+                    .small()
+                    .selected(params_open)
+                    .accessibility_label("Toggle conversation parameters")
+                    .tooltip("Chat instructions & parameters"),
+            );
             if params_btn.clicked() {
                 state.active_chat.params_drawer_open = !state.active_chat.params_drawer_open;
             }
@@ -1093,9 +1103,12 @@ fn render_message_stream(
                                             &mut cancel_edit,
                                         );
                                     } else if !content.is_empty() {
-                                        let _ = md_cache.render_message(
+                                        let md_resp = md_cache.render_message(
                                             ui, tokens, &msg_id, rev, &content, md_style,
                                         );
+                                        if let Some(url) = md_resp.opened_url {
+                                            pending_cmds.push(AppCommand::OpenExternalUrl { url });
+                                        }
                                     }
                                     if !is_editing_this {
                                         let msg_snapshot =
@@ -1171,136 +1184,65 @@ fn render_message_stream(
                 }
 
                 if role == MessageRole::Tool {
-                    let is_err = msg_metadata
-                        .get("is_error")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    let mut expanded = state.expanded_tool_messages.contains(&msg_id);
-                    let activity = conv_id.as_ref().and_then(|conversation_id| {
-                        msg_metadata
-                            .get("tool_call_id")
-                            .and_then(|value| value.as_str())
-                            .and_then(|call_id| {
-                                state
-                                    .tool_activity
-                                    .get(&(conversation_id.clone(), call_id.to_owned()))
+                    // Task 97210 / Chat Presentation Layer: MessageRole::Tool rows are always
+                    // merged into the owning AssistantTurn's ToolActivityGroup (never standalone).
+                    return;
+                }
+
+                let vis_mode = VisibilityMode::from_advanced_mode(state.settings.advanced_mode);
+                let is_advanced = vis_mode == VisibilityMode::Advanced;
+
+                let conv_has_agent_task = conv_id.as_ref().is_some_and(|cid| {
+                    state.agent_task_order.iter().any(|tid| {
+                        state
+                            .agent_tasks
+                            .get(tid)
+                            .is_some_and(|t| t.session_id.as_ref() == Some(cid))
+                    })
+                });
+                let has_tool_calls = msg_metadata
+                    .get("tool_calls")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|a| !a.is_empty());
+
+                // Fold empty intermediate multi-round Assistant(tool_calls) rows cleanly:
+                // - When the conversation already has an AgentTask card (`Completed (N actions)`),
+                //   skip intermediate tool-call-only rows completely in Simple Mode (avoiding
+                //   duplicate `Tool activity` cards and noisy repeated `> Reasoning` buttons).
+                // - Without an AgentTask, preserve legacy `tool_activity` rows (e.g. standalone MCP).
+                let has_legacy_tool_activity = conv_id.as_ref().is_some_and(|cid| {
+                    msg_metadata
+                        .get("tool_calls")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|calls| {
+                            calls.iter().any(|call| {
+                                call.get("id")
+                                    .and_then(|v| v.as_str())
+                                    .is_some_and(|id| {
+                                        state
+                                            .tool_activity
+                                            .contains_key(&(cid.clone(), id.to_owned()))
+                                    })
                             })
-                    });
-                    let tool_title = activity
-                        .map(|item| user_facing_tool_summary(&item.action_summary).to_owned())
-                        .or_else(|| {
-                            msg_metadata
-                                .get("action_summary")
-                                .and_then(|v| v.as_str())
-                                .filter(|s| !s.trim().is_empty())
-                                .map(|s| user_facing_tool_summary(s).to_owned())
                         })
-                        .or_else(|| {
-                            derive_tool_message_title(
-                                msg_metadata.get("tool_name").and_then(|v| v.as_str()),
-                                &content,
-                            )
-                        })
-                        .unwrap_or_else(|| "Agent action".to_owned());
-                    let border = if is_err {
-                        tokens.status_error
-                    } else {
-                        tokens.border_subtle
-                    };
-
-                    Frame::NONE
-                        .fill(tokens.bg_elevated)
-                        .stroke(Stroke::new(1.0, border))
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(Margin::symmetric(12, 8))
-                        .show(ui, |ui| {
-                            ui.set_max_width(col_width);
-                            let was_expanded = expanded;
-                            Disclosure::new(&tool_title)
-                                .id_salt(("kestrel_tool_disclosure", msg_id.as_str()))
-                                .open(&mut expanded)
-                                .gap(6.0)
-                                .show_with_header(
-                                    ui,
-                                    |ui, open| {
-                                        let chevron = if *open {
-                                            Icon::ChevronDown
-                                        } else {
-                                            Icon::ChevronRight
-                                        };
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 8.0;
-                                            let toggle_btn = ui.add(
-                                                Button::new((
-                                                    icon_atom(chevron, 13.0, tokens.text_secondary),
-                                                    RichText::new(&tool_title)
-                                                        .small()
-                                                        .strong()
-                                                        .color(tokens.text_primary),
-                                                ))
-                                                .fill(Color32::TRANSPARENT)
-                                                .stroke(Stroke::NONE),
-                                            );
-                                            if toggle_btn.has_focus() {
-                                                draw_focus_ring(ui, toggle_btn.rect, 6, tokens);
-                                            }
-                                            let toggle_label =
-                                                format!("Show details for {tool_title}");
-                                            let is_open = *open;
-                                            toggle_btn.widget_info(|| {
-                                                WidgetInfo::selected(
-                                                    Role::Button,
-                                                    true,
-                                                    is_open,
-                                                    toggle_label.clone(),
-                                                )
-                                            });
-                                            if toggle_btn.clicked() {
-                                                *open = !*open;
-                                            }
-
-                                            let badge_color = if is_err {
-                                                tokens.status_error
-                                            } else {
-                                                tokens.status_ok
-                                            };
-                                            let badge_text = if is_err { "Failed" } else { "Done" };
-                                            ui.add(
-                                                fastframe_ui::Tag::custom(
-                                                    badge_text,
-                                                    tokens.bg_sidebar,
-                                                    badge_color,
-                                                    tokens.border_subtle,
-                                                )
-                                                .small(),
-                                            );
-                                        });
-                                    },
-                                    |ui| {
-                                        let mut body = if content.is_empty() {
-                                            "(empty tool output)".to_owned()
-                                        } else {
-                                            content.clone()
-                                        };
-                                        let lines = body.lines().count().clamp(1, 14);
-                                        CodeEditor::new(&mut body)
-                                            .language(Language::Plain)
-                                            .style(&KestrelCodeEditorStyle)
-                                            .readonly(true)
-                                            .line_numbers(false)
-                                            .find(true)
-                                            .rows(lines)
-                                            .max_height(240.0)
-                                            .font(egui::FontId::monospace(12.5 * font_scale))
-                                            .id_salt(("kestrel_tool_out_editor", msg_id.as_str()))
-                                            .show(ui);
-                                    },
-                                );
-                            if expanded != was_expanded {
-                                state.toggle_tool_message_expanded(&msg_id);
-                            }
-                        });
-                    ui.add_space(12.0);
+                });
+                let fold_intermediate_for_task = conv_has_agent_task
+                    && !is_leaf
+                    && role == MessageRole::Assistant
+                    && content.trim().is_empty()
+                    && status != MessageStatus::Error
+                    && status != MessageStatus::Streaming
+                    && has_tool_calls
+                    && !is_advanced;
+                if fold_intermediate_for_task
+                    || (role == MessageRole::Assistant
+                        && content.trim().is_empty()
+                        && reasoning.as_deref().is_none_or(|r| r.trim().is_empty())
+                        && status != MessageStatus::Error
+                        && status != MessageStatus::Streaming
+                        && (!has_legacy_tool_activity || conv_has_agent_task)
+                        && has_tool_calls)
+                {
                     return;
                 }
 
@@ -1311,50 +1253,59 @@ fn render_message_stream(
                     wrap_width: (col_width - 8.0).max(160.0),
                 };
 
-                Frame::NONE
+                let row_rect_id = egui::Id::unique(("kestrel_msg_row_rect", msg_id.as_str()));
+                let row_resp = Frame::NONE
                     .fill(Color32::TRANSPARENT)
                     .inner_margin(Margin::symmetric(4, 2))
                     .show(ui, |ui| {
-                        // Subtle role/model header
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            let role_text = match role {
-                                MessageRole::Assistant => match model_label {
-                                    Some(ref m) => format!("Assistant · {m}"),
-                                    None => "Assistant".to_owned(),
-                                },
-                                MessageRole::System => "System".to_owned(),
-                                MessageRole::Tool => "Tool".to_owned(),
-                                MessageRole::User => "You".to_owned(),
-                            };
-                            ui.label(
-                                RichText::new(role_text)
-                                    .small()
-                                    .strong()
-                                    .color(tokens.text_secondary),
-                            );
-                            if status == MessageStatus::Streaming {
-                                ui.add(
-                                    fastframe_ui::Tag::custom(
-                                        "Streaming…",
-                                        tokens.bg_elevated,
-                                        tokens.status_warn,
-                                        tokens.border_subtle,
-                                    )
-                                    .small(),
-                                );
-                            } else if status == MessageStatus::Stopped {
-                                ui.add(
-                                    fastframe_ui::Tag::custom(
-                                        "Stopped",
-                                        tokens.bg_elevated,
-                                        tokens.status_warn,
-                                        tokens.border_subtle,
-                                    )
-                                    .small(),
-                                );
-                            }
-                        });
+                        // Clean header: hide internal model ID in Simple Mode; show in Advanced Mode.
+                        if is_advanced
+                            || status == MessageStatus::Streaming
+                            || status == MessageStatus::Stopped
+                            || role != MessageRole::Assistant
+                        {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                if is_advanced || role != MessageRole::Assistant {
+                                    let role_text = match role {
+                                        MessageRole::Assistant => match model_label {
+                                            Some(ref m) => format!("Assistant · {m}"),
+                                            None => "Assistant".to_owned(),
+                                        },
+                                        MessageRole::System => "System".to_owned(),
+                                        MessageRole::Tool => "Tool".to_owned(),
+                                        MessageRole::User => "You".to_owned(),
+                                    };
+                                    ui.label(
+                                        RichText::new(role_text)
+                                            .small()
+                                            .strong()
+                                            .color(tokens.text_secondary),
+                                    );
+                                }
+                                if status == MessageStatus::Streaming {
+                                    ui.add(
+                                        fastframe_ui::Tag::custom(
+                                            "Streaming…",
+                                            tokens.bg_elevated,
+                                            tokens.status_warn,
+                                            tokens.border_subtle,
+                                        )
+                                        .small(),
+                                    );
+                                } else if status == MessageStatus::Stopped {
+                                    ui.add(
+                                        fastframe_ui::Tag::custom(
+                                            "Stopped",
+                                            tokens.bg_elevated,
+                                            tokens.status_warn,
+                                            tokens.border_subtle,
+                                        )
+                                        .small(),
+                                    );
+                                }
+                            });
+                        }
 
                         // Collapsible reasoning disclosure powered by fastframe-ui Disclosure
                         if let Some(ref reasoning_text) = reasoning
@@ -1464,16 +1415,54 @@ fn render_message_stream(
                                 || task.error_message.is_some()
                                 || task.interrupted_by_restart)
                         {
+                            let mut raw_args = std::collections::HashMap::new();
+                            if is_advanced
+                                && let Some(calls) = msg_metadata
+                                    .get("tool_calls")
+                                    .and_then(|v| v.as_array())
+                            {
+                                for call in calls {
+                                    if let Some(id) = call.get("id").and_then(|v| v.as_str())
+                                        && let Some(val) = call
+                                            .get("function")
+                                            .and_then(|f| f.get("arguments"))
+                                            .or_else(|| call.get("arguments"))
+                                    {
+                                        let txt = match val.as_str() {
+                                            Some(s) => s.to_owned(),
+                                            None => val.to_string(),
+                                        };
+                                        if !txt.is_empty() {
+                                            raw_args.insert(id.to_owned(), txt);
+                                        }
+                                    }
+                                }
+                            }
+                            let group = project_task_group(task, &raw_args, vis_mode);
                             let expanded = state.expanded_activity_tasks.contains(&task.task_id);
-                            render_activity_card(
+                            render_tool_activity_group(
                                 ui,
-                                task,
+                                &group,
                                 expanded,
+                                vis_mode,
                                 tokens,
                                 font_scale,
                                 false,
                                 &mut activity_actions,
                             );
+                            // Non-collapsed read-only ApprovalRequest status card outside collapse box.
+                            for approval in task.approvals.iter().filter(|a| !a.resolved) {
+                                ui.add_space(6.0);
+                                let card = ApprovalRequestView {
+                                    approval_id: approval.approval_id.clone(),
+                                    title: approval.title.clone(),
+                                    description: approval.description.clone(),
+                                    tool_call_id: is_advanced
+                                        .then(|| approval.tool_call_id.clone())
+                                        .flatten(),
+                                };
+                                render_approval_status_card(ui, &card, vis_mode, tokens, font_scale);
+                            }
                             if !content.is_empty() {
                                 ui.add_space(10.0);
                             }
@@ -1492,10 +1481,14 @@ fn render_message_stream(
                                 &mut cancel_edit,
                             );
                         } else if !content.is_empty() {
-                            let _ = md_cache.render_message(
+                            let md_resp = md_cache.render_message(
                                 ui, tokens, &msg_id, rev, &content, md_style,
                             );
+                            if let Some(url) = md_resp.opened_url {
+                                pending_cmds.push(AppCommand::OpenExternalUrl { url });
+                            }
                         } else if !has_rendered_activity_card
+                            && !conv_has_agent_task
                             && let Some(calls) = msg_metadata
                                 .get("tool_calls")
                                 .and_then(|v| v.as_array())
@@ -1639,176 +1632,241 @@ fn render_message_stream(
                             );
                         }
 
-                        // Inline error card
+                        // Plain-language inline error card (raw code/details hidden in Simple Mode).
                         if status == MessageStatus::Error {
                             ui.add_space(8.0);
-                            let code_str = error_code.as_deref().unwrap_or("provider_error");
+                            let code_str = error_code.as_deref();
                             let msg_str = error_message
                                 .as_deref()
                                 .unwrap_or("Generation failed before completion.");
-                            Frame::NONE
-                                .fill(tokens.bg_elevated)
-                                .stroke(Stroke::new(1.0, tokens.status_error))
-                                .corner_radius(CornerRadius::same(10))
-                                .inner_margin(Margin::same(12))
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        RichText::new(format!("Generation failed ({code_str})"))
-                                            .small()
-                                            .strong()
-                                            .color(tokens.status_error),
+                            let err_view =
+                                translate_execution_error(code_str, msg_str, false, vis_mode);
+                            let copy_ctx = ui.ctx().clone();
+                            let err_action = render_execution_error_card(
+                                ui,
+                                &err_view,
+                                vis_mode,
+                                tokens,
+                                font_scale,
+                                !is_streaming,
+                            );
+                            if err_action.retry {
+                                request_regen = Some(msg_id.clone());
+                            }
+                            if err_action.copy_diagnostics {
+                                let diag = format!(
+                                    "message_id={msg_id}\nerror_code={}\nerror={msg_str}",
+                                    code_str.unwrap_or("provider_error")
+                                );
+                                copy_ctx.copy_text(diag);
+                            }
+                        }
+
+                        // Option A: fixed reserved 26px hover action strip (alpha = 0.0 outside hover/focus)
+                        // ensuring strictly zero vertical layout shift.
+                        if !is_editing_this {
+                            ui.add_space(4.0);
+                            let menu_id = egui::Id::unique(("kestrel_msg_more", msg_id.as_str()));
+                            let prev_row_rect =
+                                ui.ctx().data(|d| d.get_temp::<egui::Rect>(row_rect_id));
+                            let menu_open = egui::Popup::is_id_open(ui.ctx(), menu_id);
+                            let hovered = prev_row_rect
+                                .zip(ui.input(|i| i.pointer.hover_pos()))
+                                .is_some_and(|(r, p)| r.contains(p));
+                            let focus_state_id =
+                                egui::Id::unique(("kestrel_msg_strip_focus", msg_id.as_str()));
+                            let prev_focused = ui
+                                .ctx()
+                                .data(|d| d.get_temp::<bool>(focus_state_id))
+                                .unwrap_or(false);
+                            let revealed = hovered || prev_focused || menu_open || can_continue;
+
+                            let mut any_strip_focused = false;
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(ui.available_width(), 26.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.set_min_height(26.0);
+                                    ui.set_opacity(if revealed { 1.0 } else { 0.0 });
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+
+                                    let copy_btn = ghost_action_button(
+                                        ui,
+                                        "Copy",
+                                        true,
+                                        tokens,
+                                        format!("Copy message {msg_id}"),
                                     );
-                                    ui.label(
-                                        RichText::new(msg_str)
-                                            .small()
-                                            .color(tokens.text_primary),
-                                    );
-                                    ui.add_space(6.0);
-                                    ui.horizontal_wrapped(|ui| {
-                                        let retry_btn = ui.add_enabled(
+                                    any_strip_focused |= copy_btn.has_focus();
+                                    if copy_btn.clicked() {
+                                        ui.ctx().copy_text(content.clone());
+                                    }
+
+                                    if !is_ephemeral {
+                                        let edit_btn = ghost_action_button(
+                                            ui,
+                                            "Edit",
                                             !is_streaming,
-                                            Button::new("Retry").small(),
+                                            tokens,
+                                            format!("Edit message {msg_id}"),
                                         );
-                                        retry_btn.widget_info(|| {
-                                            WidgetInfo::labeled(
-                                                Role::Button,
-                                                !is_streaming,
-                                                format!("Retry message {msg_id}"),
-                                            )
-                                        });
-                                        if retry_btn.clicked() {
+                                        any_strip_focused |= edit_btn.has_focus();
+                                        if edit_btn.clicked() {
+                                            start_edit = Some((msg_id.clone(), content.clone()));
+                                        }
+                                    }
+
+                                    if role == MessageRole::Assistant {
+                                        let regen_btn = ghost_action_button(
+                                            ui,
+                                            "Regenerate",
+                                            !is_streaming,
+                                            tokens,
+                                            format!("Regenerate message {msg_id}"),
+                                        );
+                                        any_strip_focused |= regen_btn.has_focus();
+                                        if regen_btn.clicked() {
                                             request_regen = Some(msg_id.clone());
                                         }
+                                    }
 
-                                        let diag_btn = ui.small_button("Copy Diagnostics");
-                                        diag_btn.widget_info(|| {
+                                    if can_continue {
+                                        let cont_btn = ui.add(
+                                            Button::new(
+                                                RichText::new("Continue")
+                                                    .small()
+                                                    .color(tokens.accent_text),
+                                            )
+                                            .fill(tokens.accent_primary)
+                                            .stroke(Stroke::NONE)
+                                            .corner_radius(CornerRadius::same(8)),
+                                        );
+                                        cont_btn.widget_info(|| {
                                             WidgetInfo::labeled(
                                                 Role::Button,
                                                 true,
-                                                format!("Copy diagnostics for message {msg_id}"),
+                                                format!("Continue message {msg_id}"),
                                             )
                                         });
-                                        if diag_btn.clicked() {
-                                            let diag = format!(
-                                                "message_id={msg_id}\nerror_code={code_str}\nerror={msg_str}"
-                                            );
-                                            ui.ctx().copy_text(diag);
+                                        if cont_btn.clicked() {
+                                            request_continue = Some(msg_id.clone());
                                         }
-                                    });
-                                });
-                        }
-
-                        // Quiet ghost per-message action bar + subtle stats footer
-                        if !is_editing_this {
-                            ui.add_space(4.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                let copy_btn = ghost_action_button(
-                                    ui,
-                                    "Copy",
-                                    true,
-                                    tokens,
-                                    format!("Copy message {msg_id}"),
-                                );
-                                if copy_btn.clicked() {
-                                    ui.ctx().copy_text(content.clone());
-                                }
-
-                                if !is_ephemeral {
-                                    let edit_btn = ghost_action_button(
-                                        ui,
-                                        "Edit",
-                                        !is_streaming,
-                                        tokens,
-                                        format!("Edit message {msg_id}"),
-                                    );
-                                    if edit_btn.clicked() {
-                                        start_edit = Some((msg_id.clone(), content.clone()));
-                                    }
-                                }
-
-                                if role == MessageRole::Assistant {
-                                    let regen_btn = ghost_action_button(
-                                        ui,
-                                        "Regenerate",
-                                        !is_streaming,
-                                        tokens,
-                                        format!("Regenerate message {msg_id}"),
-                                    );
-                                    if regen_btn.clicked() {
-                                        request_regen = Some(msg_id.clone());
-                                    }
-                                }
-
-                                if can_continue {
-                                    let cont_btn = ui.add(
-                                        Button::new(
-                                            RichText::new("Continue")
-                                                .small()
-                                                .color(tokens.accent_text),
-                                        )
-                                        .fill(tokens.accent_primary)
-                                        .stroke(Stroke::NONE)
-                                        .corner_radius(CornerRadius::same(8)),
-                                    );
-                                    cont_btn.widget_info(|| {
-                                        WidgetInfo::labeled(
-                                            Role::Button,
-                                            true,
-                                            format!("Continue message {msg_id}"),
-                                        )
-                                    });
-                                    if cont_btn.clicked() {
-                                        request_continue = Some(msg_id.clone());
-                                    }
-                                }
-
-                                if !is_ephemeral && let Some(ref cid) = conv_id {
-                                    let fork_btn = ghost_action_button(
-                                        ui,
-                                        "Fork",
-                                        !is_streaming,
-                                        tokens,
-                                        format!("Fork conversation from message {msg_id}"),
-                                    );
-                                    if fork_btn.clicked() {
-                                        request_fork = Some((cid.clone(), msg_id.clone()));
                                     }
 
-                                    let del_btn = ghost_action_button(
-                                        ui,
-                                        "Delete",
-                                        !is_streaming,
-                                        tokens,
-                                        format!("Delete message {msg_id}"),
-                                    );
-                                    if del_btn.clicked() {
-                                        request_delete = Some((cid.clone(), msg_id.clone()));
+                                    if (!is_ephemeral && conv_id.is_some())
+                                        || status == MessageStatus::Error
+                                    {
+                                        let more_btn = ui.add(
+                                            Button::new(
+                                                RichText::new("⋯")
+                                                    .small()
+                                                    .color(tokens.text_secondary),
+                                            )
+                                            .fill(Color32::TRANSPARENT)
+                                            .stroke(Stroke::NONE)
+                                            .corner_radius(CornerRadius::same(6)),
+                                        );
+                                        more_btn.widget_info(|| {
+                                            WidgetInfo::labeled(
+                                                Role::Button,
+                                                true,
+                                                format!("More actions for message {msg_id}"),
+                                            )
+                                        });
+                                        any_strip_focused |= more_btn.has_focus();
+                                        egui::Popup::menu(&more_btn)
+                                            .id(menu_id)
+                                            .show(|ui| {
+                                                if !is_ephemeral && let Some(ref cid) = conv_id {
+                                                    if ui
+                                                        .add_enabled(
+                                                            !is_streaming,
+                                                            Button::new("Fork").frame(false),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        request_fork =
+                                                            Some((cid.clone(), msg_id.clone()));
+                                                        ui.close();
+                                                    }
+                                                    if ui
+                                                        .add_enabled(
+                                                            !is_streaming,
+                                                            Button::new("Delete").frame(false),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        request_delete =
+                                                            Some((cid.clone(), msg_id.clone()));
+                                                        ui.close();
+                                                    }
+                                                }
+                                                if status == MessageStatus::Error
+                                                    && ui
+                                                        .add(
+                                                            Button::new("Copy Diagnostics")
+                                                                .frame(false),
+                                                        )
+                                                        .clicked()
+                                                {
+                                                    let diag = format!(
+                                                        "message_id={msg_id}\nerror_code={}\nerror={}",
+                                                        error_code.as_deref().unwrap_or("provider_error"),
+                                                        error_message.as_deref().unwrap_or("")
+                                                    );
+                                                    ui.ctx().copy_text(diag);
+                                                    ui.close();
+                                                }
+                                            });
                                     }
-                                }
 
-                                if let Some(ref branch) = branch_info {
-                                    render_branch_switcher(
-                                        ui,
-                                        &msg_id,
-                                        branch,
-                                        !is_streaming,
-                                        tokens,
-                                        &mut request_branch_switch,
-                                    );
-                                }
+                                    if let Some(ref branch) = branch_info {
+                                        ui.set_opacity(1.0);
+                                        render_branch_switcher(
+                                            ui,
+                                            &msg_id,
+                                            branch,
+                                            !is_streaming,
+                                            tokens,
+                                            &mut request_branch_switch,
+                                        );
+                                    }
+                                },
+                            );
+                            ui.ctx()
+                                .data_mut(|d| d.insert_temp(focus_state_id, any_strip_focused));
 
-                                if let Some(usage_summary) = usage.and_then(format_usage_footer) {
-                                    ui.add_space(6.0);
-                                    ui.label(
-                                        RichText::new(usage_summary)
-                                            .small()
-                                            .color(tokens.text_muted),
-                                    );
+                            // Inference metrics & developer trace strictly in Advanced Mode.
+                            if is_advanced {
+                                if let Some(u) = usage {
+                                    let metrics = InferenceMetricsView {
+                                        provider_id: None,
+                                        model_id: model_label.clone().map(kestrel_core::domain::ModelId::new),
+                                        prompt_tokens: u.prompt_tokens,
+                                        completion_tokens: u.completion_tokens,
+                                        tokens_per_second: u.tokens_per_second,
+                                        total_duration_ms: None,
+                                        ttft_ms: None,
+                                        context_utilization: None,
+                                    };
+                                    render_inference_metrics_panel(ui, &metrics, tokens);
                                 }
-                            });
+                                if let Some(ref task) = linked_task {
+                                    let trace = DeveloperTraceView {
+                                        task_id: task.task_id.clone(),
+                                        last_sequence: task.last_sequence,
+                                        timeline_event_count: task.timeline_event_count,
+                                        status_source: task.status_source,
+                                        raw_error_code: error_code.clone(),
+                                        recovery_attempts: None,
+                                    };
+                                    render_developer_trace_panel(ui, &trace, tokens);
+                                }
+                            }
                         }
                     });
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(row_rect_id, row_resp.response.rect));
                 ui.add_space(18.0);
                 });
                 let y1 = ui.cursor().top();
@@ -2318,6 +2376,48 @@ fn render_floating_composer(
                     .map(|range| range.primary.index.into())
             })
             .unwrap_or_else(|| state.active_chat.composer_text.chars().count());
+        let slash_suggestions = kestrel_core::slash_commands::slash_command_suggestions(
+            &state.active_chat.composer_text,
+        );
+        if !slash_suggestions.is_empty() {
+            let mut picked_trigger: Option<String> = None;
+            if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Tab)) {
+                picked_trigger = slash_suggestions
+                    .first()
+                    .map(|spec| spec.trigger.to_owned());
+            }
+            Frame::NONE
+                .fill(tokens.bg_elevated)
+                .stroke(Stroke::new(1.0, tokens.border_subtle))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::same(6))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    for spec in &slash_suggestions {
+                        let row = ui.add(
+                            Button::new((
+                                RichText::new(spec.trigger)
+                                    .monospace()
+                                    .strong()
+                                    .color(tokens.text_primary),
+                                RichText::new(spec.description)
+                                    .small()
+                                    .color(tokens.text_muted),
+                            ))
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::same(6))
+                            .min_size(Vec2::new(ui.available_width(), 24.0)),
+                        );
+                        if row.clicked() {
+                            picked_trigger = Some(spec.trigger.to_owned());
+                        }
+                    }
+                });
+            if let Some(trigger) = picked_trigger {
+                state.active_chat.composer_text = format!("{trigger} ");
+            }
+        }
         let completion = skill_mention_at_cursor(
             &state.active_chat.composer_text,
             completion_cursor,
@@ -2328,6 +2428,8 @@ fn render_floating_composer(
                 .iter()
                 .filter(|skill| {
                     skill.enabled
+                        && (state.settings.advanced_mode
+                            || !kestrel_core::builtin_skills::is_builtin_skill(skill))
                         && match &skill.scope {
                             kestrel_core::domain::SkillScope::Global => true,
                             kestrel_core::domain::SkillScope::Project(project_id) => {
@@ -2358,10 +2460,14 @@ fn render_floating_composer(
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("Add a skill")
-                                .small()
-                                .strong()
-                                .color(tokens.text_secondary),
+                            RichText::new(if completion.as_ref().is_some_and(|m| m.trigger == '$') {
+                                "Add a skill ($)"
+                            } else {
+                                "Add a skill (tip: $slug also works)"
+                            })
+                            .small()
+                            .strong()
+                            .color(tokens.text_secondary),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(
@@ -2443,7 +2549,7 @@ fn render_floating_composer(
         }
         if let (Some(mention), Some(slug)) = (completion, picked_skill) {
             let text = &mut state.active_chat.composer_text;
-            let mut replacement = format!("@{slug}");
+            let mut replacement = format!("{}{slug}", mention.trigger);
             if !text[mention.range.end..]
                 .chars()
                 .next()
@@ -2462,6 +2568,65 @@ fn render_floating_composer(
         }
 
         ui.add_space(8.0);
+
+        // Progressive Socratic hint chips when `Learn` harness is active (clean English matching UI).
+        if state.active_harness() == kestrel_core::harness::HarnessId::Learn {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for (label, prompt) in [
+                    (
+                        "Give me a hint",
+                        "Give me only a gentle hint (L1 Nudge), without giving away the full answer.",
+                    ),
+                    (
+                        "Explain the concept",
+                        "Explain the underlying concept using only my study sources with inline citations like [src-01].",
+                    ),
+                    (
+                        "Check my answer",
+                        "Check my answer against the study sources and point out what is right or missing.",
+                    ),
+                ] {
+                    let chip = ui.add(
+                        Button::new(RichText::new(label).small().color(tokens.text_secondary))
+                            .fill(tokens.bg_input)
+                            .stroke(Stroke::new(1.0, tokens.border_subtle))
+                            .corner_radius(CornerRadius::same(12)),
+                    );
+                    if chip.clicked() {
+                        state.active_chat.composer_text = prompt.to_owned();
+                    }
+                }
+                let open_learn = ui.add(
+                    Button::new(
+                        RichText::new("Study Notebook")
+                            .small()
+                            .color(tokens.accent_primary),
+                    )
+                    .fill(Color32::from_rgba_unmultiplied(
+                        tokens.accent_primary.r(),
+                        tokens.accent_primary.g(),
+                        tokens.accent_primary.b(),
+                        32,
+                    ))
+                    .stroke(Stroke::new(
+                        1.0,
+                        Color32::from_rgba_unmultiplied(
+                            tokens.accent_primary.r(),
+                            tokens.accent_primary.g(),
+                            tokens.accent_primary.b(),
+                            128,
+                        ),
+                    ))
+                    .corner_radius(CornerRadius::same(12)),
+                );
+                if open_learn.clicked() {
+                    state.open_learn();
+                    on_command(AppCommand::LoadLearnNotebooks);
+                }
+            });
+            ui.add_space(6.0);
+        }
 
         // Reference-inspired integrated bottom action row: Attach files on left + Send/Stop on right.
         let mut submit_now = enter_should_send;
@@ -2538,22 +2703,19 @@ fn render_floating_composer(
             };
             let web_btn = ui
                 .add(
-                    Button::new((
-                        icon_atom(Icon::Globe, 14.0, web_fg),
-                        RichText::new("Search").small().color(web_fg),
-                    ))
-                    .fill(if web_enabled {
-                        active_tint
-                    } else {
-                        Color32::TRANSPARENT
-                    })
-                    .stroke(if web_enabled {
-                        Stroke::new(1.0, active_border)
-                    } else {
-                        Stroke::NONE
-                    })
-                    .corner_radius(CornerRadius::same(14))
-                    .min_size(Vec2::new(0.0, 28.0)),
+                    Button::new(icon_atom(Icon::Globe, 15.0, web_fg))
+                        .fill(if web_enabled {
+                            active_tint
+                        } else {
+                            Color32::TRANSPARENT
+                        })
+                        .stroke(if web_enabled {
+                            Stroke::new(1.0, active_border)
+                        } else {
+                            Stroke::NONE
+                        })
+                        .corner_radius(CornerRadius::same(14))
+                        .min_size(Vec2::splat(28.0)),
                 )
                 .on_hover_text(if web_enabled {
                     "Web search enabled — model can search the web and fetch pages"
@@ -2597,22 +2759,19 @@ fn render_floating_composer(
             let plan_btn = ui
                 .add_enabled(
                     can_plan,
-                    Button::new((
-                        icon_atom(Icon::Lightbulb, 14.0, plan_fg),
-                        RichText::new("Plan").small().color(plan_fg),
-                    ))
-                    .fill(if plan_enabled && can_plan {
-                        active_tint
-                    } else {
-                        Color32::TRANSPARENT
-                    })
-                    .stroke(if plan_enabled && can_plan {
-                        Stroke::new(1.0, active_border)
-                    } else {
-                        Stroke::NONE
-                    })
-                    .corner_radius(CornerRadius::same(14))
-                    .min_size(Vec2::new(0.0, 28.0)),
+                    Button::new(icon_atom(Icon::Lightbulb, 15.0, plan_fg))
+                        .fill(if plan_enabled && can_plan {
+                            active_tint
+                        } else {
+                            Color32::TRANSPARENT
+                        })
+                        .stroke(if plan_enabled && can_plan {
+                            Stroke::new(1.0, active_border)
+                        } else {
+                            Stroke::NONE
+                        })
+                        .corner_radius(CornerRadius::same(14))
+                        .min_size(Vec2::splat(28.0)),
                 )
                 .on_hover_text(if plan_enabled {
                     "Plan mode enabled — agent proposes a plan for approval before edits"
@@ -2646,81 +2805,117 @@ fn render_floating_composer(
                 }
             }
 
-            // Task 96410: Compact Task-Specialized Harness Mode selector (Auto / Chat / Code / Work / Research).
+            // Task 97210: Primary chat composer stays free of manual Chat/Code/Work/Learn mode toggles.
+            // Specialized harnesses route automatically in `kestrel-core`; show only a subtle
+            // non-interactive status pill when engaged, and keep manual override inside Advanced Mode.
             if let Some(ref cid) = state.active_chat.conversation.as_ref().map(|c| c.id.clone())
                 && !state.active_chat.ephemeral
             {
                 let active_harness = state.active_harness();
                 let is_explicit = state.is_active_harness_explicit();
-                let h_label = if is_explicit {
-                    active_harness.label().to_owned()
-                } else {
-                    format!("Auto ({})", active_harness.label())
-                };
-                let h_fg = if active_harness != kestrel_core::harness::HarnessId::Chat {
-                    tokens.accent_primary
-                } else {
-                    tokens.text_secondary
-                };
-                let h_btn = ui
-                    .add(
-                        Button::new((
-                            RichText::new(h_label).small().color(h_fg),
-                            icon_atom(Icon::ChevronDown, 11.0, h_fg),
-                        ))
-                        .fill(if active_harness != kestrel_core::harness::HarnessId::Chat {
-                            active_tint
-                        } else {
-                            Color32::TRANSPARENT
-                        })
-                        .stroke(if active_harness != kestrel_core::harness::HarnessId::Chat {
-                            Stroke::new(1.0, active_border)
-                        } else {
-                            Stroke::NONE
-                        })
-                        .corner_radius(CornerRadius::same(14))
-                        .min_size(Vec2::new(0.0, 28.0)),
-                    )
-                    .on_hover_text("Select execution harness (Chat / Code / Work / Research) or Auto routing");
-                h_btn.widget_info(|| {
-                    WidgetInfo::labeled(
-                        Role::ComboBox,
-                        true,
-                        format!("Execution harness: {}", active_harness.label()),
-                    )
-                });
-                let mut picked_harness: Option<Option<kestrel_core::harness::HarnessId>> = None;
-                egui::Popup::menu(&h_btn).show(|ui| {
-                    ui.set_min_width(210.0);
-                    let auto_item = ui.selectable_label(!is_explicit, "Auto (route deterministically)");
-                    if auto_item.clicked() {
-                        picked_harness = Some(None);
-                        ui.close();
+                if state.settings.advanced_mode {
+                    let h_label = if is_explicit {
+                        active_harness.label().to_owned()
+                    } else {
+                        format!("Auto ({})", active_harness.label())
+                    };
+                    let h_icon = match active_harness {
+                        kestrel_core::harness::HarnessId::Chat => Icon::MessageSquare,
+                        kestrel_core::harness::HarnessId::Code => Icon::Code,
+                        kestrel_core::harness::HarnessId::Work => Icon::FileText,
+                        kestrel_core::harness::HarnessId::Research => Icon::Search,
+                        kestrel_core::harness::HarnessId::Learn => Icon::BookOpen,
+                    };
+                    let h_fg = if active_harness != kestrel_core::harness::HarnessId::Chat {
+                        tokens.accent_primary
+                    } else {
+                        tokens.text_secondary
+                    };
+                    let h_btn = ui
+                        .add(
+                            Button::new(icon_atom(h_icon, 15.0, h_fg))
+                                .fill(if active_harness != kestrel_core::harness::HarnessId::Chat {
+                                    active_tint
+                                } else {
+                                    Color32::TRANSPARENT
+                                })
+                                .stroke(if active_harness != kestrel_core::harness::HarnessId::Chat {
+                                    Stroke::new(1.0, active_border)
+                                } else {
+                                    Stroke::NONE
+                                })
+                                .corner_radius(CornerRadius::same(14))
+                                .min_size(Vec2::splat(28.0)),
+                        )
+                        .on_hover_text(format!(
+                            "Harness override (Advanced Mode): {h_label}"
+                        ));
+                    if h_btn.has_focus() {
+                        ui.painter().rect_stroke(
+                            h_btn.rect,
+                            CornerRadius::same(14),
+                            Stroke::new(2.0, tokens.focus_ring),
+                            egui::StrokeKind::Outside,
+                        );
                     }
-                    ui.separator();
-                    for h in kestrel_core::harness::HarnessId::all() {
-                        let profile = kestrel_core::harness::HarnessProfile::for_id(*h);
-                        let selected = is_explicit && active_harness == *h;
-                        let item = ui
-                            .selectable_label(selected, profile.label)
-                            .on_hover_text(profile.short_description);
-                        if item.clicked() {
-                            picked_harness = Some(Some(*h));
+                    h_btn.widget_info(|| {
+                        WidgetInfo::labeled(
+                            Role::ComboBox,
+                            true,
+                            format!("Execution harness: {}", active_harness.label()),
+                        )
+                    });
+                    let mut picked_harness: Option<Option<kestrel_core::harness::HarnessId>> = None;
+                    egui::Popup::menu(&h_btn).show(|ui| {
+                        ui.set_min_width(210.0);
+                        let auto_item =
+                            ui.selectable_label(!is_explicit, "Auto (route deterministically)");
+                        if auto_item.clicked() {
+                            picked_harness = Some(None);
                             ui.close();
                         }
-                    }
-                });
-                if let Some(choice) = picked_harness {
-                    if let Some(h) = choice {
-                        state.active_harnesses.insert(cid.clone(), h);
-                        state.harness_explicit.insert(cid.clone(), true);
-                    } else {
-                        state.harness_explicit.insert(cid.clone(), false);
-                    }
-                    on_command(AppCommand::SetHarnessMode {
-                        conversation_id: cid.clone(),
-                        harness: choice,
+                        ui.separator();
+                        for h in kestrel_core::harness::HarnessId::all() {
+                            let profile = kestrel_core::harness::HarnessProfile::for_id(*h);
+                            let selected = is_explicit && active_harness == *h;
+                            let item = ui
+                                .selectable_label(selected, profile.label)
+                                .on_hover_text(profile.short_description);
+                            if item.clicked() {
+                                picked_harness = Some(Some(*h));
+                                ui.close();
+                            }
+                        }
                     });
+                    if let Some(choice) = picked_harness {
+                        if let Some(h) = choice {
+                            state.active_harnesses.insert(cid.clone(), h);
+                            state.harness_explicit.insert(cid.clone(), true);
+                            if h == kestrel_core::harness::HarnessId::Learn {
+                                state.open_learn();
+                                on_command(AppCommand::LoadLearnNotebooks);
+                            }
+                        } else {
+                            state.harness_explicit.insert(cid.clone(), false);
+                        }
+                        on_command(AppCommand::SetHarnessMode {
+                            conversation_id: cid.clone(),
+                            harness: choice,
+                        });
+                    }
+                } else if let Some(status_text) = match active_harness {
+                    kestrel_core::harness::HarnessId::Chat => None,
+                    kestrel_core::harness::HarnessId::Code => Some("Analisando código"),
+                    kestrel_core::harness::HarnessId::Work => Some("Analisando documento"),
+                    kestrel_core::harness::HarnessId::Research => Some("Pesquisando fontes"),
+                    kestrel_core::harness::HarnessId::Learn => Some("Modo Socrático"),
+                } {
+                    crate::components::status_badge(
+                        ui,
+                        status_text,
+                        tokens.text_secondary,
+                        tokens,
+                    );
                 }
             }
 
@@ -2760,15 +2955,11 @@ fn render_floating_composer(
                 };
                 let mode_btn = ui
                     .add(
-                        Button::new((
-                            icon_atom(mode_icon, 14.0, mode_fg),
-                            RichText::new(effective_mode.label()).small().color(mode_fg),
-                            icon_atom(Icon::ChevronDown, 12.0, mode_fg),
-                        ))
-                        .fill(mode_fill)
-                        .stroke(mode_stroke)
-                        .corner_radius(CornerRadius::same(14))
-                        .min_size(Vec2::new(0.0, 28.0)),
+                        Button::new(icon_atom(mode_icon, 15.0, mode_fg))
+                            .fill(mode_fill)
+                            .stroke(mode_stroke)
+                            .corner_radius(CornerRadius::same(14))
+                            .min_size(Vec2::splat(28.0)),
                     )
                     .on_hover_text(format!(
                         "{} ({scope_label}) — {}",
@@ -3718,7 +3909,7 @@ fn render_model_picker_combo(
 
 fn collect_picker_entries(state: &UiViewState) -> Vec<PickerEntry> {
     state
-        .installed_models()
+        .installed_chat_models()
         .into_iter()
         .map(|(provider, model)| {
             let display_name = if model.display_name.trim().is_empty() {
@@ -3785,23 +3976,6 @@ fn resolve_selected_model_label(state: &UiViewState, include_provider: bool) -> 
     } else {
         base
     }
-}
-
-fn format_usage_footer(usage: TokenUsage) -> Option<String> {
-    let mut parts = Vec::new();
-    if let Some(tps) = usage.tokens_per_second
-        && tps.is_finite()
-        && tps > 0.0
-    {
-        parts.push(format!("{tps:.1} tok/s"));
-    }
-    match (usage.prompt_tokens, usage.completion_tokens) {
-        (Some(p), Some(c)) => parts.push(format!("{p} prompt / {c} completion")),
-        (Some(p), None) => parts.push(format!("{p} prompt")),
-        (None, Some(c)) => parts.push(format!("{c} completion")),
-        (None, None) => {}
-    }
-    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 fn format_inference_stats(stats: &InferenceStats) -> Option<String> {
@@ -4037,32 +4211,4 @@ fn truncate_skill_desc(raw: &str, max_chars: usize) -> String {
         clipped.push('…');
         clipped
     }
-}
-
-fn derive_tool_message_title(tool_name: Option<&str>, content: &str) -> Option<String> {
-    let trimmed = content.trim();
-    if let Some(rest) = trimmed.strip_prefix("File: ")
-        && let Some(path) = rest.lines().next().map(str::trim).filter(|s| !s.is_empty())
-    {
-        return Some(format!("Read {path}"));
-    }
-    if let Some(for_pos) = trimmed.find(" for '") {
-        let after = &trimmed[for_pos + 6..];
-        if let Some(end_quote) = after.find('\'') {
-            let path = &after[..end_quote];
-            if !path.is_empty() {
-                return Some(format!("Proposed edit {path}"));
-            }
-        }
-    }
-    tool_name
-        .filter(|s| !s.trim().is_empty())
-        .map(|name| match name {
-            "propose_edit" => "Proposed file edit".to_owned(),
-            "read_file" => "Read workspace file".to_owned(),
-            "list_dir" => "Listed project files".to_owned(),
-            "search_code" => "Searched workspace".to_owned(),
-            "run_command" => "Ran command".to_owned(),
-            other => other.replace('_', " "),
-        })
 }

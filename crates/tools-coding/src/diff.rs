@@ -7,7 +7,7 @@ use std::path::Path;
 
 use kestrel_core::chat_service::unix_timestamp_secs;
 use kestrel_core::domain::{StagedEdit, StagedEditId, StagedEditStatus, ToolExecutionContext};
-use sha2::{Digest, Sha256};
+pub(crate) use kestrel_core::permissions::sha256_hex;
 
 use crate::policy::{CodingToolError, WorkspacePolicy};
 
@@ -646,16 +646,6 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), CodingToolError> {
         let _ = fs::remove_file(&tmp);
         CodingToolError::Io(format!("commit '{}': {err}", path.display()))
     })
-}
-
-pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut hex = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{b:02x}");
-    }
-    hex
 }
 
 /// LCS line diff with common prefix/suffix stripping for fast, minimal unified hunks.

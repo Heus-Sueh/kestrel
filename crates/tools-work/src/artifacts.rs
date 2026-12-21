@@ -23,6 +23,17 @@ pub struct ArtifactSourceRef {
     pub location: Option<String>,
 }
 
+/// Explicit spreadsheet/table column type enforced by strict Work guardrails (`Task 97415`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TableColumnType {
+    Number,
+    Currency,
+    Percent,
+    Date,
+    Text,
+}
+
 /// Typed structured content block inside an artifact section (`M11 §11.1`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -46,6 +57,8 @@ pub enum ContentBlock {
         rows: Vec<Vec<String>>,
         #[serde(default)]
         formulas: Vec<(String, String)>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        column_types: Vec<TableColumnType>,
     },
     ImageRef {
         resource_id: String,
@@ -316,6 +329,261 @@ pub fn validate_artifact_spec(spec: &StructuredArtifactSpec) -> Result<(), WorkT
         }
     }
     Ok(())
+}
+
+/// Strict deterministic guardrails enforcing spreadsheet typing, real formulas on summary rows,
+/// DOCX/PPTX layout limits, and provenance notes (`Task 97415`, Option 2b).
+#[must_use]
+pub fn validate_strict_work_guardrails(spec: &StructuredArtifactSpec) -> Vec<String> {
+    let mut violations = Vec::new();
+    let is_spreadsheet = matches!(
+        spec.target_format,
+        ArtifactOutputFormat::Xlsx | ArtifactOutputFormat::Csv
+    );
+    let is_xlsx = spec.target_format == ArtifactOutputFormat::Xlsx;
+    let is_docx = spec.target_format == ArtifactOutputFormat::Docx;
+    let is_pptx = spec.target_format == ArtifactOutputFormat::Pptx;
+
+    let mut has_data_table = false;
+    let mut has_assumption_note = false;
+
+    for sec in &spec.sections {
+        let sec_lower = sec.heading.to_ascii_lowercase();
+        if sec_lower.contains("premissa") || sec_lower.contains("assumption") {
+            has_assumption_note = true;
+        }
+        for block in &sec.blocks {
+            match block {
+                ContentBlock::Callout { title, body, .. } => {
+                    let combined = format!("{title} {body}").to_ascii_lowercase();
+                    if combined.contains("premissa")
+                        || combined.contains("assumption")
+                        || combined.contains("sem fonte")
+                    {
+                        has_assumption_note = true;
+                    }
+                }
+                ContentBlock::Paragraph { text } => {
+                    let len = text.chars().count();
+                    if is_docx && len > 900 {
+                        violations.push(format!(
+                            "section '{}': paragraph has {len} chars (DOCX limit: <= 900; split into shorter paragraphs or bullet points)",
+                            sec.id
+                        ));
+                    } else if is_pptx && len > 400 {
+                        violations.push(format!(
+                            "section '{}': slide paragraph has {len} chars (PPTX limit: <= 400; use concise bullets)",
+                            sec.id
+                        ));
+                    }
+                }
+                ContentBlock::Table {
+                    headers,
+                    rows,
+                    formulas,
+                    column_types,
+                    ..
+                } => {
+                    if rows.len() >= 2 {
+                        has_data_table = true;
+                    }
+                    if is_docx && headers.len() > 6 {
+                        violations.push(format!(
+                            "section '{}': DOCX table has {} columns (limit: <= 6)",
+                            sec.id,
+                            headers.len()
+                        ));
+                    }
+                    if is_pptx && headers.len() > 5 {
+                        violations.push(format!(
+                            "section '{}': PPTX table has {} columns (limit: <= 5)",
+                            sec.id,
+                            headers.len()
+                        ));
+                    }
+                    if !column_types.is_empty() && column_types.len() != headers.len() {
+                        violations.push(format!(
+                            "section '{}': column_types length ({}) must match headers length ({})",
+                            sec.id,
+                            column_types.len(),
+                            headers.len()
+                        ));
+                    }
+                    if is_spreadsheet && !column_types.is_empty() {
+                        for (r_idx, row) in rows.iter().enumerate() {
+                            for (c_idx, (cell, col_ty)) in
+                                row.iter().zip(column_types.iter()).enumerate()
+                            {
+                                let trimmed = cell.trim();
+                                if trimmed.is_empty() || trimmed.starts_with('=') {
+                                    continue;
+                                }
+                                if matches!(
+                                    col_ty,
+                                    TableColumnType::Number
+                                        | TableColumnType::Currency
+                                        | TableColumnType::Percent
+                                ) {
+                                    let has_forbidden_symbol = trimmed.contains("R$")
+                                        || trimmed.contains('$')
+                                        || trimmed.contains('€')
+                                        || trimmed.contains('%');
+                                    let numeric_ok =
+                                        !has_forbidden_symbol && trimmed.parse::<f64>().is_ok();
+                                    if !numeric_ok {
+                                        let col_name =
+                                            headers.get(c_idx).map(String::as_str).unwrap_or("col");
+                                        violations.push(format!(
+                                            "section '{}' row {} col '{}' ({col_ty:?}): invalid raw numeric value '{trimmed}' (use plain number like 1250.50 or formula '=SUM(...)')",
+                                            sec.id,
+                                            r_idx + 1,
+                                            col_name
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    } else if is_spreadsheet {
+                        for (r_idx, row) in rows.iter().enumerate() {
+                            for (c_idx, cell) in row.iter().enumerate() {
+                                let trimmed = cell.trim();
+                                if trimmed.is_empty() || trimmed.starts_with('=') {
+                                    continue;
+                                }
+                                let looks_formatted_currency_or_pct =
+                                    looks_like_formatted_currency_or_percent(trimmed);
+                                let looks_decimal_comma = looks_like_decimal_comma_number(trimmed);
+                                if looks_formatted_currency_or_pct || looks_decimal_comma {
+                                    let col_name =
+                                        headers.get(c_idx).map(String::as_str).unwrap_or("col");
+                                    violations.push(format!(
+                                        "section '{}' row {} col '{}': formatted numeric string '{trimmed}' is forbidden in spreadsheets (use plain decimal dot number like 450.00 or 0.35 and declare column_types)",
+                                        sec.id,
+                                        r_idx + 1,
+                                        col_name
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    if is_xlsx {
+                        for (r_idx, row) in rows.iter().enumerate() {
+                            let label = row
+                                .first()
+                                .map(|s| s.trim().to_ascii_lowercase())
+                                .unwrap_or_default();
+                            let is_summary_row = [
+                                "total", "subtotal", "soma", "sum", "média", "media", "average",
+                            ]
+                            .iter()
+                            .any(|kw| label == *kw || label.starts_with(&format!("{kw} ")));
+                            if is_summary_row {
+                                let row_has_formula = row.iter().any(|c| c.trim().starts_with('='));
+                                if !row_has_formula && formulas.is_empty() {
+                                    violations.push(format!(
+                                        "section '{}' row {} ('{}'): summary/total row must use Excel formulas (e.g. '=SUM(...)', '=AVERAGE(...)') instead of hardcoded static values",
+                                        sec.id,
+                                        r_idx + 1,
+                                        row.first().map(String::as_str).unwrap_or("")
+                                    ));
+                                }
+                                let is_additive_total = ["total", "subtotal", "soma", "sum"]
+                                    .iter()
+                                    .any(|kw| label == *kw || label.starts_with(&format!("{kw} ")));
+                                if is_additive_total {
+                                    for (c_idx, cell) in row.iter().enumerate() {
+                                        let hdr = headers
+                                            .get(c_idx)
+                                            .map(|h| h.to_ascii_lowercase())
+                                            .unwrap_or_default();
+                                        let is_share_col = hdr.contains("participa")
+                                            || hdr.contains("share")
+                                            || hdr.contains("percent")
+                                            || hdr.contains('%');
+                                        if is_share_col
+                                            && cell
+                                                .trim()
+                                                .to_ascii_uppercase()
+                                                .starts_with("=AVERAGE(")
+                                        {
+                                            let col_name = headers
+                                                .get(c_idx)
+                                                .map(String::as_str)
+                                                .unwrap_or("col");
+                                            violations.push(format!(
+                                                "section '{}' row {} col '{}': Total row for a share/participation column must use '=SUM(...)' (to sum to 1.00), not '{}'",
+                                                sec.id,
+                                                r_idx + 1,
+                                                col_name,
+                                                cell.trim()
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if has_data_table
+        && spec.sources.is_empty()
+        && !has_assumption_note
+        && matches!(
+            spec.target_format,
+            ArtifactOutputFormat::Xlsx
+                | ArtifactOutputFormat::Docx
+                | ArtifactOutputFormat::Pptx
+                | ArtifactOutputFormat::Pdf
+        )
+    {
+        violations.push(
+            "artifact contains data table(s) with >= 2 rows but no 'sources' provenance entries or assumption note"
+                .to_owned(),
+        );
+    }
+
+    violations
+}
+
+fn looks_like_formatted_currency_or_percent(s: &str) -> bool {
+    let has_digit = s.bytes().any(|b| b.is_ascii_digit());
+    if !has_digit {
+        return false;
+    }
+    let has_currency = s.starts_with("R$")
+        || s.starts_with("US$")
+        || s.starts_with('$')
+        || s.starts_with('€')
+        || s.starts_with('£');
+    let ends_percent = s.ends_with('%')
+        && s.trim_end_matches('%')
+            .trim()
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.' | b','));
+    has_currency || ends_percent
+}
+
+fn looks_like_decimal_comma_number(s: &str) -> bool {
+    let s = s
+        .strip_prefix('-')
+        .or_else(|| s.strip_prefix('+'))
+        .unwrap_or(s);
+    if !s.contains(',') || s.contains(' ') {
+        return false;
+    }
+    // Portuguese/European decimal comma (e.g. `450,00`, `12,5`, `1.250,00`).
+    let Some((int_part, frac_part)) = s.rsplit_once(',') else {
+        return false;
+    };
+    !int_part.is_empty()
+        && !frac_part.is_empty()
+        && frac_part.len() <= 2
+        && frac_part.bytes().all(|b| b.is_ascii_digit())
+        && int_part.bytes().all(|b| b.is_ascii_digit() || b == b'.')
 }
 
 /// Validates and repairs raw artifact JSON using bounded targeted repair iterations (`M11 §11.1`).

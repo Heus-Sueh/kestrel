@@ -315,3 +315,105 @@ fn overflow_detection_and_recovery_compaction_preserves_anchored_goal_contract()
         report.budget_tokens
     );
 }
+
+#[test]
+fn hard_fit_prunes_recent_and_drops_rag_summary_when_long_thread_overflows() {
+    // Reproduces the LFM3-Omni-2B runaway 80-item list followed by a new user turn in a thread
+    // with `turns.len() > recent_verbatim_messages`, plus RAG chunks.
+    let mut messages = vec![ChatMessage::text(
+        MessageRole::System,
+        "You are a concise helpful assistant.",
+    )];
+    for i in 0..4 {
+        messages.push(ChatMessage::text(
+            MessageRole::User,
+            format!("Earlier prompt {i}: {}", "detalhe sobre mods ".repeat(18)),
+        ));
+        messages.push(ChatMessage::text(
+            MessageRole::Assistant,
+            format!("Earlier reply {i}: {}", "explicação longa ".repeat(18)),
+        ));
+    }
+    let giant_list = (1..=80)
+        .map(|n| {
+            format!(
+                "{n}. Mod de Temática e Conversões: descrição extensa com veículos, mapas, missões e texturas para GTA San Andreas."
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    messages.push(ChatMessage::text(MessageRole::Assistant, giant_list));
+    let latest_query = "agora crie uma tabela rankeando os mods mais famosos";
+    messages.push(ChatMessage::text(MessageRole::User, latest_query));
+
+    let rag_chunks = vec![ProjectChunkHit {
+        file_id: ProjectFileId::new("f-rag"),
+        filename: "notes.md".to_owned(),
+        sha256: "deadbeef".to_owned(),
+        chunk_index: 0,
+        content: "Extra RAG excerpt ".repeat(80),
+    }];
+
+    let cfg = ContextBudgetConfig::for_context_length(Some(2048), Some(512))
+        .with_model_id("LFM3-Omni-2B-Q4_K_M");
+    assert!(messages.len() > cfg.recent_verbatim_messages);
+
+    let (assembled, report) =
+        assemble_context_adaptive(messages, &rag_chunks, &[], latest_query, &cfg);
+
+    assert!(
+        report.estimated_prompt_tokens <= report.budget_tokens,
+        "hard-fit must bring prompt ({}) within budget ({})",
+        report.estimated_prompt_tokens,
+        report.budget_tokens
+    );
+    assert_eq!(
+        report.injected_rag_chunks, 0,
+        "volatile RAG excerpts must be dropped under overflow pressure"
+    );
+    assert_eq!(
+        report.category_tokens.compressed_summary, 0,
+        "must not force a compressed summary when remaining budget is exhausted"
+    );
+    assert!(
+        assembled
+            .iter()
+            .any(|m| m.role == MessageRole::User && m.content == latest_query),
+        "latest user message must remain intact verbatim"
+    );
+}
+
+#[test]
+fn hard_fit_truncates_oversized_non_latest_user_message_with_utf8_safety() {
+    let giant_pt = (1..=80)
+        .map(|n| {
+            format!(
+                "{n}. Modificação completa — ação, gráficos, configurações customizáveis e expansão de mapa."
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let messages = vec![
+        ChatMessage::text(MessageRole::System, "Be helpful."),
+        ChatMessage::text(MessageRole::User, "Resuma os mods"),
+        ChatMessage::text(MessageRole::Assistant, giant_pt),
+    ];
+
+    let cfg = ContextBudgetConfig::for_context_length(Some(1024), Some(256))
+        .with_model_id("LFM3-Omni-2B-Q4_K_M");
+    let (assembled, report) = assemble_context_adaptive(messages, &[], &[], "Resuma os mods", &cfg);
+
+    assert!(
+        report.estimated_prompt_tokens <= report.budget_tokens,
+        "prompt ({}) must fit inside budget ({}) after head+tail truncation",
+        report.estimated_prompt_tokens,
+        report.budget_tokens
+    );
+    assert!(
+        assembled
+            .iter()
+            .any(|m| m.content.contains("truncated to fit model context")
+                || m.content.contains("omitted to fit model context")),
+        "oversized assistant message must carry explicit truncation marker"
+    );
+}

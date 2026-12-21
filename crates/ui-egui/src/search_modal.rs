@@ -29,19 +29,46 @@ enum QuickSearchEntry {
         title: String,
         snippet: String,
     },
+    Project {
+        id: kestrel_core::domain::ProjectId,
+        name: String,
+        description: String,
+    },
+    Assistant {
+        name: String,
+        model: String,
+    },
+    Skill {
+        slug: String,
+        description: String,
+    },
+    Prompt {
+        name: String,
+        category: String,
+    },
+    Artifact {
+        title: String,
+        path: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum QuickActionKind {
     NewChat,
     TemporaryChat,
+    OpenWorkspace,
+    OpenActivity,
     OpenAssistants,
+    OpenKnowledge,
+    OpenSkills,
+    OpenPrompts,
+    OpenTools,
     OpenModels,
     OpenProviders,
     OpenSettings,
 }
 
-const ALL_QUICK_ACTIONS: [(Icon, &str, &str, QuickActionKind); 6] = [
+const ALL_QUICK_ACTIONS: [(Icon, &str, &str, QuickActionKind); 12] = [
     (
         Icon::NewChat,
         "New Chat",
@@ -55,10 +82,46 @@ const ALL_QUICK_ACTIONS: [(Icon, &str, &str, QuickActionKind); 6] = [
         QuickActionKind::TemporaryChat,
     ),
     (
+        Icon::LayoutGrid,
+        "Open Workspace",
+        "Overview of Assistants, Knowledge, Skills, Prompts, and Tools",
+        QuickActionKind::OpenWorkspace,
+    ),
+    (
+        Icon::Activity,
+        "Open Activity",
+        "Live agent runs, background jobs, and pending approvals",
+        QuickActionKind::OpenActivity,
+    ),
+    (
         Icon::Assistants,
         "Open Assistants",
-        "Create and launch reusable assistant personas",
+        "Create and launch reusable assistant presets",
         QuickActionKind::OpenAssistants,
+    ),
+    (
+        Icon::BookOpen,
+        "Open Knowledge",
+        "Browse project sources and retrieval status",
+        QuickActionKind::OpenKnowledge,
+    ),
+    (
+        Icon::FileText,
+        "Open Skills",
+        "Manage SKILL.md playbooks",
+        QuickActionKind::OpenSkills,
+    ),
+    (
+        Icon::Terminal,
+        "Open Prompts",
+        "Reusable slash-command prompt templates",
+        QuickActionKind::OpenPrompts,
+    ),
+    (
+        Icon::Wrench,
+        "Open Tools",
+        "Inspect built-in tools, MCP servers, and permissions",
+        QuickActionKind::OpenTools,
     ),
     (
         Icon::Models,
@@ -156,7 +219,9 @@ pub fn render_quick_search_modal(
             let input_resp = Input::search(&mut state.quick_search.query)
                 .id(search_input_id)
                 .width(ui.available_width())
-                .placeholder("Search conversations or run a quick action…")
+                .placeholder(
+                    "Search chats, projects, assistants, skills, prompts, tools, or commands…",
+                )
                 .accessibility_label("Quick search query")
                 .clear_on_escape(false)
                 .show(ui);
@@ -210,6 +275,7 @@ pub fn render_quick_search_modal(
 
                     let mut shown_conv_header = false;
                     let mut shown_action_header = false;
+                    let mut shown_workspace_header = false;
 
                     for (idx, entry) in entries.iter().enumerate() {
                         match entry {
@@ -224,7 +290,7 @@ pub fn render_quick_search_modal(
                             }
                             QuickSearchEntry::Conversation { .. } if !shown_conv_header => {
                                 shown_conv_header = true;
-                                if shown_action_header {
+                                if shown_action_header || shown_workspace_header {
                                     ui.add_space(8.0);
                                 }
                                 let section = if state.quick_search.query.trim().is_empty() {
@@ -233,6 +299,24 @@ pub fn render_quick_search_modal(
                                     "Matching Chats (FTS5)"
                                 };
                                 ui.label(RichText::new(section).small().color(tokens.text_muted));
+                                ui.add_space(4.0);
+                            }
+                            QuickSearchEntry::Project { .. }
+                            | QuickSearchEntry::Assistant { .. }
+                            | QuickSearchEntry::Skill { .. }
+                            | QuickSearchEntry::Prompt { .. }
+                            | QuickSearchEntry::Artifact { .. }
+                                if !shown_workspace_header =>
+                            {
+                                shown_workspace_header = true;
+                                if shown_action_header || shown_conv_header {
+                                    ui.add_space(8.0);
+                                }
+                                ui.label(
+                                    RichText::new("Projects & Workspace")
+                                        .small()
+                                        .color(tokens.text_muted),
+                                );
                                 ui.add_space(4.0);
                             }
                             _ => {}
@@ -332,6 +416,71 @@ fn build_entries(state: &UiViewState) -> Vec<QuickSearchEntry> {
         }
     }
 
+    for project in &state.projects {
+        if project.name.to_ascii_lowercase().contains(&q)
+            || project.goal.to_ascii_lowercase().contains(&q)
+        {
+            entries.push(QuickSearchEntry::Project {
+                id: project.id.clone(),
+                name: project.name.clone(),
+                description: project.goal.clone(),
+            });
+        }
+    }
+
+    for assistant in &state.assistants {
+        if assistant.name.to_ascii_lowercase().contains(&q)
+            || assistant.system_prompt.to_ascii_lowercase().contains(&q)
+        {
+            entries.push(QuickSearchEntry::Assistant {
+                name: assistant.name.clone(),
+                model: assistant
+                    .default_model_id
+                    .as_ref()
+                    .map(|m| m.as_str().to_owned())
+                    .unwrap_or_else(|| "Active model".to_owned()),
+            });
+        }
+    }
+
+    for skill in &state.skills {
+        if skill.slug.to_ascii_lowercase().contains(&q)
+            || skill.name.to_ascii_lowercase().contains(&q)
+            || skill.description.to_ascii_lowercase().contains(&q)
+        {
+            entries.push(QuickSearchEntry::Skill {
+                slug: skill.slug.clone(),
+                description: skill.description.clone(),
+            });
+        }
+    }
+
+    for tpl in &state.prompt_templates {
+        if tpl.name.to_ascii_lowercase().contains(&q)
+            || tpl.description.to_ascii_lowercase().contains(&q)
+            || tpl.category.to_ascii_lowercase().contains(&q)
+        {
+            entries.push(QuickSearchEntry::Prompt {
+                name: tpl.name.clone(),
+                category: tpl.category.clone(),
+            });
+        }
+    }
+
+    for res in state.session_resources.values() {
+        if res.name.to_ascii_lowercase().contains(&q)
+            || res
+                .rel_path
+                .as_deref()
+                .is_some_and(|p| p.to_ascii_lowercase().contains(&q))
+        {
+            entries.push(QuickSearchEntry::Artifact {
+                title: res.name.clone(),
+                path: res.rel_path.clone().unwrap_or_default(),
+            });
+        }
+    }
+
     entries
 }
 
@@ -370,6 +519,38 @@ fn render_search_row(
             title.clone(),
             snippet.clone(),
             format!("Open conversation: {title}"),
+        ),
+        QuickSearchEntry::Project {
+            name, description, ..
+        } => (
+            Icon::Projects,
+            name.clone(),
+            description.clone(),
+            format!("Open project: {name}"),
+        ),
+        QuickSearchEntry::Assistant { name, model } => (
+            Icon::Assistants,
+            name.clone(),
+            format!("Assistant preset · {model}"),
+            format!("Open assistant: {name}"),
+        ),
+        QuickSearchEntry::Skill { slug, description } => (
+            Icon::FileText,
+            format!("${slug}"),
+            description.clone(),
+            format!("Open skill: {slug}"),
+        ),
+        QuickSearchEntry::Prompt { name, category } => (
+            Icon::Terminal,
+            format!("/{name}"),
+            category.clone(),
+            format!("Open prompt: {name}"),
+        ),
+        QuickSearchEntry::Artifact { title, path } => (
+            Icon::BookOpen,
+            title.clone(),
+            path.clone(),
+            format!("Open resource: {title}"),
         ),
     };
 
@@ -415,13 +596,37 @@ fn execute_entry(
         QuickSearchEntry::Action { kind, .. } => match kind {
             QuickActionKind::NewChat => state.begin_new_chat(&mut cmds),
             QuickActionKind::TemporaryChat => state.begin_temporary_chat(&mut cmds),
+            QuickActionKind::OpenWorkspace => state.open_workspace(),
+            QuickActionKind::OpenActivity => state.open_activity(),
             QuickActionKind::OpenAssistants => state.open_assistants(),
+            QuickActionKind::OpenKnowledge => state.open_knowledge(),
+            QuickActionKind::OpenSkills => {
+                state.skills_view_tab = crate::state::SkillsViewTab::Skills;
+                state.open_skills(&mut cmds);
+            }
+            QuickActionKind::OpenPrompts => state.open_prompts(),
+            QuickActionKind::OpenTools => state.open_tools(),
             QuickActionKind::OpenModels => state.open_models(&mut cmds),
             QuickActionKind::OpenProviders => state.open_providers(),
             QuickActionKind::OpenSettings => state.open_last_settings(),
         },
         QuickSearchEntry::Conversation { id, .. } => {
             state.select_conversation(id, &mut cmds);
+        }
+        QuickSearchEntry::Project { id, .. } => {
+            state.select_project(Some(id), &mut cmds);
+            state.open_projects();
+        }
+        QuickSearchEntry::Assistant { .. } => state.open_assistants(),
+        QuickSearchEntry::Skill { .. } => {
+            state.skills_view_tab = crate::state::SkillsViewTab::Skills;
+            state.open_skills(&mut cmds);
+        }
+        QuickSearchEntry::Prompt { .. } => state.open_prompts(),
+        QuickSearchEntry::Artifact { .. } => {
+            state.agent_panel_open = true;
+            state.agent_panel_tab = crate::state::AgentPanelTab::Artifacts;
+            state.active_view = crate::state::ActiveView::Home;
         }
     }
     for cmd in cmds {

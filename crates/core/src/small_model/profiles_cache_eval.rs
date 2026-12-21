@@ -877,6 +877,16 @@ pub fn calibrate_model_from_runs(
 // Part O — Optional Offline Knowledge Distillation & LoRA Metadata
 // ============================================================================
 
+/// One normalized `ToolCall` -> `ToolResult` step for multi-turn tool-calling specialization.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DistillationToolStep {
+    pub tool_call_id: String,
+    pub tool_name: String,
+    pub arguments_json: String,
+    pub result_content: String,
+    pub is_error: bool,
+}
+
 /// One validated teacher-generated example for optional offline specialization (Part O).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DistillationExample {
@@ -884,6 +894,8 @@ pub struct DistillationExample {
     pub specialization_area: String,
     pub prompt: String,
     pub expected_output: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_steps: Vec<DistillationToolStep>,
     pub teacher_model: String,
     pub verified: bool,
 }

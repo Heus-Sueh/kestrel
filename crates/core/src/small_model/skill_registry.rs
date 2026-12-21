@@ -1105,14 +1105,20 @@ pub fn select_and_resolve_skills(
                 continue;
             }
             // Task 96410 consolidation: respect optional harness_id and document_format metadata filters.
-            if let Some(ref active_harness) = policy.harness_id
-                && !manifest.harness_ids.is_empty()
-                && !manifest
+            // In LearnHarness (closed-scope Socratic mode), auto-selection MUST NOT pull in
+            // untagged global skills (e.g. `~/.agents/skills/binary-analysis`); users can still
+            // invoke any skill explicitly via `@slug` or pinning.
+            if let Some(ref active_harness) = policy.harness_id {
+                let requires_explicit_harness = active_harness.eq_ignore_ascii_case("learn");
+                let matches_harness = manifest
                     .harness_ids
                     .iter()
-                    .any(|h| h.eq_ignore_ascii_case(active_harness))
-            {
-                continue;
+                    .any(|h| h.eq_ignore_ascii_case(active_harness));
+                if (requires_explicit_harness || !manifest.harness_ids.is_empty())
+                    && !matches_harness
+                {
+                    continue;
+                }
             }
             if !policy.document_formats.is_empty()
                 && !manifest.formats.is_empty()
@@ -1539,7 +1545,9 @@ impl ProgressiveSkillLoader {
         let mut remaining_tokens = ref_token_budget;
 
         for item in selected {
-            if item.skill.source_dir.is_empty() {
+            let is_builtin_in_memory = item.skill.source_dir.is_empty()
+                && crate::builtin_skills::is_builtin_skill(&item.skill);
+            if item.skill.source_dir.is_empty() && !is_builtin_in_memory {
                 continue;
             }
             let wants_refs = matches!(
@@ -1573,6 +1581,20 @@ impl ProgressiveSkillLoader {
                 let cache_key = (item.skill.id.as_str().to_owned(), rf.rel_path.clone());
                 let (raw_text, from_cache) = match self.cache.get(&cache_key) {
                     Some((ts, cached)) if *ts == item.skill.updated_at => (cached.clone(), true),
+                    _ if is_builtin_in_memory => {
+                        match crate::builtin_skills::builtin_skill_reference(
+                            &item.skill.slug,
+                            &rf.rel_path,
+                        ) {
+                            Some(text) => {
+                                let owned = text.to_owned();
+                                self.cache
+                                    .insert(cache_key, (item.skill.updated_at, owned.clone()));
+                                (owned, false)
+                            }
+                            None => continue,
+                        }
+                    }
                     _ => match store
                         .read_skill_reference(src_dir, &rf.rel_path, max_bytes_per_ref)
                         .await

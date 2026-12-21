@@ -1,0 +1,33 @@
+schema_version: 1
+id: docx-structured-gen
+version: 1.0.0
+category: work
+task_types:
+  - document_analysis
+triggers:
+  - docx
+  - word
+  - documento
+  - memo
+  - relatório
+formats:
+  - docx
+tools:
+  - work__inspect_document
+  - work__create_artifact
+  - work__validate_artifact
+operations:
+  - author
+  - format
+  - generate
+  - validate
+harness_ids:
+  - work
+priority: 90
+loading: progressive
+estimated_tokens: 165
+reference_paths:
+  - references/checklist.md
+required_validations:
+  - file_exists
+  - layout_valid

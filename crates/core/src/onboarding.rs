@@ -118,6 +118,9 @@ pub fn friendly_runtime_error(raw: &str) -> String {
     } else if lower.contains("401") || lower.contains("unauthorized") || lower.contains("api key") {
         "Authentication failed for this AI service. Check your key in Settings → Advanced."
             .to_owned()
+    } else if lower.contains("image input is not supported") || lower.contains("mmproj") {
+        "This model does not have a multimodal projector (mmproj) loaded for images. Switch to a vision-ready model (with the \"vision\" label, e.g. Gemma-4 or Qwen3.5-9B-GGUF), or register the model's mmproj file in Lemonade."
+            .to_owned()
     } else if lower.contains("not found") && lower.contains("model") {
         "That model isn't downloaded yet. Pick a model from Models to download it in one click."
             .to_owned()

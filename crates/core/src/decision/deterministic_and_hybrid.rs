@@ -481,7 +481,9 @@ pub fn build_reranker_decision_model_for_provider(
         revision: None,
         architecture: DecisionModelArchitecture::CrossEncoderReranker,
         supports_multilingual_pt_en: multilingual,
-        supports_cpu_inference: true,
+        // Provider HTTP `/v1/rerank` cannot guarantee CPU-only execution on the backend,
+        // so constrained-VRAM hosts must defer to deterministic rules instead of risking a GPU swap.
+        supports_cpu_inference: false,
         supports_gpu_inference: true,
         estimated_memory_mib: estimated_memory_mib.max(64),
         max_context_tokens: 512,

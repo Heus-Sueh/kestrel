@@ -1,0 +1,22 @@
+schema_version: 1
+id: socratic-hints
+version: 1.0.0
+category: learn
+task_types:
+  - other
+triggers:
+  - dica
+  - hint
+  - ajuda
+  - learn
+  - socrático
+tools:
+  - learn__hint
+  - learn__retrieve_sources
+operations:
+  - analyze
+harness_ids:
+  - learn
+priority: 95
+loading: progressive
+estimated_tokens: 120

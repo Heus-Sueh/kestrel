@@ -941,3 +941,100 @@ fn parse_huggingface_gguf_pull_request_handles_urls_direct_files_and_user_namesp
 
     assert!(parse_huggingface_gguf_pull_request("not-a-repo", "Q4_K_M", "").is_err());
 }
+
+#[test]
+fn parse_huggingface_pull_request_supports_non_gguf_recipes_and_dot_variants() {
+    use kestrel_core::domain::parse_huggingface_pull_request;
+
+    // Non-GGUF Safetensors repo auto-detects `transformers` with NO bogus `:Q4_K_M`.
+    let omni =
+        parse_huggingface_pull_request("https://huggingface.co/LiquidAI/LFM3-Omni-2B", "", "", "")
+            .expect("non-GGUF HF URL parses");
+    assert_eq!(omni.model_id.as_str(), "user.LFM3-Omni-2B");
+    assert_eq!(omni.checkpoint.as_deref(), Some("LiquidAI/LFM3-Omni-2B"));
+    assert_eq!(
+        omni.recipe.as_ref().map(|r| r.as_str()),
+        Some("transformers")
+    );
+
+    // Explicit GGUF repo auto-detects `llamacpp` + `Q4_K_M`.
+    let omni_gguf = parse_huggingface_pull_request(
+        "https://huggingface.co/LiquidAI/LFM3-Omni-2B-GGUF",
+        "",
+        "",
+        "",
+    )
+    .expect("GGUF repo auto-detects llamacpp");
+    assert_eq!(omni_gguf.model_id.as_str(), "user.LFM3-Omni-2B-Q4_K_M");
+    assert_eq!(
+        omni_gguf.checkpoint.as_deref(),
+        Some("LiquidAI/LFM3-Omni-2B-GGUF:Q4_K_M")
+    );
+    assert_eq!(
+        omni_gguf.recipe.as_ref().map(|r| r.as_str()),
+        Some("llamacpp")
+    );
+
+    // Direct GGUF file URL using `.Q4_K_M.gguf` dot separator extracts quantization cleanly.
+    let dot_blob = parse_huggingface_pull_request(
+        "https://huggingface.co/LiquidAI/LFM3-Omni-2B-GGUF/blob/main/LFM3-Omni-2B.Q4_K_M.gguf",
+        "",
+        "",
+        "",
+    )
+    .expect("dot-separated GGUF URL parses");
+    assert_eq!(dot_blob.model_id.as_str(), "user.LFM3-Omni-2B-Q4_K_M");
+    assert_eq!(
+        dot_blob.checkpoint.as_deref(),
+        Some("LiquidAI/LFM3-Omni-2B-GGUF:Q4_K_M")
+    );
+
+    // Explicit recipe override (e.g. `flm`) and custom name override.
+    let custom = parse_huggingface_pull_request(
+        "https://huggingface.co/LiquidAI/LFM3-Omni-2B",
+        "",
+        "my-omni",
+        "flm",
+    )
+    .expect("explicit recipe override parses");
+    assert_eq!(custom.model_id.as_str(), "user.my-omni");
+    assert_eq!(custom.checkpoint.as_deref(), Some("LiquidAI/LFM3-Omni-2B"));
+    assert_eq!(custom.recipe.as_ref().map(|r| r.as_str()), Some("flm"));
+}
+
+#[test]
+fn model_info_is_text_generation_model_filters_embeddings_rerankers_and_non_chat_models() {
+    use kestrel_core::domain::{ModelCapabilities, ModelId, ModelInfo, ProviderId, RecipeId};
+
+    let make = |id: &str, recipe: Option<&str>, labels: &[&str]| ModelInfo {
+        id: ModelId::new(id),
+        provider_id: ProviderId::new("lemonade"),
+        display_name: id.to_owned(),
+        recipe: recipe.map(RecipeId::new),
+        backend: None,
+        size_bytes: None,
+        downloaded: true,
+        loaded: false,
+        labels: labels.iter().map(|s| (*s).to_owned()).collect(),
+        capabilities: ModelCapabilities::default(),
+    };
+
+    // Text-generation / omni chat models remain visible.
+    assert!(make("LFM3-1.7B-GGUF", Some("llamacpp"), &[]).is_text_generation_model());
+    assert!(make("LFM3-Omni-2B-Q4_K_M", Some("llamacpp"), &["vision"]).is_text_generation_model());
+    assert!(make("Qwen3.5-9B-GGUF", Some("llamacpp"), &["tools"]).is_text_generation_model());
+    assert!(make("Gemma-4-E4B-it-GGUF", Some("llamacpp"), &[]).is_text_generation_model());
+
+    // Embeddings, rerankers, speech, and image-gen models are omitted.
+    assert!(!make("bge-reranker-v2-m3-GGUF", Some("llamacpp"), &[]).is_text_generation_model());
+    assert!(
+        !make("nomic-embed-text-v2-moe-GGUF", Some("llamacpp"), &[]).is_text_generation_model()
+    );
+    assert!(!make("jina-reranker-v1-tiny-en-GGUF", None, &[]).is_text_generation_model());
+    assert!(!make("all-MiniLM-L6-v2", None, &[]).is_text_generation_model());
+    assert!(!make("custom-model", Some("llamacpp"), &["embeddings"]).is_text_generation_model());
+    assert!(!make("custom-model", Some("llamacpp"), &["reranking"]).is_text_generation_model());
+    assert!(!make("custom-model", Some("whispercpp"), &[]).is_text_generation_model());
+    assert!(!make("custom-model", Some("kokoro"), &[]).is_text_generation_model());
+    assert!(!make("SDXL-Turbo", Some("sd-cpp"), &[]).is_text_generation_model());
+}

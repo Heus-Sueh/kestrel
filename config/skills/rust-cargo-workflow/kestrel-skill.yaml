@@ -1,0 +1,29 @@
+schema_version: 1
+id: rust-cargo-workflow
+version: 1.0.0
+category: coding
+task_types:
+  - coding
+  - debugging
+triggers:
+  - rust
+  - cargo
+  - crate
+  - clippy
+formats:
+  - rs
+  - toml
+tools:
+  - coding__run_command
+  - coding__read_file
+  - coding__propose_edit
+operations:
+  - validate
+  - analyze
+harness_ids:
+  - code
+priority: 92
+loading: progressive
+estimated_tokens: 130
+required_validations:
+  - tests_passed

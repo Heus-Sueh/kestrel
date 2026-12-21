@@ -72,7 +72,22 @@ Commands:
       Install an external Agent Skill directory (containing SKILL.md) into global or project scope.
 
   templates list
-      List reusable parameterized Prompt Templates.";
+      List reusable parameterized Prompt Templates.
+
+  eval [OPTIONS]
+      Run headless model benchmarks with deterministic Rust validators (zero GUI).
+      Options:
+        --suite <PATH>          JSONL scenario suite (default: config/evals/work_and_safety.jsonl)
+        --provider <ID>         Provider ID (default: first enabled)
+        --models <M1,M2,...>    Comma-separated model IDs (run serially, 1 active at a time)
+        --mode <MODE>           EvalMode (default: baseline)
+        --scenario <ID>         Run only the matching scenario ID
+        --out <PATH>            Write structured JSONL results to file
+        --export-dataset <PATH> Export verified PASS runs as a validated DistillationDataset JSON for offline LoRA/SFT
+        --compare <PATH>        Compare results against a baseline JSONL report
+        --timeout-secs <N>      Per-scenario timeout in seconds (default: 120)
+        --approve-tools         Auto-approve workspace tools inside each isolated temp dir
+        --keep-workspaces       Preserve temp scenario workspaces for manual artifact inspection";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ToolApprovalPolicy {
@@ -106,10 +121,26 @@ pub struct ChatArgs {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvalArgs {
+    pub suite: Option<PathBuf>,
+    pub provider: Option<String>,
+    pub models: Vec<String>,
+    pub mode: String,
+    pub scenario: Option<String>,
+    pub out: Option<PathBuf>,
+    pub export_dataset: Option<PathBuf>,
+    pub compare: Option<PathBuf>,
+    pub timeout_secs: u64,
+    pub approve_tools: bool,
+    pub keep_workspaces: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {
     Help,
     Version,
     Chat(ChatArgs),
+    Eval(EvalArgs),
     ModelsList {
         provider: Option<String>,
         all: bool,
@@ -288,6 +319,7 @@ where
         "jobs" => parse_jobs_args(it)?,
         "skills" => parse_skills_args(it)?,
         "templates" => parse_templates_args(it)?,
+        "eval" => parse_eval_args(it)?,
         other => return Err(CliParseError::UnknownArgument(other.to_owned())),
     };
 
@@ -747,6 +779,85 @@ fn parse_templates_args(
         ));
     }
     Ok(CliCommand::TemplatesList)
+}
+
+fn parse_eval_args(mut it: impl Iterator<Item = OsString>) -> Result<CliCommand, CliParseError> {
+    let mut args = EvalArgs {
+        suite: None,
+        provider: None,
+        models: Vec::new(),
+        mode: "baseline".to_owned(),
+        scenario: None,
+        out: None,
+        export_dataset: None,
+        compare: None,
+        timeout_secs: 120,
+        approve_tools: false,
+        keep_workspaces: false,
+    };
+
+    while let Some(arg) = it.next() {
+        let s = arg.to_string_lossy();
+        match s.as_ref() {
+            "--suite" => {
+                args.suite = Some(PathBuf::from(take_non_empty_string(&mut it, "--suite")?));
+            }
+            "--provider" => {
+                args.provider = Some(take_non_empty_string(&mut it, "--provider")?);
+            }
+            "--models" | "--model" => {
+                let raw = take_non_empty_string(&mut it, "--models")?;
+                for m in raw.split(',').map(str::trim).filter(|m| !m.is_empty()) {
+                    args.models.push(m.to_owned());
+                }
+            }
+            "--mode" => {
+                args.mode = take_non_empty_string(&mut it, "--mode")?;
+            }
+            "--scenario" => {
+                args.scenario = Some(take_non_empty_string(&mut it, "--scenario")?);
+            }
+            "--out" => {
+                args.out = Some(PathBuf::from(take_non_empty_string(&mut it, "--out")?));
+            }
+            "--export-dataset" => {
+                args.export_dataset = Some(PathBuf::from(take_non_empty_string(
+                    &mut it,
+                    "--export-dataset",
+                )?));
+            }
+            "--compare" => {
+                args.compare = Some(PathBuf::from(take_non_empty_string(&mut it, "--compare")?));
+            }
+            "--timeout-secs" => {
+                let raw = take_non_empty_string(&mut it, "--timeout-secs")?;
+                let secs = raw
+                    .parse::<u64>()
+                    .map_err(|_| CliParseError::InvalidValue {
+                        flag: "--timeout-secs",
+                        value: raw,
+                        reason: "expected positive integer",
+                    })?;
+                if secs == 0 {
+                    return Err(CliParseError::InvalidValue {
+                        flag: "--timeout-secs",
+                        value: "0".to_owned(),
+                        reason: "timeout must be >= 1",
+                    });
+                }
+                args.timeout_secs = secs;
+            }
+            "--approve-tools" => {
+                args.approve_tools = true;
+            }
+            "--keep-workspaces" => {
+                args.keep_workspaces = true;
+            }
+            other => return Err(CliParseError::UnknownArgument(other.to_owned())),
+        }
+    }
+
+    Ok(CliCommand::Eval(args))
 }
 
 fn take_non_empty_string(

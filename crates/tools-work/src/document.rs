@@ -208,8 +208,9 @@ pub fn detect_document_format(filename: &str, bytes: &[u8]) -> DocumentFormat {
         let mut has_xl = false;
         let mut has_ppt = false;
         for idx in 0..archive.len() {
-            if let Ok(entry) = archive.by_index(idx) {
-                let name = entry.name();
+            if let Ok(entry) = archive.by_index(idx)
+                && let Ok(name) = entry.name()
+            {
                 if name == "word/document.xml" || name.starts_with("word/") {
                     has_word = true;
                 } else if name == "xl/workbook.xml" || name.starts_with("xl/") {
@@ -408,6 +409,82 @@ fn parse_pdf(filename: &str, bytes: &[u8]) -> Result<ParsedDocument, WorkToolErr
         )));
     }
     let mut metadata = BTreeMap::new();
+    let mut sections = Vec::new();
+    let mut warnings = Vec::new();
+
+    // Primary path: real PDF parser (`lopdf`) handling XRef streams, CMap/ToUnicode, CID fonts.
+    if let Ok(doc) = lopdf::Document::load_mem(bytes) {
+        if let Ok(info_id) = doc.trailer.get(b"Info").and_then(|o| o.as_reference())
+            && let Ok(info_dict) = doc.get_dictionary(info_id)
+        {
+            for (pdf_key, meta_key) in [
+                (b"Title".as_slice(), "title"),
+                (b"Author".as_slice(), "author"),
+                (b"Creator".as_slice(), "creator"),
+            ] {
+                if let Ok(obj) = info_dict.get(pdf_key)
+                    && let Ok(raw) = obj.as_str()
+                {
+                    let val = lopdf::decode_text_string(obj)
+                        .unwrap_or_else(|_| String::from_utf8_lossy(raw).into_owned());
+                    if !val.trim().is_empty() {
+                        metadata.insert(meta_key.to_owned(), val.trim().to_owned());
+                    }
+                }
+            }
+        }
+        let pages = doc.get_pages();
+        let page_count = u32::try_from(pages.len()).unwrap_or(0);
+        metadata.insert("pages".to_owned(), page_count.to_string());
+        for &page_num in pages.keys() {
+            match doc.extract_text(&[page_num]) {
+                Ok(text) if !text.trim().is_empty() => {
+                    sections.push(DocumentSection {
+                        title: format!("Page {page_num}"),
+                        level: 1,
+                        content: text.trim().to_owned(),
+                        location: SourceLocation {
+                            page: Some(page_num),
+                            heading_path: vec![format!("Page {page_num}")],
+                            ..SourceLocation::default()
+                        },
+                    });
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    warnings.push(format!(
+                        "skipped text extraction on PDF page {page_num} (partial recovery): {err}"
+                    ));
+                }
+            }
+        }
+        let needs_ocr = sections.is_empty();
+        if needs_ocr {
+            warnings.push(
+                "PDF contains no directly extractable text operators; OCR is recommended for scanned pages."
+                    .to_owned(),
+            );
+        }
+        let total_chars = sections.iter().map(|s| s.content.len()).sum();
+        return Ok(ParsedDocument {
+            format: DocumentFormat::Pdf,
+            filename: filename.to_owned(),
+            title: metadata.get("title").cloned(),
+            metadata,
+            sections,
+            tables: Vec::new(),
+            code_blocks: Vec::new(),
+            links: Vec::new(),
+            equations: Vec::new(),
+            citations: Vec::new(),
+            warnings,
+            needs_ocr,
+            total_chars,
+        });
+    }
+
+    // Recovery fallback for truncated/corrupt PDFs that `lopdf` cannot parse cleanly.
+    warnings.push("lopdf could not parse PDF structure; attempting stream recovery".to_owned());
     let lossy = String::from_utf8_lossy(bytes);
     if let Some(title) = extract_pdf_info_field(&lossy, "Title") {
         metadata.insert("title".to_owned(), title);
@@ -419,8 +496,6 @@ fn parse_pdf(filename: &str, bytes: &[u8]) -> Result<ParsedDocument, WorkToolErr
         metadata.insert("creator".to_owned(), creator);
     }
 
-    let mut sections = Vec::new();
-    let mut warnings = Vec::new();
     let mut page_num: u32 = 0;
 
     // Locate all PDF `stream ... endstream` blocks and extract text operators per content stream.
@@ -664,7 +739,8 @@ fn parse_docx(filename: &str, bytes: &[u8]) -> Result<ParsedDocument, WorkToolEr
     // Flag macros as untrusted & never executed.
     for i in 0..archive.len() {
         if let Ok(entry) = archive.by_index(i)
-            && entry.name().to_ascii_lowercase().contains("vbaproject")
+            && let Ok(name) = entry.name()
+            && name.to_ascii_lowercase().contains("vbaproject")
         {
             warnings.push(
                 "DOCX contains VBA macro binary (ignored; macros are never executed)".to_owned(),
@@ -699,6 +775,7 @@ fn parse_docx(filename: &str, bytes: &[u8]) -> Result<ParsedDocument, WorkToolEr
         .unwrap_or_else(|| "Document".to_owned());
     let mut current_level: u8 = 1;
     let mut current_body: Vec<String> = Vec::new();
+    let mut current_has_table = false;
 
     let mut reader = XmlReader::from_str(&doc_xml);
     let mut in_table = false;
@@ -770,7 +847,7 @@ fn parse_docx(filename: &str, bytes: &[u8]) -> Result<ParsedDocument, WorkToolEr
                             let trimmed = para_text.trim();
                             if !trimmed.is_empty() {
                                 if let Some(lvl) = para_heading_level {
-                                    if !current_body.is_empty() {
+                                    if !current_body.is_empty() || current_has_table {
                                         sections.push(DocumentSection {
                                             title: current_title.clone(),
                                             level: current_level,
@@ -781,6 +858,7 @@ fn parse_docx(filename: &str, bytes: &[u8]) -> Result<ParsedDocument, WorkToolEr
                                             },
                                         });
                                         current_body.clear();
+                                        current_has_table = false;
                                     }
                                     while heading_stack.len() >= usize::from(lvl) {
                                         heading_stack.pop();
@@ -806,6 +884,7 @@ fn parse_docx(filename: &str, bytes: &[u8]) -> Result<ParsedDocument, WorkToolEr
                     "tbl" if in_table => {
                         in_table = false;
                         if !table_rows.is_empty() {
+                            current_has_table = true;
                             let headers = table_rows[0].clone();
                             let rows = table_rows[1..].to_vec();
                             let tbl_idx = tables.len() + 1;
@@ -835,7 +914,7 @@ fn parse_docx(filename: &str, bytes: &[u8]) -> Result<ParsedDocument, WorkToolEr
         }
     }
 
-    if !current_body.is_empty() || sections.is_empty() {
+    if !current_body.is_empty() || current_has_table || sections.is_empty() {
         sections.push(DocumentSection {
             title: current_title,
             level: current_level,
@@ -1255,50 +1334,23 @@ fn detect_csv_delimiter(filename: &str, text: &str) -> char {
 }
 
 fn parse_csv_records(text: &str, delimiter: char, max_rows: usize) -> Vec<Vec<String>> {
+    let mut reader = csv::ReaderBuilder::new()
+        .delimiter(delimiter as u8)
+        .has_headers(false)
+        .flexible(true)
+        .from_reader(text.as_bytes());
     let mut rows = Vec::new();
-    let mut current_row = Vec::new();
-    let mut current_field = String::new();
-    let mut in_quotes = false;
-    let mut chars = text.chars().peekable();
-
-    while let Some(ch) = chars.next() {
-        if in_quotes {
-            if ch == '"' {
-                if chars.peek() == Some(&'"') {
-                    chars.next();
-                    current_field.push('"');
-                } else {
-                    in_quotes = false;
-                }
-            } else {
-                current_field.push(ch);
-            }
-        } else if ch == '"' && current_field.is_empty() {
-            in_quotes = true;
-        } else if ch == delimiter {
-            current_row.push(std::mem::take(&mut current_field));
-        } else if ch == '\r' || ch == '\n' {
-            if ch == '\r' && chars.peek() == Some(&'\n') {
-                chars.next();
-            }
-            current_row.push(std::mem::take(&mut current_field));
-            if !(current_row.len() == 1 && current_row[0].trim().is_empty()) {
-                rows.push(std::mem::take(&mut current_row));
-                if rows.len() >= max_rows {
-                    return rows;
-                }
-            } else {
-                current_row.clear();
-            }
-        } else {
-            current_field.push(ch);
+    for result in reader.records() {
+        let Ok(record) = result else {
+            continue;
+        };
+        let row: Vec<String> = record.iter().map(str::to_owned).collect();
+        if row.len() == 1 && row[0].trim().is_empty() {
+            continue;
         }
-    }
-
-    if !current_field.is_empty() || !current_row.is_empty() {
-        current_row.push(current_field);
-        if !(current_row.len() == 1 && current_row[0].trim().is_empty()) {
-            rows.push(current_row);
+        rows.push(row);
+        if rows.len() >= max_rows {
+            break;
         }
     }
     rows
@@ -1340,8 +1392,10 @@ fn parse_pptx(filename: &str, bytes: &[u8]) -> Result<ParsedDocument, WorkToolEr
 
     let mut slide_entries: Vec<(u32, String)> = Vec::new();
     for idx in 0..archive.len() {
-        if let Ok(entry) = archive.by_index(idx) {
-            let name = entry.name().to_owned();
+        if let Ok(entry) = archive.by_index(idx)
+            && let Ok(name) = entry.name()
+        {
+            let name = name.into_owned();
             if let Some(rest) = name.strip_prefix("ppt/slides/slide")
                 && let Some(num_str) = rest.strip_suffix(".xml")
                 && let Ok(num) = num_str.parse::<u32>()

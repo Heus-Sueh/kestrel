@@ -1,0 +1,40 @@
+schema_version: 1
+id: xlsx-csv-sqlite
+version: 1.0.0
+category: work
+task_types:
+  - data_analysis
+  - spreadsheet_processing
+triggers:
+  - xlsx
+  - csv
+  - tsv
+  - spreadsheet
+  - planilha
+  - excel
+formats:
+  - xlsx
+  - csv
+  - tsv
+tools:
+  - work__inspect_spreadsheet
+  - work__execute_readonly_sql
+  - work__create_artifact
+  - work__validate_artifact
+operations:
+  - inspect
+  - analyze
+  - query
+  - generate
+  - validate
+harness_ids:
+  - work
+priority: 95
+loading: progressive
+estimated_tokens: 210
+reference_paths:
+  - references/checklist.md
+required_validations:
+  - file_exists
+  - schema_valid
+  - sql_verified

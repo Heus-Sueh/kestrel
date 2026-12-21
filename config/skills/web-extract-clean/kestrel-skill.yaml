@@ -1,0 +1,22 @@
+schema_version: 1
+id: web-extract-clean
+version: 1.0.0
+category: research
+task_types:
+  - research
+triggers:
+  - http
+  - url
+  - fetch
+  - página
+  - web
+tools:
+  - web__fetch_page
+operations:
+  - extract
+  - summarize
+harness_ids:
+  - research
+priority: 88
+loading: progressive
+estimated_tokens: 120

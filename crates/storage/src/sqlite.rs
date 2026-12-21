@@ -21,15 +21,16 @@ use kestrel_core::domain::{
 };
 use kestrel_core::error::StorageError;
 use kestrel_core::goal_integrity::{GoalContract, GoalContractId};
+use kestrel_core::learn::{Flashcard, LearnNodeKind, LearnNodeMeta, MasteryState, SourceScope};
 use kestrel_core::permissions::PermissionAuditEvent;
 use kestrel_core::plan_mode::{ExecutionPlan, PlanId};
 use kestrel_core::ports::BoxFuture;
 use kestrel_core::ports::storage::{
     AgentEventRepository, ArtifactVersionRepository, AssistantRepository, BackgroundJobRepository,
-    ConversationRepository, GoalContractRepository, McpServerRepository, ModelSettingsRepository,
-    PermissionAuditRepository, PlanRepository, ProjectRepository, ProviderRepository,
-    ResourceRepository, SkillAndTemplateRepository, StagedEditRepository, VectorStore,
-    WorkingMemoryRepository,
+    ConversationRepository, GoalContractRepository, LearnRepository, McpServerRepository,
+    ModelSettingsRepository, PermissionAuditRepository, PlanRepository, ProjectRepository,
+    ProviderRepository, ResourceRepository, SkillAndTemplateRepository, StagedEditRepository,
+    VectorStore, WorkingMemoryRepository,
 };
 use kestrel_core::resources::{
     ArtifactAcceptanceStatus, ArtifactCategory, ArtifactLifecycleStage, ArtifactValidationStatus,
@@ -450,6 +451,37 @@ enum DbRequest {
     DeleteStagedEdit {
         edit_id: StagedEditId,
         reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    SaveSourceScope {
+        scope: SourceScope,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    GetSourceScope {
+        plan_id: PlanId,
+        reply: oneshot::Sender<Result<Option<SourceScope>, StorageError>>,
+    },
+    ListSourceScopes {
+        reply: oneshot::Sender<Result<Vec<SourceScope>, StorageError>>,
+    },
+    DeleteSourceScope {
+        plan_id: PlanId,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    UpsertLearnProgress {
+        entries: Vec<LearnNodeMeta>,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    ListLearnProgress {
+        plan_id: PlanId,
+        reply: oneshot::Sender<Result<Vec<LearnNodeMeta>, StorageError>>,
+    },
+    UpsertLearnFlashcards {
+        cards: Vec<Flashcard>,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    ListLearnFlashcards {
+        plan_id: PlanId,
+        reply: oneshot::Sender<Result<Vec<Flashcard>, StorageError>>,
     },
     Shutdown {
         reply: oneshot::Sender<Result<(), StorageError>>,
@@ -1651,6 +1683,86 @@ impl StagedEditRepository for SqliteStore {
     }
 }
 
+impl LearnRepository for SqliteStore {
+    fn save_source_scope(&self, scope: SourceScope) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async move {
+            self.call(|reply| DbRequest::SaveSourceScope { scope, reply })
+                .await
+        })
+    }
+
+    fn get_source_scope<'a>(
+        &'a self,
+        plan_id: &'a PlanId,
+    ) -> BoxFuture<'a, Result<Option<SourceScope>, StorageError>> {
+        let plan_id = plan_id.clone();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::GetSourceScope { plan_id, reply })
+                .await
+        })
+    }
+
+    fn list_source_scopes(&self) -> BoxFuture<'_, Result<Vec<SourceScope>, StorageError>> {
+        Box::pin(async move {
+            self.call(|reply| DbRequest::ListSourceScopes { reply })
+                .await
+        })
+    }
+
+    fn delete_source_scope<'a>(
+        &'a self,
+        plan_id: &'a PlanId,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        let plan_id = plan_id.clone();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::DeleteSourceScope { plan_id, reply })
+                .await
+        })
+    }
+
+    fn upsert_learn_progress(
+        &self,
+        entries: Vec<LearnNodeMeta>,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async move {
+            self.call(|reply| DbRequest::UpsertLearnProgress { entries, reply })
+                .await
+        })
+    }
+
+    fn list_learn_progress<'a>(
+        &'a self,
+        plan_id: &'a PlanId,
+    ) -> BoxFuture<'a, Result<Vec<LearnNodeMeta>, StorageError>> {
+        let plan_id = plan_id.clone();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::ListLearnProgress { plan_id, reply })
+                .await
+        })
+    }
+
+    fn upsert_learn_flashcards(
+        &self,
+        cards: Vec<Flashcard>,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async move {
+            self.call(|reply| DbRequest::UpsertLearnFlashcards { cards, reply })
+                .await
+        })
+    }
+
+    fn list_learn_flashcards<'a>(
+        &'a self,
+        plan_id: &'a PlanId,
+    ) -> BoxFuture<'a, Result<Vec<Flashcard>, StorageError>> {
+        let plan_id = plan_id.clone();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::ListLearnFlashcards { plan_id, reply })
+                .await
+        })
+    }
+}
+
 impl ProviderRepository for SqliteStore {
     fn list_providers(&self) -> BoxFuture<'_, Result<Vec<ProviderConfig>, StorageError>> {
         Box::pin(async move { self.call(|reply| DbRequest::ListProviders { reply }).await })
@@ -2235,6 +2347,30 @@ fn worker_main(
             }
             DbRequest::DeleteStagedEdit { edit_id, reply } => {
                 let _ = reply.send(handle_delete_staged_edit(&conn, &edit_id));
+            }
+            DbRequest::SaveSourceScope { scope, reply } => {
+                let _ = reply.send(handle_save_source_scope(&conn, scope));
+            }
+            DbRequest::GetSourceScope { plan_id, reply } => {
+                let _ = reply.send(handle_get_source_scope(&conn, &plan_id));
+            }
+            DbRequest::ListSourceScopes { reply } => {
+                let _ = reply.send(handle_list_source_scopes(&conn));
+            }
+            DbRequest::DeleteSourceScope { plan_id, reply } => {
+                let _ = reply.send(handle_delete_source_scope(&mut conn, &plan_id));
+            }
+            DbRequest::UpsertLearnProgress { entries, reply } => {
+                let _ = reply.send(handle_upsert_learn_progress(&conn, entries));
+            }
+            DbRequest::ListLearnProgress { plan_id, reply } => {
+                let _ = reply.send(handle_list_learn_progress(&conn, &plan_id));
+            }
+            DbRequest::UpsertLearnFlashcards { cards, reply } => {
+                let _ = reply.send(handle_upsert_learn_flashcards(&conn, cards));
+            }
+            DbRequest::ListLearnFlashcards { plan_id, reply } => {
+                let _ = reply.send(handle_list_learn_flashcards(&conn, &plan_id));
             }
             DbRequest::Shutdown { reply } => {
                 let _ = reply.send(run_wal_checkpoint(&conn));
@@ -5758,4 +5894,220 @@ fn handle_delete_staged_edit(
     conn.execute("DELETE FROM staged_edits WHERE id = ?1", [edit_id.as_str()])
         .map_err(map_db_err)?;
     Ok(())
+}
+
+fn handle_save_source_scope(conn: &Connection, scope: SourceScope) -> Result<(), StorageError> {
+    let sources_json = serialize_json(&scope.sources)?;
+    let updated_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0);
+    conn.execute(
+        "INSERT INTO learn_source_scopes (plan_id, locked, sources_json, updated_at)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(plan_id) DO UPDATE SET
+            locked = excluded.locked,
+            sources_json = excluded.sources_json,
+            updated_at = excluded.updated_at",
+        params![
+            scope.plan_id.as_str(),
+            i64::from(scope.locked),
+            sources_json,
+            updated_at,
+        ],
+    )
+    .map_err(map_db_err)?;
+    Ok(())
+}
+
+fn handle_get_source_scope(
+    conn: &Connection,
+    plan_id: &PlanId,
+) -> Result<Option<SourceScope>, StorageError> {
+    let row: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT locked, sources_json FROM learn_source_scopes WHERE plan_id = ?1",
+            [plan_id.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(map_db_err)?;
+    let Some((locked, sources_json)) = row else {
+        return Ok(None);
+    };
+    let sources = deserialize_json(&sources_json)?;
+    Ok(Some(SourceScope {
+        plan_id: plan_id.clone(),
+        locked: locked != 0,
+        sources,
+    }))
+}
+
+fn handle_list_source_scopes(conn: &Connection) -> Result<Vec<SourceScope>, StorageError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT plan_id, locked, sources_json
+             FROM learn_source_scopes
+             ORDER BY updated_at DESC",
+        )
+        .map_err(map_db_err)?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(map_db_err)?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (plan_id, locked, sources_json) = row.map_err(map_db_err)?;
+        let sources = deserialize_json(&sources_json)?;
+        out.push(SourceScope {
+            plan_id: PlanId::new(plan_id),
+            locked: locked != 0,
+            sources,
+        });
+    }
+    Ok(out)
+}
+
+fn handle_delete_source_scope(conn: &mut Connection, plan_id: &PlanId) -> Result<(), StorageError> {
+    let tx = conn.transaction().map_err(map_db_err)?;
+    tx.execute(
+        "DELETE FROM learn_flashcards WHERE plan_id = ?1",
+        [plan_id.as_str()],
+    )
+    .map_err(map_db_err)?;
+    tx.execute(
+        "DELETE FROM learn_progress WHERE plan_id = ?1",
+        [plan_id.as_str()],
+    )
+    .map_err(map_db_err)?;
+    tx.execute(
+        "DELETE FROM learn_source_scopes WHERE plan_id = ?1",
+        [plan_id.as_str()],
+    )
+    .map_err(map_db_err)?;
+    tx.commit().map_err(map_db_err)?;
+    Ok(())
+}
+
+fn handle_upsert_learn_progress(
+    conn: &Connection,
+    entries: Vec<LearnNodeMeta>,
+) -> Result<(), StorageError> {
+    for meta in entries {
+        let refs_json = serialize_json(&meta.source_refs)?;
+        conn.execute(
+            "INSERT INTO learn_progress (
+                plan_id, task_id, node_kind, attempts, hints_used,
+                mastery_state, last_verified_at, source_refs_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(plan_id, task_id) DO UPDATE SET
+                node_kind = excluded.node_kind,
+                attempts = excluded.attempts,
+                hints_used = excluded.hints_used,
+                mastery_state = excluded.mastery_state,
+                last_verified_at = excluded.last_verified_at,
+                source_refs_json = excluded.source_refs_json",
+            params![
+                meta.plan_id.as_str(),
+                meta.task_id,
+                meta.node_kind.as_str(),
+                i64::from(meta.attempts),
+                i64::from(meta.hints_used),
+                meta.mastery_state.as_str(),
+                meta.last_verified_at,
+                refs_json,
+            ],
+        )
+        .map_err(map_db_err)?;
+    }
+    Ok(())
+}
+
+fn handle_list_learn_progress(
+    conn: &Connection,
+    plan_id: &PlanId,
+) -> Result<Vec<LearnNodeMeta>, StorageError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT task_id, node_kind, attempts, hints_used,
+                    mastery_state, last_verified_at, source_refs_json
+             FROM learn_progress
+             WHERE plan_id = ?1
+             ORDER BY task_id ASC",
+        )
+        .map_err(map_db_err)?;
+    let rows = stmt
+        .query_map([plan_id.as_str()], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, Option<i64>>(5)?,
+                r.get::<_, String>(6)?,
+            ))
+        })
+        .map_err(map_db_err)?;
+    let mut out = Vec::new();
+    for item in rows {
+        let (task_id, kind_raw, attempts, hints_used, mastery_raw, last_verified_at, refs_json) =
+            item.map_err(map_db_err)?;
+        out.push(LearnNodeMeta {
+            plan_id: plan_id.clone(),
+            task_id,
+            node_kind: LearnNodeKind::from_db_str(&kind_raw),
+            attempts: u32::try_from(attempts.max(0)).unwrap_or(u32::MAX),
+            hints_used: u8::try_from(hints_used.max(0)).unwrap_or(u8::MAX),
+            mastery_state: MasteryState::from_db_str(&mastery_raw),
+            last_verified_at,
+            source_refs: deserialize_json(&refs_json)?,
+        });
+    }
+    Ok(out)
+}
+
+fn handle_upsert_learn_flashcards(
+    conn: &Connection,
+    cards: Vec<Flashcard>,
+) -> Result<(), StorageError> {
+    for card in cards {
+        let card_json = serialize_json(&card)?;
+        conn.execute(
+            "INSERT INTO learn_flashcards (id, plan_id, due_at, card_json)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET
+                due_at = excluded.due_at,
+                card_json = excluded.card_json",
+            params![card.id, card.plan_id.as_str(), card.due_at, card_json],
+        )
+        .map_err(map_db_err)?;
+    }
+    Ok(())
+}
+
+fn handle_list_learn_flashcards(
+    conn: &Connection,
+    plan_id: &PlanId,
+) -> Result<Vec<Flashcard>, StorageError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT card_json FROM learn_flashcards
+             WHERE plan_id = ?1
+             ORDER BY due_at ASC, id ASC",
+        )
+        .map_err(map_db_err)?;
+    let rows = stmt
+        .query_map([plan_id.as_str()], |r| r.get::<_, String>(0))
+        .map_err(map_db_err)?;
+    let mut out = Vec::new();
+    for raw in rows {
+        out.push(deserialize_json(&raw.map_err(map_db_err)?)?);
+    }
+    Ok(out)
 }

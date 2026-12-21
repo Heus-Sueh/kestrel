@@ -77,15 +77,29 @@ pub struct MarkdownCacheMetrics {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MarkdownRenderResponse {
     pub copied_code: Option<String>,
+    pub opened_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LinkSpan {
+    byte_start: usize,
+    byte_end: usize,
+    url: String,
+}
+
+#[derive(Debug, Clone)]
+struct RichTextBlock {
+    job: Arc<LayoutJob>,
+    links: Vec<LinkSpan>,
 }
 
 #[derive(Debug, Clone)]
 enum CachedBlock {
     Heading {
         level: u8,
-        job: Arc<LayoutJob>,
+        block: RichTextBlock,
     },
-    Paragraph(Arc<LayoutJob>),
+    Paragraph(RichTextBlock),
     CodeBlock {
         language: String,
         code: String,
@@ -96,8 +110,8 @@ enum CachedBlock {
         items: Vec<Vec<CachedBlock>>,
     },
     Table {
-        headers: Vec<Arc<LayoutJob>>,
-        rows: Vec<Vec<Arc<LayoutJob>>>,
+        headers: Vec<RichTextBlock>,
+        rows: Vec<Vec<RichTextBlock>>,
     },
     ThematicBreak,
 }
@@ -158,7 +172,7 @@ impl MarkdownBlockCache {
                     block,
                     style.font_scale,
                     &mut code_idx,
-                    &mut response.copied_code,
+                    &mut response,
                 );
             }
             for block in &mut entry.trailing_blocks {
@@ -169,7 +183,7 @@ impl MarkdownBlockCache {
                     block,
                     style.font_scale,
                     &mut code_idx,
-                    &mut response.copied_code,
+                    &mut response,
                 );
             }
         }
@@ -601,14 +615,16 @@ fn parse_markdown_blocks(
     let mut containers = vec![Container::Root(Vec::new())];
     let mut inline_state = InlineStyleState::default();
     let mut active_job: Option<LayoutJob> = None;
+    let mut active_links: Vec<LinkSpan> = Vec::new();
+    let mut open_link: Option<(usize, String)> = None;
     let mut active_heading: Option<u8> = None;
     let mut active_code: Option<(String, String)> = None;
 
     let mut in_table = false;
     let mut in_table_head = false;
-    let mut table_headers: Vec<Arc<LayoutJob>> = Vec::new();
-    let mut table_rows: Vec<Vec<Arc<LayoutJob>>> = Vec::new();
-    let mut current_row: Vec<Arc<LayoutJob>> = Vec::new();
+    let mut table_headers: Vec<RichTextBlock> = Vec::new();
+    let mut table_rows: Vec<Vec<RichTextBlock>> = Vec::new();
+    let mut current_row: Vec<RichTextBlock> = Vec::new();
 
     let wrap_width = style.effective_wrap_width();
 
@@ -617,26 +633,61 @@ fn parse_markdown_blocks(
         job.wrap.max_width = max_width;
         job
     };
-    let flush_active_job = |active_job: &mut Option<LayoutJob>, containers: &mut [Container]| {
-        if let Some(job) = active_job.take()
-            && !job.is_empty()
-            && let Some(container) = containers.last_mut()
-        {
-            container.push_block(CachedBlock::Paragraph(Arc::new(job)));
+    let flush_active_job = |active_job: &mut Option<LayoutJob>,
+                            active_links: &mut Vec<LinkSpan>,
+                            open_link: &mut Option<(usize, String)>,
+                            containers: &mut [Container]| {
+        if let Some(job) = active_job.take() {
+            if let Some((start, url)) = open_link.take()
+                && job.text.len() > start
+            {
+                active_links.push(LinkSpan {
+                    byte_start: start,
+                    byte_end: job.text.len(),
+                    url,
+                });
+            }
+            let links = std::mem::take(active_links);
+            if !job.is_empty()
+                && let Some(container) = containers.last_mut()
+            {
+                container.push_block(CachedBlock::Paragraph(RichTextBlock {
+                    job: Arc::new(job),
+                    links,
+                }));
+            }
+        } else {
+            active_links.clear();
+            *open_link = None;
         }
     };
 
     for event in parser {
         match event {
             Event::Start(Tag::Paragraph) => {
-                flush_active_job(&mut active_job, &mut containers);
+                flush_active_job(
+                    &mut active_job,
+                    &mut active_links,
+                    &mut open_link,
+                    &mut containers,
+                );
                 active_job = Some(make_job(wrap_width));
             }
             Event::End(TagEnd::Paragraph) => {
-                flush_active_job(&mut active_job, &mut containers);
+                flush_active_job(
+                    &mut active_job,
+                    &mut active_links,
+                    &mut open_link,
+                    &mut containers,
+                );
             }
             Event::Start(Tag::Heading { level, .. }) => {
-                flush_active_job(&mut active_job, &mut containers);
+                flush_active_job(
+                    &mut active_job,
+                    &mut active_links,
+                    &mut open_link,
+                    &mut containers,
+                );
                 let lvl = heading_level_num(level);
                 active_heading = Some(lvl);
                 inline_state.heading_level = Some(lvl);
@@ -645,19 +696,37 @@ fn parse_markdown_blocks(
             Event::End(TagEnd::Heading(_)) => {
                 inline_state.heading_level = None;
                 let lvl = active_heading.take().unwrap_or(2);
-                if let Some(job) = active_job.take()
-                    && !job.is_empty()
-                {
-                    containers.last_mut().expect("root container").push_block(
-                        CachedBlock::Heading {
-                            level: lvl,
-                            job: Arc::new(job),
-                        },
-                    );
+                if let Some(job) = active_job.take() {
+                    if let Some((start, url)) = open_link.take()
+                        && job.text.len() > start
+                    {
+                        active_links.push(LinkSpan {
+                            byte_start: start,
+                            byte_end: job.text.len(),
+                            url,
+                        });
+                    }
+                    let links = std::mem::take(&mut active_links);
+                    if !job.is_empty() {
+                        containers.last_mut().expect("root container").push_block(
+                            CachedBlock::Heading {
+                                level: lvl,
+                                block: RichTextBlock {
+                                    job: Arc::new(job),
+                                    links,
+                                },
+                            },
+                        );
+                    }
                 }
             }
             Event::Start(Tag::CodeBlock(kind)) => {
-                flush_active_job(&mut active_job, &mut containers);
+                flush_active_job(
+                    &mut active_job,
+                    &mut active_links,
+                    &mut open_link,
+                    &mut containers,
+                );
                 let lang = match kind {
                     CodeBlockKind::Fenced(info) => info
                         .split_whitespace()
@@ -683,7 +752,12 @@ fn parse_markdown_blocks(
                 }
             }
             Event::Start(Tag::BlockQuote(_)) => {
-                flush_active_job(&mut active_job, &mut containers);
+                flush_active_job(
+                    &mut active_job,
+                    &mut active_links,
+                    &mut open_link,
+                    &mut containers,
+                );
                 containers.push(Container::BlockQuote(Vec::new()));
             }
             Event::End(TagEnd::BlockQuote(_)) => {
@@ -695,7 +769,12 @@ fn parse_markdown_blocks(
                 }
             }
             Event::Start(Tag::List(start)) => {
-                flush_active_job(&mut active_job, &mut containers);
+                flush_active_job(
+                    &mut active_job,
+                    &mut active_links,
+                    &mut open_link,
+                    &mut containers,
+                );
                 containers.push(Container::List {
                     ordered_start: start,
                     items: Vec::new(),
@@ -717,12 +796,22 @@ fn parse_markdown_blocks(
                 }
             }
             Event::Start(Tag::Item) => {
-                flush_active_job(&mut active_job, &mut containers);
+                flush_active_job(
+                    &mut active_job,
+                    &mut active_links,
+                    &mut open_link,
+                    &mut containers,
+                );
                 containers.push(Container::ListItem(Vec::new()));
                 active_job = Some(make_job((wrap_width - 24.0).max(120.0)));
             }
             Event::End(TagEnd::Item) => {
-                flush_active_job(&mut active_job, &mut containers);
+                flush_active_job(
+                    &mut active_job,
+                    &mut active_links,
+                    &mut open_link,
+                    &mut containers,
+                );
                 if let Some(Container::ListItem(item_blocks)) = containers.pop()
                     && let Some(Container::List { items, .. }) = containers.last_mut()
                 {
@@ -730,7 +819,12 @@ fn parse_markdown_blocks(
                 }
             }
             Event::Start(Tag::Table(_)) => {
-                flush_active_job(&mut active_job, &mut containers);
+                flush_active_job(
+                    &mut active_job,
+                    &mut active_links,
+                    &mut open_link,
+                    &mut containers,
+                );
                 in_table = true;
                 table_headers.clear();
                 table_rows.clear();
@@ -764,10 +858,25 @@ fn parse_markdown_blocks(
             }
             Event::Start(Tag::TableCell) => {
                 active_job = Some(make_job(f32::INFINITY));
+                active_links.clear();
+                open_link = None;
             }
             Event::End(TagEnd::TableCell) => {
                 let cell = active_job.take().unwrap_or_default();
-                current_row.push(Arc::new(cell));
+                if let Some((start, url)) = open_link.take()
+                    && cell.text.len() > start
+                {
+                    active_links.push(LinkSpan {
+                        byte_start: start,
+                        byte_end: cell.text.len(),
+                        url,
+                    });
+                }
+                let links = std::mem::take(&mut active_links);
+                current_row.push(RichTextBlock {
+                    job: Arc::new(cell),
+                    links,
+                });
             }
             Event::Start(Tag::Strong) => inline_state.strong += 1,
             Event::End(TagEnd::Strong) => {
@@ -781,9 +890,26 @@ fn parse_markdown_blocks(
             Event::End(TagEnd::Strikethrough) => {
                 inline_state.strikethrough = inline_state.strikethrough.saturating_sub(1);
             }
-            Event::Start(Tag::Link { .. }) => inline_state.link += 1,
+            Event::Start(Tag::Link { dest_url, .. }) => {
+                inline_state.link += 1;
+                let url = dest_url.trim().to_owned();
+                if is_safe_http_url(&url) {
+                    let start = active_job.as_ref().map_or(0, |j| j.text.len());
+                    open_link = Some((start, url));
+                }
+            }
             Event::End(TagEnd::Link) => {
                 inline_state.link = inline_state.link.saturating_sub(1);
+                if let Some((start, url)) = open_link.take()
+                    && let Some(job) = active_job.as_ref()
+                    && job.text.len() > start
+                {
+                    active_links.push(LinkSpan {
+                        byte_start: start,
+                        byte_end: job.text.len(),
+                        url,
+                    });
+                }
             }
             Event::Text(text) => {
                 if let Some((_, ref mut buf)) = active_code {
@@ -832,7 +958,12 @@ fn parse_markdown_blocks(
                 }
             }
             Event::Rule => {
-                flush_active_job(&mut active_job, &mut containers);
+                flush_active_job(
+                    &mut active_job,
+                    &mut active_links,
+                    &mut open_link,
+                    &mut containers,
+                );
                 containers
                     .last_mut()
                     .expect("root container")
@@ -866,13 +997,25 @@ fn parse_markdown_blocks(
             .last_mut()
             .expect("root container")
             .push_block(CachedBlock::CodeBlock { language, code });
-    } else if let Some(job) = active_job.take()
-        && !job.is_empty()
-    {
-        containers
-            .last_mut()
-            .expect("root container")
-            .push_block(CachedBlock::Paragraph(Arc::new(job)));
+    } else if let Some(job) = active_job.take() {
+        if let Some((start, url)) = open_link.take()
+            && job.text.len() > start
+        {
+            active_links.push(LinkSpan {
+                byte_start: start,
+                byte_end: job.text.len(),
+                url,
+            });
+        }
+        if !job.is_empty() {
+            containers
+                .last_mut()
+                .expect("root container")
+                .push_block(CachedBlock::Paragraph(RichTextBlock {
+                    job: Arc::new(job),
+                    links: active_links,
+                }));
+        }
     }
 
     while containers.len() > 1 {
@@ -925,6 +1068,76 @@ fn heading_level_num(level: HeadingLevel) -> u8 {
     }
 }
 
+fn is_safe_http_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let Some(rest) = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    !rest.is_empty()
+}
+
+fn find_link_at_pointer(
+    ui: &Ui,
+    block: &RichTextBlock,
+    rect: egui::Rect,
+    pointer_pos: egui::Pos2,
+) -> Option<String> {
+    if block.links.is_empty() || !rect.contains(pointer_pos) {
+        return None;
+    }
+    let galley = ui.fonts_mut(|fonts| fonts.layout_job((*block.job).clone()));
+    let local = pointer_pos - rect.min;
+    let ccursor = galley.cursor_from_pos(local);
+    let byte_idx = block
+        .job
+        .text
+        .char_indices()
+        .nth(ccursor.index.into())
+        .map_or(block.job.text.len(), |(b, _)| b);
+    block
+        .links
+        .iter()
+        .find(|span| byte_idx >= span.byte_start && byte_idx <= span.byte_end)
+        .map(|span| span.url.clone())
+}
+
+fn render_rich_text_block(
+    ui: &mut Ui,
+    block: &RichTextBlock,
+    response: &mut MarkdownRenderResponse,
+) {
+    let label = if block.links.is_empty() {
+        egui::Label::new(Arc::clone(&block.job)).selectable(true)
+    } else {
+        egui::Label::new(Arc::clone(&block.job))
+            .sense(egui::Sense::click())
+            .selectable(true)
+    };
+    let resp = ui.add(label);
+    if block.links.is_empty() {
+        return;
+    }
+    if let Some(hover_pos) = resp.hover_pos()
+        && let Some(url) = find_link_at_pointer(ui, block, resp.rect, hover_pos)
+    {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        resp.clone().on_hover_text_at_pointer(&url);
+    }
+    if resp.clicked()
+        && let Some(click_pos) = resp.interact_pointer_pos()
+        && let Some(url) = find_link_at_pointer(ui, block, resp.rect, click_pos)
+    {
+        ui.ctx().open_url(egui::OpenUrl::new_tab(url.clone()));
+        response.opened_url = Some(url);
+    }
+}
+
 fn render_block(
     ui: &mut Ui,
     tokens: &ThemeTokens,
@@ -932,17 +1145,17 @@ fn render_block(
     block: &mut CachedBlock,
     font_scale: f32,
     code_idx: &mut usize,
-    copied_code: &mut Option<String>,
+    md_response: &mut MarkdownRenderResponse,
 ) {
     match block {
-        CachedBlock::Heading { level, job } => {
+        CachedBlock::Heading { level, block } => {
             let top_pad = if *level <= 2 { 8.0 } else { 4.0 };
             ui.add_space(top_pad);
-            ui.add(egui::Label::new(Arc::clone(job)).selectable(true));
+            render_rich_text_block(ui, block, md_response);
             ui.add_space(4.0);
         }
-        CachedBlock::Paragraph(job) => {
-            ui.add(egui::Label::new(Arc::clone(job)).selectable(true));
+        CachedBlock::Paragraph(block) => {
+            render_rich_text_block(ui, block, md_response);
             ui.add_space(6.0);
         }
         CachedBlock::CodeBlock { language, code } => {
@@ -982,7 +1195,7 @@ fn render_block(
                         });
                         if btn.clicked() {
                             ui.ctx().copy_text(code.clone());
-                            *copied_code = Some(code.clone());
+                            md_response.copied_code = Some(code.clone());
                         }
                     });
                 });
@@ -1020,7 +1233,7 @@ fn render_block(
                             inner,
                             font_scale,
                             code_idx,
-                            copied_code,
+                            md_response,
                         );
                     }
                 });
@@ -1048,7 +1261,7 @@ fn render_block(
                                 inner,
                                 font_scale,
                                 code_idx,
-                                copied_code,
+                                md_response,
                             );
                         }
                     });
@@ -1072,17 +1285,13 @@ fn render_block(
                                 .show(ui, |ui| {
                                     if !headers.is_empty() {
                                         for h in headers {
-                                            ui.add(
-                                                egui::Label::new(Arc::clone(h)).selectable(true),
-                                            );
+                                            render_rich_text_block(ui, h, md_response);
                                         }
                                         ui.end_row();
                                     }
                                     for row in rows {
                                         for cell in row {
-                                            ui.add(
-                                                egui::Label::new(Arc::clone(cell)).selectable(true),
-                                            );
+                                            render_rich_text_block(ui, cell, md_response);
                                         }
                                         ui.end_row();
                                     }

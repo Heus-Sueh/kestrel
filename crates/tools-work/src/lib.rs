@@ -221,17 +221,16 @@ impl NativeToolProvider for WorkToolProvider {
             ),
             (
                 "create_artifact",
-                "Create or revise a formatted document or artifact (DOCX, PDF, PPTX, XLSX, CSV, HTML, SVG, LaTeX, Markdown) inside the active workspace. Always use this tool (never coding__propose_edit) for .docx, .pdf, .pptx, and .xlsx files. Simplest call: pass output_path, title, and markdown_content (standard Markdown with headings, paragraphs, lists) — Kestrel deterministically renders and validates the target format. Alternatively pass a full structured spec object.",
+                "Create or revise a formatted document or artifact (DOCX, PDF, PPTX, XLSX, CSV, HTML, SVG, LaTeX, Markdown) inside the active workspace. Always use this tool (never coding__propose_edit) for .docx, .pdf, .pptx, and .xlsx files. Pass output_path, title, and markdown_content (do NOT also pass spec). For .xlsx/.csv spreadsheets, write a GFM pipe table with raw dot decimals in data rows (e.g. 45.00, 0.40 — NEVER 'R$', '$', '€', '%', or '45,00'), Excel formulas ONLY in the Total row (e.g. =SUM(B2:B3)), and a '# Premissas' section.",
                 json!({
                     "type": "object",
-                    "required": ["output_path"],
+                    "required": ["output_path", "title", "markdown_content"],
                     "properties": {
-                        "output_path": { "type": "string", "description": "Workspace-relative output file path (e.g. 'Documento_v2.docx', 'relatorio.pdf')." },
-                        "title": { "type": "string", "description": "Document title (used with markdown_content)." },
+                        "output_path": { "type": "string", "description": "Workspace-relative output file path (e.g. 'vendas.xlsx', 'relatorio.docx')." },
+                        "title": { "type": "string", "description": "Document title." },
                         "format": { "type": "string", "description": "Optional format (docx, pdf, pptx, xlsx, csv, html, markdown, latex, svg). Inferred from output_path extension when omitted." },
-                        "markdown_content": { "type": "string", "description": "Markdown document body deterministically converted into the target format." },
-                        "spec": { "type": "object", "description": "Optional full StructuredArtifactSpec JSON object instead of markdown_content." },
-                        "allow_overwrite": { "type": "boolean", "description": "Set true only when explicitly authorized to replace an existing file; otherwise prefer a new version filename." }
+                        "markdown_content": { "type": "string", "description": "Markdown body deterministically converted to the target format using the ACTUAL data from the prompt/source (never copy placeholder tokens). For .xlsx/.csv, put raw dot decimals in data rows, formulas ONLY in the Total row (e.g. =SUM(B2:B5)), and a '# Premissas' section. For .docx/.pptx, NEVER include Excel formulas." },
+                        "allow_overwrite": { "type": "boolean", "description": "Set true only when explicitly authorized to replace an existing file." }
                     }
                 }),
             ),
@@ -741,6 +740,19 @@ async fn dispatch_work_tool(
             })?;
             let mut spec = validate_artifact_spec_json(spec_val)?;
             spec.target_format = ArtifactOutputFormat::Html;
+            let strict_guardrails = args
+                .get("strict_guardrails")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            if strict_guardrails {
+                let guardrail_errors = crate::artifacts::validate_strict_work_guardrails(&spec);
+                if !guardrail_errors.is_empty() {
+                    return Err(WorkToolError::SchemaValidation(format!(
+                        "Strict Work guardrail violation(s): {}",
+                        guardrail_errors.join("; ")
+                    )));
+                }
+            }
             let rendered = render_artifact(&spec, templates)?;
             let validation = validate_rendered_artifact(&rendered, Some(&spec));
             if validation.status == ArtifactValidationStatus::Failed {
@@ -797,6 +809,22 @@ async fn dispatch_work_tool(
                             .unwrap_or("Document")
                             .to_owned()
                     });
+                if fmt == ArtifactOutputFormat::Html && looks_like_raw_html_document(md) {
+                    let sanitized = crate::web_artifacts::sanitize_html_document_artifact(md)?;
+                    let written = write_validated_output(
+                        root,
+                        &out_path,
+                        sanitized.as_bytes(),
+                        ArtifactOutputFormat::Html,
+                        allow_overwrite,
+                    )?;
+                    return Ok(json!({
+                        "output_path": written.0,
+                        "format": "html",
+                        "template_id": "sanitized-html-document",
+                        "sha256": written.1,
+                    }));
+                }
                 markdown_to_artifact_spec(&title, md, fmt)?
             } else {
                 return Err(WorkToolError::InvalidArgument(
@@ -804,6 +832,19 @@ async fn dispatch_work_tool(
                         .to_owned(),
                 ));
             };
+            let strict_guardrails = args
+                .get("strict_guardrails")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            if strict_guardrails {
+                let guardrail_errors = crate::artifacts::validate_strict_work_guardrails(&spec);
+                if !guardrail_errors.is_empty() {
+                    return Err(WorkToolError::SchemaValidation(format!(
+                        "Strict Work guardrail violation(s): {}",
+                        guardrail_errors.join("; ")
+                    )));
+                }
+            }
             let rendered = render_artifact(&spec, templates)?;
             let validation = validate_rendered_artifact(&rendered, Some(&spec));
             if validation.status == ArtifactValidationStatus::Failed {
@@ -987,70 +1028,295 @@ fn req_str_array(args: &Value, key: &str) -> Result<Vec<String>, WorkToolError> 
     Ok(out)
 }
 
-/// Deterministically converts standard Markdown (`#`/`##` headings, bullet lists, paragraphs)
-/// into a validated [`StructuredArtifactSpec`] so small models can cleanly generate valid
-/// DOCX, PDF, PPTX, HTML, or LaTeX documents without constructing deeply nested JSON manually.
+fn looks_like_raw_html_document(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    low.contains("<!doctype html")
+        || low.contains("<html")
+        || (low.contains("<style")
+            && (low.contains("<div") || low.contains("<svg") || low.contains("<table")))
+        || (low.contains("<svg") && low.contains("<table"))
+}
+
+fn is_summary_row_label(cell: &str) -> bool {
+    let label = cell.trim().to_ascii_lowercase();
+    [
+        "total", "subtotal", "soma", "sum", "média", "media", "average",
+    ]
+    .iter()
+    .any(|kw| label == *kw || label.starts_with(&format!("{kw} ")))
+}
+
+/// Inserts a blank line before a GFM pipe-table header+separator that immediately follows
+/// a non-blank text line so `pulldown_cmark` splits prose notes and tables cleanly.
+fn normalize_markdown_table_breaks(markdown: &str) -> String {
+    let lines: Vec<&str> = markdown.lines().collect();
+    let mut out: Vec<&str> = Vec::with_capacity(lines.len() + 4);
+    for idx in 0..lines.len() {
+        let cur = lines[idx].trim();
+        let next = lines.get(idx + 1).map(|l| l.trim()).unwrap_or("");
+        let starts_table = cur.contains('|') && is_gfm_table_separator(next);
+        if starts_table
+            && let Some(prev) = out.last()
+            && !prev.trim().is_empty()
+            && !prev.trim().starts_with('#')
+            && !prev.trim().contains('|')
+        {
+            out.push("");
+        }
+        out.push(lines[idx]);
+    }
+    out.join("\n")
+}
+
+fn is_gfm_table_separator(line: &str) -> bool {
+    let trimmed = line.trim();
+    if !trimmed.contains('|') && !trimmed.contains('-') {
+        return false;
+    }
+    let inner = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let inner = inner.strip_suffix('|').unwrap_or(inner);
+    let cols: Vec<&str> = inner.split('|').collect();
+    if cols.is_empty() {
+        return false;
+    }
+    cols.iter().all(|cell| {
+        let c = cell.trim();
+        let c = c.strip_prefix(':').unwrap_or(c);
+        let c = c.strip_suffix(':').unwrap_or(c);
+        c.len() >= 3 && c.bytes().all(|b| b == b'-')
+    })
+}
+
+/// Deterministically converts standard Markdown (`#`/`##` headings, GFM pipe tables, bullet/ordered
+/// lists, fenced code blocks, paragraphs) into a validated [`StructuredArtifactSpec`] so small
+/// models can cleanly generate valid DOCX, PDF, PPTX, XLSX, CSV, HTML, or LaTeX artifacts.
 pub fn markdown_to_artifact_spec(
     title: &str,
     markdown: &str,
     target_format: ArtifactOutputFormat,
 ) -> Result<StructuredArtifactSpec, WorkToolError> {
-    let parsed = crate::document::parse_document_bytes("input.md", markdown.as_bytes())?;
-    let mut sections = Vec::new();
-    for (idx, sec) in parsed.sections.iter().enumerate() {
-        let mut blocks = Vec::new();
-        let mut list_buf: Vec<String> = Vec::new();
-        let mut para_buf: Vec<String> = Vec::new();
+    use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
-        let flush_list = |buf: &mut Vec<String>, out: &mut Vec<crate::artifacts::ContentBlock>| {
-            if !buf.is_empty() {
-                out.push(crate::artifacts::ContentBlock::List {
-                    ordered: false,
-                    items: std::mem::take(buf),
-                });
-            }
-        };
-        let flush_para = |buf: &mut Vec<String>, out: &mut Vec<crate::artifacts::ContentBlock>| {
-            if !buf.is_empty() {
-                out.push(crate::artifacts::ContentBlock::Paragraph {
-                    text: std::mem::take(buf).join(" "),
-                });
-            }
-        };
+    let normalized = normalize_markdown_table_breaks(markdown);
+    let mut opts = Options::empty();
+    opts.insert(Options::ENABLE_TABLES);
 
-        for line in sec.content.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                flush_list(&mut list_buf, &mut blocks);
-                flush_para(&mut para_buf, &mut blocks);
-            } else if let Some(item) = trimmed
-                .strip_prefix("- ")
-                .or_else(|| trimmed.strip_prefix("* "))
-                .or_else(|| trimmed.strip_prefix("• "))
-            {
-                flush_para(&mut para_buf, &mut blocks);
-                list_buf.push(item.trim().to_owned());
-            } else {
-                flush_list(&mut list_buf, &mut blocks);
-                para_buf.push(trimmed.to_owned());
-            }
-        }
-        flush_list(&mut list_buf, &mut blocks);
-        flush_para(&mut para_buf, &mut blocks);
+    let mut sections: Vec<crate::artifacts::ArtifactSection> = Vec::new();
+    let mut cur_heading = title.to_owned();
+    let mut cur_level: u8 = 1;
+    let mut cur_blocks: Vec<crate::artifacts::ContentBlock> = Vec::new();
 
-        if blocks.is_empty() {
-            blocks.push(crate::artifacts::ContentBlock::Paragraph {
-                text: sec.title.clone(),
+    let mut in_heading: Option<u8> = None;
+    let mut heading_buf = String::new();
+    let mut in_paragraph = false;
+    let mut para_buf = String::new();
+    let mut in_list_ordered: Option<bool> = None;
+    let mut list_items: Vec<String> = Vec::new();
+    let mut item_buf = String::new();
+    let mut in_item = false;
+    let mut in_code: Option<Option<String>> = None;
+    let mut code_buf = String::new();
+    let mut in_table = false;
+    let mut in_table_head = false;
+    let mut table_headers: Vec<String> = Vec::new();
+    let mut table_rows: Vec<Vec<String>> = Vec::new();
+    let mut table_cur_row: Vec<String> = Vec::new();
+    let mut in_table_cell = false;
+    let mut cell_buf = String::new();
+
+    let flush_section = |heading: &str,
+                         level: u8,
+                         blocks: &mut Vec<crate::artifacts::ContentBlock>,
+                         out: &mut Vec<crate::artifacts::ArtifactSection>| {
+        if !blocks.is_empty() {
+            out.push(crate::artifacts::ArtifactSection {
+                id: format!("sec_{}", out.len() + 1),
+                heading: heading.to_owned(),
+                level: level.clamp(1, 6),
+                blocks: std::mem::take(blocks),
+                speaker_notes: None,
             });
         }
-        sections.push(crate::artifacts::ArtifactSection {
-            id: format!("sec_{}", idx + 1),
-            heading: sec.title.clone(),
-            level: sec.level.clamp(1, 6),
-            blocks,
-            speaker_notes: None,
-        });
+    };
+
+    for event in Parser::new_ext(&normalized, opts) {
+        match event {
+            Event::Start(Tag::Heading { level, .. }) => {
+                in_heading = Some(match level {
+                    HeadingLevel::H1 => 1,
+                    HeadingLevel::H2 => 2,
+                    HeadingLevel::H3 => 3,
+                    HeadingLevel::H4 => 4,
+                    HeadingLevel::H5 => 5,
+                    HeadingLevel::H6 => 6,
+                });
+                heading_buf.clear();
+            }
+            Event::End(TagEnd::Heading(_)) => {
+                if let Some(lvl) = in_heading.take() {
+                    flush_section(&cur_heading, cur_level, &mut cur_blocks, &mut sections);
+                    let h = heading_buf.trim();
+                    cur_heading = if h.is_empty() {
+                        title.to_owned()
+                    } else {
+                        h.to_owned()
+                    };
+                    cur_level = lvl;
+                }
+            }
+            Event::Start(Tag::Table(_)) => {
+                in_table = true;
+                table_headers.clear();
+                table_rows.clear();
+            }
+            Event::End(TagEnd::Table) => {
+                in_table = false;
+                if !table_headers.is_empty() || !table_rows.is_empty() {
+                    let headers = std::mem::take(&mut table_headers);
+                    let mut rows = std::mem::take(&mut table_rows);
+                    let merge_candidate: Option<Vec<String>> = if rows.is_empty()
+                        && headers.first().is_some_and(|c| is_summary_row_label(c))
+                    {
+                        Some(headers.clone())
+                    } else if rows.len() == 1
+                        && rows[0].first().is_some_and(|c| is_summary_row_label(c))
+                    {
+                        Some(rows[0].clone())
+                    } else {
+                        None
+                    };
+                    let merged = if let (
+                        Some(summary_row),
+                        Some(crate::artifacts::ContentBlock::Table {
+                            headers: prev_headers,
+                            rows: prev_rows,
+                            ..
+                        }),
+                    ) = (merge_candidate, cur_blocks.last_mut())
+                        && prev_headers.len() == summary_row.len()
+                    {
+                        prev_rows.push(summary_row);
+                        true
+                    } else {
+                        false
+                    };
+                    if !merged {
+                        cur_blocks.push(crate::artifacts::ContentBlock::Table {
+                            title: None,
+                            headers,
+                            rows: std::mem::take(&mut rows),
+                            formulas: Vec::new(),
+                            column_types: Vec::new(),
+                        });
+                    }
+                }
+            }
+            Event::Start(Tag::TableHead) => {
+                in_table_head = true;
+                table_cur_row.clear();
+            }
+            Event::End(TagEnd::TableHead) => {
+                in_table_head = false;
+                table_headers = std::mem::take(&mut table_cur_row);
+            }
+            Event::Start(Tag::TableRow) => {
+                table_cur_row.clear();
+            }
+            Event::End(TagEnd::TableRow) => {
+                if in_table && !in_table_head {
+                    table_rows.push(std::mem::take(&mut table_cur_row));
+                }
+            }
+            Event::Start(Tag::TableCell) => {
+                in_table_cell = true;
+                cell_buf.clear();
+            }
+            Event::End(TagEnd::TableCell) => {
+                in_table_cell = false;
+                table_cur_row.push(cell_buf.trim().to_owned());
+            }
+            Event::Start(Tag::List(first)) => {
+                in_list_ordered = Some(first.is_some());
+                list_items.clear();
+            }
+            Event::End(TagEnd::List(_)) => {
+                if let Some(ordered) = in_list_ordered.take()
+                    && !list_items.is_empty()
+                {
+                    cur_blocks.push(crate::artifacts::ContentBlock::List {
+                        ordered,
+                        items: std::mem::take(&mut list_items),
+                    });
+                }
+            }
+            Event::Start(Tag::Item) => {
+                in_item = true;
+                item_buf.clear();
+            }
+            Event::End(TagEnd::Item) => {
+                in_item = false;
+                let item = item_buf.trim();
+                if !item.is_empty() {
+                    list_items.push(item.to_owned());
+                }
+            }
+            Event::Start(Tag::CodeBlock(kind)) => {
+                let lang = match kind {
+                    CodeBlockKind::Fenced(l) if !l.trim().is_empty() => Some(l.trim().to_owned()),
+                    _ => None,
+                };
+                in_code = Some(lang);
+                code_buf.clear();
+            }
+            Event::End(TagEnd::CodeBlock) => {
+                if let Some(language) = in_code.take() {
+                    cur_blocks.push(crate::artifacts::ContentBlock::CodeBlock {
+                        language,
+                        code: std::mem::take(&mut code_buf),
+                    });
+                }
+            }
+            Event::Start(Tag::Paragraph) if !in_item && !in_table_cell => {
+                in_paragraph = true;
+                para_buf.clear();
+            }
+            Event::End(TagEnd::Paragraph) if in_paragraph => {
+                in_paragraph = false;
+                let p = para_buf.trim();
+                if !p.is_empty() {
+                    cur_blocks
+                        .push(crate::artifacts::ContentBlock::Paragraph { text: p.to_owned() });
+                }
+            }
+            Event::Text(t) | Event::Code(t) => {
+                if in_heading.is_some() {
+                    heading_buf.push_str(&t);
+                } else if in_table_cell {
+                    cell_buf.push_str(&t);
+                } else if in_code.is_some() {
+                    code_buf.push_str(&t);
+                } else if in_item {
+                    item_buf.push_str(&t);
+                } else if in_paragraph {
+                    para_buf.push_str(&t);
+                }
+            }
+            Event::SoftBreak | Event::HardBreak => {
+                if in_table_cell {
+                    cell_buf.push(' ');
+                } else if in_item {
+                    item_buf.push(' ');
+                } else if in_paragraph {
+                    para_buf.push(' ');
+                } else if in_code.is_some() {
+                    code_buf.push('\n');
+                }
+            }
+            _ => {}
+        }
     }
+
+    flush_section(&cur_heading, cur_level, &mut cur_blocks, &mut sections);
 
     if sections.is_empty() {
         sections.push(crate::artifacts::ArtifactSection {

@@ -1,7 +1,6 @@
 //! Content-addressed local image blob store (`blobs/<sha256>`) with atomic writes and
 //! strict path-traversal rejection.
 
-use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -11,9 +10,9 @@ use kestrel_core::domain::{
     classify_attachment_bytes, truncate_document_text, validate_image_bytes,
 };
 use kestrel_core::error::StorageError;
+use kestrel_core::permissions::sha256_hex;
 use kestrel_core::ports::BoxFuture;
 use kestrel_core::ports::storage::BlobStore;
-use sha2::{Digest, Sha256};
 
 /// Content-addressed filesystem implementation of [`BlobStore`].
 #[derive(Debug, Clone)]
@@ -94,15 +93,6 @@ impl BlobStore for LocalBlobStore {
                 .map_err(|err| StorageError::Io(format!("image reader task failed: {err}")))?
         })
     }
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(64);
-    for byte in digest {
-        let _ = write!(&mut out, "{byte:02x}");
-    }
-    out
 }
 
 fn validate_blob_rel_path(rel_path: &str) -> Result<&str, StorageError> {

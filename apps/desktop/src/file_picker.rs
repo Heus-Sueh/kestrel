@@ -148,14 +148,14 @@ fn pick_linux_sync(
     ]);
     if allow_images {
         zenity.args([
-            "--file-filter=Supported files (Images, PDF, Documents & Code) | *.png *.jpg *.jpeg *.webp *.gif *.pdf *.txt *.md *.markdown *.json *.csv *.tsv *.toml *.yaml *.yml *.xml *.html *.htm *.css *.js *.ts *.tsx *.jsx *.rs *.py *.go *.java *.c *.cpp *.h *.hpp *.sql *.sh *.log",
+            "--file-filter=Supported files (Images, PDF, Documents & Code) | *.png *.jpg *.jpeg *.webp *.gif *.pdf *.docx *.xlsx *.xls *.pptx *.txt *.md *.markdown *.json *.csv *.tsv *.toml *.yaml *.yml *.xml *.html *.htm *.css *.js *.ts *.tsx *.jsx *.rs *.py *.go *.java *.c *.cpp *.h *.hpp *.sql *.sh *.log",
             "--file-filter=Images | *.png *.jpg *.jpeg *.webp *.gif",
-            "--file-filter=Documents & Code | *.pdf *.txt *.md *.markdown *.json *.csv *.tsv *.toml *.yaml *.yml *.xml *.html *.rs *.py *.js *.ts *.sql *.log",
+            "--file-filter=Documents & Code | *.pdf *.docx *.xlsx *.xls *.pptx *.txt *.md *.markdown *.json *.csv *.tsv *.toml *.yaml *.yml *.xml *.html *.rs *.py *.js *.ts *.sql *.log",
             "--file-filter=All files | *",
         ]);
     } else {
         zenity.args([
-            "--file-filter=Documents & Code (PDF, Text, Markdown, Code) | *.pdf *.txt *.md *.markdown *.json *.csv *.tsv *.toml *.yaml *.yml *.xml *.html *.htm *.css *.js *.ts *.tsx *.jsx *.rs *.py *.go *.java *.c *.cpp *.h *.hpp *.sql *.sh *.log",
+            "--file-filter=Documents & Code (PDF, Office, Text, Markdown, Code) | *.pdf *.docx *.xlsx *.xls *.pptx *.txt *.md *.markdown *.json *.csv *.tsv *.toml *.yaml *.yml *.xml *.html *.htm *.css *.js *.ts *.tsx *.jsx *.rs *.py *.go *.java *.c *.cpp *.h *.hpp *.sql *.sh *.log",
             "--file-filter=All files | *",
         ]);
     }

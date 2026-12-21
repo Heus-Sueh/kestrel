@@ -295,8 +295,16 @@ fn render_skills_tab(
         return;
     }
 
-    let skills_snapshot = state.skills.clone();
+    let skills_snapshot: Vec<_> = state
+        .skills
+        .iter()
+        .filter(|skill| {
+            state.settings.advanced_mode || !kestrel_core::builtin_skills::is_builtin_skill(skill)
+        })
+        .cloned()
+        .collect();
     for skill in &skills_snapshot {
+        let is_builtin = kestrel_core::builtin_skills::is_builtin_skill(skill);
         card_frame(tokens).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 let mut enabled = skill.enabled;
@@ -326,9 +334,13 @@ fn render_skills_tab(
                         .strong()
                         .color(tokens.text_primary),
                 );
-                let scope_badge = match &skill.scope {
-                    SkillScope::Global => "Global",
-                    SkillScope::Project(_) => "Project",
+                let scope_badge = if is_builtin {
+                    "Built-in"
+                } else {
+                    match &skill.scope {
+                        SkillScope::Global => "Global",
+                        SkillScope::Project(_) => "Project",
+                    }
                 };
                 ui.label(
                     RichText::new(format!("[{scope_badge}]"))
@@ -371,19 +383,27 @@ fn render_skills_tab(
                     state.active_view = ActiveView::Home;
                 }
 
-                let edit_btn = ui.small_button("Edit");
+                let edit_btn = ui.add_enabled(!is_builtin, egui::Button::new("Edit").small());
                 edit_btn.widget_info(|| {
-                    WidgetInfo::labeled(Role::Button, true, format!("Edit skill {}", skill.slug))
+                    WidgetInfo::labeled(
+                        Role::Button,
+                        !is_builtin,
+                        format!("Edit skill {}", skill.slug),
+                    )
                 });
-                if edit_btn.clicked() {
+                if !is_builtin && edit_btn.clicked() {
                     state.begin_edit_skill(skill);
                 }
 
-                let del_btn = ui.small_button("Delete");
+                let del_btn = ui.add_enabled(!is_builtin, egui::Button::new("Delete").small());
                 del_btn.widget_info(|| {
-                    WidgetInfo::labeled(Role::Button, true, format!("Delete skill {}", skill.slug))
+                    WidgetInfo::labeled(
+                        Role::Button,
+                        !is_builtin,
+                        format!("Delete skill {}", skill.slug),
+                    )
                 });
-                if del_btn.clicked() {
+                if !is_builtin && del_btn.clicked() {
                     on_command(AppCommand::DeleteSkill {
                         scope: skill.scope.clone(),
                         slug: skill.slug.clone(),
@@ -468,7 +488,7 @@ fn render_skills_tab(
     }
 }
 
-fn render_templates_tab(
+pub(crate) fn render_templates_tab(
     ui: &mut Ui,
     state: &mut UiViewState,
     tokens: &ThemeTokens,

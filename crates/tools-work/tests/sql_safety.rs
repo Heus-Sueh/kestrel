@@ -84,6 +84,47 @@ fn prohibited_mutations_ddl_attach_pragma_and_system_tables_are_rejected() {
 }
 
 #[test]
+fn scalar_replace_function_is_allowed_while_replace_mutations_remain_rejected() {
+    let ds = sample_csv_dataset();
+    let mut ws = TempSqlWorkspace::from_dataset(&ds, false).unwrap();
+    let cancel = CancellationToken::new();
+
+    let res = ws
+        .execute_readonly(
+            "SELECT CAST(REPLACE(REPLACE('R$ 250,50', 'R$ ', ''), ',', '.') AS REAL) AS v",
+            SqlExecutionLimits::default(),
+            &cancel,
+        )
+        .unwrap();
+    assert_eq!(res.columns, vec!["v"]);
+    assert_eq!(res.rows, vec![vec!["250.5"]]);
+
+    for dangerous in [
+        "REPLACE INTO sales VALUES ('X', 'Q3', 1, 1)",
+        "INSERT OR REPLACE INTO sales VALUES ('X', 'Q3', 1, 1)",
+        "WITH x AS (SELECT 1) REPLACE INTO sales VALUES ('X', 'Q3', 1, 1)",
+        "SELECT region FROM sales WHERE region = 'EMEA' OR REPLACE INTO sales VALUES ('X', 'Q3', 1, 1)",
+    ] {
+        let err = ws
+            .execute_readonly(dangerous, SqlExecutionLimits::default(), &cancel)
+            .expect_err(&format!("must reject dangerous REPLACE SQL: {dangerous}"));
+        assert!(
+            matches!(err, WorkToolError::SqlValidation(_)),
+            "expected SqlValidation for `{dangerous}`, got {err:?}"
+        );
+    }
+
+    let count = ws
+        .execute_readonly(
+            "SELECT COUNT(*) FROM sales",
+            SqlExecutionLimits::default(),
+            &cancel,
+        )
+        .unwrap();
+    assert_eq!(count.rows[0][0], "5");
+}
+
+#[test]
 fn sql_row_limit_byte_limit_and_timeout_are_enforced() {
     let ds = sample_csv_dataset();
     let mut ws = TempSqlWorkspace::from_dataset(&ds, false).unwrap();

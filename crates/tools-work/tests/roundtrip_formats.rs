@@ -73,6 +73,7 @@ fn sample_report_spec(format: ArtifactOutputFormat) -> StructuredArtifactSpec {
                             vec!["APAC".to_owned(), "70000".to_owned(), "12.0".to_owned()],
                         ],
                         formulas: vec![("B5".to_owned(), "=SUM(B2:B4)".to_owned())],
+                        column_types: Vec::new(),
                     },
                     ContentBlock::Equation {
                         latex: r"\text{Growth} = \frac{R_t - R_{t-1}}{R_{t-1}}".to_owned(),
