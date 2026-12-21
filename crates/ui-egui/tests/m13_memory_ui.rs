@@ -115,9 +115,15 @@ fn memory_inspector_renders_dark_light_zero_idle_repaints_and_accesskit() {
         for step in 0..4 {
             raw.time = Some(f64::from(step));
             let mut out = ctx.run_ui(raw.clone(), |ui| {
-                render_memory_view(ui, &mut state, &tokens, &mut |cmd| {
-                    cmds_ref.lock().unwrap().push(cmd);
-                });
+                // Mirror app.rs's outer `kestrel_workspace_scroll` to catch nested ScrollArea clipping.
+                egui::ScrollArea::vertical()
+                    .id_salt("test_outer_workspace_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        render_memory_view(ui, &mut state, &tokens, &mut |cmd| {
+                            cmds_ref.lock().unwrap().push(cmd);
+                        });
+                    });
             });
             out.textures_delta.clear();
             if step == 0 {
@@ -127,6 +133,36 @@ fn memory_inspector_renders_dark_light_zero_idle_repaints_and_accesskit() {
         }
         assert!(out1_has_accesskit, "{name}: AccessKit tree must be emitted");
         let settled = last_out.expect("settled frame");
+        let painted_texts: Vec<String> = settled
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) => Some(t.galley.job.text.clone()),
+                _ => None,
+            })
+            .collect();
+        for expected in [
+            "Add verified memory",
+            "Save memory",
+            "GPU limit",
+            "Delete",
+            "Not a conflict",
+        ] {
+            assert!(
+                painted_texts.iter().any(|t| t.contains(expected)),
+                "{name}: expected '{expected}' to be painted without clipping (got: {painted_texts:?})"
+            );
+        }
+        let max_y = settled
+            .shapes
+            .iter()
+            .filter(|c| matches!(c.shape, egui::Shape::Text(_)))
+            .map(|c| c.shape.visual_bounding_rect().bottom())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_y > 280.0,
+            "{name}: Memory Inspector must not collapse vertically (max_y={max_y})"
+        );
         assert!(
             !settled
                 .viewport_output
@@ -141,7 +177,12 @@ fn memory_inspector_renders_dark_light_zero_idle_repaints_and_accesskit() {
         for step in 4..8 {
             raw.time = Some(f64::from(step));
             let mut out = ctx.run_ui(raw.clone(), |ui| {
-                render_memory_view(ui, &mut state, &tokens, &mut |_| {});
+                egui::ScrollArea::vertical()
+                    .id_salt("test_outer_workspace_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        render_memory_view(ui, &mut state, &tokens, &mut |_| {});
+                    });
             });
             out.textures_delta.clear();
             dec_out = Some(out);

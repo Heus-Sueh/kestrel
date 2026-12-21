@@ -159,6 +159,12 @@ Checklist rápido para toda nova task, refatoração ou correção (complementa 
 - [ ] **Sem *layout shift*:** reservar altura fixa (ou usar opacidade) para ações no hover; manter paridade de tokens Dark/Light, navegação por teclado, **AccessKit** e contraste **WCAG 2.2 AA**.
 - [ ] **Simple Mode limpo:** com `advanced_mode == false`, ocultar IDs internos, payloads brutos, nomes de skills e telemetria; manter o composer principal sem toggle manual `Chat / Code / Work`.
 - [ ] **Aprovações sempre explícitas:** manter o modal bloqueante de aprovação em `app.rs` e nunca esconder aprovação pendente dentro de grupos colapsados no chat.
+- [ ] **Armadilhas `egui` aprendidas (Kestrel):**
+  - **Sem `ScrollArea::vertical()` aninhado:** as páginas `ActiveView::{Projects, Activity, Workspace, Assistants, Knowledge, Memory, Skills, Prompts, Tools, Models, Providers, Settings}` já rodam dentro do `kestrel_workspace_scroll` em `app.rs`; adicionar outro `ScrollArea::vertical()` interno colapsa e recorta o conteúdo verticalmente.
+  - **Tooltip único por controle:** não aplicar `.on_hover_text()` tanto no wrapper quanto no widget filho nem duplicar na mesma resposta.
+  - **Closures mutáveis & `Option<String>`:** clonar strings de status/notice antes de `.show(ui, |ui| ...)` quando botões internos limpam/alteram o mesmo campo em `UiViewState`.
+  - **Tokens e métodos reais:** usar exclusivamente campos existentes de `ThemeTokens` (`bg_elevated`, `border_subtle`, `accent_primary`, `status_error`, etc.) e `UiViewState` (`active_project_id`, `active_project()`).
+  - **Testes headless `egui`/`epaint 0.38`:** sempre chamar `out.textures_delta.clear()`, executar **3–4 frames** de assentamento antes de checar `!repaint_delay.is_zero()`, e renderizar views filhas dentro de um `ScrollArea::vertical().auto_shrink([false, false])` (ou do shell real) checando **altura real e textos visíveis** — não apenas zero idle repaints.
 
 ### Guardrails de Documentos e Planilhas (`WorkHarness`)
 

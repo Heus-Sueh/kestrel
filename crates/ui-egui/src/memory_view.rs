@@ -5,7 +5,7 @@
 //! and strict Dark/Light `ThemeTokens` parity.
 
 use egui::accesskit::Role;
-use egui::{Align, Button, Frame, Layout, RichText, ScrollArea, Stroke, TextEdit, Ui, WidgetInfo};
+use egui::{Align, Button, Frame, Layout, RichText, Stroke, TextEdit, Ui, WidgetInfo};
 use kestrel_core::domain::ProjectId;
 use kestrel_core::events::AppCommand;
 use kestrel_core::memory::{
@@ -201,16 +201,30 @@ pub fn render_memory_view(
 
         ui.add_space(10.0);
 
-        ScrollArea::vertical()
-            .id_salt("memory_inspector_scroll")
-            .show(ui, |ui| match state.memory_view_tab {
-                MemoryViewTab::Memories => {
-                    render_memories_tab(ui, state, active_project.as_ref(), tokens, font_scale, on_command);
-                }
-                MemoryViewTab::Decisions => {
-                    render_decisions_tab(ui, state, active_project.as_ref(), tokens, font_scale, on_command);
-                }
-            });
+        // Render directly inside app.rs's outer `kestrel_workspace_scroll` — never nest a second
+        // `ScrollArea::vertical()` here or egui clips the form & list vertically.
+        match state.memory_view_tab {
+            MemoryViewTab::Memories => {
+                render_memories_tab(
+                    ui,
+                    state,
+                    active_project.as_ref(),
+                    tokens,
+                    font_scale,
+                    on_command,
+                );
+            }
+            MemoryViewTab::Decisions => {
+                render_decisions_tab(
+                    ui,
+                    state,
+                    active_project.as_ref(),
+                    tokens,
+                    font_scale,
+                    on_command,
+                );
+            }
+        }
     });
 }
 
@@ -281,13 +295,14 @@ fn render_memories_tab(
         .corner_radius(8)
         .inner_margin(10.0)
         .show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.label(
                 RichText::new("Add verified memory")
                     .font(fastframe_fonts::Weight::Medium.font_id(13.0 * font_scale))
                     .color(tokens.text_primary),
             );
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.add(
                     TextEdit::singleline(&mut state.memory_draft_title)
                         .hint_text("Short title")
@@ -372,6 +387,7 @@ fn render_memories_tab(
             .corner_radius(8)
             .inner_margin(10.0)
             .show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     let badge = format!(
                         "{}{}",
@@ -471,6 +487,7 @@ fn render_decisions_tab(
         .corner_radius(8)
         .inner_margin(10.0)
         .show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.label(
                 RichText::new("Record project decision")
                     .font(fastframe_fonts::Weight::Medium.font_id(13.0 * font_scale))
@@ -540,6 +557,7 @@ fn render_decisions_tab(
             .corner_radius(8)
             .inner_margin(10.0)
             .show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     let status_color = match dec.status {
                         DecisionStatus::Active => tokens.accent_primary,
