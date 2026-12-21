@@ -1612,6 +1612,8 @@ pub enum LearnHomeAction {
     CreateSourceNotebook {
         topic: String,
         project_id: Option<ProjectId>,
+        #[serde(default)]
+        source_paths: Vec<PathBuf>,
     },
     CreateProjectPath {
         topic: String,
@@ -1622,6 +1624,56 @@ pub enum LearnHomeAction {
         project_id: Option<ProjectId>,
         source_path: Option<String>,
     },
+}
+
+/// Deterministic multiple-choice quiz item derived from a notebook's own flashcards.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuizQuestion {
+    pub prompt: String,
+    pub options: Vec<String>,
+    pub correct_index: usize,
+    pub source_ref: String,
+}
+
+/// Builds grounded multiple-choice questions strictly from the notebook's flashcards
+/// (zero extra LLM calls, zero hardcoded trivia). Returns an empty vector when fewer than
+/// 2 distinct cards exist.
+#[must_use]
+pub fn build_quiz_from_flashcards(flashcards: &[Flashcard]) -> Vec<QuizQuestion> {
+    if flashcards.len() < 2 {
+        return Vec::new();
+    }
+    let mut questions = Vec::with_capacity(flashcards.len());
+    for (idx, card) in flashcards.iter().enumerate() {
+        let correct = card.back.trim();
+        let prompt = card.front.trim();
+        if prompt.is_empty() || correct.is_empty() {
+            continue;
+        }
+        let mut options = vec![correct.to_owned()];
+        for offset in 1..flashcards.len() {
+            if options.len() >= 4 {
+                break;
+            }
+            let cand = flashcards[(idx + offset) % flashcards.len()].back.trim();
+            if !cand.is_empty() && !options.iter().any(|existing| existing == cand) {
+                options.push(cand.to_owned());
+            }
+        }
+        if options.len() < 2 {
+            continue;
+        }
+        // Rotate deterministically so the right answer isn't always option A.
+        let rotate = (idx * 3 + 1) % options.len();
+        options.rotate_right(rotate);
+        questions.push(QuizQuestion {
+            prompt: prompt.to_owned(),
+            options,
+            correct_index: rotate,
+            source_ref: card.source_ref.clone(),
+        });
+    }
+    questions
 }
 
 /// Counts flashcards whose SM-2 `due_at` timestamp is at or before `now_secs`.
@@ -2139,4 +2191,63 @@ pub fn generate_study_pack_from_extracted_docs(
             .collect();
     }
     pack
+}
+
+#[cfg(test)]
+mod quiz_tests {
+    use super::*;
+
+    #[test]
+    fn build_quiz_from_flashcards_uses_real_cards_and_rotates_correct_index() {
+        let cards = vec![
+            Flashcard {
+                id: "1".into(),
+                plan_id: PlanId::new("p1"),
+                front: "O que é uma variável em Python?".into(),
+                back: "Um nome que referencia um valor em memória.".into(),
+                difficulty: 1,
+                source_ref: "src-01".into(),
+                ease_factor: 2.5,
+                interval_days: 1,
+                repetitions: 0,
+                due_at: 0,
+                last_correct: None,
+            },
+            Flashcard {
+                id: "2".into(),
+                plan_id: PlanId::new("p1"),
+                front: "O que é uma lista?".into(),
+                back: "Uma coleção ordenada e mutável de itens.".into(),
+                difficulty: 1,
+                source_ref: "src-01".into(),
+                ease_factor: 2.5,
+                interval_days: 1,
+                repetitions: 0,
+                due_at: 0,
+                last_correct: None,
+            },
+            Flashcard {
+                id: "3".into(),
+                plan_id: PlanId::new("p1"),
+                front: "O que é uma tupla?".into(),
+                back: "Uma coleção ordenada e imutável.".into(),
+                difficulty: 1,
+                source_ref: "src-02".into(),
+                ease_factor: 2.5,
+                interval_days: 1,
+                repetitions: 0,
+                due_at: 0,
+                last_correct: None,
+            },
+        ];
+        let quiz = build_quiz_from_flashcards(&cards);
+        assert_eq!(quiz.len(), 3);
+        for (i, q) in quiz.iter().enumerate() {
+            assert_eq!(q.prompt, cards[i].front);
+            assert_eq!(q.options.len(), 3);
+            assert_eq!(q.options[q.correct_index], cards[i].back);
+            assert_eq!(q.source_ref, cards[i].source_ref);
+        }
+        assert!(build_quiz_from_flashcards(&cards[..1]).is_empty());
+    }
 }

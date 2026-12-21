@@ -240,10 +240,9 @@ fn learn_workspace_renders_top_strip_citations_hint_bar_and_four_tabs_zero_idle_
     );
 
     for tab in [
-        LearnSidebarTab::Path,
-        LearnSidebarTab::Map,
-        LearnSidebarTab::Practice,
-        LearnSidebarTab::Audio,
+        LearnSidebarTab::Guide,
+        LearnSidebarTab::Flashcards,
+        LearnSidebarTab::Quiz,
     ] {
         state.learn_sidebar_tab = tab;
         for _ in 0..4 {
@@ -265,13 +264,21 @@ fn learn_workspace_renders_top_strip_citations_hint_bar_and_four_tabs_zero_idle_
             "expected visible Gerar Material feedback notice: {text:?}"
         );
         assert!(text.iter().any(|t| t == "[src-01, p.12]"));
-        assert!(text.iter().any(|t| t == "Pedir dica leve"));
-        assert!(text.iter().any(|t| t == "Ver conceito"));
-        assert!(text.iter().any(|t| t == "Testar minha resposta"));
-        assert!(text.iter().any(|t| t == "Trilha"));
-        assert!(text.iter().any(|t| t == "Mapa"));
-        assert!(text.iter().any(|t| t == "Prática"));
-        assert!(text.iter().any(|t| t == "Áudio"));
+        // Hint bar stays hidden until a lesson is actively selected.
+        assert!(!text.iter().any(|t| t == "Pedir dica leve"));
+        assert!(text.iter().any(|t| t == "Guia"));
+        assert!(text.iter().any(|t| t == "Flashcards"));
+        assert!(text.iter().any(|t| t == "Quiz"));
+        // Fake/disconnected tabs must never appear.
+        assert!(!text.iter().any(|t| t == "Widget"));
+        assert!(!text.iter().any(|t| t == "SQL"));
+        assert!(!text.iter().any(|t| t == "Código"));
+        assert!(
+            !text
+                .iter()
+                .any(|t| t.contains("confiabilidade do Learn Mode")),
+            "Quiz must never show hardcoded Kestrel trivia: {text:?}"
+        );
         assert!(
             !ctx.has_requested_repaint(),
             "Learn Workspace tab {tab:?} must settle with zero idle repaints"

@@ -119,14 +119,13 @@ pub enum AgentPanelTab {
     Learn,
 }
 
-/// Active inner tab inside the `Learn` interactive sidebar workspace.
+/// Active inner tab inside the streamlined `Learn` workspace (`Guia`, `Flashcards`, `Quiz`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum LearnSidebarTab {
     #[default]
-    Path,
-    Map,
-    Practice,
-    Audio,
+    Guide,
+    Flashcards,
+    Quiz,
 }
 
 /// Top-level screen rendered under `ActiveView::Learn` (`Task 97210`).
@@ -137,17 +136,6 @@ pub enum LearnViewMode {
     Workspace {
         plan_id: kestrel_core::plan_mode::PlanId,
     },
-}
-
-/// Active interactive practice sub-tab inside `Learn Workspace -> Prática`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub enum LearnPracticeKind {
-    #[default]
-    Flashcards,
-    Quiz,
-    Widget,
-    Sql,
-    Code,
 }
 
 /// Creation flow requested from `Learn Home` quick-action cards or `+ Novo Caderno`.
@@ -1499,17 +1487,16 @@ pub struct UiViewState {
     pub learn_search_query: String,
     pub learn_create_mode: Option<LearnCreateMode>,
     pub learn_create_topic: String,
+    pub learn_create_sources: Vec<PathBuf>,
     pub learn_confirm_delete: Option<kestrel_core::plan_mode::PlanId>,
     pub learn_sources_drawer_open: bool,
     pub learn_selected_lesson_id: Option<String>,
     pub learn_map_zoom: f32,
     pub learn_map_pan: [f32; 2],
-    pub learn_practice_kind: LearnPracticeKind,
+    pub learn_quiz_idx: usize,
+    pub learn_quiz_score: usize,
     pub learn_quiz_selected: Option<usize>,
     pub learn_quiz_feedback: Option<(bool, String)>,
-    pub learn_sql_draft: String,
-    pub learn_sql_result: String,
-    pub learn_code_draft: String,
     pub learn_hint_level: Option<kestrel_core::learn::HintLevel>,
     pub learn_hint_message: Option<String>,
     pub learn_exercise_answer_draft: String,
@@ -1688,17 +1675,16 @@ impl Default for UiViewState {
             learn_search_query: String::new(),
             learn_create_mode: None,
             learn_create_topic: String::new(),
+            learn_create_sources: Vec::new(),
             learn_confirm_delete: None,
             learn_sources_drawer_open: false,
             learn_selected_lesson_id: None,
             learn_map_zoom: 1.0,
             learn_map_pan: [0.0, 0.0],
-            learn_practice_kind: LearnPracticeKind::default(),
+            learn_quiz_idx: 0,
+            learn_quiz_score: 0,
             learn_quiz_selected: None,
             learn_quiz_feedback: None,
-            learn_sql_draft: "SELECT name, score FROM exercises ORDER BY score DESC;".to_owned(),
-            learn_sql_result: String::new(),
-            learn_code_draft: "fn solve(x: i32) -> i32 {\n    x * 2\n}\n".to_owned(),
             learn_hint_level: None,
             learn_hint_message: None,
             learn_exercise_answer_draft: String::new(),
@@ -3155,6 +3141,11 @@ impl UiViewState {
                 self.learn_audio_overview = notebook.audio_overview.clone();
                 self.learn_active_flashcard_idx = 0;
                 self.learn_flashcard_flipped = false;
+                self.learn_quiz_idx = 0;
+                self.learn_quiz_score = 0;
+                self.learn_quiz_selected = None;
+                self.learn_quiz_feedback = None;
+                self.learn_selected_lesson_id = None;
                 self.learn_hint_level = None;
                 self.learn_hint_message = None;
                 self.learn_status_notice = None;
@@ -3174,6 +3165,13 @@ impl UiViewState {
                 if self.learn_status_notice.is_none() {
                     self.learn_status_notice =
                         Some("Material de estudo salvo no SQLite.".to_owned());
+                }
+            }
+            ControlEvent::LearnCreateSourcesPicked { paths } => {
+                for p in paths {
+                    if !self.learn_create_sources.contains(&p) {
+                        self.learn_create_sources.push(p);
+                    }
                 }
             }
             ControlEvent::LearnNotebookDeleted { plan_id } => {
@@ -3211,7 +3209,7 @@ impl UiViewState {
                 self.learn_guide_expanded = true;
                 self.learn_active_flashcard_idx = 0;
                 self.learn_flashcard_flipped = false;
-                self.learn_sidebar_tab = LearnSidebarTab::Path;
+                self.learn_sidebar_tab = LearnSidebarTab::Guide;
                 self.learn_study_pack = Some(nb.pack.clone());
                 if let Some(existing) = self
                     .learn_notebooks

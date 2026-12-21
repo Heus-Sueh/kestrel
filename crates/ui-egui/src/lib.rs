@@ -37,8 +37,8 @@ pub use markdown::{
 pub use repaint::EguiRepaintSignal;
 pub use state::{
     ActiveConversationState, ActiveView, AgentPanelTab, ArtifactDiffViewState, AssistantDraft,
-    AssistantsViewTab, DiffViewMode, HardwareUiState, LearnCreateMode, LearnPracticeKind,
-    LearnSidebarTab, LearnViewMode, McpServerDraft, MemoryScopeTab, MemoryViewTab, MessageUiEntry,
+    AssistantsViewTab, DiffViewMode, HardwareUiState, LearnCreateMode, LearnSidebarTab,
+    LearnViewMode, McpServerDraft, MemoryScopeTab, MemoryViewTab, MessageUiEntry,
     ModelOptionsDrawerState, ModelPullUiState, ModelsFilterTab, PendingConfirmation, ProjectDraft,
     ProjectWorkbenchTab, PromptTemplateDraft, ProviderHealthState, ProviderPreset,
     ProviderSecretMode, ProviderUiState, QuickSearchState, QuickStreamState, QuickStreamStatus,

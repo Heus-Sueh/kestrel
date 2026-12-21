@@ -78,8 +78,7 @@ pub fn render_learn_home(
                             WidgetInfo::labeled(Role::Button, true, "Revisar flashcards pendentes")
                         });
                         if rev_btn.clicked() {
-                            state.learn_sidebar_tab = crate::state::LearnSidebarTab::Practice;
-                            state.learn_practice_kind = crate::state::LearnPracticeKind::Flashcards;
+                            state.learn_sidebar_tab = crate::state::LearnSidebarTab::Flashcards;
                             on_command(AppCommand::DispatchLearnHomeAction(
                                 LearnHomeAction::StartDailyReview,
                             ));
@@ -285,7 +284,46 @@ fn render_create_notebook_card(
                 .desired_width(ui.available_width()),
         );
         input.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Tema do caderno"));
-        ui.add_space(6.0);
+        ui.add_space(8.0);
+        // Fontes (PDF, Markdown, TXT, CSV, código) selecionadas já na criação do caderno.
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+            let add_src_btn = ui.add(
+                FfButton::new("Adicionar fontes")
+                    .icon(Icon::Paperclip.image(tokens.text_secondary, 13.0))
+                    .small(),
+            );
+            add_src_btn.widget_info(|| {
+                WidgetInfo::labeled(
+                    Role::Button,
+                    true,
+                    "Adicionar PDF, Markdown ou código ao criar o caderno",
+                )
+            });
+            if add_src_btn.clicked() {
+                on_command(AppCommand::OpenLearnCreateSourcePicker);
+            }
+            if state.learn_create_sources.is_empty() {
+                ui.label(
+                    RichText::new("Opcional agora — PDF, Markdown, TXT, CSV ou código.")
+                        .small()
+                        .color(tokens.text_muted),
+                );
+            } else {
+                let mut remove_idx = None;
+                for (idx, path) in state.learn_create_sources.iter().enumerate() {
+                    let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("fonte");
+                    let chip = ui.add(FfButton::ghost(format!("{fname} ×")).small());
+                    if chip.clicked() {
+                        remove_idx = Some(idx);
+                    }
+                }
+                if let Some(idx) = remove_idx {
+                    state.learn_create_sources.remove(idx);
+                }
+            }
+        });
+        ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new("Modelo:")
@@ -299,24 +337,34 @@ fn render_create_notebook_card(
                 "kestrel_learn_create_model_picker",
             );
         });
-        ui.add_space(8.0);
+        ui.add_space(10.0);
         ui.horizontal(|ui| {
-            let create = ui.add(FfButton::primary("Criar e abrir").small());
+            let cta_label = if state.learn_create_sources.is_empty() {
+                "Criar e abrir"
+            } else {
+                "Criar com fontes"
+            };
+            let create = ui.add(FfButton::primary(cta_label).small());
             create.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Criar e abrir caderno"));
             if create.clicked() {
                 let topic = state.learn_create_topic.trim().to_owned();
                 let project_id = state.active_project_id.clone();
+                let source_paths = std::mem::take(&mut state.learn_create_sources);
                 let action = match mode {
-                    LearnCreateMode::SourceNotebook => {
-                        LearnHomeAction::CreateSourceNotebook { topic, project_id }
-                    }
+                    LearnCreateMode::SourceNotebook => LearnHomeAction::CreateSourceNotebook {
+                        topic,
+                        project_id,
+                        source_paths,
+                    },
                     LearnCreateMode::ProjectPath => {
                         LearnHomeAction::CreateProjectPath { topic, project_id }
                     }
                     LearnCreateMode::FromWorkspace => LearnHomeAction::LearnFromWorkspace {
                         topic,
                         project_id,
-                        source_path: None,
+                        source_path: source_paths
+                            .first()
+                            .and_then(|p| p.to_str().map(str::to_owned)),
                     },
                 };
                 state.learn_create_mode = None;
@@ -325,6 +373,7 @@ fn render_create_notebook_card(
             }
             if ui.add(FfButton::ghost("Cancelar").small()).clicked() {
                 state.learn_create_mode = None;
+                state.learn_create_sources.clear();
             }
         });
     });

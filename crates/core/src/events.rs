@@ -658,6 +658,8 @@ pub enum AppCommand {
     },
     /// Opens the native OS file picker and attaches chosen files to a Study Notebook's `SourceScope`.
     OpenLearnSourcePicker { plan_id: crate::plan_mode::PlanId },
+    /// Opens the native OS file picker to stage initial sources while creating a new Learn notebook.
+    OpenLearnCreateSourcePicker,
     /// Deletes a Study Notebook (`SourceScope`, progress, and flashcards) from SQLite.
     DeleteLearnNotebook { plan_id: crate::plan_mode::PlanId },
     /// Extracts real text from attached `SourceScope` documents (PDF via `pdftotext`, MD, TXT, CSV, code)
@@ -1060,6 +1062,8 @@ pub enum ControlEvent {
     LearnNotebookSaved { plan_id: crate::plan_mode::PlanId },
     /// A Study Notebook was deleted from SQLite.
     LearnNotebookDeleted { plan_id: crate::plan_mode::PlanId },
+    /// Native file picker returned files to attach while creating a new Learn notebook.
+    LearnCreateSourcesPicked { paths: Vec<PathBuf> },
     /// Result of document-grounded Study Pack generation (`Gerar Material`).
     LearnStudyPackGenerated {
         plan_id: crate::plan_mode::PlanId,

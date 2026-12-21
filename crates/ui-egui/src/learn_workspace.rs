@@ -1,28 +1,26 @@
 //! `Learn Workspace` (`ActiveView::Learn`, `LearnViewMode::Workspace`) — Task 97210.
 //!
-//! Unified Skillshare + Brilliant + NotebookLM workspace:
+//! Streamlined grounded study workspace:
 //! - Top strip: `← Voltar para Learn`, notebook title, `Fontes (N)` drawer trigger, `Gerar Material`.
 //! - Left/center pane: Grounded Socratic Tutor with clickable `[src-xx]` citation chips,
-//!   subtle `Modo Socrático` badge, and Progressive Hint Bar (`Pedir dica leve`, `Ver conceito`,
-//!   `Testar minha resposta`).
-//! - Right sidebar: 4 tabbed panes (`Trilha`, `Mapa`, `Prática`, `Áudio`).
+//!   subtle `Modo Socrático` badge, starter prompts, and contextual hint bar (only during an active lesson).
+//! - Right sidebar: 3 focused, real tabs (`Guia`, `Flashcards`, `Quiz`) with `Mapa conceitual` collapsed inside `Guia`.
 
 use egui::accesskit::Role;
 use egui::{
     Align, Align2, Button, Color32, CornerRadius, FontId, Frame, Key, Layout, Margin, Pos2,
-    ProgressBar, Rect, RichText, ScrollArea, Sense, Slider, Stroke, StrokeKind, TextEdit, Ui, Vec2,
+    ProgressBar, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Ui, Vec2,
     WidgetInfo,
 };
 use fastframe_fonts::Weight;
 use fastframe_ui::{
     Button as FfButton, ResizablePanel, ResizablePanelGroup, Tab, TabBar, tab_bar_styles,
 };
-use fastframe_ui_editor::{CodeEditor, Language};
 use kestrel_core::domain::MessageRole;
 use kestrel_core::events::AppCommand;
 use kestrel_core::learn::{
-    AudioOverviewResult, HintLevel, LearnNodeKind, MasteryState, ReviewQuality, SourceRef,
-    SourceScope, grade_fill_in_blank, grade_multiple_choice, parse_source_citations,
+    HintLevel, LearnNodeKind, MasteryState, ReviewQuality, SourceRef, SourceScope,
+    build_quiz_from_flashcards, grade_fill_in_blank, grade_multiple_choice, parse_source_citations,
     schedule_next_review, unlock_ready_learn_nodes,
 };
 use kestrel_core::plan_mode::PlanId;
@@ -30,8 +28,8 @@ use kestrel_core::plan_mode::PlanId;
 use crate::components::{resource_card_frame, status_badge};
 use crate::icons::Icon;
 use crate::markdown::{MarkdownBlockCache, MarkdownRenderStyle};
-use crate::state::{LearnPracticeKind, LearnSidebarTab, UiViewState};
-use crate::theme::{KestrelCodeEditorStyle, ThemeTokens};
+use crate::state::{LearnSidebarTab, UiViewState};
+use crate::theme::ThemeTokens;
 
 /// Renders a compact model picker listing installed chat/text-generation models.
 /// Selection is lazy: the chosen model loads automatically on the first message sent.
@@ -488,26 +486,20 @@ fn render_socratic_tutor_pane(
     font_scale: f32,
     on_command: &mut dyn FnMut(AppCommand),
 ) {
-    let active_exercise = state.learn_study_pack.as_ref().is_some_and(|pack| {
-        let selected = state.learn_selected_lesson_id.as_deref();
-        pack.node_meta.iter().any(|m| {
-            let is_ex = matches!(
-                m.node_kind,
-                LearnNodeKind::MicroExercise
-                    | LearnNodeKind::InteractiveWidget
-                    | LearnNodeKind::ProjectCapstone
-            );
-            if let Some(sel) = selected {
-                m.task_id == sel && is_ex
-            } else {
-                is_ex && m.mastery_state != MasteryState::Mastered
-            }
-        })
-    });
+    let active_lesson_title: Option<String> =
+        state.learn_selected_lesson_id.as_deref().and_then(|sel| {
+            state
+                .learn_study_pack
+                .as_ref()
+                .and_then(|pack| pack.plan.steps.iter().find(|s| s.id == sel))
+                .map(|s| s.title.clone())
+        });
+    let active_exercise = active_lesson_title.is_some();
 
     let avail_h = ui.available_height().max(180.0);
     let bottom_reserve = if active_exercise { 132.0 } else { 78.0 };
     let feed_h = (avail_h - bottom_reserve).max(90.0);
+    let mut starter_prompt_to_send: Option<String> = None;
 
     // Chat / grounded tutor feed.
     ScrollArea::vertical()
@@ -537,21 +529,35 @@ fn render_socratic_tutor_pane(
                         status_badge(ui, "Modo Socrático", tokens.accent_primary, tokens);
                     });
                     ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(
-                            "Este tutor guia com dicas progressivas e responde apenas com base nas fontes anexadas. Edições autônomas de arquivo permanecem desativadas aqui.",
-                        )
-                        .color(tokens.text_secondary),
-                    );
-                    if let Some(first) = sources.first() {
-                        ui.add_space(6.0);
-                        render_citation_chips(
-                            ui,
-                            state,
-                            &format!("Exemplo de referência: [{}, p.12]", first.id),
-                            tokens,
-                        );
-                    }
+                    let intro = if sources.is_empty() {
+                        "Comece adicionando suas fontes (botão Fontes acima) e clique em Gerar Material para montar o guia, flashcards e quiz — ou pergunte algo direto ao tutor."
+                    } else {
+                        "Este tutor guia com dicas progressivas e responde com base nas fontes anexadas. Edições autônomas de arquivo permanecem desativadas aqui."
+                    };
+                    ui.label(RichText::new(intro).color(tokens.text_secondary));
+                    ui.add_space(10.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                        for (chip_lbl, prompt_text) in [
+                            (
+                                "Explique o essencial",
+                                "Explique de forma clara e direta os conceitos essenciais deste assunto.",
+                            ),
+                            (
+                                "Me faça 3 perguntas",
+                                "Me faça 3 perguntas curtas para testar meu entendimento, uma de cada vez, sem dar a resposta.",
+                            ),
+                            (
+                                "Compare os conceitos",
+                                "Compare os principais conceitos e aponte diferenças e armadilhas comuns.",
+                            ),
+                        ] {
+                            let chip = ui.add(FfButton::new(chip_lbl).small());
+                            if chip.clicked() {
+                                starter_prompt_to_send = Some(prompt_text.to_owned());
+                            }
+                        }
+                    });
                 });
             } else {
                 let dark_mode = ui.visuals().dark_mode;
@@ -655,21 +661,52 @@ fn render_socratic_tutor_pane(
                 } else {
                     state.learn_exercise_answer_draft.trim()
                 };
-                let res = grade_fill_in_blank(candidate, &["src-01", "ownership", "select", "ok"]);
+                // Derive keywords dynamically from the active lesson title and flashcards (no hardcoded trivia).
+                let mut keywords: Vec<String> = Vec::new();
+                if let Some(ref title) = active_lesson_title {
+                    for w in title
+                        .split(|c: char| !c.is_alphanumeric())
+                        .filter(|w| w.len() >= 4)
+                    {
+                        keywords.push(w.to_ascii_lowercase());
+                    }
+                }
+                if let Some(ref pack) = state.learn_study_pack {
+                    for card in pack.flashcards.iter().take(4) {
+                        for w in card
+                            .back
+                            .split(|c: char| !c.is_alphanumeric())
+                            .filter(|w| w.len() >= 5)
+                            .take(2)
+                        {
+                            let lower = w.to_ascii_lowercase();
+                            if !keywords.contains(&lower) {
+                                keywords.push(lower);
+                            }
+                        }
+                    }
+                }
+                let kw_refs: Vec<&str> = keywords.iter().map(String::as_str).collect();
+                let res = if kw_refs.is_empty() {
+                    grade_fill_in_blank(candidate, &[candidate])
+                } else {
+                    grade_fill_in_blank(candidate, &kw_refs)
+                };
                 state.learn_hint_level = None;
                 state.learn_hint_message = Some(if candidate.is_empty() {
                     "Escreva uma resposta antes de testar.".to_owned()
                 } else if res.passed {
-                    format!("Verificação determinística: aprovado ({}).", res.feedback)
+                    format!("Bom caminho ({}).", res.feedback)
                 } else {
-                    format!(
-                        "Verificação determinística: tente novamente ({}).",
-                        res.feedback
-                    )
+                    format!("Vale revisar ({}).", res.feedback)
                 });
             }
         });
         ui.add_space(6.0);
+    }
+
+    if let Some(prompt) = starter_prompt_to_send {
+        send_learn_tutor_prompt(state, prompt, on_command);
     }
 
     if let Some(loading_lbl) = state.active_loading_model_label() {
@@ -699,46 +736,58 @@ fn render_socratic_tutor_pane(
         let enter_send = input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
         if (send_clicked || enter_send) && !state.learn_tutor_draft.trim().is_empty() {
             let prompt = state.learn_tutor_draft.trim().to_owned();
-            // Auto-pick the first installed chat model if none is explicitly selected yet.
-            if state.selected_model.is_none()
-                && let Some((pid, mid)) = state
-                    .installed_chat_models()
-                    .first()
-                    .map(|(p, m)| (p.config.id.clone(), m.id.clone()))
-            {
-                state.select_model(pid, mid);
-            }
-            let _ = font_scale;
-            if state.selected_model.is_none()
-                && state
-                    .active_chat
-                    .conversation
-                    .as_ref()
-                    .and_then(|c| c.model_id.as_ref())
-                    .is_none()
-            {
-                state.learn_hint_message = Some(
-                    "Nenhum modelo de chat instalado. Baixe ou selecione um modelo em Models para conversar."
-                        .to_owned(),
-                );
-            } else {
+            if send_learn_tutor_prompt(state, prompt, on_command) {
                 state.learn_tutor_draft.clear();
-                if let Some(conv_id) = state.active_chat.conversation.as_ref().map(|c| c.id.clone())
-                {
-                    on_command(AppCommand::SetHarnessMode {
-                        conversation_id: conv_id,
-                        harness: Some(kestrel_core::harness::HarnessId::Learn),
-                    });
-                }
-                let mut cmds = Vec::new();
-                state.active_chat.composer_text = prompt;
-                state.submit_composer(&mut cmds);
-                for cmd in cmds {
-                    on_command(cmd);
-                }
             }
         }
     });
+}
+
+fn send_learn_tutor_prompt(
+    state: &mut UiViewState,
+    prompt: String,
+    on_command: &mut dyn FnMut(AppCommand),
+) -> bool {
+    if state.selected_model.is_none()
+        && let Some((pid, mid)) = state
+            .installed_chat_models()
+            .first()
+            .map(|(p, m)| (p.config.id.clone(), m.id.clone()))
+    {
+        state.select_model(pid, mid);
+    }
+    if state.selected_model.is_none()
+        && state
+            .active_chat
+            .conversation
+            .as_ref()
+            .and_then(|c| c.model_id.as_ref())
+            .is_none()
+    {
+        state.learn_hint_message = Some(
+            "Nenhum modelo de chat instalado. Baixe ou selecione um modelo em Models para conversar."
+                .to_owned(),
+        );
+        return false;
+    }
+    if let Some(conv_id) = state
+        .active_chat
+        .conversation
+        .as_ref()
+        .map(|c| c.id.clone())
+    {
+        on_command(AppCommand::SetHarnessMode {
+            conversation_id: conv_id,
+            harness: Some(kestrel_core::harness::HarnessId::Learn),
+        });
+    }
+    let mut cmds = Vec::new();
+    state.active_chat.composer_text = prompt;
+    state.submit_composer(&mut cmds);
+    for cmd in cmds {
+        on_command(cmd);
+    }
+    true
 }
 
 fn render_citation_chips(ui: &mut Ui, state: &mut UiViewState, text: &str, tokens: &ThemeTokens) {
@@ -787,26 +836,23 @@ fn render_study_sidebar(
     on_command: &mut dyn FnMut(AppCommand),
 ) {
     let mut tab_idx = match state.learn_sidebar_tab {
-        LearnSidebarTab::Path => 0usize,
-        LearnSidebarTab::Map => 1usize,
-        LearnSidebarTab::Practice => 2usize,
-        LearnSidebarTab::Audio => 3usize,
+        LearnSidebarTab::Guide => 0usize,
+        LearnSidebarTab::Flashcards => 1usize,
+        LearnSidebarTab::Quiz => 2usize,
     };
     let tab_resp = TabBar::new("kestrel_learn_ws_tabs", &mut tab_idx)
         .style(&tab_bar_styles::Segmented)
         .small()
         .fill()
-        .tab(Tab::new("Trilha"))
-        .tab(Tab::new("Mapa"))
-        .tab(Tab::new("Prática"))
-        .tab(Tab::new("Áudio"))
+        .tab(Tab::new("Guia"))
+        .tab(Tab::new("Flashcards"))
+        .tab(Tab::new("Quiz"))
         .show(ui);
     if tab_resp.changed {
         state.learn_sidebar_tab = match tab_idx {
-            0 => LearnSidebarTab::Path,
-            1 => LearnSidebarTab::Map,
-            2 => LearnSidebarTab::Practice,
-            _ => LearnSidebarTab::Audio,
+            0 => LearnSidebarTab::Guide,
+            1 => LearnSidebarTab::Flashcards,
+            _ => LearnSidebarTab::Quiz,
         };
     }
     ui.add_space(10.0);
@@ -815,31 +861,64 @@ fn render_study_sidebar(
         .id_salt("kestrel_learn_ws_sidebar_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| match state.learn_sidebar_tab {
-            LearnSidebarTab::Path => {
-                render_trilha_tab(ui, state, plan_id, tokens, md_cache, font_scale, on_command)
+            LearnSidebarTab::Guide => {
+                render_trilha_tab(
+                    ui, state, plan_id, sources, tokens, md_cache, font_scale, on_command,
+                );
             }
-            LearnSidebarTab::Map => render_mapa_tab(ui, state, sources, tokens, font_scale),
-            LearnSidebarTab::Practice => {
-                render_pratica_tab(ui, state, tokens, font_scale, on_command)
+            LearnSidebarTab::Flashcards => {
+                render_flashcards_tab(ui, state, tokens, on_command);
             }
-            LearnSidebarTab::Audio => {
-                render_audio_tab(ui, state, plan_id, sources, tokens, font_scale, on_command)
+            LearnSidebarTab::Quiz => {
+                render_quiz_tab(ui, state, tokens);
             }
         });
 }
 
+#[expect(clippy::too_many_arguments)]
 fn render_trilha_tab(
     ui: &mut Ui,
     state: &mut UiViewState,
     plan_id: &PlanId,
+    sources: &[SourceRef],
     tokens: &ThemeTokens,
     md_cache: &mut MarkdownBlockCache,
     font_scale: f32,
     on_command: &mut dyn FnMut(AppCommand),
 ) {
+    if sources.is_empty() {
+        resource_card_frame(tokens).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new("Como começar")
+                    .small()
+                    .strong()
+                    .color(tokens.text_primary),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "1. Adicione fontes (PDF, MD, TXT ou código).\n2. Clique em Gerar Material.\n3. Estude no chat, revise nos Flashcards e teste no Quiz.",
+                )
+                .small()
+                .color(tokens.text_secondary),
+            );
+            ui.add_space(8.0);
+            if ui
+                .add(FfButton::primary("Adicionar fontes").small())
+                .clicked()
+            {
+                on_command(AppCommand::OpenLearnSourcePicker {
+                    plan_id: plan_id.clone(),
+                });
+            }
+        });
+        ui.add_space(10.0);
+    }
+
     let Some(ref mut pack) = state.learn_study_pack else {
         ui.label(
-            RichText::new("Clique em \"Gerar Material\" no topo para montar a trilha de estudo.")
+            RichText::new("Clique em \"Gerar Material\" no topo para montar o guia e as lições.")
                 .small()
                 .color(tokens.text_secondary),
         );
@@ -881,7 +960,7 @@ fn render_trilha_tab(
         if header_resp.header_response.clicked() {
             state.learn_guide_expanded = !state.learn_guide_expanded;
         }
-        ui.add_space(6.0);
+        ui.add_space(8.0);
     }
 
     let total = pack.plan.steps.len().max(1);
@@ -893,7 +972,7 @@ fn render_trilha_tab(
     let current = (mastered + 1).min(total);
     ui.label(
         RichText::new(format!(
-            "Lição {current} de {} · {mastered} concluídas",
+            "Lição {current} de {} ({mastered} concluídas)",
             pack.plan.steps.len()
         ))
         .small()
@@ -909,6 +988,7 @@ fn render_trilha_tab(
     ui.add_space(10.0);
 
     let mut mark_done_id: Option<String> = None;
+    let mut study_prompt: Option<(String, String)> = None;
     for step in &pack.plan.steps {
         let meta = pack.node_meta.iter().find(|m| m.task_id == step.id);
         let (kind_lbl, mastery, color) = match meta {
@@ -949,15 +1029,23 @@ fn render_trilha_tab(
                         .color(tokens.text_muted),
                 );
             }
-            if mastery == MasteryState::Available || mastery == MasteryState::InProgress {
-                ui.add_space(4.0);
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
                 if ui
-                    .add(FfButton::ghost("Marcar concluída").small())
+                    .add(FfButton::new("Estudar esta lição").small())
                     .clicked()
+                {
+                    study_prompt = Some((step.id.clone(), step.title.clone()));
+                }
+                if (mastery == MasteryState::Available || mastery == MasteryState::InProgress)
+                    && ui
+                        .add(FfButton::ghost("Marcar concluída").small())
+                        .clicked()
                 {
                     mark_done_id = Some(step.id.clone());
                 }
-            }
+            });
         });
         ui.add_space(6.0);
     }
@@ -973,6 +1061,26 @@ fn render_trilha_tab(
             plan_id: plan_id.clone(),
             node_meta: pack.node_meta.clone(),
         });
+    }
+
+    ui.add_space(8.0);
+    egui::CollapsingHeader::new(
+        RichText::new("Mapa conceitual")
+            .small()
+            .color(tokens.text_secondary),
+    )
+    .id_salt(("kestrel_learn_guide_map", plan_id.as_str()))
+    .default_open(false)
+    .show(ui, |ui| {
+        render_mapa_tab(ui, state, sources, tokens, font_scale);
+    });
+
+    if let Some((lesson_id, lesson_title)) = study_prompt {
+        state.learn_selected_lesson_id = Some(lesson_id);
+        let prompt = format!(
+            "Quero estudar a lição \"{lesson_title}\". Explique de forma guiada e me faça uma pergunta rápida para verificar se entendi."
+        );
+        send_learn_tutor_prompt(state, prompt, on_command);
     }
 }
 
@@ -1140,344 +1248,204 @@ fn render_mapa_tab(
     });
 }
 
-fn render_pratica_tab(
+fn render_flashcards_tab(
     ui: &mut Ui,
     state: &mut UiViewState,
     tokens: &ThemeTokens,
-    _font_scale: f32,
     on_command: &mut dyn FnMut(AppCommand),
 ) {
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-        for (kind, lbl) in [
-            (LearnPracticeKind::Flashcards, "Flashcards"),
-            (LearnPracticeKind::Quiz, "Quiz"),
-            (LearnPracticeKind::Widget, "Widget"),
-            (LearnPracticeKind::Sql, "SQL"),
-            (LearnPracticeKind::Code, "Código"),
-        ] {
-            if ui
-                .selectable_label(state.learn_practice_kind == kind, lbl)
-                .clicked()
-            {
-                state.learn_practice_kind = kind;
-            }
-        }
-    });
-    ui.add_space(8.0);
-
-    match state.learn_practice_kind {
-        LearnPracticeKind::Flashcards => {
-            let Some(ref mut pack) = state.learn_study_pack else {
-                ui.label(
-                    RichText::new("Gere o material para revisar flashcards.")
-                        .small()
-                        .color(tokens.text_secondary),
-                );
-                return;
-            };
-            if pack.flashcards.is_empty() {
-                ui.label(
-                    RichText::new("Sem flashcards neste caderno.")
-                        .small()
-                        .color(tokens.text_muted),
-                );
-                return;
-            }
-            if ui.input(|i| i.key_pressed(Key::Space)) && !ui.ctx().egui_wants_keyboard_input() {
-                state.learn_flashcard_flipped = !state.learn_flashcard_flipped;
-            }
-            let idx = state
-                .learn_active_flashcard_idx
-                .min(pack.flashcards.len() - 1);
-            let total = pack.flashcards.len();
-            resource_card_frame(tokens).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(format!("Cartão {} de {total}", idx + 1))
-                            .strong()
-                            .color(tokens.text_primary),
-                    );
-                    status_badge(
-                        ui,
-                        &pack.flashcards[idx].source_ref,
-                        tokens.accent_primary,
-                        tokens,
-                    );
-                });
-                ui.add_space(8.0);
-                let body = if state.learn_flashcard_flipped {
-                    &pack.flashcards[idx].back
-                } else {
-                    &pack.flashcards[idx].front
-                };
-                ui.label(RichText::new(body).color(tokens.text_primary));
-                ui.add_space(10.0);
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .add(
-                            FfButton::new(if state.learn_flashcard_flipped {
-                                "Ver pergunta"
-                            } else {
-                                "Ver resposta (Espaço)"
-                            })
-                            .small(),
-                        )
-                        .clicked()
-                    {
-                        state.learn_flashcard_flipped = !state.learn_flashcard_flipped;
-                    }
-                    if state.learn_flashcard_flipped {
-                        let now = now_unix_secs();
-                        for (lbl, q) in [
-                            ("Again", ReviewQuality::Again),
-                            ("Hard", ReviewQuality::Hard),
-                            ("Good", ReviewQuality::Good),
-                            ("Easy", ReviewQuality::Easy),
-                        ] {
-                            if ui.add(FfButton::ghost(lbl).small()).clicked() {
-                                schedule_next_review(&mut pack.flashcards[idx], q, now);
-                                on_command(AppCommand::ReviewLearnFlashcard {
-                                    card: pack.flashcards[idx].clone(),
-                                });
-                                state.learn_active_flashcard_idx = (idx + 1) % total;
-                                state.learn_flashcard_flipped = false;
-                            }
-                        }
-                    }
-                });
-            });
-        }
-        LearnPracticeKind::Quiz => {
-            let options = [
-                "A) Permitir que o modelo edite arquivos sem confirmação",
-                "B) Fundamentar respostas nas fontes e verificar deterministicamente",
-                "C) Desativar citações para economizar tokens",
-            ];
-            resource_card_frame(tokens).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(
-                    RichText::new("Qual princípio garante a confiabilidade do Learn Mode?")
-                        .strong()
-                        .color(tokens.text_primary),
-                );
-                ui.add_space(6.0);
-                for (idx, opt) in options.iter().enumerate() {
-                    let chosen = state.learn_quiz_selected == Some(idx);
-                    if ui.radio(chosen, *opt).clicked() {
-                        state.learn_quiz_selected = Some(idx);
-                    }
-                }
-                ui.add_space(8.0);
-                if ui.add(FfButton::primary("Verificar").small()).clicked()
-                    && let Some(sel) = state.learn_quiz_selected
-                {
-                    let res = grade_multiple_choice(sel, 1);
-                    state.learn_quiz_feedback = Some((res.passed, res.feedback));
-                }
-                if let Some((ok, ref fb)) = state.learn_quiz_feedback {
-                    ui.add_space(6.0);
-                    status_badge(
-                        ui,
-                        if ok { "Correto" } else { "Revise" },
-                        if ok {
-                            tokens.status_ok
-                        } else {
-                            tokens.status_error
-                        },
-                        tokens,
-                    );
-                    ui.label(RichText::new(fb).small().color(tokens.text_secondary));
-                }
-            });
-        }
-        LearnPracticeKind::Widget => {
-            resource_card_frame(tokens).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(
-                    RichText::new("Simulador visual (CPU / zero VRAM)")
-                        .strong()
-                        .color(tokens.text_primary),
-                );
-                ui.add_space(6.0);
-                ui.add(
-                    Slider::new(&mut state.learn_widget_slider_value, 0.0..=1.0).text("Parâmetro"),
-                );
-                ui.add_space(6.0);
-                let val = state.learn_widget_slider_value;
-                ui.add(
-                    ProgressBar::new(val)
-                        .desired_height(14.0)
-                        .fill(tokens.accent_primary)
-                        .text(format!("{:.0}%", val * 100.0)),
-                );
-            });
-        }
-        LearnPracticeKind::Sql => {
-            resource_card_frame(tokens).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(
-                    RichText::new("SQL Sandbox (somente leitura)")
-                        .strong()
-                        .color(tokens.text_primary),
-                );
-                ui.add_space(6.0);
-                ui.add(
-                    TextEdit::multiline(&mut state.learn_sql_draft)
-                        .id_salt("kestrel_learn_sql_draft")
-                        .code_editor()
-                        .desired_rows(4)
-                        .desired_width(ui.available_width()),
-                );
-                ui.add_space(6.0);
-                if ui
-                    .add(FfButton::primary("Validar consulta").small())
-                    .clicked()
-                {
-                    let q = state.learn_sql_draft.trim().to_ascii_uppercase();
-                    state.learn_sql_result = if q.starts_with("SELECT")
-                        && !q.contains("DROP ")
-                        && !q.contains("DELETE ")
-                    {
-                        "Consulta somente leitura válida (pronta para execução isolada).".to_owned()
-                    } else {
-                        "Bloqueado: apenas consultas SELECT somente leitura são permitidas."
-                            .to_owned()
-                    };
-                }
-                if !state.learn_sql_result.is_empty() {
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(&state.learn_sql_result)
-                            .small()
-                            .color(tokens.text_secondary),
-                    );
-                }
-            });
-        }
-        LearnPracticeKind::Code => {
-            resource_card_frame(tokens).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(
-                    RichText::new("Code Kata")
-                        .strong()
-                        .color(tokens.text_primary),
-                );
-                ui.add_space(6.0);
-                CodeEditor::new(&mut state.learn_code_draft)
-                    .language(Language::from_extension("rs"))
-                    .style(&KestrelCodeEditorStyle)
-                    .line_numbers(true)
-                    .rows(6)
-                    .max_height(220.0)
-                    .font(FontId::new(12.5, egui::FontFamily::Monospace))
-                    .id_salt("kestrel_learn_code_kata")
-                    .show(ui);
-            });
-        }
+    let Some(ref mut pack) = state.learn_study_pack else {
+        ui.label(
+            RichText::new("Gere o material para revisar flashcards.")
+                .small()
+                .color(tokens.text_secondary),
+        );
+        return;
+    };
+    if pack.flashcards.is_empty() {
+        ui.label(
+            RichText::new("Sem flashcards neste caderno.")
+                .small()
+                .color(tokens.text_muted),
+        );
+        return;
     }
-}
-
-fn render_audio_tab(
-    ui: &mut Ui,
-    state: &mut UiViewState,
-    plan_id: &PlanId,
-    sources: &[SourceRef],
-    tokens: &ThemeTokens,
-    font_scale: f32,
-    on_command: &mut dyn FnMut(AppCommand),
-) {
-    resource_card_frame(tokens).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.label(
-            RichText::new("Resumo em Áudio (CPU)")
-                .font(Weight::SemiBold.font_id(14.0 * font_scale))
-                .color(tokens.text_primary),
-        );
-        ui.add_space(4.0);
-        ui.label(
-            RichText::new(
-                "Gera um roteiro em diálogo legível sem bloquear a UI nem consumir VRAM. O TTS local em CPU (Piper ou Kokoro) é verificado em segundo plano ao gerar.",
-            )
-            .small()
-            .color(tokens.text_secondary),
-        );
-        ui.add_space(8.0);
-        if ui
-            .add(FfButton::primary("Gerar Áudio / Roteiro").small())
-            .clicked()
-        {
-            let scope = SourceScope::new(plan_id.clone(), true, sources.to_vec());
-            let topic = if state.learn_topic_draft.trim().is_empty() {
-                "Caderno de Estudo".to_owned()
-            } else {
-                state.learn_topic_draft.trim().to_owned()
-            };
-            on_command(AppCommand::GenerateLearnAudioOverview {
-                plan_id: plan_id.clone(),
-                topic,
-                scope,
-            });
-        }
-    });
-
-    ui.add_space(8.0);
+    if ui.input(|i| i.key_pressed(Key::Space)) && !ui.ctx().egui_wants_keyboard_input() {
+        state.learn_flashcard_flipped = !state.learn_flashcard_flipped;
+    }
+    let idx = state
+        .learn_active_flashcard_idx
+        .min(pack.flashcards.len() - 1);
+    let total = pack.flashcards.len();
     resource_card_frame(tokens).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-            let play_lbl = if state.learn_audio_playing {
-                "Pausar"
-            } else {
-                "Reproduzir"
-            };
-            if ui.add(FfButton::new(play_lbl).small()).clicked() {
-                state.learn_audio_playing = !state.learn_audio_playing;
-            }
-            for speed in [1.0_f32, 1.25_f32, 1.5_f32] {
-                let active = (state.learn_audio_speed - speed).abs() < 0.01;
-                if ui.selectable_label(active, format!("{speed}x")).clicked() {
-                    state.learn_audio_speed = speed;
-                }
-            }
+            ui.label(
+                RichText::new(format!("Cartão {} de {total}", idx + 1))
+                    .strong()
+                    .color(tokens.text_primary),
+            );
+            status_badge(
+                ui,
+                &pack.flashcards[idx].source_ref,
+                tokens.accent_primary,
+                tokens,
+            );
+        });
+        ui.add_space(8.0);
+        let body = if state.learn_flashcard_flipped {
+            &pack.flashcards[idx].back
+        } else {
+            &pack.flashcards[idx].front
+        };
+        ui.label(RichText::new(body).color(tokens.text_primary));
+        ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
             if ui
-                .selectable_label(state.learn_audio_show_transcript, "Transcrição")
+                .add(
+                    FfButton::new(if state.learn_flashcard_flipped {
+                        "Ver pergunta"
+                    } else {
+                        "Ver resposta (Espaço)"
+                    })
+                    .small(),
+                )
                 .clicked()
             {
-                state.learn_audio_show_transcript = !state.learn_audio_show_transcript;
+                state.learn_flashcard_flipped = !state.learn_flashcard_flipped;
+            }
+            if state.learn_flashcard_flipped {
+                let now = now_unix_secs();
+                for (lbl, q) in [
+                    ("Again", ReviewQuality::Again),
+                    ("Hard", ReviewQuality::Hard),
+                    ("Good", ReviewQuality::Good),
+                    ("Easy", ReviewQuality::Easy),
+                ] {
+                    if ui.add(FfButton::ghost(lbl).small()).clicked() {
+                        schedule_next_review(&mut pack.flashcards[idx], q, now);
+                        on_command(AppCommand::ReviewLearnFlashcard {
+                            card: pack.flashcards[idx].clone(),
+                        });
+                        state.learn_active_flashcard_idx = (idx + 1) % total;
+                        state.learn_flashcard_flipped = false;
+                    }
+                }
             }
         });
-        ui.add_space(6.0);
-        ui.add(
-            Slider::new(&mut state.learn_audio_progress, 0.0..=1.0)
-                .show_value(false)
-                .text("Progresso"),
-        );
+    });
+}
 
-        if state.learn_audio_show_transcript {
-            ui.add_space(6.0);
-            match &state.learn_audio_overview {
-                Some(AudioOverviewResult::AudioFile {
-                    script_markdown, ..
-                })
-                | Some(AudioOverviewResult::MarkdownFallback {
-                    script_markdown, ..
-                }) => {
-                    ui.label(
-                        RichText::new(script_markdown)
-                            .small()
-                            .color(tokens.text_secondary),
-                    );
+fn render_quiz_tab(ui: &mut Ui, state: &mut UiViewState, tokens: &ThemeTokens) {
+    let questions = state
+        .learn_study_pack
+        .as_ref()
+        .map(|pack| build_quiz_from_flashcards(&pack.flashcards))
+        .unwrap_or_default();
+
+    if questions.is_empty() {
+        resource_card_frame(tokens).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new("Quiz ainda não disponível")
+                    .strong()
+                    .color(tokens.text_primary),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "Adicione suas fontes e clique em \"Gerar Material\" para criar perguntas reais a partir do conteúdo do caderno.",
+                )
+                .small()
+                .color(tokens.text_secondary),
+            );
+        });
+        return;
+    }
+
+    let total = questions.len();
+    let idx = state.learn_quiz_idx.min(total - 1);
+    let q = &questions[idx];
+
+    resource_card_frame(tokens).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(format!("Pergunta {} de {total}", idx + 1))
+                    .small()
+                    .strong()
+                    .color(tokens.text_secondary),
+            );
+            if !q.source_ref.trim().is_empty() {
+                status_badge(ui, &q.source_ref, tokens.accent_primary, tokens);
+            }
+            if state.learn_quiz_score > 0 {
+                ui.label(
+                    RichText::new(format!("Acertos: {}", state.learn_quiz_score))
+                        .small()
+                        .color(tokens.status_ok),
+                );
+            }
+        });
+        ui.add_space(8.0);
+        ui.label(RichText::new(&q.prompt).strong().color(tokens.text_primary));
+        ui.add_space(8.0);
+        for (opt_idx, opt) in q.options.iter().enumerate() {
+            let letter = (b'A' + opt_idx as u8) as char;
+            let chosen = state.learn_quiz_selected == Some(opt_idx);
+            if ui.radio(chosen, format!("{letter}) {opt}")).clicked() {
+                state.learn_quiz_selected = Some(opt_idx);
+                state.learn_quiz_feedback = None;
+            }
+        }
+        ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+            if state.learn_quiz_feedback.is_none() {
+                let verify = ui.add_enabled(
+                    state.learn_quiz_selected.is_some(),
+                    FfButton::primary("Verificar").small(),
+                );
+                if verify.clicked()
+                    && let Some(sel) = state.learn_quiz_selected
+                {
+                    let res = grade_multiple_choice(sel, q.correct_index);
+                    if res.passed {
+                        state.learn_quiz_score = state.learn_quiz_score.saturating_add(1);
+                    }
+                    state.learn_quiz_feedback = Some((res.passed, res.feedback));
                 }
-                None => {
-                    ui.label(
-                        RichText::new("Gere o resumo acima para ver a transcrição.")
-                            .small()
-                            .color(tokens.text_muted),
-                    );
+            } else {
+                let next_lbl = if idx + 1 < total {
+                    "Próxima pergunta"
+                } else {
+                    "Refazer quiz"
+                };
+                if ui.add(FfButton::primary(next_lbl).small()).clicked() {
+                    if idx + 1 < total {
+                        state.learn_quiz_idx = idx + 1;
+                    } else {
+                        state.learn_quiz_idx = 0;
+                        state.learn_quiz_score = 0;
+                    }
+                    state.learn_quiz_selected = None;
+                    state.learn_quiz_feedback = None;
                 }
             }
+        });
+        if let Some((ok, ref fb)) = state.learn_quiz_feedback {
+            ui.add_space(8.0);
+            status_badge(
+                ui,
+                if ok { "Correto" } else { "Revise" },
+                if ok {
+                    tokens.status_ok
+                } else {
+                    tokens.status_error
+                },
+                tokens,
+            );
+            ui.label(RichText::new(fb).small().color(tokens.text_secondary));
         }
     });
 }

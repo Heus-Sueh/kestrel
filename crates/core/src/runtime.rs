@@ -2746,6 +2746,25 @@ async fn dispatch_command(
                 handle_load_learn_notebooks_cmd(ctx).await;
             }
         }
+        AppCommand::OpenLearnCreateSourcePicker => {
+            let task_ctx = ctx.clone();
+            let cancel = ctx.shutdown_token.child_token();
+            tasks.spawn(async move {
+                if let Ok(paths) = task_ctx
+                    .deps
+                    .file_picker
+                    .pick_attachments(false, cancel)
+                    .await
+                    && !paths.is_empty()
+                {
+                    emit_ignoring_closed(
+                        &task_ctx,
+                        ControlEvent::LearnCreateSourcesPicked { paths },
+                    )
+                    .await;
+                }
+            });
+        }
         AppCommand::OpenLearnSourcePicker { plan_id } => {
             let task_ctx = ctx.clone();
             let cancel = ctx.shutdown_token.child_token();
@@ -3659,97 +3678,145 @@ async fn handle_dispatch_learn_home_action_cmd(
                 }
             }
         }
-        crate::learn::LearnHomeAction::CreateSourceNotebook { topic, project_id }
-        | crate::learn::LearnHomeAction::CreateProjectPath { topic, project_id }
+        crate::learn::LearnHomeAction::CreateSourceNotebook {
+            topic,
+            project_id,
+            source_paths,
+        } => {
+            create_learn_notebook_cmd(ctx, topic, project_id, source_paths, now).await;
+        }
+        crate::learn::LearnHomeAction::CreateProjectPath { topic, project_id }
         | crate::learn::LearnHomeAction::LearnFromWorkspace {
             topic, project_id, ..
         } => {
-            let clean_topic = if topic.trim().is_empty() {
-                "New Study Notebook".to_owned()
-            } else {
-                topic.trim().to_owned()
-            };
-            let plan_id = PlanId::new(format!("learn-{}", ulid::Ulid::new()));
-            let mut sources = Vec::new();
-            if let Some(ref pid) = project_id
-                && let Ok(files) = ctx.deps.projects.list_project_files(pid).await
-            {
-                for (idx, f) in files.into_iter().take(12).enumerate() {
-                    sources.push(crate::learn::SourceRef {
-                        id: format!("src-{:02}", idx + 1),
-                        path: PathBuf::from(f.rel_path),
-                        content_hash: f.sha256,
-                        label: f.filename,
-                    });
-                }
-            }
-            let scope = crate::learn::SourceScope::new(plan_id.clone(), true, sources);
-            let mut pack = crate::learn::generate_study_pack(&clean_topic, &scope, now);
-            pack.plan.id = plan_id.clone();
-            pack.plan.project_id = project_id.clone();
-            let learn_conv = ConversationRecord {
-                id: ConversationId::new_ulid(),
-                title: clean_topic.clone(),
-                project_id: project_id.clone(),
-                provider_id: None,
-                model_id: None,
-                assistant_id: None,
-                active_leaf_message_id: None,
-                system_prompt: String::new(),
-                params: SamplingParams::default(),
-                archived: false,
-                created_at: now,
-                updated_at: now,
-            };
-            if ctx
-                .deps
-                .conversations
-                .create_conversation(learn_conv.clone())
-                .await
-                .is_ok()
-            {
-                pack.plan.session_id = Some(learn_conv.id.clone());
-                ctx.harness_overrides
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(learn_conv.id, crate::harness::HarnessId::Learn);
-            }
-            let summary = crate::learn::derive_notebook_summary(
-                &scope,
-                &pack,
-                pack.plan.session_id.clone(),
-                project_id,
-                now,
-            );
-            let _ = ctx.deps.plans.upsert_plan(pack.plan.clone()).await;
-            let _ = ctx.deps.learn.save_source_scope(scope.clone()).await;
-            let _ = ctx
-                .deps
-                .learn
-                .upsert_learn_progress(pack.node_meta.clone())
-                .await;
-            let _ = ctx
-                .deps
-                .learn
-                .upsert_learn_flashcards(pack.flashcards.clone())
-                .await;
-            let snapshot = crate::learn::LearnNotebookSnapshot {
-                summary,
-                scope,
-                pack,
-                audio_overview: None,
-            };
-            handle_load_learn_notebooks_cmd(ctx).await;
-            emit_ignoring_closed(
-                ctx,
-                ControlEvent::LearnNotebookOpened {
-                    notebook: Box::new(snapshot.clone()),
-                },
-            )
-            .await;
-            emit_learn_notebook_conversation(ctx, &snapshot).await;
+            create_learn_notebook_cmd(ctx, topic, project_id, Vec::new(), now).await;
         }
     }
+}
+
+async fn create_learn_notebook_cmd(
+    ctx: &RuntimeCtx,
+    topic: String,
+    project_id: Option<ProjectId>,
+    source_paths: Vec<PathBuf>,
+    now: i64,
+) {
+    let clean_topic = if topic.trim().is_empty() {
+        "New Study Notebook".to_owned()
+    } else {
+        topic.trim().to_owned()
+    };
+    let plan_id = PlanId::new(format!("learn-{}", ulid::Ulid::new()));
+    let mut sources = Vec::new();
+    if !source_paths.is_empty() {
+        let computed = tokio::task::spawn_blocking(move || {
+            const MAX_HASH_BYTES: usize = 32 * 1024 * 1024;
+            let mut items = Vec::with_capacity(source_paths.len());
+            for path in source_paths {
+                let label = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("source")
+                    .to_owned();
+                let hash = match std::fs::metadata(&path) {
+                    Ok(meta) if meta.len() <= MAX_HASH_BYTES as u64 => match std::fs::read(&path) {
+                        Ok(bytes) => crate::learn::source_digest_hex(&path, &bytes),
+                        Err(_) => crate::learn::source_digest_hex(&path, &[]),
+                    },
+                    _ => crate::learn::source_digest_hex(&path, &[]),
+                };
+                items.push((path, label, hash));
+            }
+            items
+        })
+        .await
+        .unwrap_or_default();
+        for (idx, (path, label, content_hash)) in computed.into_iter().take(12).enumerate() {
+            sources.push(crate::learn::SourceRef {
+                id: format!("src-{:02}", idx + 1),
+                path,
+                content_hash,
+                label,
+            });
+        }
+    } else if let Some(ref pid) = project_id
+        && let Ok(files) = ctx.deps.projects.list_project_files(pid).await
+    {
+        for (idx, f) in files.into_iter().take(12).enumerate() {
+            sources.push(crate::learn::SourceRef {
+                id: format!("src-{:02}", idx + 1),
+                path: PathBuf::from(f.rel_path),
+                content_hash: f.sha256,
+                label: f.filename,
+            });
+        }
+    }
+    let scope = crate::learn::SourceScope::new(plan_id.clone(), true, sources);
+    let mut pack = crate::learn::generate_study_pack(&clean_topic, &scope, now);
+    pack.plan.id = plan_id.clone();
+    pack.plan.project_id = project_id.clone();
+    let learn_conv = ConversationRecord {
+        id: ConversationId::new_ulid(),
+        title: clean_topic.clone(),
+        project_id: project_id.clone(),
+        provider_id: None,
+        model_id: None,
+        assistant_id: None,
+        active_leaf_message_id: None,
+        system_prompt: String::new(),
+        params: SamplingParams::default(),
+        archived: false,
+        created_at: now,
+        updated_at: now,
+    };
+    if ctx
+        .deps
+        .conversations
+        .create_conversation(learn_conv.clone())
+        .await
+        .is_ok()
+    {
+        pack.plan.session_id = Some(learn_conv.id.clone());
+        ctx.harness_overrides
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(learn_conv.id, crate::harness::HarnessId::Learn);
+    }
+    let summary = crate::learn::derive_notebook_summary(
+        &scope,
+        &pack,
+        pack.plan.session_id.clone(),
+        project_id,
+        now,
+    );
+    let _ = ctx.deps.plans.upsert_plan(pack.plan.clone()).await;
+    let _ = ctx.deps.learn.save_source_scope(scope.clone()).await;
+    let _ = ctx
+        .deps
+        .learn
+        .upsert_learn_progress(pack.node_meta.clone())
+        .await;
+    let _ = ctx
+        .deps
+        .learn
+        .upsert_learn_flashcards(pack.flashcards.clone())
+        .await;
+    let snapshot = crate::learn::LearnNotebookSnapshot {
+        summary,
+        scope,
+        pack,
+        audio_overview: None,
+    };
+    handle_load_learn_notebooks_cmd(ctx).await;
+    emit_ignoring_closed(
+        ctx,
+        ControlEvent::LearnNotebookOpened {
+            notebook: Box::new(snapshot.clone()),
+        },
+    )
+    .await;
+    emit_learn_notebook_conversation(ctx, &snapshot).await;
 }
 
 async fn emit_learn_notebook_conversation(

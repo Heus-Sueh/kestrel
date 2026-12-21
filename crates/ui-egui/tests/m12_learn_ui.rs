@@ -107,10 +107,9 @@ fn learn_mode_hint_chips_and_four_sidebar_tabs_settle_zero_idle_repaints() {
     state.agent_panel_tab = AgentPanelTab::Learn;
 
     for tab in [
-        LearnSidebarTab::Path,
-        LearnSidebarTab::Map,
-        LearnSidebarTab::Practice,
-        LearnSidebarTab::Audio,
+        LearnSidebarTab::Guide,
+        LearnSidebarTab::Flashcards,
+        LearnSidebarTab::Quiz,
     ] {
         state.learn_sidebar_tab = tab;
         for _ in 0..4 {
