@@ -22,6 +22,7 @@ pub mod plan_mode;
 pub mod ports;
 pub mod presentation;
 pub mod protocol;
+pub mod research;
 pub mod resources;
 pub mod retrieval;
 pub mod routing;

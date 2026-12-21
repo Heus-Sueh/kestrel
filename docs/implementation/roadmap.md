@@ -1,6 +1,6 @@
 # Implementation Roadmap
 
-**Date:** 2026-12-13 *(Updated with M10.6 Goal Integrity, Context Reliability & Retrieval Foundation and M11–M14 extensions)*  
+**Date:** 2026-12-21 *(Updated with Task 97440 UI/UX redesign, M17 Learn Mode streamlining, M12/M13 status, and M14 active)*  
 **Workflow:** `STUDY → BUILD → CHECK → REFINE` per milestone. Never mark a milestone done until its real acceptance criteria and workspace checks pass.
 
 Standard verification gate for every code milestone (M1+):
@@ -292,7 +292,8 @@ Architectural invariants preserved across every milestone below:
 
 - **Unified Agent Protocol & Harnesses (`Task 96410` — Partially Implemented):** single runtime with 5 declarative `HarnessProfile`s (`Chat`, `Code`, `Work`, `Research`, `Learn`), single authoritative `ExecutionPlan` DAG (`state_store.rs` + 5 atomic `task.*` mutations), and `config/model_profiles/*.toml` embedded via `include_str!` with optional runtime disk overrides. Pending: wire `banned_token_ids` (where backend supports it) and explicit lifecycle hooks (`before_tool_execution`, `on_task_verification`).
 - **Chat Presentation Layer *(Completed)*:** read-only projection (`kestrel-core::presentation`) over `AgentEvent`, mandatory merge of `MessageRole::Tool` rows, `Simple` vs. `Advanced` visibility via `AppSettings::advanced_mode`, fixed 26 px zero-layout-shift hover action strip (`Copy`/`Edit`/`Regenerate` + `⋯`), and non-collapsed read-only approval callouts.
-- **M17 — Learn Mode (`Tasks 97204 / 97210` — Partially Implemented):** dedicated `ActiveView::Learn` sidebar route (`Learn Home` + `Learn Workspace`), SQLite `v12` (`learn_source_scopes`, `learn_progress`, `learn_flashcards`), `SourceScope` grounding, *Generate Study Pack*, and *no-cheat* tool policy. Pending: real local CPU TTS audio synthesis (`GenerateLearnAudioOverview` currently plans `.wav` script output) and removal of legacy `learn_panel.rs`.
+- **M17 — Learn Mode (`Tasks 97204 / 97210` — Implemented, CPU TTS Pending):** dedicated `ActiveView::Learn` sidebar route (`Learn Home` + `Learn Workspace`), SQLite `v12` (`learn_source_scopes`, `learn_progress`, `learn_flashcards`), isolated Learn conversations excluded from sidebar/tabs/SQLite listing (`4c571c6`), streamlined 3-tab UI (`Guia` / `Flashcards` / `Quiz` — removed decorative `Widget`/`SQL`/`Código`/`Áudio` tabs, `0716081`), source picker on notebook creation, deterministic flashcard-derived quiz with boilerplate meta-trivia filter (`f5a09ed`), `LearnLanguage` output selector (`Auto`, `pt-BR`, `EN`, `ES`, `FR`, `04bbab2`), read-only `learn__retrieve_sources` with `extracted_texts` cache, hidden `Tool`/`System` bubbles in tutor feed, and *no-cheat* tool policy. Pending: real local CPU TTS audio synthesis (`AudioOverview` UI stays hidden until implemented) and cleanup of unused `learn_panel.rs`.
+- **UI/UX Redesign (`Task 97440` — Completed):** Graphite/Paper customizable theme tokens (`Dark`/`Light`/`System`, accent presets + hex, font size, reading width) via 4-control `Settings → Appearance` (`40a52ab`, `9826b90`), template-tell cleanup (removed terracotta remnants, midpoint `·`, hardcoded RGBA literals), unified `fastframe_ui::Button` replacing all 36 raw `ui.small_button` calls (`4e3782e`), anchored approval popover, single-row `Projects` cards, compact `Models` catalog (`bf56d1f`), active project indicator in sidebar & chat top bar (`af6626f`), and local release builds switched to `mold 3.0.0`.
 - **Deterministic Slash Commands (`Task 97415` — Implemented):** `/plan`, `/status`, `/compact`, `/diff`, `/code`, `/doc`, `/sql`, `/study`, `/trace` via `kestrel-core::slash_commands`, composer autocomplete, and deterministic dispatch in `state.rs::submit_composer`.
 
 ---
@@ -332,7 +333,7 @@ Architectural invariants preserved across every milestone below:
 
 ---
 
-## M14 — Deep Research Agent
+## M14 — Deep Research Agent *(Active — In Design)*
 
 - **Goal:** Support thorough multi-source web research inside projects with evidence-backed verification, contradiction detection, and resumable reports.
 - **Deliverables:**
