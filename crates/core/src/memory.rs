@@ -311,6 +311,142 @@ pub enum MemoryValidationError {
     FileExistsWithoutProject,
 }
 
+/// Durable-intent markers (EN + PT-BR) that turn a style directive into a standing preference.
+const PREFERENCE_DURABLE_MARKERS: &[&str] = &[
+    "a partir de agora",
+    "de agora em diante",
+    "daqui pra frente",
+    "daqui para frente",
+    "por padrão",
+    "por padrao",
+    "sempre",
+    "também",
+    "tambem",
+    "from now on",
+    "going forward",
+    "by default",
+    "always",
+    "also",
+    "too",
+];
+
+/// Personal-identity phrasings that are inherently durable (no extra marker required).
+const PREFERENCE_NAME_PHRASES: &[&str] = &[
+    "pode me chamar de",
+    "prefiro ser chamado de",
+    "prefiro ser chamada de",
+    "me chame de",
+    "me chama de",
+    "meu nome é",
+    "meu nome e",
+    "call me",
+    "my name is",
+    "i prefer to be called",
+    "i go by",
+];
+
+/// Response-language / style directives; durable only together with a durable marker.
+const PREFERENCE_LANGUAGE_PHRASES: &[&str] = &[
+    "fale comigo em",
+    "responda sempre em",
+    "responda em",
+    "escreva em",
+    "fale em",
+    "talk to me in",
+    "speak in",
+    "reply in",
+    "respond in",
+    "answer in",
+    "write in",
+];
+
+/// Candidate produced by [`detect_explicit_preferences`] before the capture policy is applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedPreference {
+    pub title: String,
+    pub content: String,
+}
+
+fn contains_phrase(lower: &str, phrase: &str) -> bool {
+    let mut from = 0;
+    while let Some(rel) = lower[from..].find(phrase) {
+        let start = from + rel;
+        let end = start + phrase.len();
+        let before_ok = lower[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        let after_ok = lower[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
+        if before_ok && after_ok {
+            return true;
+        }
+        from = end;
+    }
+    false
+}
+
+/// Returns `true` when `lower` contains `phrase` followed by at least one alphabetic token.
+fn phrase_with_object(lower: &str, phrase: &str) -> bool {
+    if !contains_phrase(lower, phrase) {
+        return false;
+    }
+    lower
+        .find(phrase)
+        .map(|i| &lower[i + phrase.len()..])
+        .is_some_and(|rest| rest.chars().any(char::is_alphabetic))
+}
+
+/// Deterministically detects explicit, standing **personal preferences** (preferred name,
+/// response language) in a user message — EN and PT-BR, no LLM call and no regex.
+///
+/// Name phrasings are durable by themselves; language directives require a durable marker such as
+/// `a partir de agora`, `sempre`, `também`, `from now on`, or `always`. Questions are ignored.
+#[must_use]
+pub fn detect_explicit_preferences(text: &str) -> Vec<DetectedPreference> {
+    let mut out = Vec::new();
+    for clause in text.split(['.', '!', '\n', ';']) {
+        let clause = clause.trim();
+        if clause.is_empty() || clause.ends_with('?') || clause.chars().count() > 240 {
+            continue;
+        }
+        let lower = clause.to_lowercase();
+        let is_name = PREFERENCE_NAME_PHRASES
+            .iter()
+            .any(|p| phrase_with_object(&lower, p));
+        let is_language = PREFERENCE_LANGUAGE_PHRASES
+            .iter()
+            .any(|p| phrase_with_object(&lower, p))
+            && PREFERENCE_DURABLE_MARKERS
+                .iter()
+                .any(|m| contains_phrase(&lower, m));
+        if !(is_name || is_language) {
+            continue;
+        }
+        let content: String = clause
+            .trim_start_matches(|c: char| c == ',' || c.is_whitespace())
+            .chars()
+            .take(MEMORY_CONTENT_MAX_CHARS)
+            .collect();
+        let title: String = format!(
+            "User preference: {}",
+            content.chars().take(60).collect::<String>()
+        )
+        .chars()
+        .take(MEMORY_TITLE_MAX_CHARS)
+        .collect();
+        if !out
+            .iter()
+            .any(|p: &DetectedPreference| p.content == content)
+        {
+            out.push(DetectedPreference { title, content });
+        }
+    }
+    out
+}
+
 /// Computes the lowercase hex SHA-256 of normalized (trimmed, collapsed-whitespace, lowercase) text.
 #[must_use]
 pub fn normalize_content_sha256(content: &str) -> String {

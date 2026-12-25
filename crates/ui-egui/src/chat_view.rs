@@ -2535,8 +2535,13 @@ fn render_floating_composer(
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
+                        let prompt_label = if cand.evidence_ref.is_some() {
+                            format!("Save verified memory? {}", cand.title)
+                        } else {
+                            format!("Save preference to memory? {}", cand.title)
+                        };
                         ui.label(
-                            RichText::new(format!("Save verified memory? {}", cand.title))
+                            RichText::new(prompt_label)
                                 .size(12.0)
                                 .color(tokens.text_primary),
                         );

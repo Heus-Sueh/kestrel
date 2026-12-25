@@ -6652,6 +6652,18 @@ async fn handle_send_message_with_images_cmd(
     }
     conv.active_leaf_message_id = Some(user_msg.id.clone());
 
+    // M13: deterministic capture of explicit standing preferences (preferred name, response
+    // language). Persisted chats only: Temporary Chat uses `handle_send_ephemeral_message_cmd`.
+    maybe_capture_explicit_preferences(
+        ctx,
+        settings.memory_capture_policy,
+        conv.project_id.clone(),
+        &conv.id,
+        &user_msg.id,
+        trimmed,
+    )
+    .await;
+
     if !stored_attachments.is_empty() {
         let attachment_rows: Vec<ImageAttachment> = stored_attachments
             .into_iter()
@@ -10511,7 +10523,7 @@ async fn run_persisted_chat_turn_inner(
     // Uses FTS5-only when no non-evicting embedding provider is configured (zero VRAM swap).
     let memory_context_block = {
         let now_mem = unix_timestamp_secs();
-        let mem_hits = ctx
+        let mut mem_hits = ctx
             .deps
             .memory_repo
             .search_memories_fts(
@@ -10522,6 +10534,27 @@ async fn run_persisted_chat_turn_inner(
             )
             .await
             .unwrap_or_default();
+        // Always include standing Global preferences and pinned in-scope memories so durable
+        // personal preferences (e.g., preferred name / response language) are recalled even when
+        // the current user query shares no lexical FTS5 tokens with them.
+        let recall_scope = match bound_project.as_ref() {
+            Some(proj) => MemoryScopeFilter::GlobalAndProject(proj.id.clone()),
+            None => MemoryScopeFilter::GlobalOnly,
+        };
+        let standing_memories = ctx
+            .deps
+            .memory_repo
+            .list_memories(&recall_scope, None, false, now_mem, 20)
+            .await
+            .unwrap_or_default();
+        let mut seen_mem_ids: std::collections::HashSet<MemoryId> =
+            mem_hits.iter().map(|m| m.id.clone()).collect();
+        for rec in standing_memories {
+            if (rec.kind == MemoryKind::Global || rec.pinned) && seen_mem_ids.insert(rec.id.clone())
+            {
+                mem_hits.push(rec);
+            }
+        }
         let dec_hits = if let Some(ref proj) = bound_project {
             ctx.deps
                 .memory_repo
@@ -13111,6 +13144,91 @@ async fn handle_delete_decision_cmd(ctx: &RuntimeCtx, id: DecisionId) {
     }
 }
 
+/// Queues (`Ask`) or persists (`AutoWithBadge`) explicit user preferences detected in `text`.
+/// Candidates are tagged with `(project_id, conversation_id)` but are stored as `Global` memories
+/// on approval (preferred name / language are personal, not project facts).
+async fn maybe_capture_explicit_preferences(
+    ctx: &RuntimeCtx,
+    policy: MemoryCapturePolicy,
+    project_id: Option<ProjectId>,
+    conversation_id: &ConversationId,
+    message_id: &MessageId,
+    text: &str,
+) {
+    if policy == MemoryCapturePolicy::Off {
+        return;
+    }
+    let source_ref = format!("conv:{conversation_id}:msg:{message_id}");
+    let now = unix_timestamp_secs();
+    for pref in crate::memory::detect_explicit_preferences(text) {
+        match policy {
+            MemoryCapturePolicy::Off => {}
+            MemoryCapturePolicy::Ask => {
+                let sha = normalize_content_sha256(&pref.content);
+                let duplicate = ctx.pending_memory_candidates.lock().is_ok_and(|q| {
+                    q.iter().any(|c| {
+                        c.project_id == project_id
+                            && c.conversation_id.as_ref() == Some(conversation_id)
+                            && normalize_content_sha256(&c.content) == sha
+                    })
+                });
+                if duplicate {
+                    continue;
+                }
+                let candidate = MemoryCandidate {
+                    id: crate::domain::new_ulid(),
+                    kind: MemoryKind::Global,
+                    project_id: project_id.clone(),
+                    conversation_id: Some(conversation_id.clone()),
+                    title: pref.title,
+                    content: pref.content,
+                    source_ref: source_ref.clone(),
+                    evidence_ref: None,
+                    created_at: now,
+                };
+                if let Ok(mut q) = ctx.pending_memory_candidates.lock() {
+                    q.push(candidate.clone());
+                }
+                emit_ignoring_closed(ctx, ControlEvent::MemoryCandidateSuggested { candidate })
+                    .await;
+            }
+            MemoryCapturePolicy::AutoWithBadge => {
+                let record = MemoryRecord {
+                    id: MemoryId::new_ulid(),
+                    kind: MemoryKind::Global,
+                    project_id: None,
+                    title: pref.title,
+                    content_sha256: normalize_content_sha256(&pref.content),
+                    content: pref.content,
+                    source_ref: source_ref.clone(),
+                    evidence_ref: None,
+                    pinned: false,
+                    conflict_group_id: None,
+                    expires_at: None,
+                    access_count: 0,
+                    last_used_at: None,
+                    created_at: now,
+                    updated_at: now,
+                };
+                match ctx.deps.memory_repo.upsert_memory(record.clone()).await {
+                    Ok(()) => {
+                        emit_ignoring_closed(ctx, ControlEvent::MemoryAutoSaved { record }).await;
+                    }
+                    Err(err) => {
+                        emit_ignoring_closed(
+                            ctx,
+                            ControlEvent::MemoryOperationFailed {
+                                message: err.to_string(),
+                            },
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
+    }
+}
+
 async fn handle_approve_memory_candidate_cmd(
     ctx: &RuntimeCtx,
     candidate_id: String,
@@ -13136,10 +13254,17 @@ async fn handle_approve_memory_candidate_cmd(
         return;
     };
     let now = unix_timestamp_secs();
+    // Global memories are never project-tagged in storage; the candidate's project tag only
+    // scopes the pending queue (strict approval check above).
+    let stored_project_id = if cand.kind == MemoryKind::Global {
+        None
+    } else {
+        cand.project_id.clone()
+    };
     let record = MemoryRecord {
         id: MemoryId::new_ulid(),
         kind: cand.kind,
-        project_id: cand.project_id.clone(),
+        project_id: stored_project_id,
         title: cand.title,
         content_sha256: normalize_content_sha256(&cand.content),
         content: cand.content,
