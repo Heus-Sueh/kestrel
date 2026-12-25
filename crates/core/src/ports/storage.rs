@@ -1036,4 +1036,15 @@ pub trait MemoryRepository: Send + Sync {
     ) -> BoxFuture<'a, Result<usize, StorageError>> {
         Box::pin(async { Ok(0) })
     }
+
+    /// Applies consolidation upserts, deletions, conflict markings, and observation completions in
+    /// one atomic database transaction.
+    fn apply_consolidation_batch<'a>(
+        &'a self,
+        _worker_id: &'a str,
+        _now: i64,
+        _batch: crate::memory_consolidation::ConsolidationBatchMutation,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
 }

@@ -726,9 +726,15 @@ pub enum AppCommand {
     DismissMemoryCandidate { candidate_id: String },
     /// M13: Dismisses a conflict pair so consolidation will not re-flag it.
     DismissMemoryConflict { group_id: String, pair_key: String },
-    /// M13: Runs deterministic consolidation (TTL purge, dedup, conflict flagging) for `scope`.
+    /// M13 / Task 59317: Runs hybrid deferred consolidation (observations + TTL purge + dedup + conflicts) for `scope`.
     ConsolidateMemories {
         scope: crate::memory::MemoryScopeFilter,
+    },
+    /// Task 59317: Records a `SessionCompleted` lifecycle observation and triggers deferred
+    /// consolidation when `auto_consolidation_enabled` is active.
+    FinalizeSessionObservations {
+        conversation_id: ConversationId,
+        project_id: Option<ProjectId>,
     },
     /// M13: Updates `AppSettings::memory_capture_policy`.
     SetMemoryCapturePolicy {

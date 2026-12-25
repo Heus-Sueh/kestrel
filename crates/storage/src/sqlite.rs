@@ -670,6 +670,12 @@ enum DbRequest {
         now: i64,
         reply: oneshot::Sender<Result<usize, StorageError>>,
     },
+    ApplyConsolidationBatch {
+        worker_id: String,
+        now: i64,
+        batch: kestrel_core::memory_consolidation::ConsolidationBatchMutation,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
     Shutdown {
         reply: oneshot::Sender<Result<(), StorageError>>,
     },
@@ -2822,6 +2828,16 @@ fn worker_main(
             }
             DbRequest::CountPendingObservations { scope, now, reply } => {
                 let _ = reply.send(handle_count_pending_observations(&conn, &scope, now));
+            }
+            DbRequest::ApplyConsolidationBatch {
+                worker_id,
+                now,
+                batch,
+                reply,
+            } => {
+                let _ = reply.send(handle_apply_consolidation_batch(
+                    &mut conn, &worker_id, now, batch,
+                ));
             }
             DbRequest::Shutdown { reply } => {
                 let _ = reply.send(run_wal_checkpoint(&conn));
@@ -6889,6 +6905,24 @@ impl MemoryRepository for SqliteStore {
                 .await
         })
     }
+
+    fn apply_consolidation_batch<'a>(
+        &'a self,
+        worker_id: &'a str,
+        now: i64,
+        batch: kestrel_core::memory_consolidation::ConsolidationBatchMutation,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        let worker_id = worker_id.to_owned();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::ApplyConsolidationBatch {
+                worker_id,
+                now,
+                batch,
+                reply,
+            })
+            .await
+        })
+    }
 }
 
 fn sanitize_fts5_query(raw: &str) -> Option<String> {
@@ -7766,6 +7800,115 @@ fn handle_count_pending_observations(
         .query_row(&sql, rusqlite::params_from_iter(bind_vals), |r| r.get(0))
         .map_err(map_db_err)?;
     Ok(usize::try_from(count.max(0)).unwrap_or(0))
+}
+
+fn handle_apply_consolidation_batch(
+    conn: &mut Connection,
+    worker_id: &str,
+    now: i64,
+    batch: kestrel_core::memory_consolidation::ConsolidationBatchMutation,
+) -> Result<(), StorageError> {
+    let tx = conn.transaction().map_err(map_db_err)?;
+    for record in batch.upserts {
+        validate_memory_record(&record).map_err(|e| StorageError::InvalidConfig(e.to_string()))?;
+        let evidence_json = match &record.evidence_ref {
+            Some(ev) => Some(serialize_json(ev)?),
+            None => None,
+        };
+        let obs_ids_json = serialize_json(&record.source_observation_ids)?;
+        tx.execute(
+            "INSERT INTO memories (
+                id, kind, project_id, title, content, content_sha256, source_ref,
+                evidence_ref_json, pinned, conflict_group_id, expires_at,
+                access_count, last_used_at, created_at, updated_at,
+                category, origin, durability, confidence, revision, source_observation_ids_json
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
+            ON CONFLICT(id) DO UPDATE SET
+                kind = excluded.kind,
+                project_id = excluded.project_id,
+                title = excluded.title,
+                content = excluded.content,
+                content_sha256 = excluded.content_sha256,
+                source_ref = excluded.source_ref,
+                evidence_ref_json = excluded.evidence_ref_json,
+                pinned = excluded.pinned,
+                conflict_group_id = excluded.conflict_group_id,
+                expires_at = excluded.expires_at,
+                access_count = excluded.access_count,
+                last_used_at = excluded.last_used_at,
+                updated_at = excluded.updated_at,
+                category = excluded.category,
+                origin = excluded.origin,
+                durability = excluded.durability,
+                confidence = excluded.confidence,
+                revision = excluded.revision,
+                source_observation_ids_json = excluded.source_observation_ids_json",
+            params![
+                record.id.as_str(),
+                record.kind.as_str(),
+                record.project_id.as_ref().map(ProjectId::as_str),
+                record.title,
+                record.content,
+                record.content_sha256,
+                record.source_ref,
+                evidence_json,
+                i64::from(record.pinned),
+                record.conflict_group_id,
+                record.expires_at,
+                i64::from(record.access_count),
+                record.last_used_at,
+                record.created_at,
+                record.updated_at,
+                record.category.as_str(),
+                record.origin.as_str(),
+                record.durability.as_str(),
+                f64::from(record.confidence),
+                i64::from(record.revision),
+                obs_ids_json,
+            ],
+        )
+        .map_err(map_db_err)?;
+    }
+    for dup_id in &batch.delete_ids {
+        let scope_opt: Option<Option<String>> = tx
+            .query_row(
+                "SELECT project_id FROM memories WHERE id = ?1",
+                [dup_id.as_str()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_db_err)?;
+        if let Some(pid_raw) = scope_opt {
+            let scope_key = memory_scope_key(pid_raw.map(ProjectId::new).as_ref());
+            tx.execute("DELETE FROM memories WHERE id = ?1", [dup_id.as_str()])
+                .map_err(map_db_err)?;
+            tx.execute(
+                "DELETE FROM vector_entries WHERE id = ?1 AND scope_key = ?2",
+                params![memory_vector_id(dup_id), scope_key],
+            )
+            .map_err(map_db_err)?;
+        }
+    }
+    for (gid, ids) in &batch.conflict_groups {
+        for id in ids {
+            tx.execute(
+                "UPDATE memories SET conflict_group_id = ?1 WHERE id = ?2",
+                params![gid, id.as_str()],
+            )
+            .map_err(map_db_err)?;
+        }
+    }
+    for obs_id in &batch.completed_observation_ids {
+        tx.execute(
+            "UPDATE memory_observations
+             SET status = 'processed', processed_at = ?1, lease_expires_at = NULL, last_error = NULL
+             WHERE id = ?2 AND worker_id = ?3 AND status = 'processing'",
+            params![now, obs_id, worker_id],
+        )
+        .map_err(map_db_err)?;
+    }
+    tx.commit().map_err(map_db_err)?;
+    Ok(())
 }
 
 impl ResearchRepository for SqliteStore {

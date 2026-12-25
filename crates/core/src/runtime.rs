@@ -3160,6 +3160,35 @@ async fn dispatch_command(
         AppCommand::ConsolidateMemories { scope } => {
             handle_consolidate_memories_cmd(ctx, scope).await;
         }
+        AppCommand::FinalizeSessionObservations {
+            conversation_id,
+            project_id,
+        } => {
+            let settings = ctx.settings_service.load().await.unwrap_or_default();
+            spawn_lifecycle_observation(
+                ctx,
+                settings.memory_capture_policy,
+                &settings.memory_settings,
+                crate::memory::ObservationEventType::SessionCompleted,
+                project_id.clone(),
+                Some(conversation_id.clone()),
+                format!("conv:{conversation_id}:session_end"),
+                format!("Session {conversation_id} completed"),
+                serde_json::json!({ "event": "session_completed" }).to_string(),
+            );
+            if settings.memory_settings.auto_consolidation_enabled
+                && settings.memory_capture_policy != MemoryCapturePolicy::Off
+            {
+                let scope = match project_id {
+                    Some(pid) => MemoryScopeFilter::GlobalAndProject(pid),
+                    None => MemoryScopeFilter::GlobalOnly,
+                };
+                let task_ctx = ctx.clone();
+                tasks.spawn(async move {
+                    handle_consolidate_memories_cmd(&task_ctx, scope).await;
+                });
+            }
+        }
         AppCommand::SetMemoryCapturePolicy { policy } => {
             handle_set_memory_capture_policy_cmd(ctx, policy).await;
         }
@@ -13312,9 +13341,37 @@ fn spawn_lifecycle_observation(
         return;
     };
     let repo = Arc::clone(&ctx.deps.memory_repo);
+    let auto_consolidate = mem_settings.auto_consolidation_enabled;
+    let threshold = mem_settings.consolidation_observation_threshold.max(1);
+    let obs_project_id = obs.project_id.clone();
+    let task_ctx = if auto_consolidate {
+        Some(ctx.clone())
+    } else {
+        None
+    };
     tokio::spawn(async move {
-        if let Err(err) = repo.record_observation(obs).await {
-            tracing::debug!(error = %err, "failed to record lifecycle memory observation");
+        match repo.record_observation(obs).await {
+            Ok(true) if auto_consolidate => {
+                if let Some(bg_ctx) = task_ctx {
+                    let scope = match obs_project_id {
+                        Some(pid) => MemoryScopeFilter::GlobalAndProject(pid),
+                        None => MemoryScopeFilter::GlobalOnly,
+                    };
+                    let check_now = unix_timestamp_secs();
+                    if repo
+                        .count_pending_observations(&scope, check_now)
+                        .await
+                        .unwrap_or(0)
+                        >= threshold
+                    {
+                        handle_consolidate_memories_cmd(&bg_ctx, scope).await;
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::debug!(error = %err, "failed to record lifecycle memory observation");
+            }
         }
     });
 }
@@ -13636,8 +13693,87 @@ async fn handle_dismiss_memory_conflict_cmd(ctx: &RuntimeCtx, group_id: String, 
     let _ = ctx.deps.memory_repo.clear_conflict_group(&group_id).await;
 }
 
+async fn resolve_semantic_consolidation_ctx(
+    ctx: &RuntimeCtx,
+) -> Option<crate::memory_consolidation::SemanticConsolidationContext> {
+    let model_entry = ctx.model_cache.lock().ok().and_then(|cache| {
+        cache
+            .iter()
+            .find(|(_, info)| info.loaded)
+            .map(|((pid, mid), _)| (pid.clone(), mid.clone()))
+    });
+    let (provider_id, model_id) = model_entry?;
+    let provider = ctx.registry.read().await.get(&provider_id).cloned()?;
+    let needs_gpu_lock = match provider.kind() {
+        ProviderKind::Lemonade => true,
+        ProviderKind::OpenAiCompatible => ctx
+            .deps
+            .providers
+            .list_providers()
+            .await
+            .ok()
+            .and_then(|list| {
+                list.into_iter()
+                    .find(|p| p.id == provider_id)
+                    .map(|p| is_loopback_endpoint_url(&p.base_url))
+            })
+            .unwrap_or(false),
+    };
+    Some(crate::memory_consolidation::SemanticConsolidationContext {
+        provider,
+        model_id,
+        gpu_inference_lock: needs_gpu_lock.then(|| Arc::clone(&ctx.gpu_inference_lock)),
+    })
+}
+
 async fn handle_consolidate_memories_cmd(ctx: &RuntimeCtx, scope: MemoryScopeFilter) {
     let now = unix_timestamp_secs();
+    let settings = ctx.settings_service.load().await.unwrap_or_default();
+
+    // Step 1 (Task 59317 Phase 3): Deferred observation consolidation batch (idempotent, leased,
+    // transactional, bounded GPU lock timeout).
+    let semantic_ctx = if settings.memory_settings.semantic_extraction_enabled {
+        resolve_semantic_consolidation_ctx(ctx).await
+    } else {
+        None
+    };
+    let obs_outcome = crate::memory_consolidation::run_deferred_consolidation_batch(
+        ctx.deps.memory_repo.as_ref(),
+        &scope,
+        settings.memory_capture_policy,
+        &settings.memory_settings,
+        semantic_ctx.as_ref(),
+        now,
+        32,
+        ctx.shutdown_token.child_token(),
+    )
+    .await
+    .unwrap_or_default();
+
+    for cand in obs_outcome.suggested_candidates {
+        let sha = normalize_content_sha256(&cand.content);
+        let dup = ctx.pending_memory_candidates.lock().is_ok_and(|q| {
+            q.iter().any(|existing| {
+                existing.project_id == cand.project_id
+                    && normalize_content_sha256(&existing.content) == sha
+            })
+        });
+        if !dup {
+            if let Ok(mut q) = ctx.pending_memory_candidates.lock() {
+                q.push(cand.clone());
+            }
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::MemoryCandidateSuggested { candidate: cand },
+            )
+            .await;
+        }
+    }
+    for saved in obs_outcome.auto_saved_records {
+        emit_ignoring_closed(ctx, ControlEvent::MemoryAutoSaved { record: saved }).await;
+    }
+
+    // Step 2: Expiry purge, dedup, and conflict flagging over stored memories.
     let purged_expired = ctx
         .deps
         .memory_repo
@@ -13706,6 +13842,12 @@ async fn handle_consolidate_memories_cmd(ctx: &RuntimeCtx, scope: MemoryScopeFil
                 deduplicated,
                 conflicts_flagged,
                 vectors_cleaned: purged_expired + deduplicated,
+                observations_processed: obs_outcome.report.observations_processed,
+                candidates_proposed: obs_outcome.report.candidates_proposed,
+                memories_created: obs_outcome.report.memories_created,
+                memories_updated: obs_outcome.report.memories_updated,
+                semantic_used: obs_outcome.report.semantic_used,
+                deferred_gpu_busy: obs_outcome.deferred_gpu_busy,
             },
         },
     )

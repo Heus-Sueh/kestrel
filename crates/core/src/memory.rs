@@ -1669,13 +1669,25 @@ pub fn validate_decision_record(record: &DecisionRecord) -> Result<(), MemoryVal
     Ok(())
 }
 
-/// Summary returned after running deterministic memory consolidation.
+/// Summary returned after running deterministic or hybrid memory consolidation.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryConsolidationReport {
     pub purged_expired: usize,
     pub deduplicated: usize,
     pub conflicts_flagged: usize,
     pub vectors_cleaned: usize,
+    #[serde(default)]
+    pub observations_processed: usize,
+    #[serde(default)]
+    pub candidates_proposed: usize,
+    #[serde(default)]
+    pub memories_created: usize,
+    #[serde(default)]
+    pub memories_updated: usize,
+    #[serde(default)]
+    pub semantic_used: bool,
+    #[serde(default)]
+    pub deferred_gpu_busy: bool,
 }
 
 /// Deterministic action plan produced by [`plan_consolidation`] without I/O.

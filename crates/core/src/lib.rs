@@ -15,6 +15,7 @@ pub mod goal_integrity;
 pub mod harness;
 pub mod learn;
 pub mod memory;
+pub mod memory_consolidation;
 pub mod model_service;
 pub mod onboarding;
 pub mod permissions;
