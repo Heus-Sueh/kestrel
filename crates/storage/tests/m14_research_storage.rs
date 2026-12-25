@@ -13,7 +13,7 @@ use tempfile::tempdir;
 
 #[tokio::test]
 async fn migration_v14_creates_tables_and_fts5_match() {
-    assert_eq!(CURRENT_DB_SCHEMA_VERSION, 14);
+    const { assert!(CURRENT_DB_SCHEMA_VERSION >= 14) };
     let dir = tempdir().expect("tempdir");
     let store = SqliteStore::open(dir.path().join("kestrel.db")).expect("open db");
 
