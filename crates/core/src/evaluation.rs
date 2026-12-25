@@ -27,6 +27,9 @@ pub struct ExecutionTrace {
     pub estimated_prompt_tokens: Option<usize>,
     pub context_budget_tokens: Option<usize>,
     pub collected_evidence: Vec<EvidenceRef>,
+    /// Memory & decision IDs/labels injected into this execution's prompt (`Task 59317 §9`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retrieved_memory_ids: Vec<String>,
 }
 
 /// Streaming read-only collector projecting [`AgentEvent`]s into an [`ExecutionTrace`].
@@ -76,6 +79,12 @@ impl TraceCollector {
     pub fn observe_context_report(&mut self, report: &ContextAssemblyReport) {
         self.trace.estimated_prompt_tokens = Some(report.estimated_prompt_tokens);
         self.trace.context_budget_tokens = Some(report.budget_tokens);
+        for entry in &report.trace {
+            if entry.category == "memory" && !self.trace.retrieved_memory_ids.contains(&entry.label)
+            {
+                self.trace.retrieved_memory_ids.push(entry.label.clone());
+            }
+        }
     }
 
     pub fn record_evidence(&mut self, evidence: EvidenceRef) {

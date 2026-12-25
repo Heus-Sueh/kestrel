@@ -9,8 +9,9 @@ use egui::{Align, Button, Frame, Layout, RichText, Stroke, TextEdit, Ui, WidgetI
 use kestrel_core::domain::ProjectId;
 use kestrel_core::events::AppCommand;
 use kestrel_core::memory::{
-    DecisionId, DecisionRecord, DecisionStatus, MemoryCapturePolicy, MemoryId, MemoryKind,
-    MemoryRecord, MemoryScopeFilter, conflict_pair_key, normalize_content_sha256,
+    DecisionId, DecisionRecord, DecisionStatus, MemoryCapturePolicy, MemoryCategory, MemoryId,
+    MemoryKind, MemoryOrigin, MemoryRecord, MemoryScopeFilter, conflict_pair_key,
+    normalize_content_sha256,
 };
 use kestrel_core::state_store::EvidenceRef;
 
@@ -72,7 +73,7 @@ pub fn render_memory_view(
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let consolidate_btn = ui
                     .add(Button::new("Consolidate now"))
-                    .on_hover_text("Purge expired non-pinned items, dedup exact matches, and flag conflicts");
+                    .on_hover_text("Consolidate pending observations, purge expired non-pinned items, dedup paraphrases, and flag conflicts");
                 consolidate_btn
                     .widget_info(|| WidgetInfo::labeled(Role::Button, true, "Consolidate memories"));
                 if consolidate_btn.has_focus() {
@@ -82,6 +83,54 @@ pub fn render_memory_view(
                     on_command(AppCommand::ConsolidateMemories {
                         scope: active_scope.clone(),
                     });
+                }
+
+                let audit_btn = ui
+                    .add(Button::new("Audit"))
+                    .on_hover_text("Read-only check for duplicates, contradictions, stale, or low-evidence memories (never auto-deletes)");
+                audit_btn.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Audit memories"));
+                if audit_btn.clicked() {
+                    on_command(AppCommand::AuditMemories {
+                        scope: active_scope.clone(),
+                    });
+                }
+
+                let export_btn = ui
+                    .add(Button::new("Export MD"))
+                    .on_hover_text("Export canonical SQLite memories and decisions to editable Markdown files");
+                export_btn.widget_info(|| {
+                    WidgetInfo::labeled(Role::Button, true, "Export memories to Markdown")
+                });
+                if export_btn.clicked() {
+                    on_command(AppCommand::ExportMemoriesMarkdown {
+                        scope: active_scope.clone(),
+                        base_dir: None,
+                    });
+                }
+
+                let import_btn = ui
+                    .add(Button::new("Import MD"))
+                    .on_hover_text("Explicitly validate and import edited Markdown files back into SQLite (reports conflicts without silent overwrite)");
+                import_btn.widget_info(|| {
+                    WidgetInfo::labeled(Role::Button, true, "Import memories from Markdown")
+                });
+                if import_btn.clicked() {
+                    on_command(AppCommand::ImportMemoriesMarkdown {
+                        base_dir: None,
+                        overwrite_conflicts: false,
+                    });
+                }
+
+                if state.settings.advanced_mode {
+                    let rebuild_btn = ui
+                        .add(Button::new("Rebuild index"))
+                        .on_hover_text("Rebuild FTS5 search indexes from canonical SQLite tables");
+                    rebuild_btn.widget_info(|| {
+                        WidgetInfo::labeled(Role::Button, true, "Rebuild memory indexes")
+                    });
+                    if rebuild_btn.clicked() {
+                        on_command(AppCommand::RebuildMemoryIndexes);
+                    }
                 }
             });
         });
@@ -116,8 +165,92 @@ pub fn render_memory_view(
                             on_command(AppCommand::SetMemoryCapturePolicy { policy });
                         }
                     }
+
+                    ui.separator();
+                    let mut mem_cfg = state.settings.memory_settings.clone();
+                    let mut cfg_changed = false;
+                    let obs_chk = ui
+                        .checkbox(&mut mem_cfg.auto_observe_lifecycle, "Auto-observe")
+                        .on_hover_text("Capture sanitized lifecycle observations without extra LLM calls");
+                    obs_chk.widget_info(|| {
+                        WidgetInfo::labeled(Role::CheckBox, true, "Auto-observe lifecycle")
+                    });
+                    if obs_chk.changed() {
+                        cfg_changed = true;
+                    }
+                    let cons_chk = ui
+                        .checkbox(&mut mem_cfg.auto_consolidation_enabled, "Auto-consolidate")
+                        .on_hover_text("Run deferred observation consolidation in the background");
+                    cons_chk.widget_info(|| {
+                        WidgetInfo::labeled(Role::CheckBox, true, "Auto-consolidate")
+                    });
+                    if cons_chk.changed() {
+                        cfg_changed = true;
+                    }
+                    let sem_chk = ui
+                        .checkbox(&mut mem_cfg.semantic_extraction_enabled, "Semantic extraction")
+                        .on_hover_text("Allow bounded semantic extraction during deferred consolidation (never per-turn)");
+                    sem_chk.widget_info(|| {
+                        WidgetInfo::labeled(Role::CheckBox, true, "Semantic extraction")
+                    });
+                    if sem_chk.changed() {
+                        cfg_changed = true;
+                    }
+                    if cfg_changed {
+                        state.settings.memory_settings = mem_cfg.clone();
+                        on_command(AppCommand::UpdateMemoryRuntimeSettings { settings: mem_cfg });
+                    }
                 });
             });
+
+        if let Some(audit) = state.last_memory_audit.clone() {
+            ui.add_space(6.0);
+            Frame::new()
+                .fill(tokens.bg_elevated)
+                .stroke(Stroke::new(1.0, tokens.border_subtle))
+                .corner_radius(8)
+                .inner_margin(10.0)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "Audit findings ({} checked · {} findings — no automatic deletions)",
+                                audit.audited_count,
+                                audit.findings.len()
+                            ))
+                            .font(fastframe_fonts::Weight::SemiBold.font_id(12.5 * font_scale))
+                            .color(tokens.text_primary),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button("Close audit").clicked() {
+                                state.last_memory_audit = None;
+                            }
+                        });
+                    });
+                    if audit.findings.is_empty() {
+                        ui.label(
+                            RichText::new("No duplicates, contradictions, or stale entries detected.")
+                                .size(12.0 * font_scale)
+                                .color(tokens.text_secondary),
+                        );
+                    } else {
+                        for finding in audit.findings.iter().take(6) {
+                            ui.add_space(3.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "[{}] {} — {}",
+                                    finding.kind.label(),
+                                    finding.summary,
+                                    finding.recommendation
+                                ))
+                                .size(11.5 * font_scale)
+                                .color(tokens.text_secondary),
+                            );
+                        }
+                    }
+                });
+        }
 
         if let Some(notice) = state.memory_status_notice.clone() {
             ui.add_space(6.0);
@@ -236,11 +369,11 @@ fn render_memories_tab(
     font_scale: f32,
     on_command: &mut dyn FnMut(AppCommand),
 ) {
-    // Pending Ask-mode candidates scoped strictly to active project.
+    // Pending Ask-mode candidates scoped strictly to active project (matching backend approval scope).
     let visible_candidates: Vec<_> = state
         .pending_memory_candidates
         .iter()
-        .filter(|c| c.project_id.as_ref() == active_project || c.project_id.is_none())
+        .filter(|c| c.project_id.as_ref() == active_project)
         .cloned()
         .collect();
     if !visible_candidates.is_empty() {
@@ -259,9 +392,14 @@ fn render_memories_tab(
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new(format!("[{}] {}", cand.kind.label(), cand.title))
-                                .strong()
-                                .color(tokens.text_primary),
+                            RichText::new(format!(
+                                "[{} · {}] {}",
+                                cand.origin.label(),
+                                cand.category.label(),
+                                cand.title
+                            ))
+                            .strong()
+                            .color(tokens.text_primary),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui.button("Dismiss").clicked() {
@@ -344,9 +482,9 @@ fn render_memories_tab(
                         active_project.cloned()
                     },
                     category: if is_global {
-                        kestrel_core::memory::MemoryCategory::Preference
+                        state.memory_draft_category
                     } else {
-                        kestrel_core::memory::MemoryCategory::ProjectContext
+                        MemoryCategory::ProjectContext
                     },
                     origin: kestrel_core::memory::MemoryOrigin::Explicit,
                     durability: kestrel_core::memory::MemoryDurability::Permanent,
@@ -384,6 +522,7 @@ fn render_memories_tab(
 
     let snapshot = state.memories.clone();
     for mem in &snapshot {
+        let is_editing = state.memory_editing_id.as_ref() == Some(&mem.id);
         Frame::new()
             .fill(tokens.bg_elevated)
             .stroke(Stroke::new(
@@ -399,15 +538,31 @@ fn render_memories_tab(
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    let badge = format!(
-                        "{}{}",
-                        mem.kind.label(),
+                    let scope_label = match mem.kind {
+                        MemoryKind::Global => "Global",
+                        MemoryKind::Project => "Project",
+                        MemoryKind::Episodic => "Episodic",
+                    };
+                    let origin_color = if mem.origin == MemoryOrigin::Explicit {
+                        tokens.accent_primary
+                    } else {
+                        tokens.text_secondary
+                    };
+                    ui.label(
+                        RichText::new(mem.origin.label())
+                            .size(11.0 * font_scale)
+                            .color(origin_color),
+                    );
+                    let meta_badge = format!(
+                        "{} · {}{}",
+                        scope_label,
+                        mem.category.label(),
                         if mem.pinned { " · Pinned" } else { "" }
                     );
                     ui.label(
-                        RichText::new(badge)
+                        RichText::new(meta_badge)
                             .size(11.0 * font_scale)
-                            .color(tokens.accent_primary),
+                            .color(tokens.text_secondary),
                     );
                     if mem.conflict_group_id.is_some() {
                         ui.label(
@@ -426,11 +581,32 @@ fn render_memories_tab(
                             )
                         });
                         if del_btn.clicked() {
+                            if is_editing {
+                                state.memory_editing_id = None;
+                            }
                             state.pending_confirmation =
                                 Some(crate::state::PendingConfirmation::DeleteMemory {
                                     id: mem.id.clone(),
                                     title: mem.title.clone(),
                                 });
+                        }
+                        let edit_btn = ui.button(if is_editing { "Cancel" } else { "Edit" });
+                        edit_btn.widget_info(|| {
+                            WidgetInfo::labeled(
+                                Role::Button,
+                                true,
+                                format!("Edit memory {}", mem.title),
+                            )
+                        });
+                        if edit_btn.clicked() {
+                            if is_editing {
+                                state.memory_editing_id = None;
+                            } else {
+                                state.memory_editing_id = Some(mem.id.clone());
+                                state.memory_edit_title = mem.title.clone();
+                                state.memory_edit_content = mem.content.clone();
+                                state.memory_edit_category = mem.category;
+                            }
                         }
                         let pin_label = if mem.pinned { "Unpin" } else { "Pin" };
                         if ui.button(pin_label).clicked() {
@@ -452,30 +628,101 @@ fn render_memories_tab(
                         }
                     });
                 });
-                ui.label(
-                    RichText::new(&mem.title)
-                        .font(fastframe_fonts::Weight::SemiBold.font_id(13.5 * font_scale))
-                        .color(tokens.text_primary),
-                );
-                ui.label(
-                    RichText::new(&mem.content)
-                        .size(12.5 * font_scale)
-                        .color(tokens.text_secondary),
-                );
-                if state.settings.advanced_mode {
-                    ui.label(
-                        RichText::new(format!(
-                            "id={} · source={} · uses={}",
-                            mem.id.as_str(),
-                            mem.source_ref,
-                            mem.access_count
-                        ))
-                        .size(10.5 * font_scale)
-                        .color(tokens.text_secondary),
+                if is_editing {
+                    ui.add_space(6.0);
+                    ui.add(
+                        TextEdit::singleline(&mut state.memory_edit_title)
+                            .hint_text("Memory title")
+                            .desired_width(f32::INFINITY),
                     );
+                    ui.add_space(4.0);
+                    ui.add(
+                        TextEdit::multiline(&mut state.memory_edit_content)
+                            .hint_text("Updated memory content")
+                            .desired_rows(2)
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for cat in [
+                            MemoryCategory::Preference,
+                            MemoryCategory::Instruction,
+                            MemoryCategory::PersonalFact,
+                            MemoryCategory::TechnicalContext,
+                            MemoryCategory::ProjectContext,
+                        ] {
+                            ui.radio_value(&mut state.memory_edit_category, cat, cat.label());
+                        }
+                    });
+                    ui.add_space(4.0);
+                    let can_save_edit = !state.memory_edit_title.trim().is_empty()
+                        && !state.memory_edit_content.trim().is_empty();
+                    if ui
+                        .add_enabled(can_save_edit, Button::new("Save changes"))
+                        .clicked()
+                    {
+                        let mut updated = mem.clone();
+                        updated.title = state.memory_edit_title.trim().to_owned();
+                        updated.content = state.memory_edit_content.trim().to_owned();
+                        updated.content_sha256 = normalize_content_sha256(&updated.content);
+                        updated.category = state.memory_edit_category;
+                        updated.origin = MemoryOrigin::Explicit;
+                        updated.confidence = 1.0;
+                        updated.revision = updated.revision.saturating_add(1);
+                        state.memory_editing_id = None;
+                        on_command(AppCommand::SaveMemory { record: updated });
+                    }
+                } else {
+                    ui.label(
+                        RichText::new(&mem.title)
+                            .font(fastframe_fonts::Weight::SemiBold.font_id(13.5 * font_scale))
+                            .color(tokens.text_primary),
+                    );
+                    ui.label(
+                        RichText::new(&mem.content)
+                            .size(12.5 * font_scale)
+                            .color(tokens.text_secondary),
+                    );
+                    if state.settings.advanced_mode {
+                        ui.label(
+                            RichText::new(format!(
+                                "id={} · rev={} · conf={:.2} · source={} · uses={}",
+                                mem.id.as_str(),
+                                mem.revision,
+                                mem.confidence,
+                                mem.source_ref,
+                                mem.access_count
+                            ))
+                            .size(10.5 * font_scale)
+                            .color(tokens.text_secondary),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(format!(
+                                "Source: {}",
+                                human_source_label(&mem.source_ref)
+                            ))
+                            .size(11.0 * font_scale)
+                            .color(tokens.text_muted),
+                        );
+                    }
                 }
             });
         ui.add_space(6.0);
+    }
+}
+
+fn human_source_label(source_ref: &str) -> &str {
+    if source_ref.starts_with("user:manual") {
+        "Added manually"
+    } else if source_ref.starts_with("markdown:") {
+        "Imported from Markdown"
+    } else if source_ref.starts_with("obs:") || source_ref.starts_with("consolidation:") {
+        "Consolidated from recurring usage"
+    } else if source_ref.starts_with("conv:") {
+        "Conversation"
+    } else {
+        "Verified runtime evidence"
     }
 }
 

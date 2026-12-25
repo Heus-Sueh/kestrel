@@ -453,3 +453,144 @@ fn adaptive_prompt_places_memory_only_in_task_volatile_block_preserving_persiste
     assert!(!without.task_volatile_block.contains("Use rustls"));
     assert!(with.task_volatile_block.contains("Use rustls"));
 }
+
+#[test]
+fn retrieval_enforces_explicit_global_over_inferred_project_and_current_turn_override() {
+    use kestrel_core::context::{ContextAssemblyReport, ContextItemDisposition, ContextTraceEntry};
+    use kestrel_core::evaluation::TraceCollector;
+    use kestrel_core::memory::{
+        MemoryCategory, MemoryOrigin, fuse_and_select_memories_with_context,
+    };
+
+    let pid = ProjectId::new("proj-alpha");
+
+    let mut global_explicit_pt = make_mem(
+        "g-pt",
+        MemoryKind::Global,
+        None,
+        "Sempre responda em português.",
+        Some(EvidenceRef::UserConfirmed),
+    );
+    global_explicit_pt.category = MemoryCategory::Instruction;
+    global_explicit_pt.origin = MemoryOrigin::Explicit;
+
+    let mut proj_inferred_en = make_mem(
+        "p-en-inf",
+        MemoryKind::Project,
+        Some(pid.clone()),
+        "Reply in English.",
+        None,
+    );
+    proj_inferred_en.category = MemoryCategory::Preference;
+    proj_inferred_en.origin = MemoryOrigin::Inferred;
+    proj_inferred_en.confidence = 0.7;
+
+    let mut hw_fact = make_mem(
+        "g-hw",
+        MemoryKind::Global,
+        None,
+        "Uses AMD RX 7600 8 GB VRAM on Linux.",
+        Some(EvidenceRef::UserConfirmed),
+    );
+    hw_fact.category = MemoryCategory::TechnicalContext;
+    hw_fact.origin = MemoryOrigin::Explicit;
+
+    let lex = vec![
+        memory_vector_id(&proj_inferred_en.id),
+        memory_vector_id(&global_explicit_pt.id),
+        memory_vector_id(&hw_fact.id),
+    ];
+
+    // 1. Inferred project preference MUST NOT override Explicit global preference.
+    let selected = fuse_and_select_memories_with_context(
+        vec![
+            global_explicit_pt.clone(),
+            proj_inferred_en.clone(),
+            hw_fact.clone(),
+        ],
+        Vec::new(),
+        &lex,
+        &[],
+        Some("Ajude com arquitetura do backend"),
+        200,
+        MAX_INJECTED_MEMORIES,
+    );
+    let ids: Vec<&str> = selected
+        .iter()
+        .filter_map(|it| match it {
+            MemoryRetrievalItem::Memory { record, .. } => Some(record.id.as_str()),
+            MemoryRetrievalItem::Decision { .. } => None,
+        })
+        .collect();
+    assert!(ids.contains(&"g-pt"));
+    assert!(ids.contains(&"g-hw"));
+    assert!(
+        !ids.contains(&"p-en-inf"),
+        "inferred project preference must not override explicit global preference: {ids:?}"
+    );
+
+    // 2. Current user instruction overrides persisted preference for this turn without deleting it.
+    let overridden = fuse_and_select_memories_with_context(
+        vec![global_explicit_pt, hw_fact],
+        Vec::new(),
+        &lex,
+        &[],
+        Some("Answer in English just for this summary."),
+        200,
+        MAX_INJECTED_MEMORIES,
+    );
+    let overridden_ids: Vec<&str> = overridden
+        .iter()
+        .filter_map(|it| match it {
+            MemoryRetrievalItem::Memory { record, .. } => Some(record.id.as_str()),
+            MemoryRetrievalItem::Decision { .. } => None,
+        })
+        .collect();
+    assert!(
+        !overridden_ids.contains(&"g-pt"),
+        "current turn instruction must override conflicting persisted preference"
+    );
+    assert!(
+        overridden_ids.contains(&"g-hw"),
+        "non-conflicting hardware fact remains recalled"
+    );
+
+    // 3. Conflict contextualization + origin/category formatting.
+    let mut conflicted = make_mem(
+        "c-1",
+        MemoryKind::Global,
+        None,
+        "Prefer concise answers.",
+        Some(EvidenceRef::UserConfirmed),
+    );
+    conflicted.conflict_group_id = Some("cg-1".into());
+    let block = format_memory_context_block(
+        &[MemoryRetrievalItem::Memory {
+            record: conflicted,
+            rrf_score: 0.05,
+            lexical_rank: Some(0),
+            vector_rank: None,
+        }],
+        MEMORY_PROMPT_TOKEN_BUDGET,
+        TokenizerProfile::ConservativeFallback,
+    );
+    assert!(block.contains("conflict: verify against current instruction"));
+    assert!(block.contains("explicit"));
+
+    // 4. ExecutionTrace observability captures retrieved memories from ContextAssemblyReport.
+    let mut collector = TraceCollector::default();
+    let report = ContextAssemblyReport {
+        trace: vec![ContextTraceEntry {
+            category: "memory".into(),
+            label: "mem:g-hw (explicit · technical_context · GPU)".into(),
+            tokens: 18,
+            disposition: ContextItemDisposition::Included,
+            reason: "tier=global_explicit".into(),
+        }],
+        ..ContextAssemblyReport::default()
+    };
+    collector.observe_context_report(&report);
+    let trace = collector.finish();
+    assert_eq!(trace.retrieved_memory_ids.len(), 1);
+    assert!(trace.retrieved_memory_ids[0].contains("mem:g-hw"));
+}

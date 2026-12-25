@@ -759,6 +759,11 @@ pub enum AppCommand {
     SetMemoryCapturePolicy {
         policy: crate::memory::MemoryCapturePolicy,
     },
+    /// Task 59317: Updates `AppSettings::memory_settings` (observation, auto-consolidation,
+    /// semantic extraction toggles, and conservative limits).
+    UpdateMemoryRuntimeSettings {
+        settings: crate::memory::MemoryRuntimeSettings,
+    },
     /// M13: Explicitly saves a chat message or `/remember` text as a `UserConfirmed` memory.
     SaveMessageToMemory {
         project_id: Option<ProjectId>,

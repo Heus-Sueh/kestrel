@@ -157,6 +157,12 @@ fn memory_inspector_renders_dark_light_zero_idle_repaints_and_accesskit() {
             "Add verified memory",
             "Save memory",
             "GPU limit",
+            "Explicit",
+            "Inferred",
+            "Audit",
+            "Export MD",
+            "Import MD",
+            "Edit",
             "Delete",
             "Not a conflict",
         ] {

@@ -73,7 +73,7 @@ use crate::memory::{
     DecisionId, DecisionRecord, DecisionStatus, MAX_INJECTED_MEMORIES, MEMORY_PROMPT_TOKEN_BUDGET,
     MemoryCandidate, MemoryCapturePolicy, MemoryConsolidationReport, MemoryId, MemoryKind,
     MemoryRecord, MemoryScopeFilter, decision_vector_id, format_memory_context_block,
-    fuse_and_select_memories, memory_scope_key, memory_vector_id, normalize_content_sha256,
+    memory_scope_key, memory_vector_id, normalize_content_sha256,
 };
 use crate::model_service::{ModelEnsureOutcome, ModelService, ModelSwitchError};
 use crate::permissions::{
@@ -3205,6 +3205,9 @@ async fn dispatch_command(
         }
         AppCommand::SetMemoryCapturePolicy { policy } => {
             handle_set_memory_capture_policy_cmd(ctx, policy).await;
+        }
+        AppCommand::UpdateMemoryRuntimeSettings { settings } => {
+            handle_update_memory_runtime_settings_cmd(ctx, settings).await;
         }
         AppCommand::SaveMessageToMemory {
             project_id,
@@ -10673,9 +10676,11 @@ async fn run_persisted_chat_turn_inner(
         .project_root
         .as_ref()
         .map(|p| p.display().to_string());
-    // M13: Recall bounded durable memories & active decisions (never called in TemporaryChat).
-    // Uses FTS5-only when no non-evicting embedding provider is configured (zero VRAM swap).
-    let memory_context_block = {
+    // M13 / Task 59317: Recall bounded durable memories & active decisions (never called in TemporaryChat).
+    // Uses optional non-evicting vector retrieval (same-provider embedding model only, bounded
+    // 1.5s timeout) with transparent FTS5-only fallback, explicit authority precedence, and full
+    // per-turn ContextTraceEntry observability.
+    let (memory_context_block, memory_traces) = {
         let now_mem = unix_timestamp_secs();
         let mut mem_hits = ctx
             .deps
@@ -10719,16 +10724,42 @@ async fn run_persisted_chat_turn_inner(
             Vec::new()
         };
         if mem_hits.is_empty() && dec_hits.is_empty() {
-            None
+            (None, Vec::new())
         } else {
             let mut lex_order: Vec<String> =
                 mem_hits.iter().map(|m| memory_vector_id(&m.id)).collect();
             lex_order.extend(dec_hits.iter().map(|d| decision_vector_id(&d.id)));
-            let selected = fuse_and_select_memories(
+            let installed_embed = resolve_installed_embedding_model(ctx, Some(provider_id))
+                .filter(|(pid, _)| pid == provider_id)
+                .map(|(_, mid)| mid);
+            let vector_order =
+                if installed_embed.is_some() && provider.as_embedding_provider().is_some() {
+                    match tokio::time::timeout(
+                        Duration::from_millis(1500),
+                        crate::memory::search_memory_vector_order(
+                            ctx.deps.vector_store.as_ref(),
+                            provider.as_embedding_provider(),
+                            installed_embed.as_ref(),
+                            bound_project.as_ref().map(|p| &p.id),
+                            latest_user_query,
+                            10,
+                            cancel.clone(),
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(Ok(order)) => order,
+                        _ => Vec::new(),
+                    }
+                } else {
+                    Vec::new()
+                };
+            let selected = crate::memory::fuse_and_select_memories_with_context(
                 mem_hits,
                 dec_hits,
                 &lex_order,
-                &[],
+                &vector_order,
+                Some(latest_user_query),
                 now_mem,
                 MAX_INJECTED_MEMORIES,
             );
@@ -10738,23 +10769,64 @@ async fn run_persisted_chat_turn_inner(
                 context_cfg.tokenizer_profile,
             );
             if rendered.is_empty() {
-                None
+                (None, Vec::new())
             } else {
-                let used_ids: Vec<MemoryId> = selected
-                    .iter()
-                    .filter_map(|it| match it {
-                        crate::memory::MemoryRetrievalItem::Memory { record, .. } => {
-                            Some(record.id.clone())
+                let mut traces = Vec::with_capacity(selected.len());
+                let mut used_ids = Vec::new();
+                for item in &selected {
+                    match item {
+                        crate::memory::MemoryRetrievalItem::Memory {
+                            record,
+                            rrf_score,
+                            lexical_rank,
+                            vector_rank,
+                        } => {
+                            used_ids.push(record.id.clone());
+                            traces.push(ContextTraceEntry {
+                                category: "memory".to_owned(),
+                                label: format!(
+                                    "mem:{} ({} · {} · {})",
+                                    &record.id.as_str()[..record.id.as_str().len().min(8)],
+                                    record.origin.as_str(),
+                                    record.category.as_str(),
+                                    record.title
+                                ),
+                                tokens: estimate_tokens(&record.content),
+                                disposition: ContextItemDisposition::Included,
+                                reason: format!(
+                                    "tier={}, rrf={rrf_score:.4}, lex={lexical_rank:?}, vec={vector_rank:?}",
+                                    item.authority_tier().as_str()
+                                ),
+                            });
                         }
-                        crate::memory::MemoryRetrievalItem::Decision { .. } => None,
-                    })
-                    .collect();
+                        crate::memory::MemoryRetrievalItem::Decision {
+                            record,
+                            rrf_score,
+                            lexical_rank,
+                            vector_rank,
+                        } => {
+                            traces.push(ContextTraceEntry {
+                                category: "memory".to_owned(),
+                                label: format!(
+                                    "dec:{} (active · {})",
+                                    &record.id.as_str()[..record.id.as_str().len().min(8)],
+                                    record.title
+                                ),
+                                tokens: estimate_tokens(&record.summary),
+                                disposition: ContextItemDisposition::Included,
+                                reason: format!(
+                                    "tier=active_decision, rrf={rrf_score:.4}, lex={lexical_rank:?}, vec={vector_rank:?}"
+                                ),
+                            });
+                        }
+                    }
+                }
                 let _ = ctx
                     .deps
                     .memory_repo
                     .record_memory_access(used_ids, now_mem)
                     .await;
-                Some(rendered)
+                (Some(rendered), traces)
             }
         }
     };
@@ -10970,6 +11042,7 @@ async fn run_persisted_chat_turn_inner(
     quality.overflow_recovery_attempts = recovery_attempt;
     context_report.quality = quality;
     context_report.trace.extend(attachment_traces);
+    context_report.trace.extend(memory_traces);
     context_report
         .trace
         .extend(reliability_traces.iter().cloned());
@@ -14110,6 +14183,23 @@ async fn handle_rebuild_memory_indexes_cmd(ctx: &RuntimeCtx) {
 async fn handle_set_memory_capture_policy_cmd(ctx: &RuntimeCtx, policy: MemoryCapturePolicy) {
     let mut settings = ctx.settings_service.load().await.unwrap_or_default();
     settings.memory_capture_policy = policy;
+    if let Err(err) = ctx.deps.settings.save(&settings).await {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::MemoryOperationFailed {
+                message: err.to_string(),
+            },
+        )
+        .await;
+    }
+}
+
+async fn handle_update_memory_runtime_settings_cmd(
+    ctx: &RuntimeCtx,
+    memory_settings: crate::memory::MemoryRuntimeSettings,
+) {
+    let mut settings = ctx.settings_service.load().await.unwrap_or_default();
+    settings.memory_settings = memory_settings;
     if let Err(err) = ctx.deps.settings.save(&settings).await {
         emit_ignoring_closed(
             ctx,
