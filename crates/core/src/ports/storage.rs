@@ -19,7 +19,8 @@ use crate::error::StorageError;
 use crate::goal_integrity::{GoalContract, GoalContractId};
 use crate::learn::{Flashcard, LearnNodeMeta, SourceScope};
 use crate::memory::{
-    DecisionId, DecisionRecord, DecisionStatus, MemoryId, MemoryRecord, MemoryScopeFilter,
+    DecisionId, DecisionRecord, DecisionStatus, MemoryId, MemoryObservation, MemoryRecord,
+    MemoryScopeFilter, ObservationStatus,
 };
 use crate::permissions::PermissionAuditEvent;
 use crate::plan_mode::{ExecutionPlan, PlanId};
@@ -973,4 +974,66 @@ pub trait MemoryRepository: Send + Sync {
     ) -> BoxFuture<'a, Result<(), StorageError>>;
 
     fn list_dismissed_conflicts(&self) -> BoxFuture<'_, Result<Vec<String>, StorageError>>;
+
+    /// Records a sanitized lifecycle observation idempotently (`Ok(true)` if inserted, `Ok(false)`
+    /// if already recorded for the same `(event_type, session_id, content_sha256)`).
+    fn record_observation(
+        &self,
+        _observation: MemoryObservation,
+    ) -> BoxFuture<'_, Result<bool, StorageError>> {
+        Box::pin(async { Ok(false) })
+    }
+
+    /// Lists observations in `scope` (strictly isolated by project) optionally filtered by status.
+    fn list_observations<'a>(
+        &'a self,
+        _scope: &'a MemoryScopeFilter,
+        _status: Option<ObservationStatus>,
+        _limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<MemoryObservation>, StorageError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// Atomically recovers expired `processing` leases (`lease_expires_at <= now`) and claims up
+    /// to `limit` pending observations for `worker_id` with lease duration `lease_secs`.
+    fn claim_pending_observations<'a>(
+        &'a self,
+        _scope: &'a MemoryScopeFilter,
+        _worker_id: &'a str,
+        _now: i64,
+        _lease_secs: i64,
+        _limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<MemoryObservation>, StorageError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// Marks a claimed observation `processed` if still owned by `worker_id`.
+    fn complete_observation<'a>(
+        &'a self,
+        _id: &'a str,
+        _worker_id: &'a str,
+        _now: i64,
+    ) -> BoxFuture<'a, Result<bool, StorageError>> {
+        Box::pin(async { Ok(false) })
+    }
+
+    /// Releases a claimed observation back to `pending` (`retryable == true`) or marks it `failed`.
+    fn fail_observation<'a>(
+        &'a self,
+        _id: &'a str,
+        _worker_id: &'a str,
+        _error: &'a str,
+        _retryable: bool,
+    ) -> BoxFuture<'a, Result<bool, StorageError>> {
+        Box::pin(async { Ok(false) })
+    }
+
+    /// Counts pending observations (including expired leases eligible for recovery) in `scope`.
+    fn count_pending_observations<'a>(
+        &'a self,
+        _scope: &'a MemoryScopeFilter,
+        _now: i64,
+    ) -> BoxFuture<'a, Result<usize, StorageError>> {
+        Box::pin(async { Ok(0) })
+    }
 }

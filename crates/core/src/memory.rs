@@ -31,6 +31,269 @@ pub const MEMORY_TITLE_MAX_CHARS: usize = 120;
 /// Maximum length (in Unicode scalar values) for a memory content/summary body.
 pub const MEMORY_CONTENT_MAX_CHARS: usize = 1_000;
 
+/// Conservative ceiling on sanitized lifecycle observation content (never dumps full payloads).
+pub const MAX_OBSERVATION_CONTENT_CHARS: usize = 600;
+
+/// Lifecycle event types captured for asynchronous deferred memory consolidation (`Task 59317 §4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObservationEventType {
+    UserMessageReceived,
+    AssistantResponseCompleted,
+    ToolExecutionCompleted,
+    ToolExecutionFailed,
+    PlanCreated,
+    PlanCompleted,
+    ArtifactCreated,
+    UserCorrectionDetected,
+    SessionCompleted,
+    ProjectDecisionRecorded,
+}
+
+impl ObservationEventType {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UserMessageReceived => "user_message_received",
+            Self::AssistantResponseCompleted => "assistant_response_completed",
+            Self::ToolExecutionCompleted => "tool_execution_completed",
+            Self::ToolExecutionFailed => "tool_execution_failed",
+            Self::PlanCreated => "plan_created",
+            Self::PlanCompleted => "plan_completed",
+            Self::ArtifactCreated => "artifact_created",
+            Self::UserCorrectionDetected => "user_correction_detected",
+            Self::SessionCompleted => "session_completed",
+            Self::ProjectDecisionRecorded => "project_decision_recorded",
+        }
+    }
+
+    #[must_use]
+    pub fn parse_db(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "user_message_received" => Self::UserMessageReceived,
+            "assistant_response_completed" => Self::AssistantResponseCompleted,
+            "tool_execution_completed" => Self::ToolExecutionCompleted,
+            "tool_execution_failed" => Self::ToolExecutionFailed,
+            "plan_created" => Self::PlanCreated,
+            "plan_completed" => Self::PlanCompleted,
+            "artifact_created" => Self::ArtifactCreated,
+            "user_correction_detected" => Self::UserCorrectionDetected,
+            "session_completed" => Self::SessionCompleted,
+            _ => Self::ProjectDecisionRecorded,
+        }
+    }
+
+    /// Strict provenance guardrail: tool outputs, assistant responses, plans, and artifacts may
+    /// inform project/work knowledge, but MUST NEVER automatically produce personal preferences,
+    /// personal facts, or standing user instructions.
+    #[must_use]
+    pub const fn can_feed_personal_preference(self) -> bool {
+        matches!(
+            self,
+            Self::UserMessageReceived | Self::UserCorrectionDetected
+        )
+    }
+}
+
+/// Processing lifecycle status of a persisted [`MemoryObservation`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObservationStatus {
+    #[default]
+    Pending,
+    Processing,
+    Processed,
+    Failed,
+}
+
+impl ObservationStatus {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Processing => "processing",
+            Self::Processed => "processed",
+            Self::Failed => "failed",
+        }
+    }
+
+    #[must_use]
+    pub fn parse_db(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "processing" => Self::Processing,
+            "processed" => Self::Processed,
+            "failed" => Self::Failed,
+            _ => Self::Pending,
+        }
+    }
+}
+
+/// Sanitized lifecycle observation persisted in SQLite `memory_observations` with worker-lease
+/// crash recovery (`worker_id`, `processing_started_at`, `lease_expires_at`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryObservation {
+    pub id: String,
+    pub event_type: ObservationEventType,
+    pub scope: MemoryScope,
+    pub project_id: Option<ProjectId>,
+    pub session_id: Option<ConversationId>,
+    pub source_ref: String,
+    pub sanitized_content: String,
+    pub content_sha256: String,
+    pub metadata_json: String,
+    pub status: ObservationStatus,
+    pub worker_id: Option<String>,
+    pub processing_started_at: Option<i64>,
+    pub lease_expires_at: Option<i64>,
+    pub attempt_count: u32,
+    pub last_error: Option<String>,
+    pub created_at: i64,
+    pub processed_at: Option<i64>,
+}
+
+/// Sanitizes raw text before storing as a [`MemoryObservation`]:
+/// 1. Strips fenced code blocks and `<untrusted_data ...>...</untrusted_data>` envelopes.
+/// 2. Redacts common secret/credential shapes (`Bearer`, `sk-`, `ghp_`, `AIza`, `api_key=`, PEM).
+/// 3. Collapses whitespace and bounds output to [`MAX_OBSERVATION_CONTENT_CHARS`].
+#[must_use]
+pub fn sanitize_observation_content(raw: &str) -> String {
+    // Strip untrusted_data blocks so document/web excerpts are never misread as user facts.
+    let mut no_untrusted = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find("<untrusted_data") {
+        no_untrusted.push_str(&rest[..start]);
+        if let Some(end_rel) = rest[start..].find("</untrusted_data>") {
+            rest = &rest[start + end_rel + "</untrusted_data>".len()..];
+        } else {
+            rest = "";
+            break;
+        }
+    }
+    no_untrusted.push_str(rest);
+
+    // Strip PEM private key blocks.
+    let mut no_pem = String::with_capacity(no_untrusted.len());
+    let mut in_pem = false;
+    for line in no_untrusted.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("-----BEGIN ") && trimmed.contains("PRIVATE KEY") {
+            in_pem = true;
+            no_pem.push_str("[REDACTED_SECRET]\n");
+            continue;
+        }
+        if in_pem {
+            if trimmed.starts_with("-----END ") {
+                in_pem = false;
+            }
+            continue;
+        }
+        no_pem.push_str(line);
+        no_pem.push('\n');
+    }
+
+    let stripped = strip_fenced_code_blocks(&no_pem);
+    let mut out_tokens: Vec<String> = Vec::new();
+    let mut redact_next = false;
+    for token in stripped.split_whitespace() {
+        if redact_next {
+            out_tokens.push("[REDACTED_SECRET]".to_owned());
+            redact_next = false;
+            continue;
+        }
+        let lower = token.to_ascii_lowercase();
+        if lower == "bearer" {
+            out_tokens.push("Bearer".to_owned());
+            redact_next = true;
+            continue;
+        }
+        if looks_like_secret_token(token, &lower) {
+            out_tokens.push("[REDACTED_SECRET]".to_owned());
+            continue;
+        }
+        if let Some((k, v)) = token.split_once('=') {
+            let kl = k.to_ascii_lowercase();
+            if !v.is_empty()
+                && (kl.contains("api_key")
+                    || kl.contains("apikey")
+                    || kl.contains("secret")
+                    || kl.contains("password")
+                    || kl.contains("passwd")
+                    || kl.ends_with("_token")
+                    || kl == "token")
+            {
+                out_tokens.push(format!("{k}=[REDACTED_SECRET]"));
+                continue;
+            }
+        }
+        out_tokens.push(token.to_owned());
+    }
+
+    let joined = out_tokens.join(" ");
+    joined.chars().take(MAX_OBSERVATION_CONTENT_CHARS).collect()
+}
+
+fn looks_like_secret_token(token: &str, lower: &str) -> bool {
+    let trimmed = token.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '('));
+    let tl = lower.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '('));
+    if trimmed.len() >= 16
+        && (tl.starts_with("sk-")
+            || tl.starts_with("ghp_")
+            || tl.starts_with("gho_")
+            || tl.starts_with("glpat-")
+            || tl.starts_with("xoxb-")
+            || tl.starts_with("xoxp-")
+            || trimmed.starts_with("AIza")
+            || trimmed.starts_with("AKIA"))
+    {
+        return true;
+    }
+    false
+}
+
+/// Builds a sanitized, idempotency-hashed [`MemoryObservation`] ready for persistence.
+/// Returns `None` when the sanitized content carries no meaningful signal.
+#[must_use]
+pub fn build_sanitized_observation(
+    event_type: ObservationEventType,
+    project_id: Option<ProjectId>,
+    session_id: Option<ConversationId>,
+    source_ref: impl Into<String>,
+    raw_content: &str,
+    metadata_json: impl Into<String>,
+    now: i64,
+) -> Option<MemoryObservation> {
+    let sanitized = sanitize_observation_content(raw_content);
+    let trimmed = sanitized.trim();
+    if trimmed.len() < 4 || !trimmed.chars().any(char::is_alphanumeric) {
+        return None;
+    }
+    let scope = if project_id.is_some() {
+        MemoryScope::Project
+    } else {
+        MemoryScope::Global
+    };
+    let sha = normalize_content_sha256(trimmed);
+    Some(MemoryObservation {
+        id: new_ulid(),
+        event_type,
+        scope,
+        project_id,
+        session_id,
+        source_ref: source_ref.into(),
+        sanitized_content: trimmed.to_owned(),
+        content_sha256: sha,
+        metadata_json: metadata_json.into(),
+        status: ObservationStatus::Pending,
+        worker_id: None,
+        processing_started_at: None,
+        lease_expires_at: None,
+        attempt_count: 0,
+        last_error: None,
+        created_at: now,
+        processed_at: None,
+    })
+}
+
 /// Vector scope key for Global durable memories.
 pub const GLOBAL_MEMORY_SCOPE_KEY: &str = "memory:global";
 
@@ -914,17 +1177,20 @@ fn contains_any_phrase(lower: &str, phrases: &[&str]) -> bool {
 
 fn strip_fenced_code_blocks(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut in_fence = false;
-    for line in text.lines() {
-        if line.trim_start().starts_with("```") {
-            in_fence = !in_fence;
-            continue;
-        }
-        if !in_fence {
-            out.push_str(line);
-            out.push('\n');
+    let mut rest = text;
+    while let Some(start) = rest.find("```") {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + 3..];
+        if let Some(close) = after_open.find("```") {
+            rest = &after_open[close + 3..];
+            out.push(' ');
+        } else {
+            // Unclosed fence: drop remainder rather than treating code as user prose.
+            rest = "";
+            break;
         }
     }
+    out.push_str(rest);
     out
 }
 

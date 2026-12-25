@@ -6669,6 +6669,29 @@ async fn handle_send_message_with_images_cmd(
     )
     .await;
 
+    // Task 59317 Phase 2: non-blocking lifecycle observation capture (sanitized, zero LLM calls).
+    {
+        let analyses = crate::memory::classify_memory_utterance(trimmed);
+        let has_correction = analyses
+            .iter()
+            .any(|a| a.class == crate::memory::UtteranceClass::Correction);
+        spawn_lifecycle_observation(
+            ctx,
+            settings.memory_capture_policy,
+            &settings.memory_settings,
+            if has_correction {
+                crate::memory::ObservationEventType::UserCorrectionDetected
+            } else {
+                crate::memory::ObservationEventType::UserMessageReceived
+            },
+            conv.project_id.clone(),
+            Some(conv.id.clone()),
+            format!("conv:{}:msg:{}", conv.id, user_msg.id),
+            trimmed.to_owned(),
+            serde_json::json!({ "role": "user" }).to_string(),
+        );
+    }
+
     if !stored_attachments.is_empty() {
         let attachment_rows: Vec<ImageAttachment> = stored_attachments
             .into_iter()
@@ -8840,6 +8863,34 @@ async fn run_persisted_chat_turn(
         assistant_msg.usage = final_usage;
         assistant_msg.completed_at = Some(completed_at);
 
+        // Task 59317 Phase 2: record a concise, sanitized assistant-response summary observation
+        // (never dumps full response; cannot feed personal preferences).
+        if status == MessageStatus::Completed && !assistant_msg.content.trim().is_empty() {
+            let obs_settings = ctx.settings_service.load().await.unwrap_or_default();
+            let brief_summary: String = assistant_msg
+                .content
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .take(2)
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(240)
+                .collect();
+            spawn_lifecycle_observation(
+                &ctx,
+                obs_settings.memory_capture_policy,
+                &obs_settings.memory_settings,
+                crate::memory::ObservationEventType::AssistantResponseCompleted,
+                plan.conversation.project_id.clone(),
+                Some(conversation_id.clone()),
+                format!("conv:{conversation_id}:msg:{message_id}"),
+                brief_summary,
+                serde_json::json!({ "role": "assistant" }).to_string(),
+            );
+        }
+
         emit_ignoring_closed(
             &ctx,
             ControlEvent::MessageUpdated {
@@ -9844,6 +9895,61 @@ async fn run_persisted_chat_turn(
                                     succeeded: tool_succeeded,
                                     elapsed_ms: tool_elapsed_ms,
                                 });
+                            // Task 59317 Phase 2: record concise sanitized tool/artifact observations
+                            // (never dumps full tool payload; never interpreted as user preference).
+                            {
+                                let obs_settings =
+                                    ctx.settings_service.load().await.unwrap_or_default();
+                                if let Some(ref art_summary) = created_artifact_summary {
+                                    spawn_lifecycle_observation(
+                                        &ctx,
+                                        obs_settings.memory_capture_policy,
+                                        &obs_settings.memory_settings,
+                                        crate::memory::ObservationEventType::ArtifactCreated,
+                                        plan.conversation.project_id.clone(),
+                                        Some(conversation_id.clone()),
+                                        format!("conv:{conversation_id}:tool:{}", call.id),
+                                        format!(
+                                            "Artifact created via {}: {}",
+                                            tool_def.qualified_name, art_summary
+                                        ),
+                                        serde_json::json!({ "tool": tool_def.qualified_name })
+                                            .to_string(),
+                                    );
+                                }
+                                let tool_summary = if was_denied || exec_res.is_error {
+                                    let short_err: String =
+                                        exec_res.content.chars().take(180).collect();
+                                    format!(
+                                        "Tool {} failed: {}",
+                                        tool_def.qualified_name, short_err
+                                    )
+                                } else {
+                                    format!(
+                                        "Tool {} succeeded ({tool_elapsed_ms}ms)",
+                                        tool_def.qualified_name
+                                    )
+                                };
+                                spawn_lifecycle_observation(
+                                    &ctx,
+                                    obs_settings.memory_capture_policy,
+                                    &obs_settings.memory_settings,
+                                    if was_denied || exec_res.is_error {
+                                        crate::memory::ObservationEventType::ToolExecutionFailed
+                                    } else {
+                                        crate::memory::ObservationEventType::ToolExecutionCompleted
+                                    },
+                                    plan.conversation.project_id.clone(),
+                                    Some(conversation_id.clone()),
+                                    format!("conv:{conversation_id}:tool:{}", call.id),
+                                    tool_summary,
+                                    serde_json::json!({
+                                        "tool": tool_def.qualified_name,
+                                        "succeeded": tool_succeeded
+                                    })
+                                    .to_string(),
+                                );
+                            }
                             if was_denied || exec_res.is_error {
                                 ctx.activity
                                     .emit(
@@ -13103,6 +13209,8 @@ async fn handle_save_decision_cmd(ctx: &RuntimeCtx, mut record: DecisionRecord) 
         .delete_vector(&decision_vector_id(&record.id), &scope_key)
         .await;
     let pid = record.project_id.clone();
+    let dec_id = record.id.clone();
+    let dec_summary = format!("{}: {}", record.title, record.summary);
     if let Err(err) = ctx.deps.memory_repo.upsert_decision(record).await {
         emit_ignoring_closed(
             ctx,
@@ -13113,6 +13221,18 @@ async fn handle_save_decision_cmd(ctx: &RuntimeCtx, mut record: DecisionRecord) 
         .await;
         return;
     }
+    let obs_settings = ctx.settings_service.load().await.unwrap_or_default();
+    spawn_lifecycle_observation(
+        ctx,
+        obs_settings.memory_capture_policy,
+        &obs_settings.memory_settings,
+        crate::memory::ObservationEventType::ProjectDecisionRecorded,
+        Some(pid.clone()),
+        None,
+        format!("decision:{dec_id}"),
+        dec_summary,
+        serde_json::json!({ "decision_id": dec_id.as_str() }).to_string(),
+    );
     handle_list_decisions_cmd(ctx, pid, None).await;
 }
 
@@ -13126,6 +13246,11 @@ async fn handle_supersede_decision_cmd(
     new_decision.updated_at = now;
     new_decision.status = DecisionStatus::Active;
     let pid = new_decision.project_id.clone();
+    let dec_id = new_decision.id.clone();
+    let dec_summary = format!(
+        "Superseded {old_id} -> {}: {}",
+        new_decision.title, new_decision.summary
+    );
     if let Err(err) = ctx
         .deps
         .memory_repo
@@ -13141,7 +13266,57 @@ async fn handle_supersede_decision_cmd(
         .await;
         return;
     }
+    let obs_settings = ctx.settings_service.load().await.unwrap_or_default();
+    spawn_lifecycle_observation(
+        ctx,
+        obs_settings.memory_capture_policy,
+        &obs_settings.memory_settings,
+        crate::memory::ObservationEventType::ProjectDecisionRecorded,
+        Some(pid.clone()),
+        None,
+        format!("decision:{dec_id}"),
+        dec_summary,
+        serde_json::json!({ "decision_id": dec_id.as_str(), "superseded": old_id.as_str() })
+            .to_string(),
+    );
     handle_list_decisions_cmd(ctx, pid, None).await;
+}
+
+/// Non-blocking fire-and-record helper persisting sanitized lifecycle observations off the chat
+/// hot path (`Task 59317 §4`). Never runs when capture is `Off` or `auto_observe_lifecycle` is false.
+#[allow(clippy::too_many_arguments)]
+fn spawn_lifecycle_observation(
+    ctx: &RuntimeCtx,
+    policy: MemoryCapturePolicy,
+    mem_settings: &crate::memory::MemoryRuntimeSettings,
+    event_type: crate::memory::ObservationEventType,
+    project_id: Option<ProjectId>,
+    session_id: Option<ConversationId>,
+    source_ref: String,
+    raw_content: String,
+    metadata_json: String,
+) {
+    if policy == MemoryCapturePolicy::Off || !mem_settings.auto_observe_lifecycle {
+        return;
+    }
+    let now = unix_timestamp_secs();
+    let Some(obs) = crate::memory::build_sanitized_observation(
+        event_type,
+        project_id,
+        session_id,
+        source_ref,
+        &raw_content,
+        metadata_json,
+        now,
+    ) else {
+        return;
+    };
+    let repo = Arc::clone(&ctx.deps.memory_repo);
+    tokio::spawn(async move {
+        if let Err(err) = repo.record_observation(obs).await {
+            tracing::debug!(error = %err, "failed to record lifecycle memory observation");
+        }
+    });
 }
 
 async fn handle_delete_decision_cmd(ctx: &RuntimeCtx, id: DecisionId) {
@@ -15865,6 +16040,28 @@ async fn persist_and_emit_plan(ctx: &RuntimeCtx, plan: ExecutionPlan) {
     if let Err(err) = ctx.deps.plans.upsert_plan(plan.clone()).await {
         emit_ignoring_closed(ctx, ControlEvent::ErrorBanner(err.to_string())).await;
         return;
+    }
+    let obs_settings = ctx.settings_service.load().await.unwrap_or_default();
+    let plan_event = if plan.state == PlanLifecycleState::Completed {
+        Some(crate::memory::ObservationEventType::PlanCompleted)
+    } else if plan.revision <= 1 {
+        Some(crate::memory::ObservationEventType::PlanCreated)
+    } else {
+        None
+    };
+    if let Some(ev_type) = plan_event {
+        spawn_lifecycle_observation(
+            ctx,
+            obs_settings.memory_capture_policy,
+            &obs_settings.memory_settings,
+            ev_type,
+            plan.project_id.clone(),
+            plan.session_id.clone(),
+            format!("plan:{}:rev:{}", plan.id, plan.revision),
+            format!("Plan '{}' ({} steps)", plan.title, plan.steps.len()),
+            serde_json::json!({ "plan_id": plan.id.as_str(), "state": plan.state.label() })
+                .to_string(),
+        );
     }
     if let Some(session_id) = plan.session_id.clone() {
         emit_ignoring_closed(

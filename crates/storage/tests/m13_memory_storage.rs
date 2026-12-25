@@ -305,3 +305,131 @@ async fn migration_v15_persists_category_origin_durability_confidence_and_revisi
     assert_eq!(loaded.revision, 3);
     assert_eq!(loaded.source_observation_ids, rec.source_observation_ids);
 }
+
+#[tokio::test]
+async fn observations_enforce_idempotency_project_isolation_and_expired_lease_recovery() {
+    use kestrel_core::memory::{
+        ObservationEventType, ObservationStatus, build_sanitized_observation,
+    };
+
+    let (_dir, store) = open_store().await;
+    let p1 = seed_project(&store, "obs-p1").await;
+    let p2 = seed_project(&store, "obs-p2").await;
+    let sid = kestrel_core::domain::ConversationId::new("sess-1");
+
+    let obs1 = build_sanitized_observation(
+        ObservationEventType::UserMessageReceived,
+        Some(p1.clone()),
+        Some(sid.clone()),
+        "conv:sess-1:msg:1",
+        "Neste projeto usamos SQLite. Authorization: Bearer sk-supersecret1234567890",
+        "{}",
+        1_000,
+    )
+    .expect("valid observation");
+    assert!(
+        !obs1.sanitized_content.contains("sk-supersecret"),
+        "secret must be redacted before storage: {}",
+        obs1.sanitized_content
+    );
+    assert!(obs1.sanitized_content.contains("[REDACTED_SECRET]"));
+
+    // Idempotent insert: second identical observation for same (event_type, session, sha256) ignored.
+    assert!(store.record_observation(obs1.clone()).await.unwrap());
+    let dup = build_sanitized_observation(
+        ObservationEventType::UserMessageReceived,
+        Some(p1.clone()),
+        Some(sid.clone()),
+        "conv:sess-1:msg:1",
+        "Neste projeto usamos SQLite. Authorization: Bearer sk-supersecret1234567890",
+        "{}",
+        1_005,
+    )
+    .unwrap();
+    assert!(!store.record_observation(dup).await.unwrap());
+
+    // Project isolation: p2 sees 0 pending observations.
+    assert_eq!(
+        store
+            .count_pending_observations(&MemoryScopeFilter::ProjectOnly(p2.clone()), 1_010)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        store
+            .count_pending_observations(&MemoryScopeFilter::ProjectOnly(p1.clone()), 1_010)
+            .await
+            .unwrap(),
+        1
+    );
+
+    // Worker 1 claims with 60s lease -> worker 2 cannot claim while lease active.
+    let claimed1 = store
+        .claim_pending_observations(
+            &MemoryScopeFilter::ProjectOnly(p1.clone()),
+            "w1",
+            1_010,
+            60,
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(claimed1.len(), 1);
+    assert_eq!(claimed1[0].status, ObservationStatus::Processing);
+    assert_eq!(claimed1[0].worker_id.as_deref(), Some("w1"));
+    assert_eq!(claimed1[0].processing_started_at, Some(1_010));
+    assert_eq!(claimed1[0].lease_expires_at, Some(1_070));
+    assert_eq!(claimed1[0].attempt_count, 1);
+
+    let claimed_while_active = store
+        .claim_pending_observations(
+            &MemoryScopeFilter::ProjectOnly(p1.clone()),
+            "w2",
+            1_050,
+            60,
+            10,
+        )
+        .await
+        .unwrap();
+    assert!(claimed_while_active.is_empty());
+
+    // After lease expiry (t=1_080 >= 1_070), worker 2 automatically recovers and claims it!
+    let recovered = store
+        .claim_pending_observations(
+            &MemoryScopeFilter::ProjectOnly(p1.clone()),
+            "w2",
+            1_080,
+            60,
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].worker_id.as_deref(), Some("w2"));
+    assert_eq!(recovered[0].attempt_count, 2);
+
+    // Stale worker w1 cannot complete w2's lease; w2 succeeds.
+    assert!(
+        !store
+            .complete_observation(&recovered[0].id, "w1", 1_085)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .complete_observation(&recovered[0].id, "w2", 1_085)
+            .await
+            .unwrap()
+    );
+    let processed = store
+        .list_observations(
+            &MemoryScopeFilter::ProjectOnly(p1.clone()),
+            Some(ObservationStatus::Processed),
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(processed.len(), 1);
+    assert_eq!(processed[0].processed_at, Some(1_085));
+}

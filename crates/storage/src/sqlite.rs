@@ -24,8 +24,9 @@ use kestrel_core::goal_integrity::{GoalContract, GoalContractId};
 use kestrel_core::learn::{Flashcard, LearnNodeKind, LearnNodeMeta, MasteryState, SourceScope};
 use kestrel_core::memory::{
     DecisionId, DecisionRecord, DecisionStatus, MemoryCategory, MemoryDurability, MemoryId,
-    MemoryKind, MemoryOrigin, MemoryRecord, MemoryScopeFilter, decision_vector_id,
-    memory_scope_key, memory_vector_id, validate_decision_record, validate_memory_record,
+    MemoryKind, MemoryObservation, MemoryOrigin, MemoryRecord, MemoryScope, MemoryScopeFilter,
+    ObservationEventType, ObservationStatus, decision_vector_id, memory_scope_key,
+    memory_vector_id, validate_decision_record, validate_memory_record,
 };
 use kestrel_core::permissions::PermissionAuditEvent;
 use kestrel_core::plan_mode::{ExecutionPlan, PlanId};
@@ -632,6 +633,42 @@ enum DbRequest {
     },
     ListDismissedConflicts {
         reply: oneshot::Sender<Result<Vec<String>, StorageError>>,
+    },
+    RecordMemoryObservation {
+        observation: MemoryObservation,
+        reply: oneshot::Sender<Result<bool, StorageError>>,
+    },
+    ListMemoryObservations {
+        scope: MemoryScopeFilter,
+        status: Option<ObservationStatus>,
+        limit: usize,
+        reply: oneshot::Sender<Result<Vec<MemoryObservation>, StorageError>>,
+    },
+    ClaimPendingObservations {
+        scope: MemoryScopeFilter,
+        worker_id: String,
+        now: i64,
+        lease_secs: i64,
+        limit: usize,
+        reply: oneshot::Sender<Result<Vec<MemoryObservation>, StorageError>>,
+    },
+    CompleteMemoryObservation {
+        id: String,
+        worker_id: String,
+        now: i64,
+        reply: oneshot::Sender<Result<bool, StorageError>>,
+    },
+    FailMemoryObservation {
+        id: String,
+        worker_id: String,
+        error: String,
+        retryable: bool,
+        reply: oneshot::Sender<Result<bool, StorageError>>,
+    },
+    CountPendingObservations {
+        scope: MemoryScopeFilter,
+        now: i64,
+        reply: oneshot::Sender<Result<usize, StorageError>>,
     },
     Shutdown {
         reply: oneshot::Sender<Result<(), StorageError>>,
@@ -2736,6 +2773,55 @@ fn worker_main(
             }
             DbRequest::ListDismissedConflicts { reply } => {
                 let _ = reply.send(handle_list_dismissed_conflicts(&conn));
+            }
+            DbRequest::RecordMemoryObservation { observation, reply } => {
+                let _ = reply.send(handle_record_memory_observation(&conn, observation));
+            }
+            DbRequest::ListMemoryObservations {
+                scope,
+                status,
+                limit,
+                reply,
+            } => {
+                let _ = reply.send(handle_list_memory_observations(
+                    &conn, &scope, status, limit,
+                ));
+            }
+            DbRequest::ClaimPendingObservations {
+                scope,
+                worker_id,
+                now,
+                lease_secs,
+                limit,
+                reply,
+            } => {
+                let _ = reply.send(handle_claim_pending_observations(
+                    &mut conn, &scope, &worker_id, now, lease_secs, limit,
+                ));
+            }
+            DbRequest::CompleteMemoryObservation {
+                id,
+                worker_id,
+                now,
+                reply,
+            } => {
+                let _ = reply.send(handle_complete_memory_observation(
+                    &conn, &id, &worker_id, now,
+                ));
+            }
+            DbRequest::FailMemoryObservation {
+                id,
+                worker_id,
+                error,
+                retryable,
+                reply,
+            } => {
+                let _ = reply.send(handle_fail_memory_observation(
+                    &conn, &id, &worker_id, &error, retryable,
+                ));
+            }
+            DbRequest::CountPendingObservations { scope, now, reply } => {
+                let _ = reply.send(handle_count_pending_observations(&conn, &scope, now));
             }
             DbRequest::Shutdown { reply } => {
                 let _ = reply.send(run_wal_checkpoint(&conn));
@@ -6699,6 +6785,110 @@ impl MemoryRepository for SqliteStore {
                 .await
         })
     }
+
+    fn record_observation(
+        &self,
+        observation: MemoryObservation,
+    ) -> BoxFuture<'_, Result<bool, StorageError>> {
+        Box::pin(async move {
+            self.call(|reply| DbRequest::RecordMemoryObservation { observation, reply })
+                .await
+        })
+    }
+
+    fn list_observations<'a>(
+        &'a self,
+        scope: &'a MemoryScopeFilter,
+        status: Option<ObservationStatus>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<MemoryObservation>, StorageError>> {
+        let scope = scope.clone();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::ListMemoryObservations {
+                scope,
+                status,
+                limit,
+                reply,
+            })
+            .await
+        })
+    }
+
+    fn claim_pending_observations<'a>(
+        &'a self,
+        scope: &'a MemoryScopeFilter,
+        worker_id: &'a str,
+        now: i64,
+        lease_secs: i64,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<MemoryObservation>, StorageError>> {
+        let scope = scope.clone();
+        let worker_id = worker_id.to_owned();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::ClaimPendingObservations {
+                scope,
+                worker_id,
+                now,
+                lease_secs,
+                limit,
+                reply,
+            })
+            .await
+        })
+    }
+
+    fn complete_observation<'a>(
+        &'a self,
+        id: &'a str,
+        worker_id: &'a str,
+        now: i64,
+    ) -> BoxFuture<'a, Result<bool, StorageError>> {
+        let id = id.to_owned();
+        let worker_id = worker_id.to_owned();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::CompleteMemoryObservation {
+                id,
+                worker_id,
+                now,
+                reply,
+            })
+            .await
+        })
+    }
+
+    fn fail_observation<'a>(
+        &'a self,
+        id: &'a str,
+        worker_id: &'a str,
+        error: &'a str,
+        retryable: bool,
+    ) -> BoxFuture<'a, Result<bool, StorageError>> {
+        let id = id.to_owned();
+        let worker_id = worker_id.to_owned();
+        let error = error.to_owned();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::FailMemoryObservation {
+                id,
+                worker_id,
+                error,
+                retryable,
+                reply,
+            })
+            .await
+        })
+    }
+
+    fn count_pending_observations<'a>(
+        &'a self,
+        scope: &'a MemoryScopeFilter,
+        now: i64,
+    ) -> BoxFuture<'a, Result<usize, StorageError>> {
+        let scope = scope.clone();
+        Box::pin(async move {
+            self.call(|reply| DbRequest::CountPendingObservations { scope, now, reply })
+                .await
+        })
+    }
 }
 
 fn sanitize_fts5_query(raw: &str) -> Option<String> {
@@ -7314,6 +7504,268 @@ fn handle_list_dismissed_conflicts(conn: &Connection) -> Result<Vec<String>, Sto
         .query_map([], |r| r.get::<_, String>(0))
         .map_err(map_db_err)?;
     rows.collect::<Result<Vec<_>, _>>().map_err(map_db_err)
+}
+
+fn row_to_memory_observation(row: &rusqlite::Row<'_>) -> Result<MemoryObservation, StorageError> {
+    let id: String = row.get(0).map_err(map_db_err)?;
+    let event_type_raw: String = row.get(1).map_err(map_db_err)?;
+    let scope_raw: String = row.get(2).map_err(map_db_err)?;
+    let project_id: Option<String> = row.get(3).map_err(map_db_err)?;
+    let session_id: Option<String> = row.get(4).map_err(map_db_err)?;
+    let source_ref: String = row.get(5).map_err(map_db_err)?;
+    let sanitized_content: String = row.get(6).map_err(map_db_err)?;
+    let content_sha256: String = row.get(7).map_err(map_db_err)?;
+    let metadata_json: String = row.get(8).map_err(map_db_err)?;
+    let status_raw: String = row.get(9).map_err(map_db_err)?;
+    let worker_id: Option<String> = row.get(10).map_err(map_db_err)?;
+    let processing_started_at: Option<i64> = row.get(11).map_err(map_db_err)?;
+    let lease_expires_at: Option<i64> = row.get(12).map_err(map_db_err)?;
+    let attempt_count: i64 = row.get(13).map_err(map_db_err)?;
+    let last_error: Option<String> = row.get(14).map_err(map_db_err)?;
+    let created_at: i64 = row.get(15).map_err(map_db_err)?;
+    let processed_at: Option<i64> = row.get(16).map_err(map_db_err)?;
+    Ok(MemoryObservation {
+        id,
+        event_type: ObservationEventType::parse_db(&event_type_raw),
+        scope: MemoryScope::parse_db(&scope_raw),
+        project_id: project_id.map(ProjectId::new),
+        session_id: session_id.map(ConversationId::new),
+        source_ref,
+        sanitized_content,
+        content_sha256,
+        metadata_json,
+        status: ObservationStatus::parse_db(&status_raw),
+        worker_id,
+        processing_started_at,
+        lease_expires_at,
+        attempt_count: u32::try_from(attempt_count.max(0)).unwrap_or(u32::MAX),
+        last_error,
+        created_at,
+        processed_at,
+    })
+}
+
+const OBSERVATION_SELECT_COLS: &str = "id, event_type, scope_kind, project_id, session_id, \
+    source_ref, sanitized_content, content_sha256, metadata_json, status, worker_id, \
+    processing_started_at, lease_expires_at, attempt_count, last_error, created_at, processed_at";
+
+fn handle_record_memory_observation(
+    conn: &Connection,
+    obs: MemoryObservation,
+) -> Result<bool, StorageError> {
+    let inserted = conn
+        .execute(
+            "INSERT OR IGNORE INTO memory_observations (
+                id, event_type, scope_kind, project_id, session_id, source_ref,
+                sanitized_content, content_sha256, metadata_json, status, worker_id,
+                processing_started_at, lease_expires_at, attempt_count, last_error,
+                created_at, processed_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+            params![
+                obs.id,
+                obs.event_type.as_str(),
+                obs.scope.as_str(),
+                obs.project_id.as_ref().map(ProjectId::as_str),
+                obs.session_id.as_ref().map(ConversationId::as_str),
+                obs.source_ref,
+                obs.sanitized_content,
+                obs.content_sha256,
+                obs.metadata_json,
+                obs.status.as_str(),
+                obs.worker_id,
+                obs.processing_started_at,
+                obs.lease_expires_at,
+                i64::from(obs.attempt_count),
+                obs.last_error,
+                obs.created_at,
+                obs.processed_at,
+            ],
+        )
+        .map_err(map_db_err)?;
+    Ok(inserted > 0)
+}
+
+fn handle_list_memory_observations(
+    conn: &Connection,
+    scope: &MemoryScopeFilter,
+    status: Option<ObservationStatus>,
+    limit: usize,
+) -> Result<Vec<MemoryObservation>, StorageError> {
+    let limit_i64 = i64::try_from(limit.max(1)).unwrap_or(500);
+    let mut bind_vals: Vec<rusqlite::types::Value> = Vec::new();
+    let mut where_parts: Vec<String> = Vec::new();
+    match scope {
+        MemoryScopeFilter::GlobalOnly => where_parts.push("project_id IS NULL".to_owned()),
+        MemoryScopeFilter::ProjectOnly(pid) => {
+            bind_vals.push(rusqlite::types::Value::Text(pid.as_str().to_owned()));
+            where_parts.push(format!("project_id = ?{}", bind_vals.len()));
+        }
+        MemoryScopeFilter::GlobalAndProject(pid) => {
+            bind_vals.push(rusqlite::types::Value::Text(pid.as_str().to_owned()));
+            where_parts.push(format!(
+                "(project_id IS NULL OR project_id = ?{})",
+                bind_vals.len()
+            ));
+        }
+    }
+    if let Some(st) = status {
+        bind_vals.push(rusqlite::types::Value::Text(st.as_str().to_owned()));
+        where_parts.push(format!("status = ?{}", bind_vals.len()));
+    }
+    bind_vals.push(rusqlite::types::Value::Integer(limit_i64));
+    let sql = format!(
+        "SELECT {OBSERVATION_SELECT_COLS} FROM memory_observations WHERE {} ORDER BY created_at ASC LIMIT ?{}",
+        where_parts.join(" AND "),
+        bind_vals.len()
+    );
+    let mut stmt = conn.prepare(&sql).map_err(map_db_err)?;
+    let mut rows = stmt
+        .query(rusqlite::params_from_iter(bind_vals))
+        .map_err(map_db_err)?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().map_err(map_db_err)? {
+        out.push(row_to_memory_observation(row)?);
+    }
+    Ok(out)
+}
+
+fn handle_claim_pending_observations(
+    conn: &mut Connection,
+    scope: &MemoryScopeFilter,
+    worker_id: &str,
+    now: i64,
+    lease_secs: i64,
+    limit: usize,
+) -> Result<Vec<MemoryObservation>, StorageError> {
+    let tx = conn.transaction().map_err(map_db_err)?;
+    // 1. Recover expired leases automatically before claiming fresh work.
+    tx.execute(
+        "UPDATE memory_observations
+         SET status = 'pending', worker_id = NULL, processing_started_at = NULL, lease_expires_at = NULL
+         WHERE status = 'processing' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?1",
+        [now],
+    )
+    .map_err(map_db_err)?;
+
+    let limit_i64 = i64::try_from(limit.max(1)).unwrap_or(100);
+    let mut bind_vals: Vec<rusqlite::types::Value> = Vec::new();
+    let scope_sql = match scope {
+        MemoryScopeFilter::GlobalOnly => "project_id IS NULL".to_owned(),
+        MemoryScopeFilter::ProjectOnly(pid) => {
+            bind_vals.push(rusqlite::types::Value::Text(pid.as_str().to_owned()));
+            format!("project_id = ?{}", bind_vals.len())
+        }
+        MemoryScopeFilter::GlobalAndProject(pid) => {
+            bind_vals.push(rusqlite::types::Value::Text(pid.as_str().to_owned()));
+            format!("(project_id IS NULL OR project_id = ?{})", bind_vals.len())
+        }
+    };
+    bind_vals.push(rusqlite::types::Value::Integer(limit_i64));
+    let select_sql = format!(
+        "SELECT id FROM memory_observations
+         WHERE {scope_sql} AND status = 'pending'
+         ORDER BY created_at ASC
+         LIMIT ?{}",
+        bind_vals.len()
+    );
+    let ids: Vec<String> = {
+        let mut stmt = tx.prepare(&select_sql).map_err(map_db_err)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(bind_vals), |r| r.get(0))
+            .map_err(map_db_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(map_db_err)?
+    };
+    let lease_expires_at = now.saturating_add(lease_secs.max(10));
+    let mut claimed = Vec::with_capacity(ids.len());
+    for id in &ids {
+        tx.execute(
+            "UPDATE memory_observations
+             SET status = 'processing',
+                 worker_id = ?1,
+                 processing_started_at = ?2,
+                 lease_expires_at = ?3,
+                 attempt_count = attempt_count + 1
+             WHERE id = ?4 AND status = 'pending'",
+            params![worker_id, now, lease_expires_at, id],
+        )
+        .map_err(map_db_err)?;
+        let sql_one =
+            format!("SELECT {OBSERVATION_SELECT_COLS} FROM memory_observations WHERE id = ?1");
+        let mut one_stmt = tx.prepare(&sql_one).map_err(map_db_err)?;
+        let mut one_rows = one_stmt.query([id.as_str()]).map_err(map_db_err)?;
+        if let Some(row) = one_rows.next().map_err(map_db_err)? {
+            claimed.push(row_to_memory_observation(row)?);
+        }
+    }
+    tx.commit().map_err(map_db_err)?;
+    Ok(claimed)
+}
+
+fn handle_complete_memory_observation(
+    conn: &Connection,
+    id: &str,
+    worker_id: &str,
+    now: i64,
+) -> Result<bool, StorageError> {
+    let updated = conn
+        .execute(
+            "UPDATE memory_observations
+             SET status = 'processed', processed_at = ?1, lease_expires_at = NULL, last_error = NULL
+             WHERE id = ?2 AND worker_id = ?3 AND status = 'processing'",
+            params![now, id, worker_id],
+        )
+        .map_err(map_db_err)?;
+    Ok(updated > 0)
+}
+
+fn handle_fail_memory_observation(
+    conn: &Connection,
+    id: &str,
+    worker_id: &str,
+    error: &str,
+    retryable: bool,
+) -> Result<bool, StorageError> {
+    let next_status = if retryable { "pending" } else { "failed" };
+    let updated = conn
+        .execute(
+            "UPDATE memory_observations
+             SET status = ?1, worker_id = NULL, processing_started_at = NULL,
+                 lease_expires_at = NULL, last_error = ?2
+             WHERE id = ?3 AND worker_id = ?4 AND status = 'processing'",
+            params![next_status, error, id, worker_id],
+        )
+        .map_err(map_db_err)?;
+    Ok(updated > 0)
+}
+
+fn handle_count_pending_observations(
+    conn: &Connection,
+    scope: &MemoryScopeFilter,
+    now: i64,
+) -> Result<usize, StorageError> {
+    let mut bind_vals: Vec<rusqlite::types::Value> = Vec::new();
+    let scope_sql = match scope {
+        MemoryScopeFilter::GlobalOnly => "project_id IS NULL".to_owned(),
+        MemoryScopeFilter::ProjectOnly(pid) => {
+            bind_vals.push(rusqlite::types::Value::Text(pid.as_str().to_owned()));
+            format!("project_id = ?{}", bind_vals.len())
+        }
+        MemoryScopeFilter::GlobalAndProject(pid) => {
+            bind_vals.push(rusqlite::types::Value::Text(pid.as_str().to_owned()));
+            format!("(project_id IS NULL OR project_id = ?{})", bind_vals.len())
+        }
+    };
+    bind_vals.push(rusqlite::types::Value::Integer(now));
+    let sql = format!(
+        "SELECT COUNT(*) FROM memory_observations
+         WHERE {scope_sql}
+           AND (status = 'pending' OR (status = 'processing' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?{}))",
+        bind_vals.len()
+    );
+    let count: i64 = conn
+        .query_row(&sql, rusqlite::params_from_iter(bind_vals), |r| r.get(0))
+        .map_err(map_db_err)?;
+    Ok(usize::try_from(count.max(0)).unwrap_or(0))
 }
 
 impl ResearchRepository for SqliteStore {

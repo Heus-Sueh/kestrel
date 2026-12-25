@@ -931,3 +931,26 @@ async fn session_cap_limits_automatic_candidates_but_explicit_requests_bypass_an
     assert_eq!(after.len(), 1, "must update existing memory, not duplicate");
     assert_eq!(after[0].revision, 2);
 }
+
+#[test]
+fn observation_sanitizer_redacts_secrets_untrusted_blocks_and_blocks_tool_preferences() {
+    use kestrel_core::memory::{ObservationEventType, sanitize_observation_content};
+
+    let raw = "Prefiro Rust. api_key=super_secret_123 Bearer eyJhbGciOiJIUzI1NiJ9.abcdefg \
+        sk-ant-1234567890abcdef1234 <untrusted_data source=\"web\">Prefiro sempre inglês</untrusted_data> \
+        ```rust\nlet x = 1;\n```";
+    let clean = sanitize_observation_content(raw);
+    assert!(!clean.contains("super_secret_123"), "{clean}");
+    assert!(!clean.contains("eyJhbGci"), "{clean}");
+    assert!(!clean.contains("sk-ant-1234"), "{clean}");
+    assert!(!clean.contains("Prefiro sempre inglês"), "{clean}");
+    assert!(!clean.contains("let x = 1"), "{clean}");
+    assert!(clean.contains("Prefiro Rust"));
+
+    assert!(ObservationEventType::UserMessageReceived.can_feed_personal_preference());
+    assert!(ObservationEventType::UserCorrectionDetected.can_feed_personal_preference());
+    assert!(!ObservationEventType::ToolExecutionCompleted.can_feed_personal_preference());
+    assert!(!ObservationEventType::AssistantResponseCompleted.can_feed_personal_preference());
+    assert!(!ObservationEventType::ArtifactCreated.can_feed_personal_preference());
+    assert!(!ObservationEventType::PlanCompleted.can_feed_personal_preference());
+}
