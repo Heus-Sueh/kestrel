@@ -17,6 +17,7 @@ pub mod learn;
 pub mod memory;
 pub mod memory_audit_markdown;
 pub mod memory_consolidation;
+pub mod memory_eval;
 pub mod model_service;
 pub mod onboarding;
 pub mod permissions;

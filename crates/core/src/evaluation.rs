@@ -8,6 +8,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::activity::{AgentEvent, AgentEventPayload, AgentTaskId};
 use crate::context::ContextAssemblyReport;
+pub use crate::memory_eval::{
+    MemoryEvalMode, MemoryEvalModeSummary, MemoryScenarioOutcome, evaluate_mode,
+    format_memory_eval_markdown, run_memory_evaluation_suite,
+};
 use crate::plan_mode::PlanCompletionSummary;
 use crate::state_store::EvidenceRef;
 

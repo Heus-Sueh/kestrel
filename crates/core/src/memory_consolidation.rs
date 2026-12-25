@@ -479,11 +479,22 @@ pub fn extract_candidates_deterministic_batch(
             | ObservationEventType::UserCorrectionDetected => {
                 let mut analyses = classify_memory_utterance(&obs.sanitized_content);
                 analyses.sort_by_key(|a| !a.is_explicit_save_request);
+                let has_quoted_or_negated = analyses.iter().any(|a| {
+                    matches!(
+                        a.class,
+                        UtteranceClass::QuotedOrExample | UtteranceClass::PreferenceNegation
+                    )
+                });
+                let mut recorded_recurring_for_obs = false;
                 for analysis in analyses {
-                    if analysis.class == UtteranceClass::Ambiguous {
+                    if matches!(
+                        analysis.class,
+                        UtteranceClass::Ambiguous | UtteranceClass::TaskInstruction
+                    ) {
                         let norm = normalize_recurring_cue(&analysis.clause);
                         if !norm.is_empty() {
                             recurring_cues.entry(norm).or_default().push(obs);
+                            recorded_recurring_for_obs = true;
                         }
                         continue;
                     }
@@ -539,6 +550,12 @@ pub fn extract_candidates_deterministic_batch(
                         updates_existing_id: existing_match.map(|m| m.id.clone()),
                         contradicts_existing_id: None,
                     });
+                }
+                if !recorded_recurring_for_obs && !has_quoted_or_negated {
+                    let norm = normalize_recurring_cue(&obs.sanitized_content);
+                    if !norm.is_empty() {
+                        recurring_cues.entry(norm).or_default().push(obs);
+                    }
                 }
             }
             ObservationEventType::ProjectDecisionRecorded => {
