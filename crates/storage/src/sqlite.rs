@@ -676,6 +676,9 @@ enum DbRequest {
         batch: kestrel_core::memory_consolidation::ConsolidationBatchMutation,
         reply: oneshot::Sender<Result<(), StorageError>>,
     },
+    RebuildMemoryIndexes {
+        reply: oneshot::Sender<Result<usize, StorageError>>,
+    },
     Shutdown {
         reply: oneshot::Sender<Result<(), StorageError>>,
     },
@@ -2838,6 +2841,9 @@ fn worker_main(
                 let _ = reply.send(handle_apply_consolidation_batch(
                     &mut conn, &worker_id, now, batch,
                 ));
+            }
+            DbRequest::RebuildMemoryIndexes { reply } => {
+                let _ = reply.send(handle_rebuild_memory_indexes(&mut conn));
             }
             DbRequest::Shutdown { reply } => {
                 let _ = reply.send(run_wal_checkpoint(&conn));
@@ -6923,6 +6929,13 @@ impl MemoryRepository for SqliteStore {
             .await
         })
     }
+
+    fn rebuild_memory_indexes(&self) -> BoxFuture<'_, Result<usize, StorageError>> {
+        Box::pin(async move {
+            self.call(|reply| DbRequest::RebuildMemoryIndexes { reply })
+                .await
+        })
+    }
 }
 
 fn sanitize_fts5_query(raw: &str) -> Option<String> {
@@ -7909,6 +7922,30 @@ fn handle_apply_consolidation_batch(
     }
     tx.commit().map_err(map_db_err)?;
     Ok(())
+}
+
+fn handle_rebuild_memory_indexes(conn: &mut Connection) -> Result<usize, StorageError> {
+    let tx = conn.transaction().map_err(map_db_err)?;
+    tx.execute(
+        "INSERT INTO memories_fts(memories_fts) VALUES('rebuild')",
+        [],
+    )
+    .map_err(map_db_err)?;
+    tx.execute(
+        "INSERT INTO decision_history_fts(decision_history_fts) VALUES('rebuild')",
+        [],
+    )
+    .map_err(map_db_err)?;
+    let mem_count: i64 = tx
+        .query_row("SELECT COUNT(*) FROM memories", [], |row| row.get(0))
+        .map_err(map_db_err)?;
+    let dec_count: i64 = tx
+        .query_row("SELECT COUNT(*) FROM decision_history", [], |row| {
+            row.get(0)
+        })
+        .map_err(map_db_err)?;
+    tx.commit().map_err(map_db_err)?;
+    Ok((mem_count.max(0) as usize).saturating_add(dec_count.max(0) as usize))
 }
 
 impl ResearchRepository for SqliteStore {

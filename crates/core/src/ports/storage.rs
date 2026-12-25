@@ -1047,4 +1047,10 @@ pub trait MemoryRepository: Send + Sync {
     ) -> BoxFuture<'a, Result<(), StorageError>> {
         Box::pin(async { Ok(()) })
     }
+
+    /// Rebuilds FTS5 search indexes (`memories_fts` and `decision_history_fts`) from canonical
+    /// SQLite tables, returning the total number of indexed records.
+    fn rebuild_memory_indexes(&self) -> BoxFuture<'_, Result<usize, StorageError>> {
+        Box::pin(async { Ok(0) })
+    }
 }

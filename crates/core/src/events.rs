@@ -736,6 +736,25 @@ pub enum AppCommand {
         conversation_id: ConversationId,
         project_id: Option<ProjectId>,
     },
+    /// Task 59317 Phase 4: Runs a strictly read-only memory audit (duplicates, contradictions,
+    /// low-evidence, generic, obsolete, stale) without deleting any memory automatically.
+    AuditMemories {
+        scope: crate::memory::MemoryScopeFilter,
+    },
+    /// Task 59317 Phase 4: Explicitly exports canonical SQLite memories & decisions to editable
+    /// Markdown files under `base_dir` (defaults to `<data_dir>`).
+    ExportMemoriesMarkdown {
+        scope: crate::memory::MemoryScopeFilter,
+        base_dir: Option<PathBuf>,
+    },
+    /// Task 59317 Phase 4: Explicitly validates & imports edited Markdown files back into canonical
+    /// SQLite, surfacing revision conflicts instead of silently overwriting.
+    ImportMemoriesMarkdown {
+        base_dir: Option<PathBuf>,
+        overwrite_conflicts: bool,
+    },
+    /// Task 59317 Phase 4: Rebuilds FTS5 memory & decision search indexes from canonical SQLite.
+    RebuildMemoryIndexes,
     /// M13: Updates `AppSettings::memory_capture_policy`.
     SetMemoryCapturePolicy {
         policy: crate::memory::MemoryCapturePolicy,
@@ -1135,6 +1154,20 @@ pub enum ControlEvent {
     MemoryConsolidationCompleted {
         report: crate::memory::MemoryConsolidationReport,
     },
+    /// Task 59317 Phase 4: Read-only audit report produced for the requested memory scope.
+    MemoryAuditCompleted {
+        report: crate::memory_audit_markdown::MemoryAuditReport,
+    },
+    /// Task 59317 Phase 4: Explicit Markdown projection export finished.
+    MemoryMarkdownExported {
+        report: crate::memory_audit_markdown::MarkdownExportReport,
+    },
+    /// Task 59317 Phase 4: Explicit validated Markdown -> SQLite import finished.
+    MemoryMarkdownImported {
+        report: crate::memory_audit_markdown::MarkdownImportReport,
+    },
+    /// Task 59317 Phase 4: Canonical FTS5 memory/decision indexes rebuilt cleanly.
+    MemoryIndexesRebuilt { indexed_records: usize },
     /// M13: Memory operation validation or storage failure surfaced cleanly.
     MemoryOperationFailed { message: String },
     /// M14: Recent persisted Deep Research sessions loaded at startup.

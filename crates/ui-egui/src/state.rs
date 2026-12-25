@@ -1532,6 +1532,7 @@ pub struct UiViewState {
     pub decisions: Vec<kestrel_core::memory::DecisionRecord>,
     pub pending_memory_candidates: Vec<kestrel_core::memory::MemoryCandidate>,
     pub last_auto_saved_memory: Option<kestrel_core::memory::MemoryRecord>,
+    pub last_memory_audit: Option<kestrel_core::memory_audit_markdown::MemoryAuditReport>,
     pub memory_status_notice: Option<String>,
     pub memory_draft_title: String,
     pub memory_draft_content: String,
@@ -1732,6 +1733,7 @@ impl Default for UiViewState {
             decisions: Vec::new(),
             pending_memory_candidates: Vec::new(),
             last_auto_saved_memory: None,
+            last_memory_audit: None,
             memory_status_notice: None,
             memory_draft_title: String::new(),
             memory_draft_content: String::new(),
@@ -3311,8 +3313,50 @@ impl UiViewState {
             }
             ControlEvent::MemoryConsolidationCompleted { report } => {
                 self.memory_status_notice = Some(format!(
-                    "Consolidated: {} expired purged, {} duplicates merged, {} conflicts flagged.",
-                    report.purged_expired, report.deduplicated, report.conflicts_flagged
+                    "Consolidated: {} obs, {} created, {} updated, {} expired purged, {} duplicates merged, {} conflicts flagged.",
+                    report.observations_processed,
+                    report.memories_created,
+                    report.memories_updated,
+                    report.purged_expired,
+                    report.deduplicated,
+                    report.conflicts_flagged
+                ));
+            }
+            ControlEvent::MemoryAuditCompleted { report } => {
+                self.memory_status_notice = Some(format!(
+                    "Audit ({} memories): {} duplicates, {} contradictions, {} obsolete, {} low-evidence, {} generic, {} stale.",
+                    report.audited_count,
+                    report.duplicate_count,
+                    report.contradiction_count,
+                    report.obsolete_count,
+                    report.low_evidence_count,
+                    report.too_generic_count,
+                    report.stale_count
+                ));
+                self.last_memory_audit = Some(report);
+            }
+            ControlEvent::MemoryMarkdownExported { report } => {
+                self.memory_status_notice = Some(format!(
+                    "Exported {} memories and {} decisions to {} file(s) under {}.",
+                    report.memory_count,
+                    report.decision_count,
+                    report.files_written.len(),
+                    report.base_dir.display()
+                ));
+            }
+            ControlEvent::MemoryMarkdownImported { report } => {
+                self.memory_status_notice = Some(format!(
+                    "Imported Markdown: {} created, {} updated, {} unchanged, {} conflicts, {} validation errors.",
+                    report.created,
+                    report.updated,
+                    report.unchanged,
+                    report.conflicts.len(),
+                    report.validation_errors.len()
+                ));
+            }
+            ControlEvent::MemoryIndexesRebuilt { indexed_records } => {
+                self.memory_status_notice = Some(format!(
+                    "Rebuilt FTS5 memory indexes ({indexed_records} canonical records indexed)."
                 ));
             }
             ControlEvent::MemoryOperationFailed { message } => {

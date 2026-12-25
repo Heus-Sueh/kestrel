@@ -433,3 +433,50 @@ async fn observations_enforce_idempotency_project_isolation_and_expired_lease_re
     assert_eq!(processed.len(), 1);
     assert_eq!(processed[0].processed_at, Some(1_085));
 }
+
+#[tokio::test]
+async fn rebuild_memory_indexes_reindexes_canonical_memories_and_decisions() {
+    let (_dir, store) = open_store().await;
+    let p1 = seed_project(&store, "p-rebuild").await;
+    store
+        .upsert_memory(mem(
+            "m-r1",
+            MemoryKind::Global,
+            None,
+            "Vulkan backend",
+            "Prefer Vulkan llama.cpp on AMD RX 7600",
+            Some(EvidenceRef::UserConfirmed),
+        ))
+        .await
+        .unwrap();
+    store
+        .upsert_decision(DecisionRecord {
+            id: DecisionId::new("d-r1"),
+            project_id: p1.clone(),
+            title: "Canonical store".into(),
+            summary: "SQLite remains canonical with Markdown as editable projection".into(),
+            rationale: "Transactional integrity".into(),
+            status: DecisionStatus::Active,
+            superseded_by: None,
+            source_ref: "user:manual".into(),
+            evidence_ref: Some(EvidenceRef::UserConfirmed),
+            created_at: 100,
+            updated_at: 100,
+        })
+        .await
+        .unwrap();
+
+    let count = store.rebuild_memory_indexes().await.unwrap();
+    assert_eq!(count, 2);
+
+    let mem_hits = store
+        .search_memories_fts(Some(&p1), "Vulkan", 200, 10)
+        .await
+        .unwrap();
+    assert_eq!(mem_hits.len(), 1);
+    let dec_hits = store
+        .search_decisions_fts(&p1, "Canonical", 10)
+        .await
+        .unwrap();
+    assert_eq!(dec_hits.len(), 1);
+}

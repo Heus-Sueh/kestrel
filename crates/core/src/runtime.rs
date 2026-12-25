@@ -74,7 +74,6 @@ use crate::memory::{
     MemoryCandidate, MemoryCapturePolicy, MemoryConsolidationReport, MemoryId, MemoryKind,
     MemoryRecord, MemoryScopeFilter, decision_vector_id, format_memory_context_block,
     fuse_and_select_memories, memory_scope_key, memory_vector_id, normalize_content_sha256,
-    plan_consolidation,
 };
 use crate::model_service::{ModelEnsureOutcome, ModelService, ModelSwitchError};
 use crate::permissions::{
@@ -3188,6 +3187,21 @@ async fn dispatch_command(
                     handle_consolidate_memories_cmd(&task_ctx, scope).await;
                 });
             }
+        }
+        AppCommand::AuditMemories { scope } => {
+            handle_audit_memories_cmd(ctx, scope).await;
+        }
+        AppCommand::ExportMemoriesMarkdown { scope, base_dir } => {
+            handle_export_memories_markdown_cmd(ctx, scope, base_dir).await;
+        }
+        AppCommand::ImportMemoriesMarkdown {
+            base_dir,
+            overwrite_conflicts,
+        } => {
+            handle_import_memories_markdown_cmd(ctx, base_dir, overwrite_conflicts).await;
+        }
+        AppCommand::RebuildMemoryIndexes => {
+            handle_rebuild_memory_indexes_cmd(ctx).await;
         }
         AppCommand::SetMemoryCapturePolicy { policy } => {
             handle_set_memory_capture_policy_cmd(ctx, policy).await;
@@ -13806,7 +13820,12 @@ async fn handle_consolidate_memories_cmd(ctx: &RuntimeCtx, scope: MemoryScopeFil
         .unwrap_or_default()
         .into_iter()
         .collect();
-    let plan = plan_consolidation(&records, &dismissed, now);
+    let plan = crate::memory_audit_markdown::plan_enhanced_consolidation(
+        &records,
+        &dismissed,
+        &std::collections::HashMap::new(),
+        now,
+    );
     let mut deduplicated = 0usize;
     for (dup_id, _scope_key) in plan.duplicate_deletes {
         if ctx
@@ -13853,6 +13872,239 @@ async fn handle_consolidate_memories_cmd(ctx: &RuntimeCtx, scope: MemoryScopeFil
     )
     .await;
     handle_list_memories_cmd(ctx, scope, None, false).await;
+}
+
+async fn handle_audit_memories_cmd(ctx: &RuntimeCtx, scope: MemoryScopeFilter) {
+    let now = unix_timestamp_secs();
+    let records = match ctx
+        .deps
+        .memory_repo
+        .list_memories(&scope, None, true, now, 500)
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::MemoryOperationFailed {
+                    message: err.to_string(),
+                },
+            )
+            .await;
+            return;
+        }
+    };
+    let dismissed: std::collections::HashSet<String> = ctx
+        .deps
+        .memory_repo
+        .list_dismissed_conflicts()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    let report = crate::memory_audit_markdown::audit_memories(
+        &records,
+        &dismissed,
+        &std::collections::HashMap::new(),
+        now,
+        crate::memory_audit_markdown::DEFAULT_STALE_MEMORY_SECS,
+    );
+    emit_ignoring_closed(ctx, ControlEvent::MemoryAuditCompleted { report }).await;
+}
+
+async fn handle_export_memories_markdown_cmd(
+    ctx: &RuntimeCtx,
+    scope: MemoryScopeFilter,
+    base_dir: Option<PathBuf>,
+) {
+    let Some(target_dir) = base_dir.or_else(|| ctx.deps.data_dir.clone()) else {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::MemoryOperationFailed {
+                message: "No data directory configured for Markdown memory export.".to_owned(),
+            },
+        )
+        .await;
+        return;
+    };
+    let now = unix_timestamp_secs();
+    let memories = match ctx
+        .deps
+        .memory_repo
+        .list_memories(&scope, None, false, now, 500)
+        .await
+    {
+        Ok(m) => m,
+        Err(err) => {
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::MemoryOperationFailed {
+                    message: err.to_string(),
+                },
+            )
+            .await;
+            return;
+        }
+    };
+    let projects = ctx
+        .deps
+        .projects
+        .list_projects(true)
+        .await
+        .unwrap_or_default();
+    let project_slugs: std::collections::HashMap<ProjectId, String> = projects
+        .iter()
+        .map(|p| {
+            (
+                p.id.clone(),
+                crate::memory_audit_markdown::slugify_project_name(&p.name),
+            )
+        })
+        .collect();
+    let mut decisions = Vec::new();
+    match &scope {
+        MemoryScopeFilter::ProjectOnly(pid) | MemoryScopeFilter::GlobalAndProject(pid) => {
+            if let Ok(decs) = ctx.deps.memory_repo.list_decisions(pid, None, 200).await {
+                decisions.extend(decs);
+            }
+        }
+        MemoryScopeFilter::GlobalOnly => {}
+    }
+    let files = crate::memory_audit_markdown::render_markdown_projection(
+        &memories,
+        &decisions,
+        &project_slugs,
+    );
+    match crate::memory_audit_markdown::write_markdown_projection(
+        &target_dir,
+        &files,
+        memories.len(),
+        decisions.len(),
+    ) {
+        Ok(report) => {
+            emit_ignoring_closed(ctx, ControlEvent::MemoryMarkdownExported { report }).await;
+        }
+        Err(err) => {
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::MemoryOperationFailed {
+                    message: format!("Markdown export failed: {err}"),
+                },
+            )
+            .await;
+        }
+    }
+}
+
+async fn handle_import_memories_markdown_cmd(
+    ctx: &RuntimeCtx,
+    base_dir: Option<PathBuf>,
+    overwrite_conflicts: bool,
+) {
+    let Some(target_dir) = base_dir.or_else(|| ctx.deps.data_dir.clone()) else {
+        emit_ignoring_closed(
+            ctx,
+            ControlEvent::MemoryOperationFailed {
+                message: "No data directory configured for Markdown memory import.".to_owned(),
+            },
+        )
+        .await;
+        return;
+    };
+    let now = unix_timestamp_secs();
+    let mut existing = ctx
+        .deps
+        .memory_repo
+        .list_memories(&MemoryScopeFilter::GlobalOnly, None, true, now, 500)
+        .await
+        .unwrap_or_default();
+    let projects = ctx
+        .deps
+        .projects
+        .list_projects(true)
+        .await
+        .unwrap_or_default();
+    for proj in &projects {
+        if let Ok(pm) = ctx
+            .deps
+            .memory_repo
+            .list_memories(
+                &MemoryScopeFilter::ProjectOnly(proj.id.clone()),
+                None,
+                true,
+                now,
+                500,
+            )
+            .await
+        {
+            existing.extend(pm);
+        }
+    }
+    let plan = match crate::memory_audit_markdown::plan_markdown_import(
+        &target_dir,
+        &existing,
+        overwrite_conflicts,
+        now,
+    ) {
+        Ok(p) => p,
+        Err(err) => {
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::MemoryOperationFailed {
+                    message: format!("Markdown import failed: {err}"),
+                },
+            )
+            .await;
+            return;
+        }
+    };
+
+    let mut created = 0usize;
+    for rec in plan.to_create {
+        if ctx.deps.memory_repo.upsert_memory(rec).await.is_ok() {
+            created += 1;
+        }
+    }
+    let mut updated = 0usize;
+    for rec in plan.to_update {
+        let scope_key = rec.scope_key();
+        let vec_id = memory_vector_id(&rec.id);
+        let _ = ctx
+            .deps
+            .vector_store
+            .delete_vector(&vec_id, &scope_key)
+            .await;
+        if ctx.deps.memory_repo.upsert_memory(rec).await.is_ok() {
+            updated += 1;
+        }
+    }
+    let report = crate::memory_audit_markdown::MarkdownImportReport {
+        base_dir: target_dir,
+        created,
+        updated,
+        unchanged: plan.unchanged_ids.len(),
+        conflicts: plan.conflicts,
+        validation_errors: plan.validation_errors,
+    };
+    emit_ignoring_closed(ctx, ControlEvent::MemoryMarkdownImported { report }).await;
+    handle_list_memories_cmd(ctx, MemoryScopeFilter::GlobalOnly, None, false).await;
+}
+
+async fn handle_rebuild_memory_indexes_cmd(ctx: &RuntimeCtx) {
+    match ctx.deps.memory_repo.rebuild_memory_indexes().await {
+        Ok(indexed_records) => {
+            emit_ignoring_closed(ctx, ControlEvent::MemoryIndexesRebuilt { indexed_records }).await;
+        }
+        Err(err) => {
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::MemoryOperationFailed {
+                    message: format!("Failed to rebuild memory indexes: {err}"),
+                },
+            )
+            .await;
+        }
+    }
 }
 
 async fn handle_set_memory_capture_policy_cmd(ctx: &RuntimeCtx, policy: MemoryCapturePolicy) {
