@@ -24,6 +24,16 @@ fn make_mem(
         id: MemoryId::new(id),
         kind,
         project_id,
+        category: if kind == MemoryKind::Global {
+            kestrel_core::memory::MemoryCategory::Preference
+        } else {
+            kestrel_core::memory::MemoryCategory::ProjectContext
+        },
+        origin: kestrel_core::memory::MemoryOrigin::Explicit,
+        durability: kestrel_core::memory::MemoryDurability::Permanent,
+        confidence: 1.0,
+        revision: 1,
+        source_observation_ids: Vec::new(),
         title: format!("Title {id}"),
         content: content.to_owned(),
         content_sha256: normalize_content_sha256(content),

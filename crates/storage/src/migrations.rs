@@ -6,7 +6,7 @@ use kestrel_core::error::StorageError;
 use rusqlite::Connection;
 
 /// Current SQLite schema version supported by this build.
-pub const CURRENT_DB_SCHEMA_VERSION: u32 = 14;
+pub const CURRENT_DB_SCHEMA_VERSION: u32 = 15;
 
 const MIGRATION_V1_SQL: &str = r#"
 CREATE TABLE providers (
@@ -628,6 +628,49 @@ CREATE TABLE IF NOT EXISTS dismissed_memory_conflicts (
 );
 "#;
 
+const MIGRATION_V15_SQL: &str = r#"
+ALTER TABLE memories ADD COLUMN category TEXT NOT NULL DEFAULT 'project_context';
+ALTER TABLE memories ADD COLUMN origin TEXT NOT NULL DEFAULT 'explicit';
+ALTER TABLE memories ADD COLUMN durability TEXT NOT NULL DEFAULT 'permanent';
+ALTER TABLE memories ADD COLUMN confidence REAL NOT NULL DEFAULT 1.0;
+ALTER TABLE memories ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE memories ADD COLUMN source_observation_ids_json TEXT NOT NULL DEFAULT '[]';
+
+UPDATE memories
+SET category = 'preference'
+WHERE kind = 'global' AND category = 'project_context';
+
+UPDATE memories
+SET durability = 'expirable'
+WHERE expires_at IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS memory_observations (
+    id TEXT PRIMARY KEY,
+    event_type TEXT NOT NULL,
+    scope_kind TEXT NOT NULL,
+    project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+    session_id TEXT,
+    source_ref TEXT NOT NULL,
+    sanitized_content TEXT NOT NULL,
+    content_sha256 TEXT NOT NULL,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'pending',
+    worker_id TEXT,
+    processing_started_at INTEGER,
+    lease_expires_at INTEGER,
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    created_at INTEGER NOT NULL,
+    processed_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_memory_observations_status_lease
+    ON memory_observations(status, lease_expires_at, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_memory_observations_scope_session
+    ON memory_observations(project_id, session_id, status);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_observations_idempotency
+    ON memory_observations(event_type, COALESCE(session_id, ''), content_sha256);
+"#;
+
 pub(crate) fn map_db_err(err: rusqlite::Error) -> StorageError {
     StorageError::Database(err.to_string())
 }
@@ -833,6 +876,15 @@ fn run_migrations(conn: &mut Connection) -> Result<(), StorageError> {
         tx.execute_batch(MIGRATION_V14_SQL).map_err(map_db_err)?;
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (14, ?1)",
+            [applied_at],
+        )
+        .map_err(map_db_err)?;
+    }
+
+    if current_version < 15 {
+        tx.execute_batch(MIGRATION_V15_SQL).map_err(map_db_err)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (15, ?1)",
             [applied_at],
         )
         .map_err(map_db_err)?;

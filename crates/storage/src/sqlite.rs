@@ -23,9 +23,9 @@ use kestrel_core::error::StorageError;
 use kestrel_core::goal_integrity::{GoalContract, GoalContractId};
 use kestrel_core::learn::{Flashcard, LearnNodeKind, LearnNodeMeta, MasteryState, SourceScope};
 use kestrel_core::memory::{
-    DecisionId, DecisionRecord, DecisionStatus, MemoryId, MemoryKind, MemoryRecord,
-    MemoryScopeFilter, decision_vector_id, memory_scope_key, memory_vector_id,
-    validate_decision_record, validate_memory_record,
+    DecisionId, DecisionRecord, DecisionStatus, MemoryCategory, MemoryDurability, MemoryId,
+    MemoryKind, MemoryOrigin, MemoryRecord, MemoryScopeFilter, decision_vector_id,
+    memory_scope_key, memory_vector_id, validate_decision_record, validate_memory_record,
 };
 use kestrel_core::permissions::PermissionAuditEvent;
 use kestrel_core::plan_mode::{ExecutionPlan, PlanId};
@@ -6732,14 +6732,31 @@ fn row_to_memory_record(row: &rusqlite::Row<'_>) -> Result<MemoryRecord, Storage
     let last_used_at: Option<i64> = row.get(12).map_err(map_db_err)?;
     let created_at: i64 = row.get(13).map_err(map_db_err)?;
     let updated_at: i64 = row.get(14).map_err(map_db_err)?;
+    let category_raw: String = row.get(15).map_err(map_db_err)?;
+    let origin_raw: String = row.get(16).map_err(map_db_err)?;
+    let durability_raw: String = row.get(17).map_err(map_db_err)?;
+    let confidence_f64: f64 = row.get(18).map_err(map_db_err)?;
+    let revision_i64: i64 = row.get(19).map_err(map_db_err)?;
+    let obs_ids_json: String = row.get(20).map_err(map_db_err)?;
     let evidence_ref = match evidence_json {
         Some(raw) if !raw.trim().is_empty() => Some(deserialize_json(&raw)?),
         _ => None,
+    };
+    let source_observation_ids: Vec<String> = if obs_ids_json.trim().is_empty() {
+        Vec::new()
+    } else {
+        serde_json::from_str(&obs_ids_json).unwrap_or_default()
     };
     Ok(MemoryRecord {
         id: MemoryId::new(id),
         kind: MemoryKind::parse_db(&kind_raw),
         project_id: project_id.map(ProjectId::new),
+        category: MemoryCategory::parse_db(&category_raw),
+        origin: MemoryOrigin::parse_db(&origin_raw),
+        durability: MemoryDurability::parse_db(&durability_raw),
+        confidence: (confidence_f64 as f32).clamp(0.0, 1.0),
+        revision: u32::try_from(revision_i64.max(1)).unwrap_or(u32::MAX),
+        source_observation_ids,
         title,
         content,
         content_sha256,
@@ -6792,12 +6809,14 @@ fn handle_upsert_memory(conn: &Connection, record: MemoryRecord) -> Result<(), S
         Some(ev) => Some(serialize_json(ev)?),
         None => None,
     };
+    let obs_ids_json = serialize_json(&record.source_observation_ids)?;
     conn.execute(
         "INSERT INTO memories (
             id, kind, project_id, title, content, content_sha256, source_ref,
             evidence_ref_json, pinned, conflict_group_id, expires_at,
-            access_count, last_used_at, created_at, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+            access_count, last_used_at, created_at, updated_at,
+            category, origin, durability, confidence, revision, source_observation_ids_json
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
         ON CONFLICT(id) DO UPDATE SET
             kind = excluded.kind,
             project_id = excluded.project_id,
@@ -6811,7 +6830,13 @@ fn handle_upsert_memory(conn: &Connection, record: MemoryRecord) -> Result<(), S
             expires_at = excluded.expires_at,
             access_count = excluded.access_count,
             last_used_at = excluded.last_used_at,
-            updated_at = excluded.updated_at",
+            updated_at = excluded.updated_at,
+            category = excluded.category,
+            origin = excluded.origin,
+            durability = excluded.durability,
+            confidence = excluded.confidence,
+            revision = excluded.revision,
+            source_observation_ids_json = excluded.source_observation_ids_json",
         params![
             record.id.as_str(),
             record.kind.as_str(),
@@ -6828,6 +6853,12 @@ fn handle_upsert_memory(conn: &Connection, record: MemoryRecord) -> Result<(), S
             record.last_used_at,
             record.created_at,
             record.updated_at,
+            record.category.as_str(),
+            record.origin.as_str(),
+            record.durability.as_str(),
+            f64::from(record.confidence),
+            i64::from(record.revision),
+            obs_ids_json,
         ],
     )
     .map_err(map_db_err)?;
@@ -6842,7 +6873,8 @@ fn handle_get_memory(
         .prepare(
             "SELECT id, kind, project_id, title, content, content_sha256, source_ref,
                     evidence_ref_json, pinned, conflict_group_id, expires_at,
-                    access_count, last_used_at, created_at, updated_at
+                    access_count, last_used_at, created_at, updated_at,
+                    category, origin, durability, confidence, revision, source_observation_ids_json
              FROM memories WHERE id = ?1",
         )
         .map_err(map_db_err)?;
@@ -6867,7 +6899,8 @@ fn handle_list_memories(
     let mut out = Vec::new();
     let base_select = "SELECT m.id, m.kind, m.project_id, m.title, m.content, m.content_sha256, m.source_ref, \
         m.evidence_ref_json, m.pinned, m.conflict_group_id, m.expires_at, \
-        m.access_count, m.last_used_at, m.created_at, m.updated_at";
+        m.access_count, m.last_used_at, m.created_at, m.updated_at, \
+        m.category, m.origin, m.durability, m.confidence, m.revision, m.source_observation_ids_json";
     let (scope_where, scope_pid): (&str, Option<&str>) = match scope {
         MemoryScopeFilter::GlobalOnly => ("m.project_id IS NULL", None),
         MemoryScopeFilter::ProjectOnly(pid) => ("m.project_id = ?1", Some(pid.as_str())),

@@ -631,6 +631,7 @@ async fn toml_settings_atomic_roundtrip_reset_and_rejects_corrupt_or_future_sche
         auto_model_routing: true,
         auto_routing_strategy: kestrel_core::routing::RoutingStrategy::FastestCascade,
         memory_capture_policy: kestrel_core::memory::MemoryCapturePolicy::AutoWithBadge,
+        memory_settings: kestrel_core::memory::MemoryRuntimeSettings::default(),
         accent_color: kestrel_core::domain::AccentColor::SlateBlue,
         reading_width: kestrel_core::domain::ReadingWidth::Comfortable,
         web_search_config: None,

@@ -49,6 +49,16 @@ fn mem(
         id: MemoryId::new(id),
         kind,
         project_id,
+        category: if kind == MemoryKind::Global {
+            kestrel_core::memory::MemoryCategory::Preference
+        } else {
+            kestrel_core::memory::MemoryCategory::ProjectContext
+        },
+        origin: kestrel_core::memory::MemoryOrigin::Explicit,
+        durability: kestrel_core::memory::MemoryDurability::Permanent,
+        confidence: 1.0,
+        revision: 1,
+        source_observation_ids: Vec::new(),
         title: title.into(),
         content: content.into(),
         content_sha256: normalize_content_sha256(content),
@@ -265,4 +275,33 @@ async fn dismissed_conflict_pair_persists_across_reopen() {
         reopened.list_dismissed_conflicts().await.unwrap(),
         vec![pair]
     );
+}
+
+#[tokio::test]
+async fn migration_v15_persists_category_origin_durability_confidence_and_revision() {
+    const { assert!(CURRENT_DB_SCHEMA_VERSION >= 15) };
+    let (_dir, store) = open_store().await;
+    let mut rec = mem(
+        "m-v15",
+        MemoryKind::Global,
+        None,
+        "GPU hardware",
+        "Uses AMD RX 7600 8 GB VRAM on Linux",
+        Some(EvidenceRef::UserConfirmed),
+    );
+    rec.category = kestrel_core::memory::MemoryCategory::TechnicalContext;
+    rec.origin = kestrel_core::memory::MemoryOrigin::Explicit;
+    rec.durability = kestrel_core::memory::MemoryDurability::Permanent;
+    rec.confidence = 0.95;
+    rec.revision = 3;
+    rec.source_observation_ids = vec!["obs-1".to_owned(), "obs-2".to_owned()];
+
+    store.upsert_memory(rec.clone()).await.unwrap();
+    let loaded = store.get_memory(&rec.id).await.unwrap().unwrap();
+    assert_eq!(loaded.category, rec.category);
+    assert_eq!(loaded.origin, rec.origin);
+    assert_eq!(loaded.durability, rec.durability);
+    assert!((loaded.confidence - 0.95).abs() < 1e-5);
+    assert_eq!(loaded.revision, 3);
+    assert_eq!(loaded.source_observation_ids, rec.source_observation_ids);
 }

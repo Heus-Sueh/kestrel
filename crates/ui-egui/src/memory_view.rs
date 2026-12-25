@@ -343,6 +343,16 @@ fn render_memories_tab(
                     } else {
                         active_project.cloned()
                     },
+                    category: if is_global {
+                        kestrel_core::memory::MemoryCategory::Preference
+                    } else {
+                        kestrel_core::memory::MemoryCategory::ProjectContext
+                    },
+                    origin: kestrel_core::memory::MemoryOrigin::Explicit,
+                    durability: kestrel_core::memory::MemoryDurability::Permanent,
+                    confidence: 1.0,
+                    revision: 1,
+                    source_observation_ids: Vec::new(),
                     title: state.memory_draft_title.trim().to_owned(),
                     content_sha256: normalize_content_sha256(&content),
                     content,

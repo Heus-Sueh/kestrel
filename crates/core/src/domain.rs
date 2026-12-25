@@ -407,6 +407,9 @@ pub struct AppSettings {
     /// Capture policy for M13 durable memories (`ask` default, `auto_with_badge`, `off`).
     #[serde(default)]
     pub memory_capture_policy: crate::memory::MemoryCapturePolicy,
+    /// Hybrid memory runtime configuration (session candidate cap, lifecycle observation, consolidation).
+    #[serde(default)]
+    pub memory_settings: crate::memory::MemoryRuntimeSettings,
     /// Accent color preset or custom `#RRGGBB` hex (`Task 97440`).
     #[serde(default)]
     pub accent_color: AccentColor,
@@ -479,6 +482,7 @@ impl Default for AppSettings {
             auto_model_routing: false,
             auto_routing_strategy: crate::routing::RoutingStrategy::LocalFirst,
             memory_capture_policy: crate::memory::MemoryCapturePolicy::Ask,
+            memory_settings: crate::memory::MemoryRuntimeSettings::default(),
             accent_color: AccentColor::SlateBlue,
             reading_width: ReadingWidth::Comfortable,
             web_search_config: None,

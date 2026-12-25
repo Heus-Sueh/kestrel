@@ -1735,6 +1735,9 @@ struct RuntimeCtx {
     /// M13: In-memory `Ask`-mode candidate queue tagged with `(project_id, conversation_id)`.
     /// Never persisted to SQLite and dropped cleanly on restart.
     pending_memory_candidates: Arc<StdMutex<Vec<MemoryCandidate>>>,
+    /// Task 59317: Count of automatic/inferred memory candidates queued per session (explicit
+    /// requests bypass this cap).
+    auto_memory_candidates_per_session: Arc<StdMutex<HashMap<ConversationId, usize>>>,
     /// M13: Last failed tool call per conversation (`(qualified_name, short_error)`) for
     /// deterministic `erro -> correção` verified episodic capture.
     last_failed_tool_by_conv: Arc<StdMutex<HashMap<ConversationId, (String, String)>>>,
@@ -1793,6 +1796,7 @@ async fn run_event_loop(
         evidence_ledger,
         learn_store,
         pending_memory_candidates: Arc::new(StdMutex::new(Vec::new())),
+        auto_memory_candidates_per_session: Arc::new(StdMutex::new(HashMap::new())),
         last_failed_tool_by_conv: Arc::new(StdMutex::new(HashMap::new())),
         harness_overrides: Arc::new(StdMutex::new(HashMap::new())),
         model_compat_registry: Arc::new({
@@ -6652,11 +6656,12 @@ async fn handle_send_message_with_images_cmd(
     }
     conv.active_leaf_message_id = Some(user_msg.id.clone());
 
-    // M13: deterministic capture of explicit standing preferences (preferred name, response
-    // language). Persisted chats only: Temporary Chat uses `handle_send_ephemeral_message_cmd`.
-    maybe_capture_explicit_preferences(
+    // Task 59317 Phase 1: deterministic utterance classifier (no LLM call; semantic extraction
+    // stays off until Phase 3). Persisted chats only: Temporary Chat uses ephemeral handler.
+    maybe_capture_explicit_utterances(
         ctx,
         settings.memory_capture_policy,
+        &settings.memory_settings,
         conv.project_id.clone(),
         &conv.id,
         &user_msg.id,
@@ -12886,6 +12891,12 @@ async fn maybe_capture_verified_episodic(
                 kind: MemoryKind::Episodic,
                 project_id,
                 conversation_id,
+                category: crate::memory::MemoryCategory::ProjectContext,
+                origin: crate::memory::MemoryOrigin::Inferred,
+                durability: crate::memory::MemoryDurability::Permanent,
+                confidence: 0.9,
+                is_explicit_request: false,
+                supersedes_memory_id: None,
                 title,
                 content,
                 source_ref,
@@ -12902,6 +12913,12 @@ async fn maybe_capture_verified_episodic(
                 id: MemoryId::new_ulid(),
                 kind: MemoryKind::Episodic,
                 project_id,
+                category: crate::memory::MemoryCategory::ProjectContext,
+                origin: crate::memory::MemoryOrigin::Inferred,
+                durability: crate::memory::MemoryDurability::Permanent,
+                confidence: 0.9,
+                revision: 1,
+                source_observation_ids: Vec::new(),
                 title,
                 content_sha256: normalize_content_sha256(&content),
                 content,
@@ -13144,12 +13161,18 @@ async fn handle_delete_decision_cmd(ctx: &RuntimeCtx, id: DecisionId) {
     }
 }
 
-/// Queues (`Ask`) or persists (`AutoWithBadge`) explicit user preferences detected in `text`.
-/// Candidates are tagged with `(project_id, conversation_id)` but are stored as `Global` memories
-/// on approval (preferred name / language are personal, not project facts).
-async fn maybe_capture_explicit_preferences(
+/// Queues (`Ask`) or persists (`AutoWithBadge`) deterministic candidates from `text` using
+/// [`crate::memory::classify_memory_utterance`].
+///
+/// - Explicit save requests & corrections bypass `max_auto_candidates_per_session`, take priority,
+///   and update equivalent existing memories (incrementing `revision`) instead of duplicating.
+/// - Automatic candidates obey `max_auto_candidates_per_session` (default `2`).
+/// - `TaskInstruction`, `TemporaryContext`, `QuotedOrExample`, and `Ambiguous` are never
+///   persisted deterministically.
+async fn maybe_capture_explicit_utterances(
     ctx: &RuntimeCtx,
     policy: MemoryCapturePolicy,
+    mem_settings: &crate::memory::MemoryRuntimeSettings,
     project_id: Option<ProjectId>,
     conversation_id: &ConversationId,
     message_id: &MessageId,
@@ -13160,11 +13183,75 @@ async fn maybe_capture_explicit_preferences(
     }
     let source_ref = format!("conv:{conversation_id}:msg:{message_id}");
     let now = unix_timestamp_secs();
-    for pref in crate::memory::detect_explicit_preferences(text) {
+    let mut analyses = crate::memory::classify_memory_utterance(text);
+    // Prioritize explicit save requests & corrections ahead of regular candidates.
+    analyses.sort_by_key(|a| !a.is_explicit_save_request);
+
+    let scope_filter = match &project_id {
+        Some(pid) => MemoryScopeFilter::GlobalAndProject(pid.clone()),
+        None => MemoryScopeFilter::GlobalOnly,
+    };
+    let existing = ctx
+        .deps
+        .memory_repo
+        .list_memories(&scope_filter, None, false, now, 200)
+        .await
+        .unwrap_or_default();
+
+    for analysis in analyses {
+        if !analysis.is_persistable_candidate() {
+            continue;
+        }
+        let Some(category) = analysis.suggested_category else {
+            continue;
+        };
+        // Project-scoped context requires an active project; never leak it into Global.
+        let (kind, storage_project_id) = match analysis.suggested_scope {
+            crate::memory::MemoryScope::Project => match project_id.clone() {
+                Some(pid) => (MemoryKind::Project, Some(pid)),
+                None => continue,
+            },
+            crate::memory::MemoryScope::Global => (MemoryKind::Global, None),
+        };
+        let content: String = analysis
+            .clause
+            .chars()
+            .take(crate::memory::MEMORY_CONTENT_MAX_CHARS)
+            .collect();
+        let title = analysis.build_title();
+        let sha = normalize_content_sha256(&content);
+
+        // Enforce per-session cap ONLY on non-explicit-save candidates.
+        if !analysis.is_explicit_save_request {
+            let cap = mem_settings.max_auto_candidates_per_session;
+            let current_count = ctx
+                .auto_memory_candidates_per_session
+                .lock()
+                .ok()
+                .and_then(|m| m.get(conversation_id).copied())
+                .unwrap_or(0);
+            if current_count >= cap {
+                continue;
+            }
+        }
+
+        // Check if an equivalent memory already exists in the same scope + category.
+        let existing_match = existing.iter().find(|m| {
+            m.project_id == storage_project_id
+                && m.kind == kind
+                && (m.content_sha256 == sha
+                    || (m.category == category
+                        && analysis.is_explicit_save_request
+                        && m.content.eq_ignore_ascii_case(&content)))
+        });
+
         match policy {
             MemoryCapturePolicy::Off => {}
             MemoryCapturePolicy::Ask => {
-                let sha = normalize_content_sha256(&pref.content);
+                // Skip exact-duplicate already stored when not an explicit update.
+                if existing_match.is_some() && !analysis.is_explicit_save_request {
+                    continue;
+                }
                 let duplicate = ctx.pending_memory_candidates.lock().is_ok_and(|q| {
                     q.iter().any(|c| {
                         c.project_id == project_id
@@ -13177,15 +13264,26 @@ async fn maybe_capture_explicit_preferences(
                 }
                 let candidate = MemoryCandidate {
                     id: crate::domain::new_ulid(),
-                    kind: MemoryKind::Global,
+                    kind,
                     project_id: project_id.clone(),
                     conversation_id: Some(conversation_id.clone()),
-                    title: pref.title,
-                    content: pref.content,
+                    category,
+                    origin: analysis.origin,
+                    durability: analysis.durability,
+                    confidence: analysis.confidence,
+                    is_explicit_request: analysis.is_explicit_save_request,
+                    supersedes_memory_id: existing_match.map(|m| m.id.clone()),
+                    title,
+                    content,
                     source_ref: source_ref.clone(),
                     evidence_ref: None,
                     created_at: now,
                 };
+                if !analysis.is_explicit_save_request
+                    && let Ok(mut counts) = ctx.auto_memory_candidates_per_session.lock()
+                {
+                    *counts.entry(conversation_id.clone()).or_insert(0) += 1;
+                }
                 if let Ok(mut q) = ctx.pending_memory_candidates.lock() {
                     q.push(candidate.clone());
                 }
@@ -13193,23 +13291,48 @@ async fn maybe_capture_explicit_preferences(
                     .await;
             }
             MemoryCapturePolicy::AutoWithBadge => {
-                let record = MemoryRecord {
-                    id: MemoryId::new_ulid(),
-                    kind: MemoryKind::Global,
-                    project_id: None,
-                    title: pref.title,
-                    content_sha256: normalize_content_sha256(&pref.content),
-                    content: pref.content,
-                    source_ref: source_ref.clone(),
-                    evidence_ref: None,
-                    pinned: false,
-                    conflict_group_id: None,
-                    expires_at: None,
-                    access_count: 0,
-                    last_used_at: None,
-                    created_at: now,
-                    updated_at: now,
+                let record = if let Some(prev) = existing_match {
+                    let mut updated = prev.clone();
+                    updated.title = title;
+                    updated.content = content;
+                    updated.content_sha256 = sha;
+                    updated.category = category;
+                    updated.origin = analysis.origin;
+                    updated.confidence = analysis.confidence;
+                    updated.revision = prev.revision.saturating_add(1);
+                    updated.source_ref = source_ref.clone();
+                    updated.updated_at = now;
+                    updated
+                } else {
+                    MemoryRecord {
+                        id: MemoryId::new_ulid(),
+                        kind,
+                        project_id: storage_project_id,
+                        category,
+                        origin: analysis.origin,
+                        durability: analysis.durability,
+                        confidence: analysis.confidence,
+                        revision: 1,
+                        source_observation_ids: Vec::new(),
+                        title,
+                        content_sha256: sha,
+                        content,
+                        source_ref: source_ref.clone(),
+                        evidence_ref: None,
+                        pinned: false,
+                        conflict_group_id: None,
+                        expires_at: None,
+                        access_count: 0,
+                        last_used_at: None,
+                        created_at: now,
+                        updated_at: now,
+                    }
                 };
+                if !analysis.is_explicit_save_request
+                    && let Ok(mut counts) = ctx.auto_memory_candidates_per_session.lock()
+                {
+                    *counts.entry(conversation_id.clone()).or_insert(0) += 1;
+                }
                 match ctx.deps.memory_repo.upsert_memory(record.clone()).await {
                     Ok(()) => {
                         emit_ignoring_closed(ctx, ControlEvent::MemoryAutoSaved { record }).await;
@@ -13261,22 +13384,44 @@ async fn handle_approve_memory_candidate_cmd(
     } else {
         cand.project_id.clone()
     };
-    let record = MemoryRecord {
-        id: MemoryId::new_ulid(),
-        kind: cand.kind,
-        project_id: stored_project_id,
-        title: cand.title,
-        content_sha256: normalize_content_sha256(&cand.content),
-        content: cand.content,
-        source_ref: cand.source_ref,
-        evidence_ref: cand.evidence_ref,
-        pinned: false,
-        conflict_group_id: None,
-        expires_at: None,
-        access_count: 0,
-        last_used_at: None,
-        created_at: now,
-        updated_at: now,
+    let record = if let Some(ref existing_id) = cand.supersedes_memory_id
+        && let Ok(Some(mut prev)) = ctx.deps.memory_repo.get_memory(existing_id).await
+    {
+        prev.title = cand.title;
+        prev.content_sha256 = normalize_content_sha256(&cand.content);
+        prev.content = cand.content;
+        prev.category = cand.category;
+        prev.origin = crate::memory::MemoryOrigin::Explicit;
+        prev.durability = cand.durability;
+        prev.confidence = cand.confidence.clamp(0.0, 1.0);
+        prev.revision = prev.revision.saturating_add(1);
+        prev.source_ref = cand.source_ref;
+        prev.updated_at = now;
+        prev
+    } else {
+        MemoryRecord {
+            id: MemoryId::new_ulid(),
+            kind: cand.kind,
+            project_id: stored_project_id,
+            category: cand.category,
+            origin: crate::memory::MemoryOrigin::Explicit,
+            durability: cand.durability,
+            confidence: cand.confidence.clamp(0.0, 1.0),
+            revision: 1,
+            source_observation_ids: Vec::new(),
+            title: cand.title,
+            content_sha256: normalize_content_sha256(&cand.content),
+            content: cand.content,
+            source_ref: cand.source_ref,
+            evidence_ref: cand.evidence_ref,
+            pinned: false,
+            conflict_group_id: None,
+            expires_at: None,
+            access_count: 0,
+            last_used_at: None,
+            created_at: now,
+            updated_at: now,
+        }
     };
     if let Err(err) = ctx.deps.memory_repo.upsert_memory(record).await {
         emit_ignoring_closed(
@@ -13445,6 +13590,16 @@ async fn handle_save_message_to_memory_cmd(
         id: MemoryId::new_ulid(),
         kind,
         project_id,
+        category: if kind == MemoryKind::Project {
+            crate::memory::MemoryCategory::ProjectContext
+        } else {
+            crate::memory::MemoryCategory::Preference
+        },
+        origin: crate::memory::MemoryOrigin::Explicit,
+        durability: crate::memory::MemoryDurability::Permanent,
+        confidence: 1.0,
+        revision: 1,
+        source_observation_ids: Vec::new(),
         title: trimmed_title,
         content_sha256: normalize_content_sha256(&trimmed_content),
         content: trimmed_content,

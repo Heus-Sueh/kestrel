@@ -111,7 +111,75 @@ impl fmt::Display for DecisionId {
     }
 }
 
-/// Closed category of durable memory entries stored in SQLite `memories`.
+/// Default conservative cap on *automatic / inferred* memory candidates queued per session.
+/// Explicit memory save requests and user corrections bypass this cap.
+pub const DEFAULT_MAX_AUTO_CANDIDATES_PER_SESSION: usize = 2;
+
+/// Default observation count threshold triggering deferred background consolidation.
+pub const DEFAULT_CONSOLIDATION_OBSERVATION_THRESHOLD: usize = 8;
+
+/// Default lease duration (seconds) before an in-flight observation is considered stale and recovered.
+pub const DEFAULT_OBSERVATION_LEASE_SECS: i64 = 120;
+
+/// Runtime configuration governing M13 / Task 59317 hybrid memory capture and consolidation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryRuntimeSettings {
+    /// Conservative cap on automatic / inferred candidates per session (explicit requests bypass).
+    #[serde(default = "default_max_auto_candidates")]
+    pub max_auto_candidates_per_session: usize,
+    /// When `true`, captures sanitized lifecycle observations into SQLite without extra LLM calls.
+    #[serde(default = "default_true_flag")]
+    pub auto_observe_lifecycle: bool,
+    /// When `true`, runs deferred background consolidation automatically on threshold/idle/session-end.
+    #[serde(default)]
+    pub auto_consolidation_enabled: bool,
+    /// When `true`, allows bounded semantic extraction during deferred consolidation (never per-turn).
+    #[serde(default)]
+    pub semantic_extraction_enabled: bool,
+    /// Number of pending observations before triggering an automatic background consolidation pass.
+    #[serde(default = "default_consolidation_threshold")]
+    pub consolidation_observation_threshold: usize,
+    /// Lease timeout in seconds for recovering stalled `processing` observations.
+    #[serde(default = "default_observation_lease_secs")]
+    pub observation_lease_secs: i64,
+}
+
+const fn default_max_auto_candidates() -> usize {
+    DEFAULT_MAX_AUTO_CANDIDATES_PER_SESSION
+}
+
+const fn default_true_flag() -> bool {
+    true
+}
+
+const fn default_consolidation_threshold() -> usize {
+    DEFAULT_CONSOLIDATION_OBSERVATION_THRESHOLD
+}
+
+const fn default_observation_lease_secs() -> i64 {
+    DEFAULT_OBSERVATION_LEASE_SECS
+}
+
+impl Default for MemoryRuntimeSettings {
+    fn default() -> Self {
+        Self {
+            max_auto_candidates_per_session: DEFAULT_MAX_AUTO_CANDIDATES_PER_SESSION,
+            auto_observe_lifecycle: true,
+            auto_consolidation_enabled: false,
+            semantic_extraction_enabled: false,
+            consolidation_observation_threshold: DEFAULT_CONSOLIDATION_OBSERVATION_THRESHOLD,
+            observation_lease_secs: DEFAULT_OBSERVATION_LEASE_SECS,
+        }
+    }
+}
+
+/// Closed storage kind of durable memory entries in SQLite `memories`.
+///
+/// - `Global`: durable user-wide memory (`project_id == None`, `scope == MemoryScope::Global`).
+/// - `Project`: durable project-scoped memory (`project_id == Some(_)`, `scope == MemoryScope::Project`).
+/// - `Episodic`: **verified execution lesson** (`error -> verified fix` backed by a verifiable
+///   [`EvidenceRef`], persisted durably in Global or Project scope; strictly distinct from
+///   `TemporaryChat`, which never reads or writes any memory).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MemoryKind {
@@ -223,12 +291,187 @@ pub enum MemoryScopeFilter {
     GlobalAndProject(ProjectId),
 }
 
+/// Semantic category of a **persisted** memory entry.
+///
+/// Note: `TemporaryContext` is intentionally excluded here — temporary context is a
+/// classification outcome ([`UtteranceClass::TemporaryContext`]) and is never persisted as a
+/// permanent category.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryCategory {
+    Preference,
+    Instruction,
+    PersonalFact,
+    TechnicalContext,
+    #[default]
+    ProjectContext,
+}
+
+impl MemoryCategory {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Preference => "preference",
+            Self::Instruction => "instruction",
+            Self::PersonalFact => "personal_fact",
+            Self::TechnicalContext => "technical_context",
+            Self::ProjectContext => "project_context",
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Preference => "Preference",
+            Self::Instruction => "Instruction",
+            Self::PersonalFact => "Personal fact",
+            Self::TechnicalContext => "Technical context",
+            Self::ProjectContext => "Project context",
+        }
+    }
+
+    #[must_use]
+    pub fn parse_db(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "preference" => Self::Preference,
+            "instruction" => Self::Instruction,
+            "personal_fact" => Self::PersonalFact,
+            "technical_context" => Self::TechnicalContext,
+            _ => Self::ProjectContext,
+        }
+    }
+}
+
+/// Provenance origin separating user-declared knowledge from model/system-inferred knowledge.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryOrigin {
+    /// Explicitly declared, requested via `/remember` or natural-language save request, or manually edited.
+    #[default]
+    Explicit,
+    /// Proposed by automated pattern analysis, lifecycle consolidation, or semantic extraction.
+    Inferred,
+}
+
+impl MemoryOrigin {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Explicit => "explicit",
+            Self::Inferred => "inferred",
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Explicit => "Explicit",
+            Self::Inferred => "Inferred",
+        }
+    }
+
+    #[must_use]
+    pub fn parse_db(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "inferred" => Self::Inferred,
+            _ => Self::Explicit,
+        }
+    }
+}
+
+/// Authority scope separating user-global knowledge from project-confined knowledge.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryScope {
+    Global,
+    #[default]
+    Project,
+}
+
+impl MemoryScope {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Global => "global",
+            Self::Project => "project",
+        }
+    }
+
+    #[must_use]
+    pub fn parse_db(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "global" => Self::Global,
+            _ => Self::Project,
+        }
+    }
+}
+
+/// Intended persistence lifetime of a classified or stored memory item.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryDurability {
+    /// Durable until explicitly updated, superseded, or deleted.
+    #[default]
+    Permanent,
+    /// Durable with a bounded TTL (`expires_at` MUST be set).
+    Expirable,
+    /// Transitory context for the current turn/session only (MUST NOT be persisted in `memories`).
+    SessionTemporary,
+}
+
+impl MemoryDurability {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Permanent => "permanent",
+            Self::Expirable => "expirable",
+            Self::SessionTemporary => "session_temporary",
+        }
+    }
+
+    #[must_use]
+    pub fn parse_db(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "expirable" => Self::Expirable,
+            "session_temporary" => Self::SessionTemporary,
+            _ => Self::Permanent,
+        }
+    }
+}
+
+const fn default_confidence() -> f32 {
+    1.0
+}
+
+const fn default_revision() -> u32 {
+    1
+}
+
 /// Durable memory entry persisted in SQLite `memories`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// ### Revision Semantics
+/// - `revision` starts at `1` when a memory is first created.
+/// - Every content, category, origin, or paraphrase-consolidation update increments `revision`
+///   monotonically by `1`.
+/// - Explicit Markdown -> SQLite imports compare the exported `revision` against SQLite's current
+///   `revision` to detect external/concurrent edits without silent overwrites.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MemoryRecord {
     pub id: MemoryId,
     pub kind: MemoryKind,
     pub project_id: Option<ProjectId>,
+    #[serde(default)]
+    pub category: MemoryCategory,
+    #[serde(default)]
+    pub origin: MemoryOrigin,
+    #[serde(default)]
+    pub durability: MemoryDurability,
+    #[serde(default = "default_confidence")]
+    pub confidence: f32,
+    #[serde(default = "default_revision")]
+    pub revision: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_observation_ids: Vec<String>,
     pub title: String,
     pub content: String,
     pub content_sha256: String,
@@ -248,6 +491,16 @@ impl MemoryRecord {
     #[must_use]
     pub fn is_expired(&self, now: i64) -> bool {
         !self.pinned && self.expires_at.is_some_and(|exp| exp <= now)
+    }
+
+    /// Returns the authority scope (`Global` vs `Project`) derived from `project_id`.
+    #[must_use]
+    pub const fn scope(&self) -> MemoryScope {
+        if self.project_id.is_some() {
+            MemoryScope::Project
+        } else {
+            MemoryScope::Global
+        }
     }
 
     /// Returns the `VectorStore` isolation key owning this record.
@@ -275,12 +528,24 @@ pub struct DecisionRecord {
 
 /// Unapproved memory candidate held strictly in runtime RAM under [`MemoryCapturePolicy::Ask`].
 /// Tagged with `(project_id, conversation_id)` so switching projects never leaks candidates.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MemoryCandidate {
     pub id: String,
     pub kind: MemoryKind,
     pub project_id: Option<ProjectId>,
     pub conversation_id: Option<ConversationId>,
+    #[serde(default)]
+    pub category: MemoryCategory,
+    #[serde(default)]
+    pub origin: MemoryOrigin,
+    #[serde(default)]
+    pub durability: MemoryDurability,
+    #[serde(default = "default_confidence")]
+    pub confidence: f32,
+    #[serde(default)]
+    pub is_explicit_request: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes_memory_id: Option<MemoryId>,
     pub title: String,
     pub content: String,
     pub source_ref: String,
@@ -288,7 +553,7 @@ pub struct MemoryCandidate {
     pub created_at: i64,
 }
 
-/// Typed validation errors protecting M13 memory invariants.
+/// Typed validation errors protecting M13 / Task 59317 memory invariants.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum MemoryValidationError {
     #[error("memory title cannot be empty")]
@@ -309,77 +574,332 @@ pub enum MemoryValidationError {
     UnverifiedEpisodicEvidence { reason: String },
     #[error("FileExists evidence requires a project_id workspace scope")]
     FileExistsWithoutProject,
+    #[error("memory confidence must be finite and within [0.0, 1.0]")]
+    InvalidConfidence,
+    #[error("memory revision must be >= 1")]
+    InvalidRevision,
+    #[error("session-temporary context cannot be persisted as durable memory")]
+    SessionTemporaryCannotPersist,
+    #[error("expirable memory requires an expires_at timestamp")]
+    ExpirableRequiresTimestamp,
 }
 
-/// Durable-intent markers (EN + PT-BR) that turn a style directive into a standing preference.
-const PREFERENCE_DURABLE_MARKERS: &[&str] = &[
+/// Classification outcome produced by [`classify_memory_utterance`].
+///
+/// Explicitly distinct from [`MemoryCategory`]: temporary instructions, temporary context,
+/// quotations/examples, and ambiguous utterances never map directly to a persistent category.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UtteranceClass {
+    /// Explicit save/remember request (highest priority; bypasses auto-candidate session caps).
+    ExplicitMemoryRequest,
+    /// Standing personal or usage preference candidate.
+    PreferenceCandidate,
+    /// Standing cross-session instruction candidate.
+    DurableInstructionCandidate,
+    /// Instruction scoped strictly to the current task/example (never persisted).
+    TaskInstruction,
+    /// Explicit correction of previously stored fact/preference.
+    Correction,
+    /// Stable personal or technical factual statement.
+    FactualStatement,
+    /// Convention, architecture, or stack fact scoped to the active project.
+    ProjectContext,
+    /// Explicit negation of a preference (e.g. "não quero que você sempre responda em inglês").
+    PreferenceNegation,
+    /// Transitory context not persisted by default.
+    TemporaryContext,
+    /// Quoted text, code snippet, example, or hypothetical (never persisted).
+    QuotedOrExample,
+    /// Contains preference/directive cues without sufficient evidence of durability; routed to
+    /// semantic extraction or explicit review rather than decided lexically.
+    Ambiguous,
+}
+
+/// Deterministic analysis of one utterance clause produced by [`classify_memory_utterance`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct UtteranceAnalysis {
+    pub clause: String,
+    pub class: UtteranceClass,
+    pub suggested_category: Option<MemoryCategory>,
+    pub suggested_scope: MemoryScope,
+    pub durability: MemoryDurability,
+    pub origin: MemoryOrigin,
+    pub negated_subject: Option<String>,
+    pub is_explicit_save_request: bool,
+    pub confidence: f32,
+}
+
+impl UtteranceAnalysis {
+    /// Returns `true` when this deterministic classification is actionable as a durable candidate
+    /// (never true for `TaskInstruction`, `TemporaryContext`, `QuotedOrExample`, or `Ambiguous`).
+    #[must_use]
+    pub const fn is_persistable_candidate(&self) -> bool {
+        self.suggested_category.is_some()
+            && !matches!(self.durability, MemoryDurability::SessionTemporary)
+            && matches!(
+                self.class,
+                UtteranceClass::ExplicitMemoryRequest
+                    | UtteranceClass::PreferenceCandidate
+                    | UtteranceClass::DurableInstructionCandidate
+                    | UtteranceClass::Correction
+                    | UtteranceClass::FactualStatement
+                    | UtteranceClass::ProjectContext
+                    | UtteranceClass::PreferenceNegation
+            )
+    }
+
+    /// Generates a concise, human-readable candidate title reflecting the classification.
+    #[must_use]
+    pub fn build_title(&self) -> String {
+        let prefix = match self.class {
+            UtteranceClass::ExplicitMemoryRequest => "Remembered",
+            UtteranceClass::Correction => "Correction",
+            UtteranceClass::PreferenceNegation => "Avoid preference",
+            UtteranceClass::ProjectContext => "Project context",
+            UtteranceClass::FactualStatement => match self.suggested_category {
+                Some(MemoryCategory::TechnicalContext) => "Technical context",
+                _ => "Personal fact",
+            },
+            UtteranceClass::DurableInstructionCandidate => "Standing instruction",
+            UtteranceClass::PreferenceCandidate => "Preference",
+            _ => "Memory",
+        };
+        let snippet: String = self.clause.chars().take(64).collect();
+        format!("{prefix}: {snippet}")
+            .chars()
+            .take(MEMORY_TITLE_MAX_CHARS)
+            .collect()
+    }
+}
+
+const EXPLICIT_SAVE_CUES: &[&str] = &[
+    "lembre-se de que",
+    "lembre-se que",
+    "lembre que",
+    "lembra que",
+    "guarde que",
+    "salve que",
+    "anote que",
+    "memorize que",
+    "remember that",
+    "please remember",
+    "save that",
+    "keep in mind that",
+    "note that i",
+];
+
+const CORRECTION_CUES: &[&str] = &[
+    "na verdade,",
+    "na verdade ",
+    "corrija isso",
+    "correção:",
+    "correcao:",
+    "mudei para",
+    "agora uso",
+    "actually,",
+    "correction:",
+    "i switched to",
+    "update my preference",
+];
+
+const QUOTED_OR_HYPOTHETICAL_CUES: &[&str] = &[
+    "por exemplo:",
+    "por exemplo,",
+    "ex:",
+    "ex.:",
+    "example:",
+    "for example",
+    "e.g.",
+    "suponha que",
+    "imagine que",
+    "digamos que",
+    "se eu dissesse",
+    "se alguém disser",
+    "se alguem disser",
+    "hipoteticamente",
+    "suppose ",
+    "hypothetically",
+    "if someone says",
+    "if i said",
+];
+
+const TASK_SCOPE_CUES: &[&str] = &[
+    "neste exemplo",
+    "nesse exemplo",
+    "nesta tarefa",
+    "nessa tarefa",
+    "neste exercício",
+    "neste exercicio",
+    "nesta resposta",
+    "nesta pergunta",
+    "só hoje",
+    "so hoje",
+    "só agora",
+    "so agora",
+    "neste teste",
+    "for this example",
+    "in this example",
+    "for this task",
+    "in this task",
+    "in this reply",
+    "for this response",
+    "just this once",
+    "only here",
+];
+
+const PROJECT_SCOPE_CUES: &[&str] = &[
+    "neste projeto",
+    "nesse projeto",
+    "aqui no projeto",
+    "neste repositório",
+    "neste repositorio",
+    "in this project",
+    "in this repo",
+    "in this repository",
+    "in this codebase",
+    "on this project",
+];
+
+const STANDING_HORIZON_CUES: &[&str] = &[
+    "daqui para frente",
+    "daqui pra frente",
     "a partir de agora",
     "de agora em diante",
-    "daqui pra frente",
-    "daqui para frente",
     "por padrão",
     "por padrao",
-    "sempre",
-    "também",
-    "tambem",
     "from now on",
     "going forward",
     "by default",
-    "always",
-    "also",
-    "too",
 ];
 
-/// Personal-identity phrasings that are inherently durable (no extra marker required).
-const PREFERENCE_NAME_PHRASES: &[&str] = &[
+const NEGATION_PREF_CUES: &[&str] = &[
+    "não quero que",
+    "nao quero que",
+    "não responda em",
+    "nao responda em",
+    "nunca responda em",
+    "pare de responder",
+    "evite responder",
+    "não use",
+    "nao use",
+    "don't want you to",
+    "do not want you to",
+    "don't reply in",
+    "do not reply in",
+    "never reply in",
+    "stop replying in",
+    "avoid replying in",
+];
+
+const PREFERENCE_CUES: &[&str] = &[
+    "prefiro ",
+    "eu prefiro ",
+    "gosto de ",
+    "eu gosto de ",
     "pode me chamar de",
-    "prefiro ser chamado de",
-    "prefiro ser chamada de",
     "me chame de",
     "me chama de",
-    "meu nome é",
-    "meu nome e",
-    "call me",
-    "my name is",
-    "i prefer to be called",
-    "i go by",
+    "i prefer ",
+    "i like ",
+    "i'd rather ",
+    "call me ",
+    "i go by ",
 ];
 
-/// Response-language / style directives; durable only together with a durable marker.
-const PREFERENCE_LANGUAGE_PHRASES: &[&str] = &[
-    "fale comigo em",
-    "responda sempre em",
+const DIRECTIVE_CUES: &[&str] = &[
     "responda em",
-    "escreva em",
+    "responda sempre em",
+    "fale comigo em",
     "fale em",
-    "talk to me in",
-    "speak in",
+    "escreva em",
+    "seja mais objetivo",
+    "respostas curtas",
+    "respostas objetivas",
     "reply in",
     "respond in",
     "answer in",
+    "speak in",
+    "talk to me in",
     "write in",
+    "be concise",
 ];
 
-/// Candidate produced by [`detect_explicit_preferences`] before the capture policy is applied.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DetectedPreference {
-    pub title: String,
-    pub content: String,
-}
+const IDENTITY_FACT_CUES: &[&str] = &[
+    "meu nome é",
+    "meu nome e",
+    "eu sou ",
+    "trabalho como",
+    "my name is",
+    "i work as",
+];
+
+const TECHNICAL_ENV_CUES: &[&str] = &[
+    "rx 7600",
+    "rtx ",
+    "gtx ",
+    "radeon",
+    "nvidia",
+    "amd ",
+    "intel ",
+    "vram",
+    "gpu",
+    "linux",
+    "wayland",
+    "hyprland",
+    "arch linux",
+    "ubuntu",
+    "windows",
+    "macos",
+    "sqlite",
+    "vulkan",
+    "rocm",
+    "cuda",
+    "docker",
+    "neovim",
+    "vscode",
+    "lemond",
+    "ollama",
+];
+
+const TEMPORARY_ACTIVITY_CUES: &[&str] = &[
+    "estou estudando",
+    "estou aprendendo",
+    "estou testando",
+    "estou debugando",
+    "estou trabalhando em",
+    "estou fazendo",
+    "hoje estou",
+    "agora estou",
+    "i am studying",
+    "i'm studying",
+    "i am learning",
+    "i'm learning",
+    "i'm debugging",
+    "currently working on",
+    "today i am",
+];
 
 fn contains_phrase(lower: &str, phrase: &str) -> bool {
     let mut from = 0;
+    let phrase_starts_non_alnum = phrase.chars().next().is_some_and(|c| !c.is_alphanumeric());
+    let phrase_ends_non_alnum = phrase
+        .chars()
+        .next_back()
+        .is_some_and(|c| !c.is_alphanumeric());
     while let Some(rel) = lower[from..].find(phrase) {
         let start = from + rel;
         let end = start + phrase.len();
-        let before_ok = lower[..start]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !c.is_alphanumeric());
-        let after_ok = lower[end..]
-            .chars()
-            .next()
-            .is_none_or(|c| !c.is_alphanumeric());
+        let before_ok = phrase_starts_non_alnum
+            || lower[..start]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_alphanumeric());
+        let after_ok = phrase_ends_non_alnum
+            || lower[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_alphanumeric());
         if before_ok && after_ok {
             return true;
         }
@@ -388,60 +908,348 @@ fn contains_phrase(lower: &str, phrase: &str) -> bool {
     false
 }
 
-/// Returns `true` when `lower` contains `phrase` followed by at least one alphabetic token.
-fn phrase_with_object(lower: &str, phrase: &str) -> bool {
-    if !contains_phrase(lower, phrase) {
-        return false;
-    }
-    lower
-        .find(phrase)
-        .map(|i| &lower[i + phrase.len()..])
-        .is_some_and(|rest| rest.chars().any(char::is_alphabetic))
+fn contains_any_phrase(lower: &str, phrases: &[&str]) -> bool {
+    phrases.iter().any(|p| contains_phrase(lower, p))
 }
 
-/// Deterministically detects explicit, standing **personal preferences** (preferred name,
-/// response language) in a user message — EN and PT-BR, no LLM call and no regex.
+fn strip_fenced_code_blocks(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_fence = false;
+    for line in text.lines() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if !in_fence {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn is_quoted_clause(clause: &str) -> bool {
+    let t = clause.trim();
+    if t.starts_with('>') {
+        return true;
+    }
+    let wrapped = (t.starts_with('"') && t.ends_with('"'))
+        || (t.starts_with('\'') && t.ends_with('\''))
+        || (t.starts_with('“') && t.ends_with('”'))
+        || (t.starts_with('`') && t.ends_with('`'));
+    if wrapped && t.len() >= 2 {
+        return true;
+    }
+    // Check if directive/preference cue sits strictly inside quotes in this clause.
+    let mut in_quote = false;
+    let mut quote_char = '\0';
+    let mut quoted_chars = 0usize;
+    let total_chars = t.chars().count().max(1);
+    for ch in t.chars() {
+        if !in_quote && (ch == '"' || ch == '\'' || ch == '“' || ch == '`') {
+            in_quote = true;
+            quote_char = if ch == '“' { '”' } else { ch };
+        } else if in_quote && ch == quote_char {
+            in_quote = false;
+        } else if in_quote {
+            quoted_chars += 1;
+        }
+    }
+    quoted_chars * 2 >= total_chars
+}
+
+fn infer_category_for_payload(lower: &str, scope: MemoryScope) -> MemoryCategory {
+    if scope == MemoryScope::Project {
+        return MemoryCategory::ProjectContext;
+    }
+    if contains_any_phrase(lower, IDENTITY_FACT_CUES) {
+        return MemoryCategory::PersonalFact;
+    }
+    if contains_any_phrase(lower, TECHNICAL_ENV_CUES)
+        && !contains_any_phrase(lower, DIRECTIVE_CUES)
+        && !contains_any_phrase(lower, PREFERENCE_CUES)
+    {
+        return MemoryCategory::TechnicalContext;
+    }
+    if contains_any_phrase(lower, DIRECTIVE_CUES) {
+        return MemoryCategory::Instruction;
+    }
+    MemoryCategory::Preference
+}
+
+fn extract_negated_subject(lower: &str) -> Option<String> {
+    for cue in [
+        "responda em ",
+        "fale em ",
+        "reply in ",
+        "respond in ",
+        "use ",
+        "usar ",
+    ] {
+        if let Some(pos) = lower.find(cue) {
+            let tail = lower[pos + cue.len()..]
+                .trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != ' ')
+                .trim();
+            if !tail.is_empty() {
+                return Some(tail.chars().take(48).collect());
+            }
+        }
+    }
+    None
+}
+
+/// Deterministic, non-LLM utterance classifier replacing keyword-only durability markers.
 ///
-/// Name phrasings are durable by themselves; language directives require a durable marker such as
-/// `a partir de agora`, `sempre`, `também`, `from now on`, or `always`. Questions are ignored.
+/// Rules:
+/// - No isolated word (`sempre`, `always`, `também`, `too`, `a partir de agora`) decides
+///   durability by itself.
+/// - Fenced code blocks, quoted lines, examples, hypotheticals, and questions are never treated
+///   as durable memories.
+/// - Ambiguous style/directive utterances return [`UtteranceClass::Ambiguous`] (deferred to
+///   semantic extraction or user review) rather than persisting silently.
 #[must_use]
-pub fn detect_explicit_preferences(text: &str) -> Vec<DetectedPreference> {
-    let mut out = Vec::new();
-    for clause in text.split(['.', '!', '\n', ';']) {
-        let clause = clause.trim();
-        if clause.is_empty() || clause.ends_with('?') || clause.chars().count() > 240 {
+pub fn classify_memory_utterance(text: &str) -> Vec<UtteranceAnalysis> {
+    let cleaned = strip_fenced_code_blocks(text);
+    let mut out: Vec<UtteranceAnalysis> = Vec::new();
+    let mut seen_clauses: HashSet<String> = HashSet::new();
+
+    for raw_clause in cleaned.split(['.', '!', '\n', ';']) {
+        let clause = raw_clause
+            .trim()
+            .trim_start_matches(|c: char| c == ',' || c.is_whitespace())
+            .trim();
+        if clause.is_empty() || clause.ends_with('?') || clause.chars().count() > 280 {
             continue;
         }
         let lower = clause.to_lowercase();
-        let is_name = PREFERENCE_NAME_PHRASES
-            .iter()
-            .any(|p| phrase_with_object(&lower, p));
-        let is_language = PREFERENCE_LANGUAGE_PHRASES
-            .iter()
-            .any(|p| phrase_with_object(&lower, p))
-            && PREFERENCE_DURABLE_MARKERS
-                .iter()
-                .any(|m| contains_phrase(&lower, m));
-        if !(is_name || is_language) {
+
+        // 1. Quotes, examples, and hypotheticals are never memories.
+        if is_quoted_clause(clause) || contains_any_phrase(&lower, QUOTED_OR_HYPOTHETICAL_CUES) {
+            if seen_clauses.insert(lower) {
+                out.push(UtteranceAnalysis {
+                    clause: clause.to_owned(),
+                    class: UtteranceClass::QuotedOrExample,
+                    suggested_category: None,
+                    suggested_scope: MemoryScope::Global,
+                    durability: MemoryDurability::SessionTemporary,
+                    origin: MemoryOrigin::Explicit,
+                    negated_subject: None,
+                    is_explicit_save_request: false,
+                    confidence: 0.95,
+                });
+            }
             continue;
         }
-        let content: String = clause
-            .trim_start_matches(|c: char| c == ',' || c.is_whitespace())
-            .chars()
-            .take(MEMORY_CONTENT_MAX_CHARS)
-            .collect();
-        let title: String = format!(
-            "User preference: {}",
-            content.chars().take(60).collect::<String>()
-        )
-        .chars()
-        .take(MEMORY_TITLE_MAX_CHARS)
-        .collect();
-        if !out
-            .iter()
-            .any(|p: &DetectedPreference| p.content == content)
+
+        let has_task_scope = contains_any_phrase(&lower, TASK_SCOPE_CUES);
+        let has_project_scope = contains_any_phrase(&lower, PROJECT_SCOPE_CUES);
+        let has_standing_horizon = contains_any_phrase(&lower, STANDING_HORIZON_CUES);
+        let has_explicit_save = contains_any_phrase(&lower, EXPLICIT_SAVE_CUES);
+        let has_correction = contains_any_phrase(&lower, CORRECTION_CUES);
+        let has_negation_pref = contains_any_phrase(&lower, NEGATION_PREF_CUES);
+        let has_preference = contains_any_phrase(&lower, PREFERENCE_CUES);
+        let has_directive = contains_any_phrase(&lower, DIRECTIVE_CUES);
+        let has_identity = contains_any_phrase(&lower, IDENTITY_FACT_CUES);
+        let has_tech_env = contains_any_phrase(&lower, TECHNICAL_ENV_CUES)
+            && (contains_phrase(&lower, "uso ")
+                || contains_phrase(&lower, "tenho ")
+                || contains_phrase(&lower, "i use ")
+                || contains_phrase(&lower, "i run ")
+                || contains_phrase(&lower, "my machine")
+                || contains_phrase(&lower, "meu pc"));
+        let has_temp_activity = contains_any_phrase(&lower, TEMPORARY_ACTIVITY_CUES);
+
+        let scope = if has_project_scope {
+            MemoryScope::Project
+        } else {
+            MemoryScope::Global
+        };
+
+        // 2. Explicit memory save request takes highest priority (never dropped by session caps).
+        let analysis = if has_explicit_save {
+            let cat = infer_category_for_payload(&lower, scope);
+            Some(UtteranceAnalysis {
+                clause: clause.to_owned(),
+                class: UtteranceClass::ExplicitMemoryRequest,
+                suggested_category: Some(cat),
+                suggested_scope: scope,
+                durability: MemoryDurability::Permanent,
+                origin: MemoryOrigin::Explicit,
+                negated_subject: if has_negation_pref {
+                    extract_negated_subject(&lower)
+                } else {
+                    None
+                },
+                is_explicit_save_request: true,
+                confidence: 0.95,
+            })
+        } else if has_task_scope {
+            // 3. Task-local cues override `sempre` / `always` / directives.
+            Some(UtteranceAnalysis {
+                clause: clause.to_owned(),
+                class: UtteranceClass::TaskInstruction,
+                suggested_category: None,
+                suggested_scope: scope,
+                durability: MemoryDurability::SessionTemporary,
+                origin: MemoryOrigin::Explicit,
+                negated_subject: None,
+                is_explicit_save_request: false,
+                confidence: 0.90,
+            })
+        } else if has_negation_pref {
+            // 4. Negation of a preference/directive (prevents capturing positive form!).
+            let cat = if has_directive {
+                MemoryCategory::Instruction
+            } else {
+                MemoryCategory::Preference
+            };
+            Some(UtteranceAnalysis {
+                clause: clause.to_owned(),
+                class: UtteranceClass::PreferenceNegation,
+                suggested_category: Some(cat),
+                suggested_scope: scope,
+                durability: MemoryDurability::Permanent,
+                origin: MemoryOrigin::Explicit,
+                negated_subject: extract_negated_subject(&lower),
+                is_explicit_save_request: false,
+                confidence: 0.85,
+            })
+        } else if has_correction
+            && (has_identity
+                || has_preference
+                || has_directive
+                || has_tech_env
+                || has_project_scope)
         {
-            out.push(DetectedPreference { title, content });
+            // 5. Explicit correction of an existing preference/fact.
+            let cat = infer_category_for_payload(&lower, scope);
+            Some(UtteranceAnalysis {
+                clause: clause.to_owned(),
+                class: UtteranceClass::Correction,
+                suggested_category: Some(cat),
+                suggested_scope: scope,
+                durability: MemoryDurability::Permanent,
+                origin: MemoryOrigin::Explicit,
+                negated_subject: None,
+                is_explicit_save_request: true,
+                confidence: 0.90,
+            })
+        } else if has_project_scope {
+            // 6. Project-specific convention/decision/context.
+            Some(UtteranceAnalysis {
+                clause: clause.to_owned(),
+                class: UtteranceClass::ProjectContext,
+                suggested_category: Some(MemoryCategory::ProjectContext),
+                suggested_scope: MemoryScope::Project,
+                durability: MemoryDurability::Permanent,
+                origin: MemoryOrigin::Explicit,
+                negated_subject: None,
+                is_explicit_save_request: false,
+                confidence: 0.85,
+            })
+        } else if has_temp_activity {
+            // 7. Transitory session context (e.g. "Também estou estudando Python.").
+            Some(UtteranceAnalysis {
+                clause: clause.to_owned(),
+                class: UtteranceClass::TemporaryContext,
+                suggested_category: None,
+                suggested_scope: scope,
+                durability: MemoryDurability::SessionTemporary,
+                origin: MemoryOrigin::Explicit,
+                negated_subject: None,
+                is_explicit_save_request: false,
+                confidence: 0.85,
+            })
+        } else if has_standing_horizon && (has_directive || has_preference) {
+            // 8. Durable instruction with explicit standing horizon ("Daqui para frente, responda em português.").
+            let cat = if has_identity {
+                MemoryCategory::PersonalFact
+            } else if has_directive {
+                MemoryCategory::Instruction
+            } else {
+                MemoryCategory::Preference
+            };
+            Some(UtteranceAnalysis {
+                clause: clause.to_owned(),
+                class: UtteranceClass::DurableInstructionCandidate,
+                suggested_category: Some(cat),
+                suggested_scope: scope,
+                durability: MemoryDurability::Permanent,
+                origin: MemoryOrigin::Explicit,
+                negated_subject: None,
+                is_explicit_save_request: false,
+                confidence: 0.85,
+            })
+        } else if has_identity {
+            // 9. Identity facts ("Meu nome é Heus") -> PersonalFact, NOT style preference.
+            Some(UtteranceAnalysis {
+                clause: clause.to_owned(),
+                class: UtteranceClass::FactualStatement,
+                suggested_category: Some(MemoryCategory::PersonalFact),
+                suggested_scope: MemoryScope::Global,
+                durability: MemoryDurability::Permanent,
+                origin: MemoryOrigin::Explicit,
+                negated_subject: None,
+                is_explicit_save_request: false,
+                confidence: 0.85,
+            })
+        } else if has_preference {
+            // 10. Explicit preference expression ("Prefiro Rust para aplicações nativas.").
+            let cat = if contains_phrase(&lower, "chame de")
+                || contains_phrase(&lower, "chama de")
+                || contains_phrase(&lower, "call me")
+                || contains_phrase(&lower, "i go by")
+            {
+                MemoryCategory::PersonalFact
+            } else {
+                MemoryCategory::Preference
+            };
+            Some(UtteranceAnalysis {
+                clause: clause.to_owned(),
+                class: UtteranceClass::PreferenceCandidate,
+                suggested_category: Some(cat),
+                suggested_scope: scope,
+                durability: MemoryDurability::Permanent,
+                origin: MemoryOrigin::Explicit,
+                negated_subject: None,
+                is_explicit_save_request: false,
+                confidence: 0.80,
+            })
+        } else if has_tech_env {
+            // 11. Stable technical environment fact ("Uso uma RX 7600 no Linux").
+            Some(UtteranceAnalysis {
+                clause: clause.to_owned(),
+                class: UtteranceClass::FactualStatement,
+                suggested_category: Some(MemoryCategory::TechnicalContext),
+                suggested_scope: MemoryScope::Global,
+                durability: MemoryDurability::Permanent,
+                origin: MemoryOrigin::Explicit,
+                negated_subject: None,
+                is_explicit_save_request: false,
+                confidence: 0.80,
+            })
+        } else if has_directive || has_standing_horizon {
+            // 12. Bare directive ("Responda em português") or bare standing marker without clear
+            //     durability/target -> Ambiguous (deferred to semantic extraction / user review).
+            Some(UtteranceAnalysis {
+                clause: clause.to_owned(),
+                class: UtteranceClass::Ambiguous,
+                suggested_category: None,
+                suggested_scope: scope,
+                durability: MemoryDurability::SessionTemporary,
+                origin: MemoryOrigin::Inferred,
+                negated_subject: None,
+                is_explicit_save_request: false,
+                confidence: 0.45,
+            })
+        } else {
+            None
+        };
+
+        if let Some(item) = analysis
+            && seen_clauses.insert(lower)
+        {
+            out.push(item);
         }
     }
     out
@@ -531,6 +1339,21 @@ pub fn validate_memory_record(record: &MemoryRecord) -> Result<(), MemoryValidat
             max: MEMORY_CONTENT_MAX_CHARS,
         });
     }
+    if !record.confidence.is_finite() || !(0.0..=1.0).contains(&record.confidence) {
+        return Err(MemoryValidationError::InvalidConfidence);
+    }
+    if record.revision == 0 {
+        return Err(MemoryValidationError::InvalidRevision);
+    }
+    match record.durability {
+        MemoryDurability::SessionTemporary => {
+            return Err(MemoryValidationError::SessionTemporaryCannotPersist);
+        }
+        MemoryDurability::Expirable if record.expires_at.is_none() => {
+            return Err(MemoryValidationError::ExpirableRequiresTimestamp);
+        }
+        _ => {}
+    }
     match record.kind {
         MemoryKind::Global if record.project_id.is_some() => {
             return Err(MemoryValidationError::GlobalMustNotHaveProject);
@@ -590,7 +1413,7 @@ pub struct MemoryConsolidationReport {
 }
 
 /// Deterministic action plan produced by [`plan_consolidation`] without I/O.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct MemoryConsolidationPlan {
     pub expired_ids: Vec<(MemoryId, String)>,
     pub duplicate_deletes: Vec<(MemoryId, String)>,
