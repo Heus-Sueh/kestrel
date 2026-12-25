@@ -11,7 +11,7 @@ use crate::domain::{
     InferenceStats, LoadOptions, ManagedRuntimeStatus, McpServerConfig, McpServerId, ModelId,
     ModelInfo, ModelListFilter, ModelLoadOptions, ModelServerOptions, ProviderCapabilities,
     ProviderConfig, ProviderId, ProviderKind, ProviderStatus, PullProgressEvent, PullRequest,
-    SystemInfo, SystemStats, ToolDefinition, ToolExecutionResult,
+    PullVariantsInfo, SystemInfo, SystemStats, ToolDefinition, ToolExecutionResult,
 };
 use crate::error::{ProviderError, StorageError};
 use crate::ports::{BoxFuture, BoxStream};
@@ -247,6 +247,22 @@ pub trait ModelCatalog: Send + Sync {
         Box::pin(async {
             Err(ProviderError::Unsupported {
                 capability: "download control",
+            })
+        })
+    }
+
+    /// Inspects a remote repository (e.g. Hugging Face or ModelScope) via the provider's
+    /// variant-discovery endpoint (`GET /v1/pull/variants`) to list installable GGUF / ONNX /
+    /// collection variants, sizes, and optional `mmproj` vision projectors before pulling.
+    fn inspect_pull_variants<'a>(
+        &'a self,
+        _checkpoint: &'a str,
+        _source: Option<&'a str>,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<PullVariantsInfo, ProviderError>> {
+        Box::pin(async {
+            Err(ProviderError::Unsupported {
+                capability: "pull variant inspection",
             })
         })
     }

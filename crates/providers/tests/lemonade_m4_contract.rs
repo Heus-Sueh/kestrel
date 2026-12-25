@@ -67,11 +67,7 @@ async fn lemonade_pull_parses_named_sse_progress_complete_error_and_cancel() {
 
     let mut stream = catalog
         .pull_model(
-            PullRequest {
-                model_id: ModelId::new("Qwen3-4B-GGUF"),
-                checkpoint: None,
-                recipe: None,
-            },
+            PullRequest::catalog(ModelId::new("Qwen3-4B-GGUF")),
             CancellationToken::new(),
         )
         .await
@@ -120,11 +116,7 @@ async fn lemonade_pull_parses_named_sse_progress_complete_error_and_cancel() {
 
     let mut err_stream = catalog
         .pull_model(
-            PullRequest {
-                model_id: ModelId::new("__unknown_model__"),
-                checkpoint: None,
-                recipe: None,
-            },
+            PullRequest::catalog(ModelId::new("__unknown_model__")),
             CancellationToken::new(),
         )
         .await
@@ -160,14 +152,7 @@ async fn lemonade_pull_parses_named_sse_progress_complete_error_and_cancel() {
         cancel_trigger.cancel();
     });
     let cancelled = catalog
-        .pull_model(
-            PullRequest {
-                model_id: ModelId::new("Slow-Model"),
-                checkpoint: None,
-                recipe: None,
-            },
-            cancel,
-        )
+        .pull_model(PullRequest::catalog(ModelId::new("Slow-Model")), cancel)
         .await;
     assert!(
         matches!(cancelled, Err(ProviderError::Cancelled)),
@@ -523,11 +508,7 @@ async fn lemonade_pull_truncated_eof_errors_options_clears_null_and_gpu_omitted_
     let catalog = provider.as_model_catalog().unwrap();
     let mut stream = catalog
         .pull_model(
-            PullRequest {
-                model_id: ModelId::new("Truncated-Model"),
-                checkpoint: None,
-                recipe: None,
-            },
+            PullRequest::catalog(ModelId::new("Truncated-Model")),
             CancellationToken::new(),
         )
         .await
@@ -618,6 +599,9 @@ async fn lemonade_pull_omits_recipe_for_builtin_catalog_models_and_keeps_it_for_
                 model_id: ModelId::new("jina-reranker-v1-tiny-en-GGUF"),
                 checkpoint: None,
                 recipe: Some(RecipeId::new("llamacpp")),
+                mmproj: None,
+                labels: Vec::new(),
+                source: None,
             },
             CancellationToken::new(),
         )
@@ -631,10 +615,123 @@ async fn lemonade_pull_omits_recipe_for_builtin_catalog_models_and_keeps_it_for_
                 model_id: ModelId::new("user.Custom-Reranker-GGUF"),
                 checkpoint: Some("org/repo:Q4_K_M".into()),
                 recipe: Some(RecipeId::new("llamacpp")),
+                mmproj: None,
+                labels: Vec::new(),
+                source: None,
             },
             CancellationToken::new(),
         )
         .await
         .expect("custom user.* pull succeeds");
     assert!(s2.next().await.unwrap().unwrap().done);
+}
+
+#[tokio::test]
+async fn lemonade_inspect_pull_variants_supports_bf16_mmproj_and_surfaces_arch_incompatibility() {
+    use wiremock::matchers::query_param;
+
+    let server = MockServer::start().await;
+
+    // 1. Live `GET /v1/pull/variants` response for a BF16-only GGUF repo with optional mmproj.
+    Mock::given(method("GET"))
+        .and(path("/v1/pull/variants"))
+        .and(query_param(
+            "checkpoint",
+            "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "checkpoint": "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF",
+            "source": "huggingface",
+            "recipe": "llamacpp",
+            "repo_kind": "gguf",
+            "suggested_name": "NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF",
+            "suggested_labels": ["chat"],
+            "mmproj_files": [],
+            "draft_files": [],
+            "variants": [
+                {
+                    "name": "BF16",
+                    "primary_file": "NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf",
+                    "files": ["NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf"],
+                    "sharded": false,
+                    "size_bytes": 8243634912_u64
+                }
+            ]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // 2. Custom pull forwarding `mmproj`, `labels`, and `source` on `POST /v1/pull`.
+    Mock::given(method("POST"))
+        .and(path("/v1/pull"))
+        .and(body_json(json!({
+            "model_name": "user.NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16",
+            "stream": true,
+            "checkpoint": "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF:BF16",
+            "recipe": "llamacpp",
+            "mmproj": "mmproj-f16.gguf",
+            "labels": ["chat", "vision"],
+            "source": "huggingface"
+        })))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string("event: complete\ndata: {\"percent\":100}\n\n"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // 3. Unsupported GGUF architecture error returned by `GET /v1/pull/variants`.
+    Mock::given(method("GET"))
+        .and(path("/v1/pull/variants"))
+        .and(query_param("checkpoint", "org/unsupported-arch-gguf"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "error": "GGUF architecture 'dory2' is not supported by Lemonade's shipped llama.cpp backends"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let provider = make_provider(&server);
+    let catalog = provider.as_model_catalog().unwrap();
+
+    let info = catalog
+        .inspect_pull_variants(
+            "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF",
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("inspect_pull_variants parses BF16 variant");
+    assert_eq!(info.recipe, "llamacpp");
+    assert_eq!(info.variants.len(), 1);
+    assert_eq!(info.variants[0].name, "BF16");
+    assert_eq!(info.variants[0].size_bytes, 8_243_634_912);
+
+    let mut pull_stream = catalog
+        .pull_model(
+            PullRequest {
+                model_id: ModelId::new("user.NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16"),
+                checkpoint: Some("nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF:BF16".into()),
+                recipe: Some(RecipeId::new("llamacpp")),
+                mmproj: Some("mmproj-f16.gguf".into()),
+                labels: vec!["chat".into(), "vision".into()],
+                source: Some("huggingface".into()),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("BF16 custom pull with mmproj/labels succeeds");
+    assert!(pull_stream.next().await.unwrap().unwrap().done);
+
+    let err = catalog
+        .inspect_pull_variants("org/unsupported-arch-gguf", None, CancellationToken::new())
+        .await
+        .expect_err("unsupported GGUF arch must return error");
+    assert!(
+        err.to_string().contains("dory2"),
+        "expected server architecture error to be preserved, got: {err}"
+    );
 }

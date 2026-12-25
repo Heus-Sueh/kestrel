@@ -1948,6 +1948,194 @@ pub struct PullRequest {
     pub model_id: ModelId,
     pub checkpoint: Option<String>,
     pub recipe: Option<RecipeId>,
+    /// Optional multimodal projector filename (e.g. `mmproj-model-f16.gguf`) for vision GGUF repos.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mmproj: Option<String>,
+    /// Optional Lemonade capability/deployment labels (e.g. `["vision"]`, `["reasoning"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
+    /// Optional registry or local source override (e.g. `"huggingface"`, `"modelscope"`, `"local_path"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+impl PullRequest {
+    /// Constructs a built-in catalog pull request for `model_id` without custom registration fields.
+    #[must_use]
+    pub fn catalog(model_id: ModelId) -> Self {
+        Self {
+            model_id,
+            checkpoint: None,
+            recipe: None,
+            mmproj: None,
+            labels: Vec::new(),
+            source: None,
+        }
+    }
+}
+
+/// One installable variant discovered by `ModelCatalog::inspect_pull_variants` (`GET /v1/pull/variants`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullVariantInfo {
+    /// Variant name such as `"BF16"`, `"Q4_K_M"`, `"UD-Q4_K_XL"`, or exact filename stem.
+    pub name: String,
+    /// Primary GGUF / model file loaded for this variant.
+    pub primary_file: String,
+    /// Optional companion draft model filename paired with this variant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_file: Option<String>,
+    /// All files belonging to this variant (multiple entries when sharded).
+    #[serde(default)]
+    pub files: Vec<String>,
+    /// Whether this variant is split across multiple shards.
+    #[serde(default)]
+    pub sharded: bool,
+    /// Total download size in bytes reported by the registry.
+    #[serde(default)]
+    pub size_bytes: u64,
+}
+
+/// Repository inspection payload returned by `ModelCatalog::inspect_pull_variants` (`GET /v1/pull/variants`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullVariantsInfo {
+    /// Normalized repository identifier (`owner/repo`).
+    pub checkpoint: String,
+    /// Registry source (`huggingface`, `modelscope`, etc.).
+    #[serde(default)]
+    pub source: String,
+    /// Suggested Lemonade recipe (`llamacpp`, `ryzenai-llm`, `collection.omni`, etc.).
+    #[serde(default)]
+    pub recipe: String,
+    /// Repository kind (`gguf`, `onnx-ryzenai`, `collection`, or open string).
+    #[serde(default)]
+    pub repo_kind: String,
+    /// Suggested model name without the `owner/` prefix.
+    #[serde(default)]
+    pub suggested_name: String,
+    /// Inferred Lemonade model labels (e.g. `vision`, `embeddings`, `reranking`, `chat`).
+    #[serde(default)]
+    pub suggested_labels: Vec<String>,
+    /// Companion `mmproj` filenames discovered in the repository.
+    #[serde(default)]
+    pub mmproj_files: Vec<String>,
+    /// Draft-model filenames discovered in the repository.
+    #[serde(default)]
+    pub draft_files: Vec<String>,
+    /// Ranked installable variants available in the repository.
+    #[serde(default)]
+    pub variants: Vec<PullVariantInfo>,
+}
+
+/// Normalizes a Hugging Face URL, direct `.gguf` file URL, or `owner/repo[:variant]` string into
+/// the canonical `owner/repo` identifier expected by `GET /v1/pull/variants`.
+pub fn parse_huggingface_repo_id(raw_repo_or_url: &str) -> Result<String, String> {
+    let mut s = raw_repo_or_url.trim();
+    if s.is_empty() {
+        return Err(
+            "Enter a Hugging Face URL or owner/repo (e.g. nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF)."
+                .into(),
+        );
+    }
+    if let Some((before_q, _)) = s.split_once('?') {
+        s = before_q;
+    }
+    if let Some((before_h, _)) = s.split_once('#') {
+        s = before_h;
+    }
+    for prefix in [
+        "https://huggingface.co/",
+        "http://huggingface.co/",
+        "https://hf.co/",
+        "http://hf.co/",
+        "huggingface.co/",
+        "hf.co/",
+    ] {
+        if let Some(rest) = s
+            .get(..prefix.len())
+            .filter(|p| p.eq_ignore_ascii_case(prefix))
+            .map(|_| &s[prefix.len()..])
+        {
+            s = rest;
+            break;
+        }
+    }
+    s = s.trim_matches('/');
+    let parts: Vec<&str> = s.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.len() < 2 {
+        return Err(
+            "Expected a Hugging Face repository like 'nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF' or its full URL."
+                .into(),
+        );
+    }
+    let owner = parts[0].trim();
+    let repo_name = match parts[1].split_once(':') {
+        Some((r, _)) => r.trim(),
+        None => parts[1].trim(),
+    };
+    if owner.is_empty() || repo_name.is_empty() {
+        return Err("Repository owner and name must both be non-empty.".into());
+    }
+    Ok(format!("{owner}/{repo_name}"))
+}
+
+/// Builds a Lemonade-compatible custom [`PullRequest`] from an inspected [`PullVariantsInfo`]
+/// and the chosen [`PullVariantInfo`], preserving discovered `recipe`, `mmproj`, `labels`, and
+/// `source` instead of blindly assuming `:Q4_K_M`.
+#[must_use]
+pub fn build_pull_request_from_variant(
+    info: &PullVariantsInfo,
+    variant: Option<&PullVariantInfo>,
+    custom_name: &str,
+    mmproj_override: Option<&str>,
+    recipe_override: &str,
+) -> PullRequest {
+    let repo = info.checkpoint.trim();
+    let checkpoint = match variant {
+        Some(v) if !v.name.trim().is_empty() => format!("{repo}:{}", v.name.trim()),
+        _ => repo.to_owned(),
+    };
+    let recipe_str = if !recipe_override.trim().is_empty() {
+        recipe_override.trim().to_owned()
+    } else if !info.recipe.trim().is_empty() {
+        info.recipe.trim().to_owned()
+    } else {
+        "llamacpp".to_owned()
+    };
+    let raw_model_name = if !custom_name.trim().is_empty() {
+        custom_name.trim().to_owned()
+    } else {
+        let base_raw = if !info.suggested_name.trim().is_empty() {
+            info.suggested_name.trim()
+        } else {
+            repo.rsplit_once('/').map_or(repo, |(_, r)| r)
+        };
+        let base = strip_gguf_suffix(base_raw);
+        match variant {
+            Some(v) if !v.name.trim().is_empty() => format!("{base}-{}", v.name.trim()),
+            _ => base.to_owned(),
+        }
+    };
+    let sanitized_name = sanitize_user_model_name(&raw_model_name);
+    let model_name = if sanitized_name.starts_with("user.") {
+        sanitized_name
+    } else {
+        format!("user.{sanitized_name}")
+    };
+    let mmproj = mmproj_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| info.mmproj_files.first().cloned());
+    let source = (!info.source.trim().is_empty()).then(|| info.source.trim().to_owned());
+
+    PullRequest {
+        model_id: ModelId::new(model_name),
+        checkpoint: Some(checkpoint),
+        recipe: Some(RecipeId::new(recipe_str)),
+        mmproj,
+        labels: info.suggested_labels.clone(),
+        source,
+    }
 }
 
 /// Parses a Hugging Face URL or `owner/repo[:variant]` reference into a Lemonade-compatible
@@ -2097,6 +2285,9 @@ pub fn parse_huggingface_pull_request(
         model_id: ModelId::new(model_name),
         checkpoint: Some(checkpoint),
         recipe: Some(RecipeId::new(recipe)),
+        mmproj: None,
+        labels: Vec::new(),
+        source: None,
     })
 }
 
@@ -2104,9 +2295,16 @@ fn looks_like_gguf_quant_tag(tag: &str) -> bool {
     let up = tag.trim().to_ascii_uppercase();
     up.starts_with('Q')
         || up.starts_with("IQ")
+        || up.starts_with("UD-Q")
+        || up.starts_with("UD-IQ")
         || up.starts_with("BF16")
         || up.starts_with("F16")
         || up.starts_with("F32")
+        || up.starts_with("FP16")
+        || up.starts_with("FP8")
+        || up.starts_with("MXFP4")
+        || up.starts_with("NVFP4")
+        || up.ends_with(".GGUF")
 }
 
 fn strip_gguf_suffix(name: &str) -> &str {

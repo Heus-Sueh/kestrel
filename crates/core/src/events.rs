@@ -18,9 +18,10 @@ use crate::domain::{
     MessageBranchInfo, MessageId, ModelId, ModelInfo, ModelListFilter, ModelLoadOptions,
     ModelLoadState, ModelServerOptions, ModelUserSettings, PendingToolApproval, ProjectFileId,
     ProjectFileRecord, ProjectId, ProjectRecord, PromptTemplateId, PromptTemplateRecord,
-    ProviderConfig, ProviderId, ProviderStatus, PullProgressEvent, PullRequest, SamplingParams,
-    SearchHit, SkillId, SkillRecord, SkillScope, SkillWriteRequest, StagedEdit, StagedEditId,
-    StagedImageInput, SystemInfo, SystemStats, ToolApprovalDecision, ToolApprovalMode,
+    ProviderConfig, ProviderId, ProviderStatus, PullProgressEvent, PullRequest, PullVariantsInfo,
+    SamplingParams, SearchHit, SkillId, SkillRecord, SkillScope, SkillWriteRequest, StagedEdit,
+    StagedEditId, StagedImageInput, SystemInfo, SystemStats, ToolApprovalDecision,
+    ToolApprovalMode,
 };
 use crate::error::CoreError;
 use crate::goal_integrity::{DriftReport, ExecutionPlanProposal, GoalContract, OmissionReport};
@@ -334,6 +335,12 @@ pub enum AppCommand {
     PullModel {
         provider_id: ProviderId,
         request: PullRequest,
+    },
+    /// Inspects installable variants of a Hugging Face / ModelScope repository (`GET /pull/variants`).
+    InspectPullVariants {
+        provider_id: ProviderId,
+        repo_or_url: String,
+        source: Option<String>,
     },
     /// Cancels an active model download for `(provider_id, model_id)`.
     CancelPull {
@@ -917,6 +924,18 @@ pub enum ControlEvent {
     ModelPullFailed {
         provider_id: ProviderId,
         model_id: ModelId,
+        error: String,
+    },
+    /// Installable variants discovered for a Hugging Face / ModelScope repository.
+    PullVariantsLoaded {
+        provider_id: ProviderId,
+        repo_or_url: String,
+        info: PullVariantsInfo,
+    },
+    /// Repository inspection failed (e.g. unsupported GGUF architecture, gated repo, or offline).
+    PullVariantsFailed {
+        provider_id: ProviderId,
+        repo_or_url: String,
         error: String,
     },
     /// Active/paused downloads snapshot returned by a catalog provider.

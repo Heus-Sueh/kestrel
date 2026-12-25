@@ -1425,6 +1425,11 @@ pub struct UiViewState {
     pub hf_quant_input: String,
     pub hf_recipe_input: String,
     pub hf_custom_name_input: String,
+    pub hf_mmproj_input: String,
+    pub hf_inspecting: bool,
+    pub hf_inspected_repo: Option<String>,
+    pub hf_variants_info: Option<kestrel_core::domain::PullVariantsInfo>,
+    pub hf_selected_variant_idx: usize,
     pub hf_install_error: Option<String>,
     pub active_pulls: BTreeMap<(ProviderId, ModelId), ModelPullUiState>,
     pub reload_required_models: HashSet<(ProviderId, ModelId)>,
@@ -1664,6 +1669,11 @@ impl Default for UiViewState {
             hf_quant_input: String::new(),
             hf_recipe_input: String::new(),
             hf_custom_name_input: String::new(),
+            hf_mmproj_input: String::new(),
+            hf_inspecting: false,
+            hf_inspected_repo: None,
+            hf_variants_info: None,
+            hf_selected_variant_idx: 0,
             hf_install_error: None,
             active_pulls: BTreeMap::new(),
             reload_required_models: HashSet::new(),
@@ -2671,6 +2681,30 @@ impl UiViewState {
             } => {
                 self.active_pulls.remove(&(provider_id, model_id));
                 self.error_banner = Some(error);
+            }
+            ControlEvent::PullVariantsLoaded {
+                repo_or_url, info, ..
+            } => {
+                self.hf_inspecting = false;
+                self.hf_install_error = None;
+                self.hf_inspected_repo = Some(repo_or_url);
+                self.hf_selected_variant_idx = 0;
+                if let Some(first) = info.variants.first() {
+                    self.hf_quant_input = first.name.clone();
+                }
+                if !info.recipe.trim().is_empty() {
+                    self.hf_recipe_input = info.recipe.clone();
+                }
+                self.hf_mmproj_input = info.mmproj_files.first().cloned().unwrap_or_default();
+                self.hf_variants_info = Some(info);
+            }
+            ControlEvent::PullVariantsFailed {
+                repo_or_url, error, ..
+            } => {
+                self.hf_inspecting = false;
+                self.hf_inspected_repo = Some(repo_or_url);
+                self.hf_variants_info = None;
+                self.hf_install_error = Some(error);
             }
             ControlEvent::DownloadsListed {
                 provider_id,

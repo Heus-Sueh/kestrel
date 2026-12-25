@@ -346,11 +346,9 @@ async fn lemonade_live_m4_catalog_options_and_hardware_telemetry() {
         let cancel = CancellationToken::new();
         let mut stream = catalog
             .pull_model(
-                kestrel_core::domain::PullRequest {
-                    model_id: ModelId::new(pull_name.trim().to_owned()),
-                    checkpoint: None,
-                    recipe: None,
-                },
+                kestrel_core::domain::PullRequest::catalog(ModelId::new(
+                    pull_name.trim().to_owned(),
+                )),
                 cancel.clone(),
             )
             .await

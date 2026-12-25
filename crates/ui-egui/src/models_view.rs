@@ -8,7 +8,8 @@ use egui::{
 };
 use kestrel_core::domain::{
     CapabilitySupport, DownloadAction, LoadOptions, ModelInfo, ModelListFilter, ModelLoadState,
-    ProviderId, ProviderKind, PullRequest, parse_huggingface_pull_request,
+    ProviderId, ProviderKind, PullRequest, build_pull_request_from_variant,
+    parse_huggingface_pull_request, parse_huggingface_repo_id,
 };
 use kestrel_core::events::AppCommand;
 
@@ -411,26 +412,206 @@ fn render_huggingface_install_card(
             ui.add_space(4.0);
             ui.label(
                 RichText::new(
-                    "Paste a Hugging Face repository URL or owner/repo (e.g. LiquidAI/LFM3-Omni-2B).",
+                    "Paste a Hugging Face repository URL or owner/repo (e.g. nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF or LiquidAI/LFM3-Omni-2B).",
                 )
                 .small()
                 .color(tokens.text_secondary),
             );
             ui.add_space(10.0);
 
+            let mut trigger_inspect = false;
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Repository / URL").small().color(tokens.text_secondary));
                 let repo_edit = ui.add(
                     TextEdit::singleline(&mut state.hf_repo_input)
                         .id_salt("kestrel_hf_repo_input")
-                        .desired_width(ui.available_width().clamp(220.0, 480.0))
-                        .hint_text("https://huggingface.co/LiquidAI/LFM3-Omni-2B"),
+                        .desired_width(ui.available_width().clamp(220.0, 440.0))
+                        .hint_text("https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF"),
                 );
                 repo_edit.widget_info(|| {
                     WidgetInfo::labeled(Role::TextInput, true, "Hugging Face repository or URL")
                 });
+                if repo_edit.changed() {
+                    // Clear stale inspection when the user edits the URL to a different repo.
+                    let matches_inspected = state
+                        .hf_variants_info
+                        .as_ref()
+                        .zip(parse_huggingface_repo_id(&state.hf_repo_input).ok())
+                        .is_some_and(|(info, norm)| info.checkpoint.eq_ignore_ascii_case(&norm));
+                    if !matches_inspected {
+                        state.hf_variants_info = None;
+                        state.hf_selected_variant_idx = 0;
+                    }
+                }
+                if repo_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    trigger_inspect = true;
+                }
+                let inspect_label = if state.hf_inspecting {
+                    "Inspecting…"
+                } else {
+                    "Inspect files"
+                };
+                let inspect_btn = ui.add_enabled(
+                    !state.hf_inspecting && !state.hf_repo_input.trim().is_empty(),
+                    Button::new(RichText::new(inspect_label).small().color(tokens.text_primary))
+                        .fill(tokens.bg_input)
+                        .stroke(Stroke::new(1.0, tokens.border_subtle))
+                        .corner_radius(CornerRadius::same(8)),
+                );
+                inspect_btn.widget_info(|| {
+                    WidgetInfo::labeled(
+                        Role::Button,
+                        !state.hf_inspecting && !state.hf_repo_input.trim().is_empty(),
+                        "Inspect repository variants and compatibility",
+                    )
+                });
+                if inspect_btn.clicked() {
+                    trigger_inspect = true;
+                }
             });
+            if trigger_inspect {
+                match parse_huggingface_repo_id(&state.hf_repo_input) {
+                    Ok(norm) => {
+                        state.hf_inspecting = true;
+                        state.hf_install_error = None;
+                        on_command(AppCommand::InspectPullVariants {
+                            provider_id: provider_id.clone(),
+                            repo_or_url: norm,
+                            source: None,
+                        });
+                    }
+                    Err(msg) => {
+                        state.hf_install_error = Some(msg);
+                    }
+                }
+            }
             ui.add_space(8.0);
+
+            // Discovered variants selector from live `GET /v1/pull/variants` (supports BF16, F16,
+            // sharded GGUF, community quants, ONNX RyzenAI, Omni collections, and mmproj files).
+            let mut inspected_preview: Option<PullRequest> = None;
+            if let Some(info) = state.hf_variants_info.clone() {
+                if !info.variants.is_empty() {
+                    if state.hf_selected_variant_idx >= info.variants.len() {
+                        state.hf_selected_variant_idx = 0;
+                    }
+                    let current = &info.variants[state.hf_selected_variant_idx];
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("Discovered variant")
+                                .small()
+                                .color(tokens.text_secondary),
+                        );
+                        let selected_text = format!(
+                            "{} ({}{})",
+                            current.name,
+                            format_bytes_human(current.size_bytes),
+                            if current.sharded { ", sharded" } else { "" }
+                        );
+                        let combo = ComboBox::from_id_salt("kestrel_hf_discovered_variant_combo")
+                            .selected_text(selected_text)
+                            .width(280.0)
+                            .show_ui(ui, |ui| {
+                                for (idx, var) in info.variants.iter().enumerate() {
+                                    let label = format!(
+                                        "{} — {}{}",
+                                        var.name,
+                                        format_bytes_human(var.size_bytes),
+                                        if var.sharded { " (sharded)" } else { "" }
+                                    );
+                                    if ui
+                                        .selectable_label(
+                                            idx == state.hf_selected_variant_idx,
+                                            label,
+                                        )
+                                        .clicked()
+                                    {
+                                        state.hf_selected_variant_idx = idx;
+                                        state.hf_quant_input = var.name.clone();
+                                    }
+                                }
+                            });
+                        combo.response.widget_info(|| {
+                            WidgetInfo::labeled(
+                                Role::ComboBox,
+                                true,
+                                "Select discovered model variant",
+                            )
+                        });
+                    });
+                    if let Some(sel) = info.variants.get(state.hf_selected_variant_idx) {
+                        // Warn cleanly when a BF16/large variant approaches or exceeds detected VRAM.
+                        if let Some(vram_bytes) = state
+                            .hardware
+                            .system_info
+                            .as_ref()
+                            .and_then(|s| s.gpus.first())
+                            .and_then(|g| g.vram_bytes)
+                        {
+                            let vram_gb = vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                            let file_gb = sel.size_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                            if file_gb > vram_gb * 0.88 {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Note: {} is {:.1} GiB vs. {:.1} GiB GPU VRAM; expect partial CPU offload or pick a smaller quant if available.",
+                                        sel.name, file_gb, vram_gb
+                                    ))
+                                    .small()
+                                    .color(tokens.status_warn),
+                                );
+                            }
+                        }
+                    }
+                    if !info.mmproj_files.is_empty() {
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new("Vision projector (mmproj)")
+                                    .small()
+                                    .color(tokens.text_secondary),
+                            );
+                            let selected_mmproj = if state.hf_mmproj_input.trim().is_empty() {
+                                "None"
+                            } else {
+                                state.hf_mmproj_input.trim()
+                            };
+                            ComboBox::from_id_salt("kestrel_hf_mmproj_combo")
+                                .selected_text(selected_mmproj)
+                                .width(260.0)
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_label(
+                                            state.hf_mmproj_input.trim().is_empty(),
+                                            "None",
+                                        )
+                                        .clicked()
+                                    {
+                                        state.hf_mmproj_input.clear();
+                                    }
+                                    for mm in &info.mmproj_files {
+                                        if ui
+                                            .selectable_label(state.hf_mmproj_input == *mm, mm)
+                                            .clicked()
+                                        {
+                                            state.hf_mmproj_input = mm.clone();
+                                        }
+                                    }
+                                });
+                        });
+                    }
+                    ui.add_space(6.0);
+                }
+                let chosen = info.variants.get(state.hf_selected_variant_idx);
+                inspected_preview = Some(build_pull_request_from_variant(
+                    &info,
+                    chosen,
+                    &state.hf_custom_name_input,
+                    (!state.hf_mmproj_input.trim().is_empty())
+                        .then_some(state.hf_mmproj_input.as_str()),
+                    &state.hf_recipe_input,
+                ));
+            }
 
             // Recipe selector (open strings from live `/system-info` + Auto detection).
             let mut recipe_presets: Vec<String> = state
@@ -452,12 +633,23 @@ fn render_huggingface_install_card(
                 ];
             }
 
-            let preview = parse_huggingface_pull_request(
-                &state.hf_repo_input,
-                &state.hf_quant_input,
-                &state.hf_custom_name_input,
-                &state.hf_recipe_input,
-            );
+            let preview = if let Some(req) = inspected_preview.clone() {
+                Ok(req)
+            } else {
+                parse_huggingface_pull_request(
+                    &state.hf_repo_input,
+                    &state.hf_quant_input,
+                    &state.hf_custom_name_input,
+                    &state.hf_recipe_input,
+                )
+                .map(|mut req| {
+                    let mm = state.hf_mmproj_input.trim();
+                    if !mm.is_empty() {
+                        req.mmproj = Some(mm.to_owned());
+                    }
+                    req
+                })
+            };
             let resolved_is_llamacpp = preview
                 .as_ref()
                 .ok()
@@ -539,7 +731,19 @@ fn render_huggingface_install_card(
                             })
                             .width(110.0)
                             .show_ui(ui, |ui| {
-                                for preset in ["Q4_K_M", "Q4_K_XL", "Q5_K_M", "Q6_K", "Q8_0"] {
+                                for preset in [
+                                    "Q4_K_M",
+                                    "UD-Q4_K_XL",
+                                    "Q4_K_XL",
+                                    "Q4_0",
+                                    "IQ4_XS",
+                                    "Q5_K_M",
+                                    "Q6_K",
+                                    "Q8_0",
+                                    "BF16",
+                                    "F16",
+                                    "F32",
+                                ] {
                                     let active =
                                         state.hf_quant_input.trim().eq_ignore_ascii_case(preset);
                                     if ui.selectable_label(active, preset).clicked() {
@@ -550,6 +754,30 @@ fn render_huggingface_install_card(
                     }
                 });
                 ui.add_space(6.0);
+
+                if resolved_is_llamacpp {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("mmproj file (optional)")
+                                .small()
+                                .color(tokens.text_secondary),
+                        );
+                        let mmproj_edit = ui.add(
+                            TextEdit::singleline(&mut state.hf_mmproj_input)
+                                .id_salt("kestrel_hf_mmproj_input")
+                                .desired_width(220.0)
+                                .hint_text("mmproj-model-f16.gguf"),
+                        );
+                        mmproj_edit.widget_info(|| {
+                            WidgetInfo::labeled(
+                                Role::TextInput,
+                                true,
+                                "Optional multimodal projector GGUF filename",
+                            )
+                        });
+                    });
+                    ui.add_space(6.0);
+                }
 
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
@@ -570,12 +798,23 @@ fn render_huggingface_install_card(
             });
             ui.add_space(8.0);
 
-            let preview = parse_huggingface_pull_request(
-                &state.hf_repo_input,
-                &state.hf_quant_input,
-                &state.hf_custom_name_input,
-                &state.hf_recipe_input,
-            );
+            let preview = if let Some(req) = inspected_preview {
+                Ok(req)
+            } else {
+                parse_huggingface_pull_request(
+                    &state.hf_repo_input,
+                    &state.hf_quant_input,
+                    &state.hf_custom_name_input,
+                    &state.hf_recipe_input,
+                )
+                .map(|mut req| {
+                    let mm = state.hf_mmproj_input.trim();
+                    if !mm.is_empty() {
+                        req.mmproj = Some(mm.to_owned());
+                    }
+                    req
+                })
+            };
             if let Ok(ref req) = preview {
                 let recipe_lbl = req
                     .recipe
@@ -843,11 +1082,7 @@ fn render_catalog_row(
                             );
                             on_command(AppCommand::PullModel {
                                 provider_id: row.provider_id.clone(),
-                                request: PullRequest {
-                                    model_id: model_id.clone(),
-                                    checkpoint: None,
-                                    recipe: None,
-                                },
+                                request: PullRequest::catalog(model_id.clone()),
                             });
                         }
                     } else {

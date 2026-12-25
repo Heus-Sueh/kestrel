@@ -737,11 +737,7 @@ async fn pull_model_streams_progress_handles_cancel_and_blocks_duplicates() {
     handle
         .send_command(AppCommand::PullModel {
             provider_id: ProviderId::new("lemonade-local"),
-            request: PullRequest {
-                model_id: ModelId::new("Qwen3-4B"),
-                checkpoint: None,
-                recipe: None,
-            },
+            request: PullRequest::catalog(ModelId::new("Qwen3-4B")),
         })
         .unwrap();
     tx1.send(Ok(PullProgressEvent {
@@ -764,11 +760,7 @@ async fn pull_model_streams_progress_handles_cancel_and_blocks_duplicates() {
     handle
         .send_command(AppCommand::PullModel {
             provider_id: ProviderId::new("lemonade-local"),
-            request: PullRequest {
-                model_id: ModelId::new("Qwen3-4B"),
-                checkpoint: None,
-                recipe: None,
-            },
+            request: PullRequest::catalog(ModelId::new("Qwen3-4B")),
         })
         .unwrap();
     recv_until(&mut handle, |e| matches!(e, ControlEvent::ErrorBanner(_))).await;
@@ -810,11 +802,7 @@ async fn pull_model_streams_progress_handles_cancel_and_blocks_duplicates() {
     handle
         .send_command(AppCommand::PullModel {
             provider_id: ProviderId::new("lemonade-local"),
-            request: PullRequest {
-                model_id: ModelId::new("Qwen3-4B"),
-                checkpoint: None,
-                recipe: None,
-            },
+            request: PullRequest::catalog(ModelId::new("Qwen3-4B")),
         })
         .unwrap();
     tx2.send(Ok(PullProgressEvent {
@@ -838,11 +826,7 @@ async fn pull_model_streams_progress_handles_cancel_and_blocks_duplicates() {
     handle
         .send_command(AppCommand::PullModel {
             provider_id: ProviderId::new("lemonade-local"),
-            request: PullRequest {
-                model_id: ModelId::new("Qwen3-4B"),
-                checkpoint: None,
-                recipe: None,
-            },
+            request: PullRequest::catalog(ModelId::new("Qwen3-4B")),
         })
         .unwrap();
     tx3.send(Err(ProviderError::ModelNotFound {
@@ -1289,11 +1273,7 @@ async fn reload_model_serializes_unload_before_load_truncated_pull_fails_and_sav
     handle
         .send_command(AppCommand::PullModel {
             provider_id: ProviderId::new("lemonade-local"),
-            request: PullRequest {
-                model_id: ModelId::new("Truncated-Model"),
-                checkpoint: None,
-                recipe: None,
-            },
+            request: PullRequest::catalog(ModelId::new("Truncated-Model")),
         })
         .unwrap();
     tx_trunc

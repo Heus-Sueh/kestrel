@@ -11,7 +11,8 @@ use kestrel_core::domain::{
     GpuDeviceInfo, InferenceStats, LoadOptions, LoadedModelInfo, ModelCapabilities, ModelId,
     ModelInfo, ModelListFilter, ModelLoadOptions, ModelServerOptions, ProviderCapabilities,
     ProviderConfig, ProviderId, ProviderKind, ProviderStatus, PullProgressEvent, PullRequest,
-    RecipeBackends, RecipeId, StorageInfo, SystemInfo, SystemStats,
+    PullVariantInfo, PullVariantsInfo, RecipeBackends, RecipeId, StorageInfo, SystemInfo,
+    SystemStats,
 };
 use kestrel_core::error::ProviderError;
 use kestrel_core::ports::BoxFuture;
@@ -381,11 +382,37 @@ impl ModelCatalog for LemonadeProvider {
             } else {
                 None
             };
+            let mmproj = if is_custom_registration {
+                request
+                    .mmproj
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            } else {
+                None
+            };
+            let labels = if is_custom_registration && !request.labels.is_empty() {
+                Some(request.labels.as_slice())
+            } else {
+                None
+            };
+            let source = if is_custom_registration {
+                request
+                    .source
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            } else {
+                None
+            };
             let body = PullRequestDto {
                 model_name,
                 stream: true,
                 checkpoint,
                 recipe,
+                mmproj,
+                labels,
+                source,
             };
             let raw_stream = self
                 .http
@@ -509,6 +536,56 @@ impl ModelCatalog for LemonadeProvider {
                 .post_json(url, &body, HEALTH_TELEMETRY_TIMEOUT, cancel)
                 .await?;
             check_status_message(resp, "download control failed", None)
+        })
+    }
+
+    fn inspect_pull_variants<'a>(
+        &'a self,
+        checkpoint: &'a str,
+        source: Option<&'a str>,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<PullVariantsInfo, ProviderError>> {
+        Box::pin(async move {
+            let mut query: Vec<(&str, &str)> = vec![("checkpoint", checkpoint.trim())];
+            if let Some(src) = source.map(str::trim).filter(|s| !s.is_empty()) {
+                query.push(("source", src));
+            }
+            let url = self.http.build_url_with_query("pull/variants", &query);
+            let dto: PullVariantsResponseDto =
+                match self.http.get_json(url, MODEL_OPTIONS_TIMEOUT, cancel).await {
+                    Ok(resp) => resp,
+                    Err(ProviderError::ModelNotFound { .. })
+                    | Err(ProviderError::ProtocolError {
+                        status: Some(404), ..
+                    }) => {
+                        return Err(ProviderError::Unsupported {
+                            capability: "pull variant inspection",
+                        });
+                    }
+                    Err(err) => return Err(err),
+                };
+            Ok(PullVariantsInfo {
+                checkpoint: dto.checkpoint,
+                source: dto.source,
+                recipe: dto.recipe,
+                repo_kind: dto.repo_kind,
+                suggested_name: dto.suggested_name,
+                suggested_labels: dto.suggested_labels,
+                mmproj_files: dto.mmproj_files,
+                draft_files: dto.draft_files,
+                variants: dto
+                    .variants
+                    .into_iter()
+                    .map(|v| PullVariantInfo {
+                        name: v.name,
+                        primary_file: v.primary_file,
+                        draft_file: v.draft_file,
+                        files: v.files,
+                        sharded: v.sharded,
+                        size_bytes: v.size_bytes,
+                    })
+                    .collect(),
+            })
         })
     }
 }
@@ -780,6 +857,37 @@ struct PullRequestDto<'a> {
     checkpoint: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     recipe: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mmproj: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    labels: Option<&'a [String]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<&'a str>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct PullVariantDto {
+    name: String,
+    primary_file: String,
+    draft_file: Option<String>,
+    files: Vec<String>,
+    sharded: bool,
+    size_bytes: u64,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct PullVariantsResponseDto {
+    checkpoint: String,
+    source: String,
+    recipe: String,
+    repo_kind: String,
+    suggested_name: String,
+    suggested_labels: Vec<String>,
+    mmproj_files: Vec<String>,
+    draft_files: Vec<String>,
+    variants: Vec<PullVariantDto>,
 }
 
 #[derive(Debug, Serialize)]

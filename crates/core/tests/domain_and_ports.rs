@@ -625,11 +625,7 @@ async fn port_traits_are_object_safe_and_invocable_via_arc_dyn() {
     };
     let _load_opts = LoadOptions::default();
     let _model_load_opts = ModelLoadOptions::default();
-    let _pull_req = PullRequest {
-        model_id: ModelId::new("m1"),
-        checkpoint: None,
-        recipe: None,
-    };
+    let _pull_req = PullRequest::catalog(ModelId::new("m1"));
     let _sys_info: Option<(SystemInfo, SystemStats, InferenceStats)> = None;
     let _err: CoreError = ProviderError::InsecureEndpointBlocked {
         endpoint: "http://example.com".into(),
@@ -1000,6 +996,87 @@ fn parse_huggingface_pull_request_supports_non_gguf_recipes_and_dot_variants() {
     assert_eq!(custom.model_id.as_str(), "user.my-omni");
     assert_eq!(custom.checkpoint.as_deref(), Some("LiquidAI/LFM3-Omni-2B"));
     assert_eq!(custom.recipe.as_ref().map(|r| r.as_str()), Some("flm"));
+}
+
+#[test]
+fn parse_huggingface_repo_id_and_bf16_dory2_variants_build_exact_pull_request() {
+    use kestrel_core::domain::{
+        PullVariantInfo, PullVariantsInfo, build_pull_request_from_variant,
+        parse_huggingface_pull_request, parse_huggingface_repo_id,
+    };
+
+    assert_eq!(
+        parse_huggingface_repo_id(
+            "https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF"
+        )
+        .unwrap(),
+        "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF"
+    );
+    assert_eq!(
+        parse_huggingface_repo_id(
+            "https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF/blob/main/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf"
+        )
+        .unwrap(),
+        "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF"
+    );
+    assert_eq!(
+        parse_huggingface_repo_id("nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF:BF16").unwrap(),
+        "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF"
+    );
+
+    // Direct BF16 file URL extracts BF16 cleanly (never forcing Q4_K_M).
+    let direct_bf16 = parse_huggingface_pull_request(
+        "https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF/blob/main/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf",
+        "",
+        "",
+        "",
+    )
+    .unwrap();
+    assert_eq!(
+        direct_bf16.model_id.as_str(),
+        "user.NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16"
+    );
+    assert_eq!(
+        direct_bf16.checkpoint.as_deref(),
+        Some("nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF:BF16")
+    );
+    assert_eq!(
+        direct_bf16.recipe.as_ref().map(|r| r.as_str()),
+        Some("llamacpp")
+    );
+
+    // Inspected single-BF16 repo builds exact PullRequest with discovered variant, labels, and mmproj.
+    let info = PullVariantsInfo {
+        checkpoint: "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF".into(),
+        source: "huggingface".into(),
+        recipe: "llamacpp".into(),
+        repo_kind: "gguf".into(),
+        suggested_name: "NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF".into(),
+        suggested_labels: vec!["chat".into(), "reasoning".into()],
+        mmproj_files: vec!["mmproj-f16.gguf".into()],
+        draft_files: Vec::new(),
+        variants: vec![PullVariantInfo {
+            name: "BF16".into(),
+            primary_file: "NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf".into(),
+            draft_file: None,
+            files: vec!["NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf".into()],
+            sharded: false,
+            size_bytes: 8_243_634_912,
+        }],
+    };
+    let req = build_pull_request_from_variant(&info, info.variants.first(), "", None, "");
+    assert_eq!(
+        req.model_id.as_str(),
+        "user.NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16"
+    );
+    assert_eq!(
+        req.checkpoint.as_deref(),
+        Some("nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF:BF16")
+    );
+    assert_eq!(req.recipe.as_ref().map(|r| r.as_str()), Some("llamacpp"));
+    assert_eq!(req.mmproj.as_deref(), Some("mmproj-f16.gguf"));
+    assert_eq!(req.labels, vec!["chat", "reasoning"]);
+    assert_eq!(req.source.as_deref(), Some("huggingface"));
 }
 
 #[test]

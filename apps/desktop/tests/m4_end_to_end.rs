@@ -237,11 +237,7 @@ async fn e2e_m4_catalog_pull_cancel_and_confirmed_delete() {
     handle
         .send_command(AppCommand::PullModel {
             provider_id: provider_id.clone(),
-            request: PullRequest {
-                model_id: ModelId::new("Qwen3-8B-Catalog"),
-                checkpoint: None,
-                recipe: None,
-            },
+            request: PullRequest::catalog(ModelId::new("Qwen3-8B-Catalog")),
         })
         .unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -264,11 +260,7 @@ async fn e2e_m4_catalog_pull_cancel_and_confirmed_delete() {
     handle
         .send_command(AppCommand::PullModel {
             provider_id: provider_id.clone(),
-            request: PullRequest {
-                model_id: ModelId::new("Qwen3-8B-Catalog"),
-                checkpoint: None,
-                recipe: None,
-            },
+            request: PullRequest::catalog(ModelId::new("Qwen3-8B-Catalog")),
         })
         .unwrap();
     let pull_events = recv_until(&mut handle, |e| {

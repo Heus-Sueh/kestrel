@@ -2383,6 +2383,14 @@ async fn dispatch_command(
             ensure_registry_hydrated(ctx, registry_hydrated).await;
             handle_pull_model_cmd(ctx, provider_id, request, tasks).await;
         }
+        AppCommand::InspectPullVariants {
+            provider_id,
+            repo_or_url,
+            source,
+        } => {
+            ensure_registry_hydrated(ctx, registry_hydrated).await;
+            handle_inspect_pull_variants_cmd(ctx, provider_id, repo_or_url, source, tasks).await;
+        }
         AppCommand::CancelPull {
             provider_id,
             model_id,
@@ -11709,11 +11717,94 @@ async fn handle_pull_model_cmd(
     });
 }
 
+async fn handle_inspect_pull_variants_cmd(
+    ctx: &RuntimeCtx,
+    provider_id: ProviderId,
+    repo_or_url: String,
+    source: Option<String>,
+    tasks: &mut JoinSet<()>,
+) {
+    let normalized = match crate::domain::parse_huggingface_repo_id(&repo_or_url) {
+        Ok(repo) => repo,
+        Err(error) => {
+            emit_ignoring_closed(
+                ctx,
+                ControlEvent::PullVariantsFailed {
+                    provider_id,
+                    repo_or_url,
+                    error,
+                },
+            )
+            .await;
+            return;
+        }
+    };
+    let provider = ctx.registry.read().await.get(&provider_id).cloned();
+    let task_ctx = ctx.clone();
+    let cancel = ctx.shutdown_token.child_token();
+    tasks.spawn(async move {
+        let Some(provider) = provider else {
+            emit_ignoring_closed(
+                &task_ctx,
+                ControlEvent::PullVariantsFailed {
+                    provider_id: provider_id.clone(),
+                    repo_or_url,
+                    error: format!("provider '{provider_id}' is not configured or is disabled"),
+                },
+            )
+            .await;
+            return;
+        };
+        let Some(catalog) = provider.as_model_catalog() else {
+            emit_ignoring_closed(
+                &task_ctx,
+                ControlEvent::PullVariantsFailed {
+                    provider_id: provider_id.clone(),
+                    repo_or_url,
+                    error: format!(
+                        "provider '{provider_id}' does not support repository inspection"
+                    ),
+                },
+            )
+            .await;
+            return;
+        };
+        match catalog
+            .inspect_pull_variants(&normalized, source.as_deref(), cancel)
+            .await
+        {
+            Ok(info) => {
+                emit_ignoring_closed(
+                    &task_ctx,
+                    ControlEvent::PullVariantsLoaded {
+                        provider_id,
+                        repo_or_url,
+                        info,
+                    },
+                )
+                .await;
+            }
+            Err(ProviderError::Cancelled) => {}
+            Err(err) => {
+                emit_ignoring_closed(
+                    &task_ctx,
+                    ControlEvent::PullVariantsFailed {
+                        provider_id,
+                        repo_or_url,
+                        error: err.to_string(),
+                    },
+                )
+                .await;
+            }
+        }
+    });
+}
+
 async fn run_pull_model(
     ctx: RuntimeCtx,
     provider_id: ProviderId,
     provider: Option<Arc<dyn AiProvider>>,
-    request: PullRequest,
+    mut request: PullRequest,
     cancel: CancellationToken,
     download_id_slot: Arc<StdMutex<Option<String>>>,
 ) {
@@ -11751,6 +11842,67 @@ async fn run_pull_model(
         .await;
         return;
     };
+
+    // For custom `llamacpp` pulls defaulting to `:Q4_K_M`, query `/v1/pull/variants` when supported
+    // so repos that ship only `BF16` / `F16` / custom quants (like `NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF`)
+    // automatically resolve their actual variant instead of failing with a bogus `:Q4_K_M` 404.
+    if request.model_id.as_str().starts_with("user.")
+        && let Some(ref ckpt) = request.checkpoint
+        && let Some((repo_part, requested_var)) = ckpt.split_once(':')
+        && requested_var.eq_ignore_ascii_case("Q4_K_M")
+        && request
+            .recipe
+            .as_ref()
+            .is_none_or(|r| r.as_str().eq_ignore_ascii_case("llamacpp"))
+    {
+        match catalog
+            .inspect_pull_variants(repo_part, request.source.as_deref(), cancel.clone())
+            .await
+        {
+            Ok(info) if !info.variants.is_empty() => {
+                let has_exact = info
+                    .variants
+                    .iter()
+                    .any(|v| v.name.eq_ignore_ascii_case(requested_var));
+                if !has_exact {
+                    let chosen = &info.variants[0];
+                    request.checkpoint = Some(format!("{}:{}", info.checkpoint, chosen.name));
+                    if request.mmproj.is_none() {
+                        request.mmproj = info.mmproj_files.first().cloned();
+                    }
+                    if request.labels.is_empty() {
+                        request.labels = info.suggested_labels;
+                    }
+                }
+            }
+            Ok(_) | Err(ProviderError::Unsupported { .. }) => {}
+            Err(ProviderError::Cancelled) => {
+                guard.release();
+                emit_ignoring_closed(
+                    &ctx,
+                    ControlEvent::ModelPullCancelled {
+                        provider_id,
+                        model_id,
+                    },
+                )
+                .await;
+                return;
+            }
+            Err(err) => {
+                guard.release();
+                emit_ignoring_closed(
+                    &ctx,
+                    ControlEvent::ModelPullFailed {
+                        provider_id,
+                        model_id,
+                        error: err.to_string(),
+                    },
+                )
+                .await;
+                return;
+            }
+        }
+    }
 
     let mut stream = match catalog.pull_model(request, cancel.clone()).await {
         Ok(stream) => stream,
@@ -17416,11 +17568,7 @@ async fn handle_install_starter_model_cmd(
         let cancel = ctx_clone.shutdown_token.child_token();
         // 1. Download starter model with live PullProgress events when catalog supports pulling.
         if let Some(catalog) = provider.as_model_catalog() {
-            let pull_req = PullRequest {
-                model_id: model_id.clone(),
-                checkpoint: None,
-                recipe: None,
-            };
+            let pull_req = PullRequest::catalog(model_id.clone());
             match catalog.pull_model(pull_req, cancel.clone()).await {
                 Ok(mut stream) => {
                     while let Some(item) = stream.next().await {
